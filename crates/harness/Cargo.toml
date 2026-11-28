@@ -29,9 +29,11 @@ serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2.6"
 time.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
+# `harness lease` takes and holds its leases through the hub's library, which builds on Unix only.
+fleet.workspace = true
 rustix = { workspace = true, features = ["param", "system"] }
 
 # Linux reads a process's identity from /proc, as the runner recorded it before; elsewhere the OS

@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use fleet_proto::{
-    Connection, DispatchSpec, ErrorCode, Hello, ModelName, PROTOCOL_REVISION, PROTOCOL_VERSION,
-    ProtoError, Request, RequestBody, Response, ResponseBody, Role, Session, SessionId,
-    StatusReport, WireError,
+    ClientName, Connection, DispatchSpec, ErrorCode, Hello, LEASE_REVISION, ModelName,
+    PROTOCOL_REVISION, PROTOCOL_VERSION, ProtoError, Request, RequestBody, Response, ResponseBody,
+    Role, Session, SessionId, StatusReport, WireError,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -25,6 +25,7 @@ use crate::config::Config;
 use crate::discovery::Discovery;
 use crate::dispatch::Sessions;
 use crate::inventory::Inventory;
+use crate::leases::{Acquired, Leases};
 use crate::logs::{self, Start};
 use crate::tls::{self, PerIp};
 use crate::{ensure_private_dir, own_uid, stopped, unix_now};
@@ -36,6 +37,14 @@ const DISCOVERY_FRESH: Duration = Duration::from_secs(2);
 /// A pause after a failed `accept` (such as running out of descriptors), so the loop does
 /// not spin while the cause persists.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How often leases are checked for running out and for holders gone.
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// The most requests one multiplexed connection has in progress at once.
+const MAX_IN_FLIGHT: usize = 64;
+/// The most `logs` and `wait` streams one multiplexed connection has open at once. Each holds a
+/// file open for as long as it runs, so they get a small share of their own, apart from the
+/// short requests (renewals among them) that must always find room.
+const MAX_STREAMS_PER_CONN: usize = 4;
 
 /// The running daemon: its listeners and background tasks.
 pub struct Running {
@@ -68,7 +77,19 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     let cfg = Arc::new(cfg);
     let sessions = Sessions::open(Arc::clone(&cfg)).context("state_dir")?;
     let inventory = Arc::new(Inventory::new(cfg.device.clone(), cfg.metrics.clone()));
+    let leases =
+        Leases::open(Arc::clone(&cfg), inventory.device().platform.as_ref()).context("leases")?;
+    let nofile = raise_nofile();
+    // At most a quarter of the open-file limit, so streams can never take the descriptors a
+    // lease write or a renewal's connection needs.
+    let streams = cfg
+        .max_streams
+        .min(usize::try_from(nofile / 4).unwrap_or(usize::MAX))
+        .max(1);
     let daemon = Arc::new(Daemon {
+        streams: Arc::new(Semaphore::new(streams)),
+        tls_streams: Arc::new(Semaphore::new((streams / 2).max(1))),
+        leases: Arc::clone(&leases),
         discovery: Arc::new(Discovery::new(&cfg)),
         discovered: tokio::sync::Mutex::new(None),
         conns: Arc::new(Semaphore::new(cfg.max_connections)),
@@ -101,7 +122,8 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
         tasks.spawn(Arc::clone(&daemon).tls_loop(tcp, policy, rx.clone()));
     }
     tasks.spawn(Arc::clone(&inventory).run(rx.clone()));
-    tasks.spawn(prune_loop(Arc::clone(&daemon.sessions), rx));
+    tasks.spawn(prune_loop(Arc::clone(&daemon.sessions), rx.clone()));
+    tasks.spawn(sweep_loop(leases, rx));
     tracing::info!(
         device = %cfg.device,
         socket = %cfg.unix.socket.display(),
@@ -153,17 +175,53 @@ async fn prune_loop(sessions: Arc<Sessions>, mut shutdown: watch::Receiver<bool>
     }
 }
 
-/// Who is on the other end, for the audit log.
+async fn sweep_loop(leases: Arc<Leases>, mut shutdown: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(SWEEP_EVERY);
+    loop {
+        tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            _ = tick.tick() => {
+                let leases = Arc::clone(&leases);
+                let _ = tokio::task::spawn_blocking(move || leases.sweep(Instant::now())).await;
+            }
+        }
+    }
+}
+
+/// Who is on the other end, for the audit log and the lease limits.
 #[derive(Debug, Clone)]
 enum Peer {
-    Unix { uid: u32 },
+    /// `client` is the name an ssh relay's pinned command gave its key.
+    Unix {
+        uid: u32,
+        client: Option<ClientName>,
+    },
     Tls(tls::Identity),
+}
+
+impl Peer {
+    /// The client as lease limits and `allow_clients` count it: `unix`, `ssh:<name>` or
+    /// `tls:<common name>`. Each is authenticated: a unix peer is fleetd's own user, who
+    /// already controls it, and a certificate chains to the CA.
+    fn client_id(&self) -> String {
+        match self {
+            Self::Unix { client: None, .. } => "unix".to_owned(),
+            Self::Unix {
+                client: Some(name), ..
+            } => format!("ssh:{name}"),
+            Self::Tls(id) => format!("tls:{}", id.common_name),
+        }
+    }
 }
 
 impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unix { uid } => write!(f, "unix uid {uid}"),
+            Self::Unix { uid, client: None } => write!(f, "unix uid {uid}"),
+            Self::Unix {
+                uid,
+                client: Some(name),
+            } => write!(f, "unix uid {uid} relaying ssh:{name}"),
             Self::Tls(id) => write!(f, "tls subject {:?} serial {}", id.subject, id.serial),
         }
     }
@@ -188,6 +246,12 @@ struct Daemon {
     cfg: Arc<Config>,
     sessions: Arc<Sessions>,
     inventory: Arc<Inventory>,
+    leases: Arc<Leases>,
+    /// One permit per open `logs` or `wait` stream, daemon-wide.
+    streams: Arc<Semaphore>,
+    /// Half of them, which tls clients take theirs from as well, so peers on the network can
+    /// never leave local and ssh clients without one.
+    tls_streams: Arc<Semaphore>,
     discovery: Arc<Discovery>,
     /// The latest scan and when it began. Held across a scan, so concurrent callers wait
     /// for it rather than start their own.
@@ -247,7 +311,11 @@ impl Daemon {
         else {
             return;
         };
-        self.serve(conn, hello, &Peer::Unix { uid }, permit).await;
+        let peer = Peer::Unix {
+            uid,
+            client: hello.client.clone(),
+        };
+        self.serve(conn, hello, peer, permit).await;
     }
 
     async fn tls_loop(
@@ -342,20 +410,25 @@ impl Daemon {
         let setup = tokio::time::timeout(self.cfg.handshake_timeout, setup).await;
         drop(handshaking);
         if let Ok(Some((conn, hello, id))) = setup {
-            self.serve(conn, hello, &Peer::Tls(id), permit).await;
+            self.serve(conn, hello, Peer::Tls(id), permit).await;
         }
     }
 
     /// The request loop for a client whose hello, its role the one granted, is `hello`.
     /// `_permit` holds the connection's place in its transport's budget.
     async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
-        &self,
+        self: Arc<Self>,
         mut conn: Connection<T>,
         hello: Hello,
-        peer: &Peer,
-        _permit: OwnedSemaphorePermit,
+        peer: Peer,
+        permit: OwnedSemaphorePermit,
     ) {
         let Hello { role, revision, .. } = hello;
+        if revision >= LEASE_REVISION {
+            return self.serve_mux(conn, role, revision, peer, permit).await;
+        }
+        let _permit = permit;
+        let peer = &peer;
         let idle = self.cfg.idle_timeout;
         loop {
             let req = match tokio::time::timeout(idle, conn.recv::<Request>()).await {
@@ -406,16 +479,328 @@ impl Daemon {
                     lines,
                     follow,
                 } => {
-                    self.stream(&mut conn, id, session, Start::Tail(lines.get()), follow)
-                        .await
+                    self.stream(
+                        &mut conn,
+                        id,
+                        peer,
+                        session,
+                        Start::Tail(lines.get()),
+                        follow,
+                    )
+                    .await
                 }
                 RequestBody::Wait { session } => {
-                    self.stream(&mut conn, id, session, Start::Beginning, true)
+                    self.stream(&mut conn, id, peer, session, Start::Beginning, true)
                         .await
+                }
+                // A client that names an earlier revision has no such request; only a broken
+                // one sends it.
+                other => {
+                    let refused = Response::error(
+                        id,
+                        ErrorCode::BadRequest,
+                        format!(
+                            "the {:?} request needs protocol revision {LEASE_REVISION}",
+                            other.op()
+                        ),
+                    );
+                    send(&mut conn, &refused, idle).await
                 }
             };
             if !ok {
                 return;
+            }
+        }
+    }
+
+    /// The request loop for a client at revision 2 or later: requests are answered
+    /// concurrently and their frames interleave, each carrying its request's id, so one
+    /// connection carries a holder's waits, renewals and releases at once. A frame that does
+    /// not decode still ends the connection. `idle_timeout_s` applies only while nothing is in
+    /// progress; closing the connection ends every request on it, and with them any waiter.
+    async fn serve_mux<T: AsyncRead + AsyncWrite + Unpin>(
+        self: Arc<Self>,
+        mut conn: Connection<T>,
+        role: Role,
+        revision: u32,
+        peer: Peer,
+        _permit: OwnedSemaphorePermit,
+    ) {
+        let idle = self.cfg.idle_timeout;
+        let peer = Arc::new(peer);
+        let (tx, mut rx) = mpsc::channel::<Response>(MAX_IN_FLIGHT);
+        let mut tasks = JoinSet::new();
+        let conn_streams = Arc::new(Semaphore::new(MAX_STREAMS_PER_CONN));
+        loop {
+            let quiet = tasks.is_empty();
+            let next = async {
+                if quiet {
+                    tokio::time::timeout(idle, conn.recv::<Request>())
+                        .await
+                        .ok()
+                } else {
+                    Some(conn.recv::<Request>().await)
+                }
+            };
+            tokio::select! {
+                Some(resp) = rx.recv() => {
+                    if !send(&mut conn, &resp, idle).await {
+                        return;
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                frame = next => {
+                    let req = match frame {
+                        None | Some(Ok(None)) => return,
+                        Some(Err(e)) => {
+                            fail(&mut conn, &e, idle).await;
+                            return;
+                        }
+                        Some(Ok(Some(req))) => req,
+                    };
+                    let id = req.id.get();
+                    let refused = if !role.permits(req.body.op()) {
+                        Some(Response::error(
+                            id,
+                            ErrorCode::Unauthorized,
+                            format!("the {role} role does not permit this request"),
+                        ))
+                    } else if tasks.len() >= MAX_IN_FLIGHT {
+                        Some(Response::error(
+                            id,
+                            ErrorCode::Busy,
+                            format!("{MAX_IN_FLIGHT} requests are in progress on this connection"),
+                        ))
+                    } else {
+                        None
+                    };
+                    let streams = if refused.is_none() && opens_stream(&req.body) {
+                        match self.stream_permits(Some(&conn_streams), &peer) {
+                            Ok(permits) => Some(permits),
+                            Err(e) => {
+                                if !send(&mut conn, &Response { id, body: ResponseBody::Error(e) }, idle).await {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(refused) = refused {
+                        if !send(&mut conn, &refused, idle).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    let this = Arc::clone(&self);
+                    let reply = Reply { id, tx: tx.clone() };
+                    let peer = Arc::clone(&peer);
+                    tasks.spawn(async move {
+                        let _streams = streams;
+                        this.answer(req.body, role, revision, &peer, reply).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Answers one request of a multiplexed connection.
+    async fn answer(
+        &self,
+        body: RequestBody,
+        role: Role,
+        revision: u32,
+        peer: &Peer,
+        reply: Reply,
+    ) {
+        let single = match body {
+            RequestBody::Status {} => ResponseBody::Status(Box::new(self.status(revision))),
+            RequestBody::Sessions {} => ResponseBody::sessions(self.session_list().await),
+            RequestBody::Dispatch(spec) => match self.dispatch(spec, peer).await {
+                Ok(session) => ResponseBody::Dispatched { session },
+                Err(e) => ResponseBody::Error(e),
+            },
+            RequestBody::Cancel { session } => match self.cancel(&session, peer).await {
+                Ok(()) => ResponseBody::Cancelled { session },
+                Err(e) => ResponseBody::Error(e),
+            },
+            RequestBody::Logs {
+                session,
+                lines,
+                follow,
+            } => {
+                return self
+                    .stream_to(reply, session, Start::Tail(lines.get()), follow)
+                    .await;
+            }
+            RequestBody::Wait { session } => {
+                return self.stream_to(reply, session, Start::Beginning, true).await;
+            }
+            RequestBody::Leases {} => {
+                let leases = Arc::clone(&self.leases);
+                let full = role >= Role::Lease;
+                match tokio::task::spawn_blocking(move || leases.list(full, Instant::now())).await {
+                    Ok((resources, leases)) => ResponseBody::Leases { resources, leases },
+                    Err(_) => ResponseBody::Error(lost()),
+                }
+            }
+            RequestBody::LeaseAcquire(spec) => return self.acquire(spec, peer, reply).await,
+            RequestBody::LeaseRenew {
+                lease,
+                token,
+                group,
+            } => {
+                let leases = Arc::clone(&self.leases);
+                let id = lease.clone();
+                let renewed = tokio::task::spawn_blocking(move || {
+                    leases.renew(&id, &token, group, Instant::now())
+                })
+                .await
+                .unwrap_or_else(|_| Err(lost()));
+                match renewed {
+                    Ok((expires_at, ttl_s)) => ResponseBody::Renewed {
+                        lease,
+                        expires_at,
+                        ttl_s,
+                    },
+                    Err(e) => ResponseBody::Error(e),
+                }
+            }
+            RequestBody::LeaseRelease { lease, token } => {
+                let leases = Arc::clone(&self.leases);
+                let id = lease.clone();
+                let released = tokio::task::spawn_blocking(move || {
+                    leases.release(&id, &token, Instant::now())
+                })
+                .await
+                .unwrap_or_else(|_| Err(lost()));
+                match released {
+                    Ok(()) => {
+                        tracing::info!(%peer, %lease, "released");
+                        ResponseBody::Released { lease }
+                    }
+                    Err(e) => ResponseBody::Error(e),
+                }
+            }
+            RequestBody::Jobs {}
+            | RequestBody::JobSubmit(_)
+            | RequestBody::JobStatus { .. }
+            | RequestBody::JobWait { .. }
+            | RequestBody::JobCancel { .. } => ResponseBody::Error(WireError::new(
+                ErrorCode::NotSupported,
+                "this fleetd runs no jobs",
+            )),
+            RequestBody::Records { .. } => ResponseBody::Error(WireError::new(
+                ErrorCode::NotSupported,
+                "this fleetd keeps no records",
+            )),
+        };
+        reply.send(single).await;
+    }
+
+    /// Runs a `logs` or `wait` stream on a multiplexed connection.
+    async fn stream_to(&self, reply: Reply, session: SessionId, start: Start, follow: bool) {
+        if !self.sessions.contains(&session) {
+            reply
+                .send(ResponseBody::Error(self.not_dispatched(&session).await))
+                .await;
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        let _producer = AbortOnDrop(tokio::spawn(logs::produce(
+            Arc::clone(&self.sessions),
+            session,
+            start,
+            follow,
+            tx,
+        )));
+        while let Some(body) = rx.recv().await {
+            let last = matches!(body, ResponseBody::End { .. } | ResponseBody::Error(_));
+            if !reply.send(body).await || last {
+                return;
+            }
+        }
+    }
+
+    fn unsent(&self, grant: fleet_proto::Grant) -> Unsent {
+        Unsent {
+            leases: Arc::clone(&self.leases),
+            grant: Some(grant),
+        }
+    }
+
+    /// Runs a `lease_acquire`: a grant at once, or `waiting` frames every `keepalive_s` until
+    /// a slot frees or `wait_s` passes. The waiter leaves the queue when this ends, as it does
+    /// when the connection closes.
+    async fn acquire(&self, spec: fleet_proto::AcquireSpec, peer: &Peer, reply: Reply) {
+        let wait_for = Duration::from_secs(spec.wait_s.get().into());
+        let leases = Arc::clone(&self.leases);
+        let client = peer.client_id();
+        // A grant is guarded from the moment it is made, so one whose request was abandoned
+        // while it was being made is given back too.
+        let got = tokio::task::spawn_blocking(move || {
+            let made = leases.acquire(spec, &client, Instant::now());
+            made.map(|a| match a {
+                Acquired::Granted(grant) => Got::Fresh(Unsent {
+                    leases,
+                    grant: Some(grant),
+                }),
+                Acquired::Again(grant) => Got::Again(grant),
+                Acquired::Waiting(wait) => Got::Later(wait),
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err(lost()));
+        let mut wait = match got {
+            Ok(Got::Fresh(unsent)) => return hand_over(&reply, unsent).await,
+            Ok(Got::Again(grant)) => {
+                reply.send(ResponseBody::Granted(grant)).await;
+                return;
+            }
+            Ok(Got::Later(wait)) => wait,
+            Err(e) => {
+                reply.send(ResponseBody::Error(e)).await;
+                return;
+            }
+        };
+        let deadline = tokio::time::sleep(wait_for);
+        tokio::pin!(deadline);
+        let keepalive = self.cfg.leases.keepalive;
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+        loop {
+            tokio::select! {
+                got = wait.granted() => {
+                    match got {
+                        Ok(grant) => hand_over(&reply, self.unsent(grant)).await,
+                        Err(e) => drop(reply.send(ResponseBody::Error(e)).await),
+                    }
+                    return;
+                }
+                () = &mut deadline => {
+                    // A grant made in the same instant is the holder's; otherwise it is busy.
+                    let left = tokio::task::spawn_blocking(move || wait.give_up())
+                        .await
+                        .unwrap_or_else(|_| Some(Err(lost())));
+                    match left {
+                        Some(Ok(grant)) => hand_over(&reply, self.unsent(grant)).await,
+                        Some(Err(e)) => drop(reply.send(ResponseBody::Error(e)).await),
+                        None => drop(
+                            reply
+                                .send(ResponseBody::Error(WireError::new(
+                                    ErrorCode::Busy,
+                                    "no matching slot freed within wait_s",
+                                )))
+                                .await,
+                        ),
+                    }
+                    return;
+                }
+                _ = beat.tick() => {
+                    if !reply.send(ResponseBody::Waiting {}).await {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -503,17 +888,56 @@ impl Daemon {
         }
     }
 
+    /// A stream's permits, its connection's, if it has a share of its own, and the daemon's,
+    /// or why there is none.
+    fn stream_permits(
+        &self,
+        conn: Option<&Arc<Semaphore>>,
+        peer: &Peer,
+    ) -> Result<Vec<OwnedSemaphorePermit>, WireError> {
+        let busy = |what: &str| WireError::new(ErrorCode::Busy, what.to_owned());
+        let mut permits = Vec::with_capacity(3);
+        if let Some(conn) = conn {
+            permits.push(
+                Arc::clone(conn)
+                    .try_acquire_owned()
+                    .map_err(|_| busy("this connection has its most streams open"))?,
+            );
+        }
+        if matches!(peer, Peer::Tls(_)) {
+            permits.push(
+                Arc::clone(&self.tls_streams)
+                    .try_acquire_owned()
+                    .map_err(|_| busy("tls clients have their share of fleetd's streams open"))?,
+            );
+        }
+        permits.push(
+            Arc::clone(&self.streams)
+                .try_acquire_owned()
+                .map_err(|_| busy("fleetd has its most streams open"))?,
+        );
+        Ok(permits)
+    }
+
     /// Runs a `logs` or `wait` stream. A frame from the client while it runs breaks the
     /// protocol; the client closing ends the stream only. `false` if the connection is done.
     async fn stream<T: AsyncRead + AsyncWrite + Unpin>(
         &self,
         conn: &mut Connection<T>,
         id: u64,
+        peer: &Peer,
         session: SessionId,
         start: Start,
         follow: bool,
     ) -> bool {
         let idle = self.cfg.idle_timeout;
+        let _permits = match self.stream_permits(None, peer) {
+            Ok(p) => p,
+            Err(e) => {
+                let body = ResponseBody::Error(e);
+                return send(conn, &Response { id, body }, idle).await;
+            }
+        };
         if !self.sessions.contains(&session) {
             let body = ResponseBody::Error(self.not_dispatched(&session).await);
             return send(conn, &Response { id, body }, idle).await;
@@ -553,6 +977,88 @@ impl Daemon {
             }
         }
     }
+}
+
+/// What an acquire's blocking half hands back.
+enum Got {
+    Fresh(Unsent),
+    Again(fleet_proto::Grant),
+    Later(crate::leases::Wait),
+}
+
+fn opens_stream(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::Logs { .. } | RequestBody::Wait { .. } | RequestBody::JobWait { .. }
+    )
+}
+
+/// Raises the open-file limit to the hard limit, where the system allows it, and returns the
+/// limit in force.
+fn raise_nofile() -> u64 {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let now = getrlimit(Resource::Nofile);
+    let current = now.current.unwrap_or(u64::MAX);
+    // macOS refuses a limit above OPEN_MAX even when the hard limit is unlimited.
+    for want in [now.maximum.unwrap_or(1 << 20), 10_240] {
+        if want <= current {
+            break;
+        }
+        let raised = Rlimit {
+            current: Some(want),
+            maximum: now.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            return want;
+        }
+    }
+    current
+}
+
+/// A grant on its way to its client. Dropped before it is handed over, as when the
+/// connection closes first, it is given back, so no slot is held for a client that is gone.
+struct Unsent {
+    leases: Arc<Leases>,
+    grant: Option<fleet_proto::Grant>,
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if let Some(g) = self.grant.take() {
+            let leases = Arc::clone(&self.leases);
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = leases.release(&g.lease, &g.token, Instant::now());
+            }));
+        }
+    }
+}
+
+/// Sends the grant, giving it back if the connection is gone first.
+async fn hand_over(reply: &Reply, mut unsent: Unsent) {
+    let Some(grant) = unsent.grant.clone() else {
+        return;
+    };
+    if reply.send(ResponseBody::Granted(grant)).await {
+        unsent.grant = None;
+    }
+}
+
+/// Where a multiplexed request's frames go: the connection's writer, which tags each with
+/// the request's id.
+struct Reply {
+    id: u64,
+    tx: mpsc::Sender<Response>,
+}
+
+impl Reply {
+    /// `false` once the connection is gone.
+    async fn send(&self, body: ResponseBody) -> bool {
+        self.tx.send(Response { id: self.id, body }).await.is_ok()
+    }
+}
+
+fn lost() -> WireError {
+    WireError::new(ErrorCode::Internal, "the request's worker failed")
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -627,6 +1133,7 @@ pub(crate) async fn send_hello<T: AsyncRead + AsyncWrite + Unpin>(
         protocol_version: PROTOCOL_VERSION,
         role,
         revision: PROTOCOL_REVISION,
+        client: None,
     })
     .await
     .is_ok()
@@ -647,6 +1154,15 @@ pub(crate) async fn refuse<T: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_file_limit_is_raised_toward_the_hard_limit() {
+        let before = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let now = raise_nofile();
+        let after = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        assert_eq!(after.current.unwrap_or(u64::MAX), now);
+        assert!(after.current.is_none() || after.current >= before.current);
+    }
 
     #[test]
     fn only_our_own_uid_may_connect() {

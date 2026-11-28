@@ -119,6 +119,7 @@ async fn a_version_mismatch_is_reported() {
             protocol_version: 99,
             role: Role::Monitor,
             revision: 0,
+            client: None,
         })
         .await
         .unwrap();

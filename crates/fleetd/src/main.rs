@@ -31,6 +31,14 @@ struct Cli {
         help = "With --stdio, the most this relay asks for; it can only lower [stdio] max_role"
     )]
     role: Option<Role>,
+    #[arg(
+        long,
+        requires = "stdio",
+        value_name = "NAME",
+        help = "With --stdio, the name of the ssh key this relay serves, which lease limits and \
+                allow_clients count as ssh:NAME"
+    )]
+    client: Option<fleet_proto::ClientName>,
     /// Validate the config and print the resolved settings.
     #[arg(long)]
     check: bool,
@@ -92,7 +100,7 @@ fn main() -> ExitCode {
     if cli.stdio {
         let cap = cli.role.unwrap_or(Role::Dispatch).min(cfg.stdio_max_role);
         let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-        let code = runtime.block_on(fleetd::relay::run(stdio, &cfg.unix.socket, cap));
+        let code = runtime.block_on(fleetd::relay::run(stdio, &cfg.unix.socket, cap, cli.client));
         // Exit at once: the runtime would otherwise wait on the thread blocked reading stdin.
         std::process::exit(code);
     }

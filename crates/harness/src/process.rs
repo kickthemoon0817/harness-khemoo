@@ -41,6 +41,11 @@ pub fn identity(pid: u32) -> Option<Identity> {
     })
 }
 
+/// The start time of process `pid`, or `None` once it is gone.
+pub fn start_of(pid: u32) -> Option<u64> {
+    stat(pid).map(|stat| stat.start)
+}
+
 /// How long ago, in seconds, a process of this boot with start time `start` started.
 pub fn age_s(start: u64) -> Option<u64> {
     imp::age_s(start)

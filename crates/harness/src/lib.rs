@@ -10,6 +10,9 @@ pub mod directive;
 mod gh;
 pub mod health;
 mod home;
+// The hub's library it leases through builds on Unix only.
+#[cfg(unix)]
+pub mod lease;
 pub mod lint;
 #[cfg(unix)]
 pub mod lock;

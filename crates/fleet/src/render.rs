@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use fleet_proto::SessionState;
-use fleet_proto::output::{SessionsOutput, StatusOutput, TransportKind};
+use fleet_proto::output::{LeasesOutput, SessionsOutput, StatusOutput, TransportKind};
 
 /// Bidi controls and invisible characters: they can make text read in another order than it
 /// is (a "Trojan Source" spoof) or hide a difference between two names. Tag characters can
@@ -225,6 +225,48 @@ pub fn sessions_table(doc: &SessionsOutput) -> String {
         ]);
     }
     table(&rows)
+}
+
+/// `fleet leases`: one line per resource, then one per lease under it.
+pub fn leases_table(doc: &LeasesOutput) -> String {
+    let mut out = String::new();
+    for d in &doc.devices {
+        if let Some(e) = &d.error {
+            let _ = writeln!(out, "{}  {}: {}", d.name, e.code, clean(&e.message));
+            continue;
+        }
+        if d.resources.is_empty() {
+            let _ = writeln!(out, "{}  no resources", d.name);
+        }
+        for r in &d.resources {
+            let labels: Vec<String> = r
+                .labels
+                .iter()
+                .map(|(k, v)| format!("{k}={}", clean(v)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{}  {} {}  {}/{} held, {} waiting  {}",
+                d.name,
+                r.name,
+                r.kind,
+                r.held,
+                r.slots,
+                r.waiting,
+                labels.join(" ")
+            );
+            for l in d.leases.iter().filter(|l| l.resource == r.name) {
+                let whose = match (&l.project, l.issue) {
+                    (Some(p), Some(i)) => format!("{p} #{i}"),
+                    (Some(p), None) => p.to_string(),
+                    _ => format!("holder {}", l.holder),
+                };
+                let left = l.expires_at.saturating_sub(doc.generated_at);
+                let _ = writeln!(out, "    slot {}  {whose}  expires in {left}s", l.slot);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

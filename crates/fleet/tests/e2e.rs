@@ -60,7 +60,7 @@ struct Daemon {
     socket: PathBuf,
     tls_port: Option<u16>,
     work: PathBuf,
-    _child: Child,
+    child: Child,
 }
 
 impl Daemon {
@@ -72,6 +72,19 @@ impl Daemon {
         device: &str,
         max_concurrent: u32,
         tls: Option<(&Pki, &[&str])>,
+    ) -> Self {
+        Self::start_with(dir, device, max_concurrent, tls, "", fleetd_bin()).await
+    }
+
+    /// [`Daemon::start`] with `extra` TOML appended, such as `[resources]`, running the fleetd
+    /// at `bin`.
+    async fn start_with(
+        dir: &Path,
+        device: &str,
+        max_concurrent: u32,
+        tls: Option<(&Pki, &[&str])>,
+        extra: &str,
+        bin: &Path,
     ) -> Self {
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -100,10 +113,11 @@ impl Daemon {
             agent.display(),
             work.display()
         );
+        toml.push_str(extra);
         let config = dir.join("fleetd.toml");
         std::fs::write(&config, toml).unwrap();
 
-        let mut child = Command::new(fleetd_bin())
+        let mut child = Command::new(bin)
             .arg("--config")
             .arg(&config)
             .stdin(Stdio::null())
@@ -118,7 +132,7 @@ impl Daemon {
             socket: state.join("fleetd.sock"),
             tls_port,
             work,
-            _child: child,
+            child,
         }
     }
 
@@ -594,4 +608,503 @@ async fn a_dead_device_leaves_status_partial() {
     let sessions = run_fleet(&config, &["sessions", "--json"], b"", &[]).await;
     assert_eq!(sessions.code, 1);
     assert_eq!(json(&sessions)["errors"][0]["device"], "dev-gone");
+}
+
+// ---- leases ----
+
+/// One docker slot, a short TTL and keep-alive every second, so fencing shows in seconds. A
+/// docker lease may be held from another host, as the tests' made-up holders are.
+const SLOT: &str = "\n[leases]\nttl_s = 10\nkeepalive_s = 1\n\n[resources.dock0]\nkind = \"docker\"\n\
+                   grant_env = { DOCKER_HOST = \"unix:///run/d{slot}.sock\" }\n";
+
+fn want(pid: u32, key: &str, wait: Duration) -> fleet::lease::Want {
+    fleet::lease::Want {
+        kind: fleet_proto::ResourceKind::Docker,
+        matches: Vec::new(),
+        holder: fleet_proto::Holder {
+            boot_id: "e2e-boot".parse().unwrap(),
+            pid,
+            start_ticks: 1,
+            project: "proj".parse().unwrap(),
+            issue: Some(7),
+        },
+        priority: fleet_proto::Priority::Work,
+        key: key.parse().unwrap(),
+        wait,
+    }
+}
+
+fn registry(config: &Path) -> fleet::registry::Registry {
+    fleet::registry::Registry::load(config, &|k| std::env::var_os(k)).unwrap()
+}
+
+fn sh(dir: &Path, script: &str) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]).current_dir(dir);
+    cmd
+}
+
+fn exit_code(ended: &fleet::lease::Ended) -> Option<i32> {
+    match ended {
+        fleet::lease::Ended::Exited(s) => s.code(),
+        fleet::lease::Ended::Fenced(_) => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_lives_exactly_as_long_as_its_command() {
+    let dir = TempDir::new();
+    let d = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, SLOT, fleetd_bin()).await;
+    let config = write_config(dir.path(), &local("dev-a", &d));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    let script = "echo \"$DOCKER_HOST:$FLEET_LEASE_GEN\" > env.txt; \
+                  sleep 30 & echo $! > helper.pid; exit 3";
+    let child = fleet::lease::spawn(sh(dir.path(), script), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
+    assert_eq!(exit_code(&ended), Some(3), "{ended:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("env.txt")).unwrap(),
+        "unix:///run/d0.sock:1\n"
+    );
+    let helper = std::fs::read_to_string(dir.join("helper.pid")).unwrap();
+    assert!(
+        !alive(&helper),
+        "what the command left in its group went with it"
+    );
+    let listed = json(&run_fleet(&config, &["leases", "--json"], b"", &[]).await);
+    assert_eq!(listed["devices"][0]["resources"][0]["held"], 0, "{listed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewals_failing_for_half_the_ttl_stop_the_command_term_then_kill() {
+    let dir = TempDir::new();
+    let mut d = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, SLOT, fleetd_bin()).await;
+    let config = write_config(dir.path(), &local("dev-a", &d));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let asked = tokio::time::Instant::now();
+    let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    // The device goes away: every renewal fails from here on.
+    d.child.start_kill().unwrap();
+    d.child.wait().await.unwrap();
+    // A command that ignores TERM, so only the KILL after the grace ends it.
+    let script = "trap '' TERM; echo $$ > cmd.pid; while :; do sleep 0.1; done";
+    let child = fleet::lease::spawn(sh(dir.path(), script), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
+    let took = asked.elapsed();
+    assert!(matches!(ended, fleet::lease::Ended::Fenced(_)), "{ended:?}");
+    // TTL/2 after the acquire was sent, then at most TTL/4 of grace: well before the TTL.
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    let pid = std::fs::read_to_string(dir.join("cmd.pid")).unwrap();
+    assert!(!alive(&pid), "the fenced command is gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_its_device_has_ended_stops_the_command_at_the_next_renewal() {
+    let dir = TempDir::new();
+    let d = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, SLOT, fleetd_bin()).await;
+    let config = write_config(dir.path(), &local("dev-a", &d));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    fleet::lease::release_once(devices[0], &held.grant.lease, &held.grant.token).await;
+    let started = Instant::now();
+    let child = fleet::lease::spawn(sh(dir.path(), "exec sleep 30"), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
+    let fleet::lease::Ended::Fenced(e) = ended else {
+        panic!("{ended:?}")
+    };
+    assert_eq!(e.code, fleet_proto::ErrorCode::Expired);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_device_passes_the_request_on_and_a_wait_runs_out_busy() {
+    let dir = TempDir::new();
+    let a = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, SLOT, fleetd_bin()).await;
+    let b = Daemon::start_with(&dir.join("b"), "dev-b", 1, None, SLOT, fleetd_bin()).await;
+    let config = write_config(dir.path(), &(local("dev-a", &a) + &local("dev-b", &b)));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let first = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    let second = fleet::lease::acquire(&devices, reg.timeouts, &want(101, "k2", Duration::ZERO))
+        .await
+        .unwrap();
+    assert_ne!(first.device.name, second.device.name);
+    let started = Instant::now();
+    let Err(e) = fleet::lease::acquire(
+        &devices,
+        reg.timeouts,
+        &want(102, "k3", Duration::from_secs(2)),
+    )
+    .await
+    else {
+        panic!("a third lease of two slots")
+    };
+    assert_eq!(e.code, fleet_proto::ErrorCode::Busy);
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    let doc = json(&run_fleet(&config, &["leases", "--json"], b"", &[]).await);
+    for d in 0..2 {
+        assert_eq!(doc["devices"][d]["resources"][0]["held"], 1);
+        let lease = &doc["devices"][d]["leases"][0];
+        assert!(
+            lease.get("project").is_none(),
+            "a monitor sees no project: {lease}"
+        );
+    }
+    let detail = json(&run_fleet(&config, &["leases", "--json", "--detail"], b"", &[]).await);
+    assert_eq!(detail["devices"][0]["leases"][0]["project"], "proj");
+    assert_eq!(detail["devices"][0]["leases"][0]["issue"], 7);
+}
+
+// ---- mixed versions ----
+
+/// A revision-2 hub against fleetd of revision 0 (before revisions) and 1 (the platform
+/// record): everything but leases works as before, and leases go to the device that has them.
+/// `FLEET_E2E_LEGACY_FLEETD`, two fleetd binaries built at those revisions separated by `:`,
+/// runs it against them; without it, against stand-ins that decode as they did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revision_2_hub_works_with_revision_0_and_1_devices() {
+    let dir = TempDir::new();
+    let current =
+        Daemon::start_with(&dir.join("new"), "dev-new", 1, None, SLOT, fleetd_bin()).await;
+    let legacy = std::env::var("FLEET_E2E_LEGACY_FLEETD").ok();
+    let mut daemons = Vec::new();
+    let mut registry_text = String::new();
+    let mut workdirs = Vec::new();
+    match &legacy {
+        Some(bins) => {
+            for (i, bin) in bins.split(':').enumerate() {
+                let d = Daemon::start_with(
+                    &dir.join(format!("old{i}")),
+                    &format!("dev-old{i}"),
+                    1,
+                    None,
+                    "",
+                    Path::new(bin),
+                )
+                .await;
+                registry_text += &local(&format!("old{i}"), &d);
+                workdirs.push(d.workdir("w"));
+                daemons.push(d);
+            }
+        }
+        None => {
+            for revision in [0, 1] {
+                let socket = dir.join(format!("old{revision}.sock"));
+                common::serve_legacy_unix(
+                    &socket,
+                    revision,
+                    std::sync::Arc::new(common::MockDevice::new(&format!("dev-old{revision}"))),
+                );
+                let _ = write!(
+                    registry_text,
+                    "[devices.old{revision}]\ntransport = \"local\"\nsocket = \"{}\"\n",
+                    socket.display()
+                );
+                workdirs.push(PathBuf::from("/srv/work/repo"));
+            }
+        }
+    }
+    registry_text += &local("new", &current);
+    let config = write_config(dir.path(), &registry_text);
+
+    let status = run_fleet(&config, &["status", "--json"], b"", &[]).await;
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    let doc = json(&status);
+    assert!(
+        doc["devices"][0]["status"]["device"]
+            .get("platform")
+            .is_none()
+    );
+    assert!(doc["devices"][1]["status"]["device"]["platform"].is_object());
+    let sessions = run_fleet(&config, &["sessions", "--json"], b"", &[]).await;
+    assert_eq!(sessions.code, 0, "{}", sessions.stderr);
+
+    for (i, workdir) in workdirs.iter().enumerate() {
+        let name = format!("old{i}");
+        let run = run_fleet(
+            &config,
+            &dispatch(&name, workdir, &["--wait"]),
+            b"exit 0\n",
+            &[],
+        )
+        .await;
+        assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+        let line = run
+            .stderr
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("fleet: {name}: session ")))
+            .unwrap()
+            .to_owned();
+        let logs = run_fleet(&config, &["logs", &name, &line], b"", &[]).await;
+        assert_eq!(logs.code, 0, "{name}: {}", logs.stderr);
+        let cancel = run_fleet(&config, &["cancel", &name, &line], b"", &[]).await;
+        assert_eq!(cancel.code, 0, "{name}: {}", cancel.stderr);
+    }
+
+    let leases = run_fleet(&config, &["leases", "--json"], b"", &[]).await;
+    assert_eq!(leases.code, 1, "the old devices have no leases");
+    let doc = json(&leases);
+    for d in 0..2 {
+        assert_eq!(doc["devices"][d]["error"]["code"], "not_supported", "{doc}");
+    }
+    assert_eq!(doc["devices"][2]["ok"], true);
+    // Asking for the lease role, which they cannot decode, they are still told apart cleanly.
+    let detail = json(&run_fleet(&config, &["leases", "--json", "--detail"], b"", &[]).await);
+    for d in 0..2 {
+        assert_eq!(
+            detail["devices"][d]["error"]["code"], "not_supported",
+            "{detail}"
+        );
+    }
+
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(held.device.name.as_str(), "new");
+    drop(daemons);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_checked_for_a_while_refreshes_before_its_command_starts() {
+    let dir = TempDir::new();
+    let d = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, SLOT, fleetd_bin()).await;
+    let config = write_config(dir.path(), &local("dev-a", &d));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let mut held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    // Past half the TTL since the grant, as slow post-grant checks would leave it.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    held.refresh(reg.timeouts).await.unwrap();
+    let child = fleet::lease::spawn(sh(dir.path(), "sleep 1"), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
+    assert_eq!(exit_code(&ended), Some(0), "{ended:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_refused_at_max_hold_s_stops_the_command_at_once() {
+    let dir = TempDir::new();
+    let short = SLOT.replace("kind = \"docker\"", "kind = \"docker\"\nmax_hold_s = 1");
+    let d = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, &short, fleetd_bin()).await;
+    let config = write_config(dir.path(), &local("dev-a", &d));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let child = fleet::lease::spawn(sh(dir.path(), "exec sleep 30"), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
+    let fleet::lease::Ended::Fenced(e) = ended else {
+        panic!("{ended:?}")
+    };
+    assert_eq!(e.code, fleet_proto::ErrorCode::Forbidden);
+    assert!(e.message.contains("max_hold_s"), "{}", e.message);
+    // At the renewal after the one that named the group, a quarter of the TTL in.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A device that answers a renewal on any connection but the one its lease was granted on,
+/// where it reads and never answers: a connection that stalls.
+fn stalling_device(socket: &Path) {
+    use fleet_proto::{Connection, Request, RequestBody, Response, ResponseBody, Role};
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut conn = Connection::new(stream);
+                if conn.server_hello(Role::Dispatch).await.is_err() {
+                    return;
+                }
+                let mut granted_here = false;
+                while let Ok(Some(req)) = conn.recv::<Request>().await {
+                    let body = match req.body {
+                        RequestBody::Leases {} => serde_json::from_value(serde_json::json!({
+                            "kind": "leases", "leases": [],
+                            "resources": [{"name": "dock0", "kind": "docker", "slots": 1, "held": 0,
+                                "waiting": 0, "labels": {}, "max_hold_s": 3600}]}))
+                        .unwrap(),
+                        RequestBody::LeaseAcquire(_) => {
+                            granted_here = true;
+                            serde_json::from_value(serde_json::json!({
+                                "kind": "granted", "lease": "l-1-ab", "token": "0".repeat(32),
+                                "resource": "dock0", "resource_kind": "docker", "slot": 0,
+                                "generation": 1, "expires_at": 0, "ttl_s": 10,
+                                "env": {"FLEET_LEASE_GEN": "1"}}))
+                            .unwrap()
+                        }
+                        RequestBody::LeaseRenew { lease, .. } if !granted_here => {
+                            ResponseBody::Renewed {
+                                lease,
+                                expires_at: 0,
+                                ttl_s: 10,
+                            }
+                        }
+                        // Read and never answered, on the connection it was granted on.
+                        RequestBody::LeaseRelease { lease, .. } => ResponseBody::Released { lease },
+                        _ => continue,
+                    };
+                    if conn
+                        .send(&Response {
+                            id: req.id.get(),
+                            body,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_connection_is_replaced_before_the_fence() {
+    let dir = TempDir::new();
+    let socket = dir.join("stall.sock");
+    stalling_device(&socket);
+    let config = write_config(
+        dir.path(),
+        &format!(
+            "[devices.dev-a]\ntransport = \"local\"\nsocket = \"{}\"\n",
+            socket.display()
+        ),
+    );
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    // Longer than half the 10 s TTL: it lives only if a renewal gets through on a new connection.
+    let child = fleet::lease::spawn(sh(dir.path(), "sleep 6"), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
+    assert_eq!(exit_code(&ended), Some(0), "{ended:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_device_being_waited_on_passes_the_wait_to_the_next() {
+    let dir = TempDir::new();
+    let mut a = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, SLOT, fleetd_bin()).await;
+    let b = Daemon::start_with(&dir.join("b"), "dev-b", 1, None, SLOT, fleetd_bin()).await;
+    let ssh_path = fake_ssh(dir.path(), FakeSsh::Exec);
+    // This host's device is waited on first; the ssh one is elsewhere.
+    let text = format!(
+        "ssh = \"{}\"\n{}{}",
+        ssh_path.display(),
+        local("dev-a", &a),
+        ssh("dev-b", &b)
+    );
+    let config = write_config(dir.path(), &text);
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let on_a = fleet::lease::acquire(
+        &devices[..1],
+        reg.timeouts,
+        &want(100, "k1", Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    let on_b = fleet::lease::acquire(
+        &devices[1..],
+        reg.timeouts,
+        &want(101, "k2", Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    let third = want(102, "k3", Duration::from_secs(20));
+    let waiting = fleet::lease::acquire(&devices, reg.timeouts, &third);
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        a.child.start_kill().unwrap();
+        a.child.wait().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        fleet::lease::release_once(on_b.device, &on_b.grant.lease, &on_b.grant.token).await;
+    };
+    let (got, ()) = tokio::join!(waiting, meanwhile);
+    assert_eq!(got.unwrap().device.name.as_str(), "dev-b");
+    drop(on_a);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiter_placed_again_stays_on_the_device_it_waits_on() {
+    let dir = TempDir::new();
+    // The holders here never renew; their leases must outlast the test.
+    let long = SLOT.replace("ttl_s = 10", "ttl_s = 60");
+    let a = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, &long, fleetd_bin()).await;
+    let b = Daemon::start_with(&dir.join("b"), "dev-b", 1, None, &long, fleetd_bin()).await;
+    let config = write_config(dir.path(), &(local("dev-a", &a) + &local("dev-b", &b)));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let held: Vec<_> = hold_each(&devices, &reg).await;
+    // An 8 s wait is placed again every 2 s; equal devices are ordered at random each time.
+    let third = want(102, "k3", Duration::from_secs(8));
+    let waiting = fleet::lease::acquire(&devices, reg.timeouts, &third);
+    let watch = async {
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let doc = json(&run_fleet(&config, &["leases", "--json"], b"", &[]).await);
+            for d in 0..2 {
+                if doc["devices"][d]["resources"][0]["waiting"] == 1 {
+                    seen.push(d);
+                }
+            }
+        }
+        seen
+    };
+    let (got, seen) = tokio::join!(waiting, watch);
+    let Err(e) = got else {
+        panic!("a slot was granted while every one was held")
+    };
+    assert_eq!(e.code, fleet_proto::ErrorCode::Busy);
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen.iter().all(|&d| d == seen[0]), "it moved: {seen:?}");
+    drop(held);
+}
+
+/// One lease on each device, so every slot is held.
+async fn hold_each<'a>(
+    devices: &[&'a fleet::registry::Device],
+    reg: &fleet::registry::Registry,
+) -> Vec<fleet::lease::Held<'a>> {
+    let mut held = Vec::new();
+    for (n, d) in devices.iter().enumerate() {
+        let pid = 100 + u32::try_from(n).unwrap();
+        held.push(
+            fleet::lease::acquire(
+                &[*d],
+                reg.timeouts,
+                &want(pid, &format!("k{n}"), Duration::ZERO),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    held
 }

@@ -11,8 +11,9 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 fleet-proto.workspace = true
+getrandom = "0.2"
 ipnet.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["time"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

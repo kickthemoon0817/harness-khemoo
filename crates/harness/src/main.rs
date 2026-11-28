@@ -31,6 +31,9 @@ enum Command {
     Supervisor(harness::supervisor::Args),
     /// Pick an operator's comments out of an issue's.
     Operator(harness::operator::Args),
+    /// Run a command under a lease on a fleet resource, for the tick this runs under.
+    #[cfg(unix)]
+    Lease(harness::lease::Args),
     /// Print this host's OS family, architecture and the capabilities the harness relies on.
     Platform(harness::platform::Args),
     /// Claim an issue for the caller's tick, give it up, or say who holds it.
@@ -77,6 +80,8 @@ fn main() -> ExitCode {
         Command::Directive(args) => harness::directive::run(&args),
         Command::Supervisor(args) => harness::supervisor::run(&args),
         Command::Operator(args) => harness::operator::run(&args),
+        #[cfg(unix)]
+        Command::Lease(args) => harness::lease::run(&args),
         Command::Platform(args) => harness::platform::run(&args),
         Command::Claim(args) => harness::claim::claim(&args),
         Command::MergeLock(args) => harness::claim::merge_lock(&args),

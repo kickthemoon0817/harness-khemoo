@@ -263,6 +263,140 @@ fn owned(_meta: &std::fs::Metadata, _effective: bool) -> bool {
     true
 }
 
+/// The tick a tool process runs under: the nearest ancestor that a slot file of the state
+/// directory records, or, on a fleet device, the one the session's tick file records. It is
+/// what `harness tick-pid` finds, read the same way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enclosing {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub boot_id: String,
+    /// The slot, for a tick of this host's runner; `None` for a tick fleetd started.
+    pub slot: Option<u32>,
+    /// The kind its slot file records; a session's tick file records none.
+    pub kind: Option<Kind>,
+    /// For a tick fleetd started, its session: the name of the directory its tick file is in,
+    /// which fleetd names after the session.
+    pub session: Option<String>,
+    pub age_s: u64,
+}
+
+/// What the tick above a process is found with: each process's parent and start time, this boot,
+/// and a start time's age ([`crate::process`]).
+struct Processes<'a> {
+    stat: &'a dyn Fn(u32) -> Option<process::Stat>,
+    boot: String,
+    age_s: &'a dyn Fn(u64) -> Option<u64>,
+}
+
+/// The tick above process `from`: the nearest ancestor a slot file under `state` records,
+/// else the one the tick file `session_tick` names, if any. A slot file comes first, so a
+/// tick of this host's runner cannot pass for a session by naming a file of its own. Only
+/// files of this user count, as for [`scan`].
+pub fn enclosing(
+    state: &Path,
+    session_tick: Option<&Path>,
+    from: u32,
+) -> io::Result<Option<Enclosing>> {
+    let boot = process::boot()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this boot's id cannot be read"))?;
+    let processes = Processes {
+        stat: &process::stat,
+        boot,
+        age_s: &process::age_s,
+    };
+    Ok(enclosing_with(&processes, state, session_tick, from))
+}
+
+fn enclosing_with(
+    processes: &Processes<'_>,
+    state: &Path,
+    session_tick: Option<&Path>,
+    from: u32,
+) -> Option<Enclosing> {
+    let own = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && owned(&meta, false))
+    };
+    let mut slots: Vec<(u32, u64, u32, Kind)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(state.join("locks")) {
+        let named = entries.flatten().filter_map(|entry| {
+            let slot = entry.file_name().to_str().and_then(|n| {
+                n.strip_prefix("slot")?
+                    .strip_suffix(".tick")?
+                    .parse::<u32>()
+                    .ok()
+            })?;
+            Some((slot, entry))
+        });
+        for (slot, entry) in named.take(LOCKS_LIMIT) {
+            if !own(&entry.path()) {
+                continue;
+            }
+            if let Some(r) = read_regular(&entry.path(), SLOT_FILE_LIMIT)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| Record::parse(&t))
+                .filter(|r| r.boot_id == processes.boot)
+            {
+                slots.push((r.pid, r.start_ticks, slot, r.kind));
+            }
+        }
+    }
+    let found = |pid: u32, start: u64, slot, kind, session| Enclosing {
+        pid,
+        start_ticks: start,
+        boot_id: processes.boot.clone(),
+        slot,
+        kind,
+        session,
+        age_s: (processes.age_s)(start).unwrap_or(0),
+    };
+    let recorded: Vec<(u32, u64)> = slots.iter().map(|r| (r.0, r.1)).collect();
+    if let Some((pid, start)) = nearest(processes, from, &recorded) {
+        let &(_, _, slot, kind) = slots
+            .iter()
+            .find(|r| r.0 == pid && r.1 == start)
+            .expect("nearest returns a recorded process");
+        return Some(found(pid, start, Some(slot), Some(kind), None));
+    }
+    let path = session_tick.filter(|p| own(p))?;
+    let text = read_regular(path, SLOT_FILE_LIMIT)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())?;
+    let mut fields = text.split_whitespace();
+    let (Some(Ok(pid)), Some(Ok(start)), Some(b)) = (
+        fields.next().map(str::parse::<u32>),
+        fields.next().map(str::parse::<u64>),
+        fields.next(),
+    ) else {
+        return None;
+    };
+    if b != processes.boot || nearest(processes, from, &[(pid, start)]).is_none() {
+        return None;
+    }
+    let session = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned());
+    Some(found(pid, start, None, None, session))
+}
+
+/// The nearest of `from` and its ancestors whose pid and start time are one of `recorded`.
+fn nearest(processes: &Processes<'_>, from: u32, recorded: &[(u32, u64)]) -> Option<(u32, u64)> {
+    let mut pid = from;
+    for _ in 0..64 {
+        if pid <= 1 {
+            return None;
+        }
+        let stat = (processes.stat)(pid)?;
+        if recorded.contains(&(pid, stat.start)) {
+            return Some((pid, stat.start));
+        }
+        pid = stat.parent?;
+    }
+    None
+}
+
 fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     crate::regular::open(path)?
@@ -422,6 +556,101 @@ mod tests {
         ] {
             assert_eq!(Record::parse(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_enclosing_tick_is_the_nearest_recorded_ancestor() {
+        let procs = [(300, 200, 9), (200, 100, 8), (100, 1, 5000)];
+        let root = fixture(
+            "slot",
+            &[
+                ("locks/slot2.tick", "100 5000 b00t fake model-a lane\n"),
+                // A record of another boot, or of a process not above the caller, is no tick of it.
+                ("locks/slot3.tick", "200 8 other-boot fake model-a work\n"),
+                ("locks/slot4.tick", "999 1 b00t fake model-a work\n"),
+            ],
+        );
+        let found = with_processes(&procs, |p| enclosing_with(p, &root, None, 300)).unwrap();
+        assert_eq!(
+            found,
+            Enclosing {
+                pid: 100,
+                start_ticks: 5000,
+                boot_id: "b00t".to_owned(),
+                slot: Some(2),
+                kind: Some(Kind::Lane),
+                session: None,
+                age_s: 950,
+            }
+        );
+        // A reused pid, with another start time, is not the tick.
+        let reused = fixture(
+            "reused",
+            &[("locks/slot2.tick", "100 5000 b00t fake m work\n")],
+        );
+        assert_eq!(
+            with_processes(&[(300, 100, 9), (100, 1, 7)], |p| enclosing_with(
+                p, &reused, None, 300
+            )),
+            None
+        );
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(reused);
+    }
+
+    #[test]
+    fn on_a_device_the_session_tick_file_names_the_tick_but_a_slot_file_comes_first() {
+        let procs = [(300, 200, 9), (200, 100, 8), (100, 1, 42)];
+        let root = fixture("session", &[("d-1-ab/tick", "100 42 b00t\n")]);
+        let tick = root.join("d-1-ab/tick");
+        let found = with_processes(&procs, |p| enclosing_with(p, &root, Some(&tick), 300)).unwrap();
+        assert_eq!(
+            (found.pid, found.slot, found.kind, found.session.as_deref()),
+            (100, None, None, Some("d-1-ab"))
+        );
+        // A session file naming a nearer process does not beat the slot file of this host's tick.
+        std::fs::write(&tick, "200 8 b00t\n").unwrap();
+        std::fs::write(
+            root.join("locks/slot1.tick"),
+            "100 42 b00t fake m landing\n",
+        )
+        .unwrap();
+        let found = with_processes(&procs, |p| enclosing_with(p, &root, Some(&tick), 300)).unwrap();
+        assert_eq!((found.pid, found.slot), (100, Some(1)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A state directory holding `files`.
+    fn fixture(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ticks-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("locks")).unwrap();
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    /// Runs `run` against processes `pid` with parent `ppid` and start time `start`, of boot
+    /// `b00t`, whose ages count 100 start ticks a second from an uptime of 1000 s.
+    fn with_processes<T>(procs: &[(u32, u32, u64)], run: impl Fn(&Processes<'_>) -> T) -> T {
+        let stat = |pid: u32| {
+            procs
+                .iter()
+                .find(|(p, _, _)| *p == pid)
+                .map(|&(_, parent, start)| process::Stat {
+                    parent: Some(parent).filter(|parent| *parent > 0),
+                    start,
+                })
+        };
+        let age = |start: u64| Some(1000 - start / 100);
+        run(&Processes {
+            stat: &stat,
+            boot: "b00t".to_owned(),
+            age_s: &age,
+        })
     }
 
     #[test]

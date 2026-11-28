@@ -1028,6 +1028,8 @@ if [ "${1:-}" = "runner" ]; then
             record_tick "$tick_pid" "$seat" "$model" "$kind"
             wait "$tick_pid"; rc=$?
             rm -f "$slot_file"
+            # A command the tick left running under a lease ends with the tick, and its lease goes back.
+            [ -d "$HARNESS_STATE/leases/slot$slot" ] && "$HARNESS_BIN" lease release --slot "$slot" >>"$log" 2>&1
             limited=""
             short=""; [ $(( $(date +%s) - run_s )) -lt "${CHAIN_MIN_TICK_S:-180}" ] && short=1
             if [ "$agent" = agy ]; then

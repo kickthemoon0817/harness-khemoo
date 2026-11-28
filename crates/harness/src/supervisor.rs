@@ -685,7 +685,7 @@ pub fn last_exit(text: &str) -> Option<i64> {
         .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
 }
 
-/// `claims.log`: `<issue> <pid> <UTC time>` a line, as libexec/claim.sh appends it.
+/// `claims.log`: `<issue> <pid> <UTC time>` a line, as `harness claim` appends it.
 pub fn read_claims(state: &Path) -> Vec<Claim> {
     read_tail(&state.join("claims.log"), CLAIMS_TAIL)
         .lines()

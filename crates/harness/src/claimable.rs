@@ -97,7 +97,7 @@ fn count() -> Result<usize, String> {
         .ok_or("GH_REPO is not set: name the repository as owner/name")?
         .to_string_lossy()
         .into_owned();
-    // A tick takes a local claim (libexec/claim.sh) before its claim comment reaches GitHub.
+    // A tick takes a local claim (`harness claim`) before its claim comment reaches GitHub.
     let claim_locks = env_nonempty("HARNESS_STATE")
         .map(PathBuf::from)
         .or_else(|| harness_home().map(|home| home.join("state")))

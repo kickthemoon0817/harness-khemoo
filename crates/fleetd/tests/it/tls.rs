@@ -136,7 +136,11 @@ async fn session(
         .await
         .map_err(|e| e.to_string())?;
     let mut conn = Connection::new(tls);
-    let granted = conn.client_hello(role).await.map_err(|e| e.to_string())?;
+    let granted = conn
+        .client_hello(role)
+        .await
+        .map_err(|e| e.to_string())?
+        .role;
     Ok((conn, granted))
 }
 
@@ -399,5 +403,124 @@ async fn connections_past_max_handshakes_are_dropped_at_once() {
         .unwrap();
     // A finished handshake gives its slot back while the connection stays open.
     assert!(works(addr, cfg).await);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_certificate_leases_as_its_common_name() {
+    let pki = Pki::new();
+    let toml =
+        pki.config("") + "\n[resources.gpu0]\nkind = \"docker\"\nallow_clients = [\"tls:hub-b\"]\n";
+    let running = start(&toml).await;
+    let addr = running.tls_addr().unwrap();
+    let named = |cn: &str| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params.subject_alt_names = vec![uri("fleet:role:lease")];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &*pki.ca).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let acquire = |key: &str| {
+        json!({"op": "lease_acquire", "kind": "docker", "priority": "work", "key": key,
+            "holder": {"boot_id": "b", "pid": 100, "start_ticks": 1, "project": "p"}})
+    };
+
+    let (mut conn, role) = session(
+        addr,
+        client_config(&pki.ca, Some(named("hub-b"))),
+        Role::Dispatch,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        role,
+        Role::Lease,
+        "a lease certificate grants no more than lease"
+    );
+    let resp = request(&mut conn, 1, acquire("k1")).await;
+    assert!(
+        matches!(resp.body, ResponseBody::Granted(_)),
+        "{:?}",
+        resp.body
+    );
+    let spec = json!({"op": "dispatch", "adapter": "a", "workdir": "/", "prompt": "p"});
+    assert_eq!(
+        error_code(&request(&mut conn, 2, spec).await.body),
+        "unauthorized"
+    );
+
+    let (mut other, _) = session(
+        addr,
+        client_config(&pki.ca, Some(named("hub-c"))),
+        Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        error_code(&request(&mut other, 1, acquire("k2")).await.body),
+        "forbidden"
+    );
+    running.shutdown().await;
+}
+
+// Waits until request `id`'s first frame, skipping others', and says whether it was refused.
+async fn refused<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    conn: &mut Connection<T>,
+    id: u64,
+) -> bool {
+    loop {
+        let resp = next(conn).await;
+        if resp.id == id {
+            return matches!(resp.body, ResponseBody::Error(_));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_clients_take_at_most_half_of_the_streams() {
+    let pki = Pki::new();
+    let root = pki.dir.mkdir("root");
+    let long = pki.dir.script("long", "exec sleep 60\n");
+    let toml = pki
+        .config("")
+        .replace("kill_grace_s = 1\n", "kill_grace_s = 1\nmax_streams = 4\n")
+        + &adapter("long", &long, &[], &root, "");
+    let running = start(&toml).await;
+    let (mut local, _) = connect(&running, Role::Dispatch).await;
+    let resp = request(
+        &mut local,
+        1,
+        json!({"op": "dispatch", "adapter": "long", "workdir": root, "prompt": "p"}),
+    )
+    .await;
+    let ResponseBody::Dispatched { session: id } = resp.body else {
+        panic!("{:?}", resp.body)
+    };
+    let wait = |n: u64| json!({"id": n, "body": {"op": "wait", "session": id}});
+    let addr = running.tls_addr().unwrap();
+    let cert = client_cert(&pki.ca, &["fleet:role:monitor"], 7);
+    let (mut remote, _) = session(addr, client_config(&pki.ca, Some(cert)), Role::Monitor)
+        .await
+        .unwrap();
+    for n in [10, 11] {
+        remote.send(&wait(n)).await.unwrap();
+    }
+    remote.send(&wait(12)).await.unwrap();
+    assert!(refused(&mut remote, 12).await, "a third tls stream of four");
+    for n in [20, 21] {
+        local.send(&wait(n)).await.unwrap();
+    }
+    local
+        .send(&json!({"id": 22, "body": {"op": "status"}}))
+        .await
+        .unwrap();
+    assert!(!refused(&mut local, 22).await);
+    local.send(&wait(23)).await.unwrap();
+    assert!(refused(&mut local, 23).await, "all four are in use");
     running.shutdown().await;
 }
