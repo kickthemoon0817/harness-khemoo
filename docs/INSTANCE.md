@@ -523,6 +523,62 @@ environment or arguments instead of `cd`-ing to them.
 | `FLEET_BIN` | `fleet` | the fleet CLI |
 | `FLEET_CONFIG` | `$HARNESS_INSTANCE_DIR/fleet.toml` | the device registry (`templates/instance/fleet.toml.example`) |
 
+## Leases
+
+A tick takes a card, a docker daemon or another resource a fleetd lends ([`docs/FLEET.md`](FLEET.md),
+Leases) only as a lease that lives exactly as long as one command:
+
+```
+harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait S] [--expect S] -- CMD [ARG]...
+```
+
+`--kind` defaults to `gpu`. Each `--match` is a condition on the resource's labels: `key=value`,
+`key>=N` or `key<=N`. An instance whose ticks need a resource names this command in its
+`prompts/tick.md`; the core prompt does not.
+
+- **The holder is the tick, from its records.** `harness lease run` finds the tick it runs under as
+  `libexec/tick-pid.sh` does ([Tick identity](#tick-identity)): the nearest ancestor that a slot file
+  of `$HARNESS_STATE`, or on a fleet device the file `FLEET_SESSION_TICK` names, records by pid and
+  start time. The lease's priority class is the slot file's kind (`landing`, `lane` or `work`); a tick
+  fleetd started is `landing` when its session carries the label `tick=landing`, else `work`. Its
+  issue is the one the tick's claim (`locks/claim.<N>`) names, and its project the last part of
+  `GH_REPO`, else the base name of `TARGET_REPO`. No option sets any of these. Under no tick it exits
+  2, as it does for the supervisor, which takes no leases.
+- **Where.** The devices are fleet.toml's (`FLEET_CONFIG`, else `$HARNESS_INSTANCE_DIR/fleet.toml`),
+  else this host's own fleetd at its default socket. A `gpu` or `cpu` lease is taken only on a
+  `local` device; other kinds also on devices with `auto = true`. Devices on this host are asked
+  first, then the least loaded per slot of the matching resources, ties broken at random; a device
+  that is busy passes the request on to the next, and when every one is busy the best is waited on,
+  a minute at a time, placed again after each.
+- **Waiting is bounded** by `--wait`, else `LEASE_WAIT_S`, else 300 seconds. When it runs out the
+  tick should not wait on: `harness lease run` adds the line `waiting on <kind>` to the Harness trace
+  block of the tick's claim comment (best effort, through `gh`), and exits 75 with a line on stderr
+  that tells the tick to post the pause with the resume recipe and end, which frees its seat and its
+  budget.
+- **After the grant** it runs `$HARNESS_HOME/libexec/usage-ok.sh`, and with `--expect S` it checks
+  that the tick has `S` seconds of budget left before its five-minute wrap-up (`TICK_BUDGET_MIN`, or
+  `LONG_TICK_BUDGET_MIN` when the issue carries `LONG_LABEL`, counted from the tick's start). When
+  either refuses, it gives the lease back without running the command and exits 75, as above.
+- **The command** runs in a process group of its own with the grant's environment added
+  (`CUDA_VISIBLE_DEVICES` or `DOCKER_HOST` as the resource sets them, `FLEET_LEASE_GEN`,
+  `FLEET_LEASE_SLOT`, `FLEET_LEASE_RESOURCE`), after the hub has checked it. `harness lease run`
+  renews the lease while the command runs and fences it as [`docs/FLEET.md`](FLEET.md) says: once
+  renewals have failed for half the lease's TTL, or the lease is lost, it sends the group TERM and
+  then KILL and exits 76. When the command exits, whatever it left in its group is stopped the same
+  way, the lease is released, and `harness lease run` exits with the command's status (128 plus the
+  signal for one that died of a signal). TERM, INT and HUP sent to `harness lease run` are passed on
+  to the group.
+- **Host state.** Each lease is recorded under its holder, `$HARNESS_STATE/leases/slot<n>/<lease>.json`
+  (`tick-<pid>-<start>/` on a fleet device), mode 0600: the device, the lease id, its token and the
+  command's pid and start time. When a tick ends, the runner runs `harness lease release --slot <n>`
+  if the slot has any: it stops each recorded command that still runs, releases its lease and
+  removes the record, so a command the tick left behind, its renewer killed, does not outlive it.
+  On the tick's own host fleetd also ends a lease once its tick is gone.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `LEASE_WAIT_S` | 300 | how long `harness lease run` waits for a slot when `--wait` is not given |
+
 ## Queue count
 
 `QUEUE_DEPTH_CMD` prints how many issues carrying `ISSUE_LABEL` a tick could claim, as one integer.

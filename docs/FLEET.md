@@ -58,14 +58,15 @@ closes the connection, after sending an error frame if it is the server.
 
 Every inbound type rejects unknown fields, except `Hello`. Every string with a format is
 validated while it is decoded, so a frame that decodes holds only valid values. Any change to a
-wire type raises `PROTOCOL_VERSION`, except an optional field added as a [revision](#revisions).
+wire type raises `PROTOCOL_VERSION`, except an optional field or a request added as a
+[revision](#revisions).
 
 ### Handshake
 
 The first frame each way is a `Hello`:
 
 ```json
-{"protocol_version": 1, "role": "monitor", "revision": 1}
+{"protocol_version": 1, "role": "monitor", "revision": 2}
 ```
 
 1. The client sends its `Hello`, naming the role it asks for, and then waits. It sends nothing
@@ -83,7 +84,7 @@ applies `handshake_timeout_s` to the handshake (with the TLS handshake, on the t
 
 #### Revisions
 
-`revision` is the sender's `PROTOCOL_REVISION`, now 1: the additions to this protocol version it
+`revision` is the sender's `PROTOCOL_REVISION`, now 2: the additions to this protocol version it
 reads. A peer that predates revisions sends none, which reads as 0, and a `Hello` at revision 0 is
 written without it. A peer sends a field added in revision n only to a peer whose `Hello` named n
 or later; a relay names its client's revision to the daemon behind it. So a hub and its devices
@@ -93,11 +94,20 @@ know, is never sent one, and a newer hub reads an older fleetd's report without 
 | Revision | Adds |
 |---|---|
 | 1 | `DeviceInfo.platform` |
+| 2 | the `lease` role, `Hello.client`, multiplexed connections, and the requests of [Leases](#leases) and [Jobs and records](#jobs-and-records), with their errors `not_supported` and `expired` (`LEASE_REVISION`) |
+
+A request a revision adds goes the same way as a field: a hub sends it only to a device whose
+`Hello` names that revision or later, and fleetd answers it only for a client whose `Hello` does,
+refusing it from an earlier client with `bad_request`. Its role is the same: fleetd grants
+`lease` only to a client at revision 2 or later, and `monitor` in its place to an earlier one,
+whose decoder knows no `lease`. A hub that asks a device before revision 2 for `lease` gets that
+device's `Hello`, granting `monitor` at its own revision, then `bad_request` with id 0, since the
+device cannot decode the role; the hub reads the revision from that `Hello` and reports the device
+`not_supported`, as it does for every lease or job request it would make of such a device.
 
 Raising `PROTOCOL_VERSION` instead would make every hub and device of a fleet upgrade together, the
 peers of different versions refusing each other at the handshake. That is still the rule for a
-change an older peer cannot simply go without, such as a field removed, renamed or made
-required, or a new request.
+change an older peer cannot simply go without, such as a field removed, renamed or made required.
 
 Once a frame has been read from a connection, the server always completes the `Hello` exchange
 before it sends any error, so a client can always decode what it is told. A server refusing a
@@ -115,8 +125,11 @@ those first.
 
 ### Requests and responses
 
-After the handshake the client sends requests, one at a time: it sends the next request only after
-the previous one's last response frame. A request is
+After the handshake a client before revision 2 sends requests one at a time: it sends the next
+request only after the previous one's last response frame. From revision 2 a connection is
+multiplexed: the client may send a request while others are in progress, fleetd answers each as it
+can, and their frames interleave, each carrying its own request's id, so one connection carries a
+holder's wait, its renewals and its release at once. A request is
 
 ```json
 {"id": 7, "body": {"op": "logs", "session": "d-1700000000-1a2b3c4d", "lines": 50, "follow": true}}
@@ -131,7 +144,10 @@ to that request carries it. A response is
 
 Response `id` 0 marks a connection-level error, one that belongs to no request (a frame that did
 not decode, an oversize frame, a refused peer). The server closes the connection after sending it.
-The server also treats a frame that arrives while a stream is in progress as such an error.
+Before revision 2 the server also treats a frame that arrives while a stream is in progress as such
+an error. From revision 2 a connection has at most 64 requests in progress; one more is answered
+`busy` under its own id. A client keeps the ids of the requests it has in progress distinct.
+Closing a connection ends every request in progress on it, and with them its acquires' waits.
 
 | `op` | Fields | Role | Answer |
 |---|---|---|---|
@@ -141,6 +157,16 @@ The server also treats a frame that arrives while a stream is in progress as suc
 | `wait` | `session` | monitor | `event` frames with the whole log from its start, then the output as it arrives, then `end` when the session has ended |
 | `dispatch` | `adapter`, `workdir`, `prompt`; `model`, `timeout_s`, `labels` optional | dispatch | one `dispatched` frame once the process has started |
 | `cancel` | `session` | dispatch | one `cancelled` frame once SIGTERM has been sent; for a session that has already ended, `cancelled` at once and no signal |
+| `leases` | none | monitor | one `leases` frame; revision 2 |
+| `lease_acquire` | `kind`, `holder`, `priority`, `key`; `matches` (default none), `wait_s` (0 to 3600, default 0) | lease | one `granted` frame; while it waits, `waiting` frames first; revision 2 |
+| `lease_renew` | `lease`, `token` | lease | one `renewed` frame; revision 2 |
+| `lease_release` | `lease`, `token` | lease | one `released` frame; revision 2 |
+| `jobs` | none | monitor | one `jobs` frame; revision 2 |
+| `job_submit` | `runner`, `commit`, `deadline`, `holder`, `priority`, `key`; `params` | lease | one `submitted` frame; revision 2 |
+| `job_status` | `job` | monitor | one `job` frame; revision 2 |
+| `job_wait` | `job` | monitor | `event` frames with the job's output, `artifact` frames, then `job_end`; revision 2 |
+| `job_cancel` | `job`, `token` | lease | one `job_cancelled` frame; revision 2 |
+| `records` | `since` (Unix s) | monitor | one `records` frame; revision 2 |
 
 `status` and `sessions` take no fields: `{"op": "status"}`.
 
@@ -153,9 +179,22 @@ The server also treats a frame that arrives while a stream is in progress as suc
 | `event` | `data`: a chunk of the session's combined stdout and stderr |
 | `end` | `state`: the session's `SessionState` when the stream closed |
 | `error` | `code`, `message` (see [Errors](#errors)) |
+| `leases` | `resources` (`ResourceInfo` list, in name order), `leases` (`LeaseInfo` list) |
+| `waiting` | none: an acquire still waits for a slot |
+| `granted` | a `Grant` |
+| `renewed` | `lease`, `expires_at` (Unix s) |
+| `released` | `lease` |
+| `submitted` | `job`, `token` |
+| `job` | a `JobInfo` |
+| `jobs` | `jobs` (`JobInfo` list) |
+| `artifact` | an `Artifact` |
+| `job_end` | `state` (`SessionState`), `record` (`JobRecord`) |
+| `job_cancelled` | `job` |
+| `records` | `samples` (`ResourceSample` list) |
 
-Any request may be answered by one `error` frame instead. A stream (`logs`, `wait`) ends with
-either `end` or `error`.
+Any request may be answered by one `error` frame instead. A stream (`logs`, `wait`, `job_wait`,
+and a `lease_acquire` that waits) ends with its last frame (`end`, `job_end`, `granted`) or
+`error`.
 
 #### Streams
 
@@ -167,6 +206,88 @@ either `end` or `error`.
 - `logs` without `follow`, and any stream for a session that has already ended, sends what the
   log holds and then `end` at once. `end` on a stream that did not follow can carry `running`.
 - A client that disconnects mid-stream ends the stream only. The session keeps running.
+
+#### Leases
+
+A lease is one slot of one of the device's [resources](#resourcesname), held by one tick for as
+long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: it ends after
+`ttl_s` (120 by default) without a renewal, and its holder stops its command before that.
+
+```json
+{"id": 3, "body": {
+  "op": "lease_acquire",
+  "kind": "gpu",
+  "matches": ["vram_gb>=24"],
+  "holder": {"boot_id": "6c1e…", "pid": 4242, "start_ticks": 123456, "project": "repo", "issue": 42},
+  "priority": "work",
+  "key": "6c1e…:4242:123456:5f3a09c2d4e6b8a1",
+  "wait_s": 300
+}}
+```
+
+- **Matching.** A resource serves the acquire when its `kind` is the one asked for and each of
+  `matches` holds for its labels: `key=value` compares strings exactly, `key>=N` and `key<=N`
+  compare numbers, and a label the resource lacks meets nothing. With no matching resource the
+  answer is `not_found`; with only resources whose `allow_clients` leave the client out,
+  `forbidden`.
+- **Idempotency.** `key` is the tick's identity and a random value. An acquire whose `key` names a
+  lease the same client still holds gets that lease back, token, generation and expiry included,
+  so a retry after a lost answer never takes a second slot; one from another client is
+  `forbidden`.
+- **The grant.** `granted` carries the lease id, the holder `token` (32 hex digits from the OS's
+  random source), the resource and its kind, the slot, a `generation`, `expires_at` and `ttl_s`,
+  and `env`. The generation counts the resource's grants and only goes up, across restarts too: a
+  fencing token for whatever the holder drives, which `env` carries as `FLEET_LEASE_GEN`. `env`
+  is the resource's `grant_env` with `{slot}` filled in, plus `FLEET_LEASE_GEN`,
+  `FLEET_LEASE_SLOT` and `FLEET_LEASE_RESOURCE`. The token is told to the acquirer only, never
+  listed and never logged.
+- **Waiting.** With no free slot, an acquire with `wait_s` 0 is answered `busy` at once. One with
+  `wait_s` waits: fleetd sends `waiting` every `keepalive_s` (15 by default) until a slot frees,
+  then `granted`, or `busy` once `wait_s` has passed. The waiter leaves the queue when its
+  connection closes, so a slot is never granted to a waiter that is gone.
+- **Order.** A freed slot goes to the best waiter that matches it: every `landing` waiter before
+  any `lane` one, every `lane` one before any `work` one, a `work` waiter counting as `lane` once
+  it has waited `aging_s` (600 by default) and never above `landing`. Within a class, the waiter
+  whose project holds fewer leases at that resource goes first, then the one that has waited
+  longest.
+- **Renewal.** `lease_renew` with the lease's token extends it to `ttl_s` from fleetd's receipt.
+  One that arrives after the expiry is `expired`, as is one for a lease that has already ended;
+  one with another token is `not_found`. Past the resource's `max_hold_s` renewal is `forbidden`,
+  and the lease runs out at its expiry.
+- **Release.** `lease_release` with the token ends it; its slot goes to the next waiter.
+- **The holder on its own device.** When the holder's `boot_id` is the device's own, fleetd
+  checks every second that a process with its `pid` and `start_ticks` still runs, and ends the
+  lease at once when none does; an acquire for such a holder that is not running is `forbidden`.
+- **Limits.** fleetd refuses an acquire, `forbidden`, when the client already holds or waits for
+  `max_per_client` leases, or the holder (its boot, pid and start time) `max_per_holder`, and
+  answers `busy` when `max_waiters` acquires already wait. It counts by the authenticated client
+  ([Authentication and roles](#authentication-and-roles)) and by the holder, never by the project
+  the request names.
+- **Durability.** Every grant, renewal and release is written to `<state_dir>/leases.json`
+  (written whole, synced, renamed over the old file, the directory synced) before its answer is
+  sent. After a restart each saved lease has the lesser of what it had left and `ttl_s`, counted
+  on the monotonic clock from the start, so a wall clock set forward cannot stretch it; one that
+  had run out is gone. The waiting queue is not saved: its waiters' connections closed with
+  fleetd, and they ask again. A leases file that does not read stops fleetd from starting, since
+  starting without it could hand a slot to a second holder.
+
+The holder fences itself ([Fencing and durability](#fencing-and-durability)): it renews every quarter of
+`ttl_s`, and once renewals have failed for half of it, counted on the monotonic clock from the
+send of the last one that succeeded, it sends TERM to its command's process group, and KILL after
+a grace of at most a quarter of `ttl_s`. A lost lease (`expired`, `not_found`) stops the command
+at once. So the command is gone before fleetd could give its slot to anyone else.
+
+`leases` lists each resource (`ResourceInfo`) and each lease (`LeaseInfo`). A client of the
+`monitor` role sees a lease's resource, slot, expiry and an opaque holder hash only; the `lease`
+role and above also see its project and issue. Seats and accounts are never sent.
+
+#### Jobs and records
+
+Jobs are fixed work a device's runners do under a lease; records are each resource's samples. Their
+requests and types are fixed in revision 2 with the leases', so devices upgrade once, and this
+fleetd answers every one of them `not_supported`: it runs no jobs and keeps no records yet. A job
+names a runner and fills its named parameters only, never an argv; `commit` is the 40- or 64-digit
+commit its runner fetches; `deadline` is when an unstarted job is dropped.
 
 #### Dispatch request
 
@@ -217,7 +338,26 @@ SessionState: {"kind": "running"}
             | {"kind": "cancelled"}
             | {"kind": "timed_out"}
             | {"kind": "failed", "message": string}
+
+Holder       { boot_id, pid: u32, start_ticks: u64, project, issue: u64? }
+ResourceInfo { name, kind: "gpu" | "cpu" | "docker" | "build" | "quiet", slots: u32, held: u32,
+               waiting: u32, labels: {key: value}, max_hold_s }
+Grant        { lease, token, resource, resource_kind, slot: u32, generation: u64, expires_at,
+               ttl_s: u32, env: {name: value} }
+LeaseInfo    { resource, slot: u32, expires_at, holder: hash, project?, issue? }
+JobInfo      { job, runner, phase: "queued" | "running" | "ended", holder: hash, project?, issue?,
+               submitted_at, started_at?, ended_at?, state: SessionState?, record: JobRecord? }
+JobRecord    { wait_s, run_s, resource, slot: u32 }
+Artifact     { name, size_bytes, data: base64 }
+ResourceSample { at, resource, busy_slots: u32, util_percent: f32?, memory_used_bytes?,
+                 holders: [hash], runners: [runner] }
 ```
+
+A `LeaseInfo`'s or `JobInfo`'s `project` and `issue` are absent for a `monitor` client. Lease ids
+are `l-<unix grant>-<16 hex>`, job ids `j-<unix submit>-<16 hex>`, both `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`;
+a holder hash is 16 hex digits, a token 32. Resource and runner names follow the adapter rule, a
+project `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`, a boot id `[A-Za-z0-9][A-Za-z0-9-]{0,63}`, a key
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`; `matches` holds at most 16 conditions.
 
 `?` marks a field that is `null` when unknown, except `platform`, which is absent: from a fleetd
 before revision 1, and to a client before it. All byte counts are `u64` bytes; all times are
@@ -267,7 +407,15 @@ A message is for people and never holds a prompt, environment value or secret.
 | `internal` | fleetd | a fault inside fleetd, such as a failed spawn |
 | `unreachable` | hub | the hub could not connect, or the transport failed during the handshake |
 | `timeout` | hub | the device did not answer within the hub's timeouts |
-| `protocol` | hub | the device broke the protocol: an undecodable frame, a wrong id, a missing `end` |
+| `protocol` | hub | the device broke the protocol: an undecodable frame, a wrong id, a missing `end`, or a grant whose environment fails the hub's check |
+| `not_supported` | fleetd, hub | revision 2: the peer does not offer the request: a device before revision 2 asked for a lease or job, or a fleetd that runs no jobs |
+| `expired` | fleetd | revision 2: the lease ran out, or ended, before the renewal arrived |
+
+From revision 2, `forbidden` also covers a lease the resources' `allow_clients` or a limit
+refuses, a renewal past `max_hold_s`, an acquire whose key names another client's lease, and a
+holder on this device that is not running; `busy`, a held slot when the acquire does not wait or
+its wait ran out, and a device at `max_waiters`; `not_found`, no matching resource and an unknown
+lease or wrong token.
 
 ## Transports
 
@@ -317,8 +465,11 @@ list. Those settings belong in the user's own `~/.ssh/config` if they are wanted
 
 `fleetd --stdio` is a relay: it reads the client's `Hello`, connects to the running daemon's unix
 socket, completes the handshake there asking for the lesser of the client's role, `--role` and
-`[stdio] max_role`, returns the granted `Hello` to the client, and then copies bytes both ways
-until either side closes. Sessions therefore belong to the daemon and outlive the ssh connection.
+`[stdio] max_role` at the client's revision, returns the daemon's `Hello` to the client, and then
+copies bytes both ways until either side closes. With `--client NAME`, from revision 2 it also
+names the key to the daemon (`Hello.client`), which counts that key's leases and checks
+`allow_clients` as `ssh:NAME`; without it, an ssh peer is the local client `unix`. fleetd reads
+`client` only from a unix peer, which is its own user. Sessions therefore belong to the daemon and outlive the ssh connection.
 If no daemon is running, the relay sends a `Hello` granting `monitor`, then an `unavailable`
 error with id 0, and exits 1. If its config does not load, it answers the same way with an
 `internal` error, and exits 2.
@@ -328,6 +479,7 @@ Pin the key's command in the device's `~/.ssh/authorized_keys`, so the key can d
 ```text
 command="/usr/local/bin/fleetd --stdio --role monitor",restrict ssh-ed25519 AAAA… hub-monitor
 command="/usr/local/bin/fleetd --stdio --role dispatch",restrict ssh-ed25519 AAAA… hub-dispatch
+command="/usr/local/bin/fleetd --stdio --role lease --client hub-b",restrict ssh-ed25519 AAAA… hub-b
 ```
 
 This works the same over a LAN and over Tailscale (MagicDNS names as `TARGET`).
@@ -340,11 +492,13 @@ fleetd listens on TCP with rustls, TLS 1.3 only, and requires a client certifica
   anywhere.
 - fleetd accepts a client whose certificate chains to `[tls] ca`. The hub accepts a server whose
   certificate chains to its CA and carries a DNS SAN equal to the device's `server_name`.
-- A client certificate carries its role as a SAN URI, `fleet:role:monitor` or
+- A client certificate carries its role as a SAN URI, `fleet:role:monitor`, `fleet:role:lease` or
   `fleet:role:dispatch`. A certificate without exactly one such URI, or whose serial is in
   `revoked_serials`, is refused after the `Hello` exchange with an `unauthorized` error (id 0),
   and the connection closes.
-  The role granted is the lesser of the certificate's role and the `Hello`'s.
+  The role granted is the lesser of the certificate's role and the `Hello`'s. Lease limits and
+  `allow_clients` name the client `tls:<common name>` (the subject's CN; `tls:serial:<hex>` without
+  one).
 - [Network policy](#network-policy) is applied before the TLS handshake.
 
 ## Security model
@@ -375,15 +529,25 @@ fleetd listens on TCP with rustls, TLS 1.3 only, and requires a client certifica
 
 #### Roles
 
-| Request | monitor | dispatch |
-|---|---|---|
-| `status`, `sessions`, `logs`, `wait` | yes | yes |
-| `dispatch`, `cancel` | no | yes |
+`monitor ⊂ lease ⊂ dispatch`: each role permits everything the one before it does.
+
+| Request | monitor | lease | dispatch |
+|---|---|---|---|
+| `status`, `sessions`, `logs`, `wait`, `leases`, `jobs`, `job_status`, `job_wait`, `records` | yes | yes | yes |
+| `lease_acquire`, `lease_renew`, `lease_release`, `job_submit`, `job_cancel` | no | yes | yes |
+| `dispatch`, `cancel` | no | no | yes |
 
 `Role::permits(op)` and `Op::required_role()` in fleet-proto are this table. fleetd checks every
 request against the granted role, and refuses one it does not permit with `unauthorized`. The hub
-asks for the least role a command needs: `dispatch` and `cancel` ask for `dispatch`, everything
-else for `monitor`.
+asks for the least role a command needs: `dispatch` and `cancel` ask for `dispatch`, taking a
+lease asks for `lease`, everything else for `monitor` (`fleet leases --detail` asks for `lease`).
+A host that only takes leases gets a lease-only identity: a certificate with `fleet:role:lease`, or
+an ssh key pinned to `--role lease`. The `lease` role is granted only from revision 2
+([Revisions](#revisions)).
+
+What a role sees of a lease: a `monitor` client sees its resource, slot, expiry and an opaque
+holder hash, never its project or issue; the `lease` role and above see those too. No role is ever
+sent a lease's token but its acquirer, nor any seat or account.
 
 ### Network policy
 
@@ -462,6 +626,35 @@ at any `=`), at most 8 flags and 120 bytes. Values and positional arguments, whi
 prompts or secrets, are never included. A discovered session's `model` is the value after a
 `--model` flag, when that value is a valid model name.
 
+### Fencing and durability
+
+A lease must never have two holders, nor outlive its holder.
+
+- **The holder fences itself.** A lease that is not renewed ends `ttl_s` after the last renewal
+  fleetd received. The holder renews every quarter of `ttl_s` and checks before each renewal that
+  its command is still the process it started; once renewals have failed for half of `ttl_s`,
+  counted on the monotonic clock from the send of the last one that succeeded, it sends TERM to
+  the command's process group, and KILL after at most a quarter of `ttl_s`. A renewal answered
+  `expired` or `not_found` stops the command at once. The command is therefore gone at three
+  quarters of `ttl_s` after the last renewal fleetd could have received, before it can hand the
+  slot on.
+- **fleetd checks the holder on its own device.** A holder whose boot id is the device's is
+  checked every second by its pid and start time; once no such process runs, its leases end.
+- **The generation** goes into the holder's environment as `FLEET_LEASE_GEN`, so whatever the
+  holder drives and can compare generations can refuse a holder that was fenced.
+- **Durable before the answer.** A grant, renewal or release is synced to disk before it is
+  answered; a restart keeps each lease for the lesser of what it had left and `ttl_s`.
+- **`grant_env` is checked twice.** fleetd checks it when it loads its config; the hub checks
+  every grant again before any of it reaches the holder, since a device is less trusted than the
+  hub: at most 16 names, each `FLEET_LEASE_*` or on its kind's list (`CUDA_VISIBLE_DEVICES` for
+  `gpu`, `DOCKER_HOST` for `docker`, none for the other kinds) and none containing `TOKEN`,
+  `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `KEY`, and each value at most 1024 bytes,
+  without control characters or a password in a URL. A grant that fails is released and refused
+  as `protocol`. `{slot}` is the only placeholder.
+- **Limits are on authenticated identity**: per client (`unix`, `ssh:<name>`, `tls:<common
+  name>`) and per holder, never per asserted project; a resource's `allow_clients` admits only the
+  clients it names.
+
 ### Files
 
 | Path | Mode | Owner |
@@ -469,6 +662,7 @@ prompts or secrets, are never included. A discovered session's `model` is the va
 | `state_dir` | 0700 | fleetd's user; fleetd creates it and refuses to start if it exists with another owner or group/other permission bits. Only the directory itself is checked: its parents must be owned by the operator and not writable by others |
 | the unix socket | 0600 | fleetd's user, inside a 0700 directory, checked like `state_dir` |
 | `<state_dir>/sessions/<id>/session.json`, `output.log` | 0600 | fleetd's user |
+| `<state_dir>/leases.json` | 0600 | fleetd's user; every lease with its token, and each resource's generation |
 | a TLS private key (`[tls] key`, the hub's `key`, `ca.key`) | 0600 or 0400 | its reader; fleetd and fleet refuse a key file with group or other permission bits |
 
 ### What fleet does not protect against
@@ -480,7 +674,11 @@ prompts or secrets, are never included. A discovered session's `model` is the va
 - A dispatcher doing harm through an allowed agent in an allowed workdir. A `dispatch` role is
   the power to run that agent; grant it as such, keep certificates short-lived, and keep
   `workdir_roots` to directories only trusted users can write.
-- A device that lies in its reports.
+- A device that lies in its reports, or a lease-role client that lies about the project or issue
+  of its holder: those only order waiters, and limits never count them.
+- A holder whose command keeps running after the holder itself is killed with SIGKILL, on a
+  device that is not the holder's own; the runner's `harness lease release` at the tick's end stops
+  it (docs/INSTANCE.md, Leases).
 - Certificate revocation beyond `revoked_serials`, which fleetd checks against the client's leaf
   certificate only; to revoke an intermediate or at scale, reissue the CA.
 
@@ -588,13 +786,13 @@ The unix listener always runs; the ssh relay depends on it.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `socket` | path | `<state_dir>/fleetd.sock` | fleetd creates the parent directory 0700 if missing and refuses one with another owner or group/other bits. At startup a socket file nothing answers on is removed; one something answers on means another fleetd is running, and fleetd exits 1. |
-| `max_role` | `"monitor"` or `"dispatch"` | `"dispatch"` | the most a same-uid local peer gets |
+| `max_role` | `"monitor"`, `"lease"` or `"dispatch"` | `"dispatch"` | the most a same-uid local peer gets |
 
 ### `[stdio]`
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `max_role` | `"monitor"` or `"dispatch"` | `"dispatch"` | the most `fleetd --stdio` asks for; `--role` can only lower it |
+| `max_role` | `"monitor"`, `"lease"` or `"dispatch"` | `"dispatch"` | the most `fleetd --stdio` asks for; `--role` can only lower it |
 
 ### `[metrics]`
 
@@ -710,6 +908,51 @@ max_concurrent = 2
 match_exe = ["aider"]               # discovery only
 ```
 
+### `[leases]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `ttl_s` | integer 2 to 3600 | 120 | how long a lease lasts without a renewal; its holder fences itself after half of it |
+| `aging_s` | integer ≥ 0 | 600 | how long a `work` waiter waits before it is served as `lane` |
+| `keepalive_s` | integer 1 to 60 | 15 | how often a waiting acquire is sent `waiting` |
+| `max_per_client` | integer 1 to 4096 | 16 | leases one authenticated client holds or waits for |
+| `max_per_holder` | integer 1 to 4096 | 4 | leases one tick holds or waits for |
+| `max_waiters` | integer 1 to 4096 | 64 | acquires waiting at once |
+
+### `[resources.<name>]`
+
+One table per resource; `<name>` follows the adapter rule. Without any, fleetd grants no lease and
+everything else behaves as before.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `kind` | `"gpu"`, `"cpu"`, `"docker"`, `"build"` or `"quiet"` | required | what it is, which decides what `grant_env` may set; a `gpu` or `cpu` lease is only for a holder on this device, since a card index or CPU set means nothing elsewhere |
+| `slots` | integer 1 to 64 | 1 | leases held at once, one slot each |
+| `labels` | table of strings or numbers | `{}` | `key=value` pairs that acquires match on; keys follow the label rule; `family` and `arch` are set from the device's platform and may not be set here |
+| `max_hold_s` | integer 1 to 2592000 | 86400 | past it, a lease is not renewed |
+| `grant_env` | table of strings | `{}` | the holder's environment: names `FLEET_LEASE_*` or the kind's own (`CUDA_VISIBLE_DEVICES` for `gpu`, `DOCKER_HOST` for `docker`), none naming a credential, nor `FLEET_LEASE_GEN`, `FLEET_LEASE_SLOT` or `FLEET_LEASE_RESOURCE`, which fleetd sets itself; values at most 1024 bytes without control characters or a password in a URL; `{slot}` is replaced by the slot number, and any other `{` or `}` is a config error |
+| `allow_clients` | array of strings | `[]` (any client) | the clients that may lease it: `unix` (a local peer, or an ssh relay without `--client`), `ssh:<name>` (a relay pinned with `--client <name>`), `tls:<common name>` |
+
+Example, a machine with two cards and a docker daemon:
+
+```toml
+[resources.gpu0]
+kind = "gpu"
+labels = { vram_gb = 24, model = "a6000" }
+grant_env = { CUDA_VISIBLE_DEVICES = "0" }
+
+[resources.gpu1]
+kind = "gpu"
+labels = { vram_gb = 80, model = "h100" }
+grant_env = { CUDA_VISIBLE_DEVICES = "1" }
+allow_clients = ["unix", "tls:hub"]
+
+[resources.docker]
+kind = "docker"
+slots = 4
+grant_env = { DOCKER_HOST = "unix:///run/docker.sock" }
+```
+
 ### Running harness ticks on a device
 
 A device that runs the harness's dispatched ticks needs a platform with `procfs`, `flock` and
@@ -736,6 +979,9 @@ TARGET_REPO = "/srv/work/repo"
 - fleetd persists each dispatched session's `session.json` under `state_dir`. After a restart,
   a session recorded as running becomes `failed` with the message `fleetd restarted while the
   session ran`. Its processes are not signalled; any still alive show up through discovery.
+- fleetd keeps its leases in `leases.json` under `state_dir` and restores them as
+  [Leases](#leases) says; a resource no longer configured, or a slot past its `slots`, drops the
+  leases on it.
 - On SIGTERM or SIGINT, fleetd stops accepting, closes its connections, removes its socket and
   exits 0. Dispatched sessions are not signalled, but their output pipes close with fleetd, so
   an agent that writes again gets SIGPIPE or EPIPE.
@@ -816,7 +1062,7 @@ auto = false
 
 ```text
 fleetd [--config PATH] [--log-level LEVEL]
-fleetd --stdio [--role monitor|dispatch] [--config PATH]
+fleetd --stdio [--role monitor|lease|dispatch] [--client NAME] [--config PATH]
 fleetd --check [--config PATH]
 fleetd --version | --help
 ```
@@ -824,7 +1070,7 @@ fleetd --version | --help
 | Mode | Behaviour |
 |---|---|
 | none | runs the daemon in the foreground, logging to stderr; for a service manager |
-| `--stdio` | the ssh relay (see [ssh](#ssh)); `--role` defaults to `dispatch` and can only lower `[stdio] max_role` |
+| `--stdio` | the ssh relay (see [ssh](#ssh)); `--role` defaults to `dispatch` and can only lower `[stdio] max_role`; `--client` names the key for lease limits and `allow_clients` |
 | `--check` | loads and validates the config, including file modes, `exe` and `workdir_roots`, prints the resolved settings, exits 0 or 2 |
 
 `--log-level` is `error`, `warn`, `info` (default) or `debug`. Exit codes: 0 after a clean
@@ -842,9 +1088,10 @@ fleet dispatch --device NAME|auto --adapter NAME --workdir PATH [--model M] [--t
                (prompt on stdin)
 fleet logs     <device> <session> [--lines N] [--follow] [--json | --raw]
 fleet cancel   <device> <session> [--json]
+fleet leases   [--json] [--device NAME]... [--detail]
 fleet pki init         [--dir DIR] [--days N]
 fleet pki issue-server <device> [--dir DIR] [--ip IP]... [--dns NAME]... [--days N]
-fleet pki issue-client <name> --role monitor|dispatch [--dir DIR] [--days N]
+fleet pki issue-client <name> --role monitor|lease|dispatch [--dir DIR] [--days N]
 fleet --version | --help
 ```
 
@@ -908,6 +1155,11 @@ fleet --version | --help
   U+FE00–U+FE0F are replaced too.
   `--raw` writes the output unchanged. When stdout is not a terminal (a pipe or a file), the
   output is always written unchanged, so logs keep the agent's exact bytes.
+- `leases` asks every device (or each `--device`) for its resources and leases, concurrently, and
+  prints a table, or with `--json` the [leases document](#fleet-leases---json). It asks for the
+  `monitor` role, which shows each lease's holder as an opaque hash; `--detail` asks for `lease`,
+  which also shows its project and issue. A device before revision 2 is reported
+  `not_supported`. It exits 0 when every device answered and 1 when any failed.
 - `cancel` prints the cancelled session (`{"device": …, "session": …}` with `--json`) and exits
   0. Cancelling an ended session succeeds.
 - `pki` writes into `--dir`, by default `pki/` beside the resolved fleet.toml. The directory is
@@ -925,10 +1177,10 @@ a stable interface; scripts use `--json`.
 
 ## JSON output
 
-Both documents carry `version` (`OUTPUT_VERSION`, now 1), raised only when a field is removed or
+Each document carries `version` (`OUTPUT_VERSION`, now 1), raised only when a field is removed or
 changes meaning. Scripts reading them ignore fields they do not know. The types are in
 `fleet_proto::output`; the wire types nested in them decode strictly in Rust and change only with
-`PROTOCOL_VERSION`.
+`PROTOCOL_VERSION` or a revision.
 
 ### `fleet status --json`
 
@@ -1014,6 +1266,28 @@ changes meaning. Scripts reading them ignore fields they do not know. The types 
 devices that could not be asked, and `truncated` those whose answer was truncated. The dashboard
 shows `device`, `adapter`, `pid` or `id`, the age from `started_at`, `cwd`, and the `issue` label
 when present.
+
+### `fleet leases --json`
+
+```json
+{
+  "version": 1,
+  "generated_at": 1700000000,
+  "devices": [
+    {"name": "dev-a", "ok": true, "error": null,
+     "resources": [{"name": "gpu0", "kind": "gpu", "slots": 1, "held": 1, "waiting": 0,
+                    "labels": {"arch": "x86_64", "family": "linux", "vram_gb": "24"},
+                    "max_hold_s": 86400}],
+     "leases": [{"resource": "gpu0", "slot": 0, "expires_at": 1700000090,
+                 "holder": "3f9c2a71d04b8e65"}]},
+    {"name": "dev-b", "ok": false,
+     "error": {"code": "not_supported", "message": "the device reads protocol revision 1; leases need 2"},
+     "resources": [], "leases": []}
+  ]
+}
+```
+
+With `--detail`, each lease also carries `project` and `issue`.
 
 ## Building and testing
 
