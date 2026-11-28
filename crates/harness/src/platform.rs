@@ -57,7 +57,7 @@ mod tests {
     fn prints_one_line_a_field() {
         let mac = Platform {
             family: Family::Macos,
-            arch: "aarch64".into(),
+            arch: "aarch64".parse().unwrap(),
             capabilities: Capabilities {
                 timeout: Some(TimeoutCommand::Gtimeout),
                 pgrep: true,

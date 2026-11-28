@@ -126,7 +126,7 @@ struct DispatchArgs {
         env = "FLEET_REQUIRE",
         value_delimiter = ','
     )]
-    require: Vec<Capability>,
+    require: Vec<String>,
     /// Stream the session's output and exit with the agent's status.
     #[arg(long)]
     wait: bool,
@@ -204,6 +204,20 @@ impl Failure {
 
 fn usage(m: impl Into<String>) -> Failure {
     Failure::Usage(m.into())
+}
+
+/// The `--require` values: each trimmed, an empty one (an empty `FLEET_REQUIRE`, a trailing
+/// comma) none.
+fn capabilities(values: &[String]) -> Result<Vec<Capability>, Failure> {
+    values
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse()
+                .map_err(|e| usage(format!("--require {v:?}: {e}")))
+        })
+        .collect()
 }
 
 pub fn main() -> ExitCode {
@@ -397,6 +411,7 @@ async fn dispatch(config: Option<&Path>, env: Env<'_>, args: DispatchArgs) -> u8
     let prepared = async {
         let labels: BTreeMap<String, String> = args.labels.iter().cloned().collect();
         let labels = Labels::try_from(labels).map_err(|e| usage(format!("--label: {e}")))?;
+        let require = capabilities(&args.require)?;
         let target = if args.device == "auto" {
             None
         } else {
@@ -410,10 +425,10 @@ async fn dispatch(config: Option<&Path>, env: Env<'_>, args: DispatchArgs) -> u8
             timeout_s: args.timeout,
             labels,
         };
-        Ok::<_, Failure>((target, spec))
+        Ok::<_, Failure>((target, spec, require))
     }
     .await;
-    let (target, spec) = match prepared {
+    let (target, spec, require) = match prepared {
         Ok(p) => p,
         Err(f) => {
             f.report();
@@ -422,12 +437,12 @@ async fn dispatch(config: Option<&Path>, env: Env<'_>, args: DispatchArgs) -> u8
     };
     let timeouts = registry.timeouts;
     let result = if let Some(d) = target {
-        query::dispatch_to(d, timeouts, spec, &args.require)
+        query::dispatch_to(d, timeouts, spec, &require)
             .await
             .map_err(|e| Failure::Op(Some(d.name.clone()), e))
     } else {
         let all: Vec<&Device> = registry.devices.iter().collect();
-        query::dispatch_auto(&all, timeouts, &spec, &args.require)
+        query::dispatch_auto(&all, timeouts, &spec, &require)
             .await
             .map_err(|(d, e)| Failure::Op(d.map(|d| d.name.clone()), e))
     };

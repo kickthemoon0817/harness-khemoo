@@ -31,8 +31,8 @@ pub use platform::{Capabilities, Capability, Family, Platform, TimeoutCommand, U
 pub use request::{DispatchSpec, Request, RequestBody, RequestId};
 pub use response::{Response, ResponseBody};
 pub use valid::{
-    AdapterName, DeviceName, Invalid, LabelKey, Labels, LogLines, ModelName, Prompt, SessionId,
-    TimeoutSecs, Workdir,
+    AdapterName, Arch, DeviceName, Invalid, LabelKey, Labels, LogLines, ModelName, Prompt,
+    SessionId, TimeoutSecs, Workdir,
 };
 
 /// The protocol version both peers send in their [`Hello`]. Peers with different versions

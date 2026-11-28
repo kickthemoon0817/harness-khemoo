@@ -77,7 +77,7 @@ pub fn status_report(
             fleetd_version: "0.1.0".into(),
             platform: Some(Platform {
                 family: Family::Linux,
-                arch: "x86_64".into(),
+                arch: "x86_64".parse().unwrap(),
                 capabilities: Capabilities {
                     procfs: true,
                     flock: true,

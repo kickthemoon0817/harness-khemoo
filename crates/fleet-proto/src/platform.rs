@@ -13,14 +13,15 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::valid::Arch;
+
 /// One host's record, found by [`Platform::detect`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
     pub family: Family,
-    /// The CPU architecture the binary was built for (`std::env::consts::ARCH`), such as
-    /// `x86_64` or `aarch64`.
-    pub arch: String,
+    /// The CPU architecture the binary was built for (`std::env::consts::ARCH`).
+    pub arch: Arch,
     pub capabilities: Capabilities,
 }
 
@@ -31,6 +32,9 @@ pub enum Family {
     Macos,
     Freebsd,
     Windows,
+    /// Any other, and on decoding any family this version does not name, so a later fleetd's
+    /// new family still reads.
+    #[serde(other)]
     Other,
 }
 
@@ -65,8 +69,11 @@ impl fmt::Display for Family {
 
 /// What the harness's scripts use, each found on the `PATH` in force or in the kernel's
 /// interfaces. All are false on a host that runs no POSIX shell tools, Windows among them.
+///
+/// Unlike every other wire type it ignores fields it does not know: a later fleetd may report a
+/// capability this version cannot require anyway, and a hub need not refuse the whole record,
+/// nor a fleet raise its revision, for one. A capability this version knows must be present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Capabilities {
     /// Linux's `/proc`: `/proc/<pid>/stat`, whose start time is a tick's identity, and
     /// `/proc/sys/kernel/random/boot_id`.
@@ -183,10 +190,15 @@ impl Capabilities {
     }
 
     /// Finds each capability on `path` (a `PATH` value) and under `proc_root` (`/proc`). The
-    /// GNU forms are told by running the `stat` and `date` found with GNU's syntax.
+    /// GNU forms are told by running the `stat` and `date` found with GNU's syntax. Only the
+    /// absolute entries of `path` count: an empty or relative one names wherever this runs.
     #[cfg(unix)]
     pub fn detect_in(path: &std::ffi::OsStr, proc_root: &Path) -> Self {
-        let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+        let dirs: Vec<PathBuf> = std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        let probe_path = std::env::join_paths(&dirs).unwrap_or_default();
+        let prints = |program: &Path, args: &[&str]| prints(program, args, &probe_path);
         let find = |name: &str| {
             dirs.iter()
                 .map(|dir| dir.join(name))
@@ -236,7 +248,9 @@ impl Platform {
         let path = std::env::var_os("PATH").unwrap_or_default();
         Self {
             family: Family::of(std::env::consts::OS),
-            arch: std::env::consts::ARCH.to_owned(),
+            arch: std::env::consts::ARCH
+                .parse()
+                .expect("Rust names every target arch in lowercase letters, digits and _"),
             capabilities: Capabilities::detect_in(&path, Path::new("/proc")),
         }
     }
@@ -248,19 +262,55 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// What `program args` prints on stdout, trimmed, when it exits 0.
+/// How long one probe may run: a tool found on the `PATH` is not trusted to answer.
 #[cfg(unix)]
-fn prints(program: &Path, args: &[&str]) -> Option<String> {
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What `program args` prints on stdout, trimmed, when it exits 0 within [`PROBE_LIMIT`]. It
+/// runs with only `path` and the C locale in its environment, so no credential of the caller's
+/// reaches a tool that merely sits on the `PATH`, and its first 4 KiB are read.
+#[cfg(unix)]
+fn prints(program: &Path, args: &[&str], path: &std::ffi::OsStr) -> Option<String> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
-    let out = Command::new(program)
+    use std::time::Instant;
+
+    let deadline = Instant::now() + PROBE_LIMIT;
+    let mut child = Command::new(program)
         .args(args)
+        .env_clear()
+        .env("PATH", path)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status
+    // Read on a thread of its own: a child that leaves a process holding its stdout would
+    // otherwise block the read past the deadline.
+    let stdout = child.stdout.take()?;
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.take(4096).read_to_end(&mut out);
+        let _ = sent.send(out);
+    });
+    let out = received.recv_timeout(PROBE_LIMIT).ok();
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let out = out?;
+    status?
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .then(|| String::from_utf8_lossy(&out).trim().to_owned())
 }
 
 #[cfg(all(test, unix))]
@@ -336,6 +386,50 @@ mod tests {
             ]
         );
         assert_eq!(found.timeout, Some(TimeoutCommand::Gtimeout));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_probe_gets_no_environment_but_path_and_no_more_than_its_time() {
+        let dir = scratch("probe");
+        let seen = dir.join("seen");
+        script(
+            &dir,
+            "stat",
+            &format!("/usr/bin/env > \"{}\"; echo 1700000000", seen.display()),
+        );
+        // It answers --version, then hangs, as does a process it leaves holding its stdout.
+        script(
+            &dir,
+            "date",
+            r#"[ "$1" = --version ] && exit 0; /bin/sleep 30 & /bin/sleep 30"#,
+        );
+        let started = std::time::Instant::now();
+        let found = Capabilities::detect_in(dir.as_os_str(), &dir);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(found.gnu_stat && !found.gnu_date);
+        let env = std::fs::read_to_string(&seen).unwrap();
+        assert!(env.lines().any(|l| l == "LC_ALL=C"), "{env}");
+        assert!(
+            env.lines().any(|l| l == format!("PATH={}", dir.display())),
+            "{env}"
+        );
+        assert!(!env.lines().any(|l| l.starts_with("HOME=")), "{env}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_and_relative_path_entries_are_passed_over() {
+        let dir = scratch("relative");
+        script(&dir, "flock", "exit 0");
+        // The same directory, named relative to where the test runs.
+        let cwd = std::env::current_dir().unwrap();
+        let up = "../".repeat(cwd.components().count() - 1);
+        let relative = format!("{up}{}", dir.strip_prefix("/").unwrap().display());
+        assert!(Path::new(&relative).join("flock").is_file());
+        let found = Capabilities::detect_in(format!(":{relative}:").as_ref(), &dir);
+        assert!(!found.flock);
+        assert!(Capabilities::detect_in(dir.as_os_str(), &dir).flock);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
