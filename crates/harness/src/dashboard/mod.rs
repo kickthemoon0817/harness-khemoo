@@ -15,7 +15,6 @@
 mod buildlocks;
 mod collector;
 pub(crate) mod command;
-pub(crate) mod env;
 pub(crate) mod files;
 mod fleet;
 mod flow;
@@ -38,14 +37,13 @@ mod tests;
 pub(crate) mod text;
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
+pub use crate::config::env_path;
+use crate::config::{self, derived_repo, expand_user, harness_bin, instance_dir};
 use collector::{Collector, Config, wall_clock};
-use command::Environment;
 use github::GitHubClient;
 use queue::QueueLabels;
 use server::Server;
@@ -178,11 +176,7 @@ pub struct Args {
 
 /// The process environment, a variable that is unset or empty reading as none, as the scripts'
 /// `${NAME:-…}` reads it. The config is built from such a lookup, so it can be built from another.
-pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
-
-pub fn env_nonempty(name: &str) -> Option<String> {
-    crate::home::env_nonempty(name).and_then(|value| value.into_string().ok())
-}
+pub use crate::config::{Lookup, env_nonempty};
 
 /// A path made absolute, symlinks resolved as far as it exists.
 fn resolve(path: &Path) -> PathBuf {
@@ -197,106 +191,6 @@ fn resolve(path: &Path) -> PathBuf {
     match (absolute.parent(), absolute.file_name()) {
         (Some(parent), Some(name)) if parent != absolute => resolve(parent).join(name),
         _ => absolute,
-    }
-}
-
-fn expand_user(path: &str, lookup: Lookup<'_>) -> PathBuf {
-    match path.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            PathBuf::from(format!("{}{rest}", lookup("HOME").unwrap_or_default()))
-        }
-        _ => PathBuf::from(path),
-    }
-}
-
-/// `$HARNESS_INSTANCE_DIR`, else `<harness home>/instance`.
-fn instance_dir(harness_home: &Path, lookup: Lookup<'_>) -> PathBuf {
-    lookup("HARNESS_INSTANCE_DIR").map_or_else(|| harness_home.join("instance"), PathBuf::from)
-}
-
-/// `$HARNESS_ENV`, else harness.env in the instance directory.
-pub fn env_path(harness_home: &Path, lookup: Lookup<'_>) -> PathBuf {
-    lookup("HARNESS_ENV").map_or_else(
-        || instance_dir(harness_home, lookup).join("harness.env"),
-        PathBuf::from,
-    )
-}
-
-/// The checkout this binary was built in: the parent of the `target` directory above it.
-fn checkout_of_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    exe.ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"))?
-        .parent()
-        .map(Path::to_path_buf)
-}
-
-/// The harness binary as lib/instance.sh resolves it: harness.env's `HARNESS_BIN`, else the
-/// environment's, else this checkout's release build when it is executable, else `harness` from
-/// PATH.
-fn harness_bin(harness_home: &Path, from_file: Option<&str>, lookup: Lookup<'_>) -> String {
-    if let Some(bin) = from_file.filter(|bin| !bin.is_empty()) {
-        return bin.to_owned();
-    }
-    if let Some(bin) = lookup("HARNESS_BIN") {
-        return bin;
-    }
-    let release = harness_home.join("target").join("release").join("harness");
-    let executable = std::fs::metadata(&release)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
-    if executable {
-        release.display().to_string()
-    } else {
-        "harness".to_owned()
-    }
-}
-
-/// `GH_REPO` from lib/instance.sh, so an empty one is derived from `TARGET_REPO`'s origin exactly as
-/// the launcher derives it; empty when none is derived or the loader fails. The library is
-/// sourced by bash, the one place the dashboard runs a shell, with a fixed script.
-fn derived_repo(harness_home: &Path, lookup: Lookup<'_>) -> String {
-    // The checkout holding the binary, else the harness home: an installed binary, or one built
-    // under CARGO_TARGET_DIR, sits in no checkout.
-    let Some(library) = [checkout_of_binary(), Some(harness_home.to_path_buf())]
-        .into_iter()
-        .flatten()
-        .map(|checkout| checkout.join("lib").join("instance.sh"))
-        .find(|library| library.is_file())
-    else {
-        eprintln!("harness dashboard: no lib/instance.sh to derive GH_REPO with");
-        return String::new();
-    };
-    let argv = [
-        "bash".to_owned(),
-        "-c".to_owned(),
-        r#". "$1"; harness_load >/dev/null 2>&1; printf %s "${GH_REPO:-}""#.to_owned(),
-        "_".to_owned(),
-        library.display().to_string(),
-    ];
-    let decisive = [
-        "HARNESS_HOME",
-        "HARNESS_ENV",
-        "HARNESS_INSTANCE_DIR",
-        "GH_REPO",
-        "HARNESS_BIN",
-    ];
-    let mut variables: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| !decisive.contains(&name.as_str()))
-        .collect();
-    variables.extend(
-        decisive[1..]
-            .iter()
-            .filter_map(|name| Some(((*name).to_owned(), lookup(name)?))),
-    );
-    variables.push((
-        "HARNESS_HOME".to_owned(),
-        harness_home.display().to_string(),
-    ));
-    let environment = Environment::Exactly(variables);
-    match command::run(&argv, environment, Duration::from_secs(10), 1024 * 1024) {
-        Ok(output) if output.success() => output.stdout.trim().to_owned(),
-        _ => String::new(),
     }
 }
 
@@ -335,7 +229,7 @@ impl App {
         let harness_home = resolve(&harness_home);
         let instance = instance_dir(&harness_home, lookup);
         let values: HashMap<String, String> =
-            env::read_keys(&env_path(&harness_home, lookup), wanted_key);
+            config::read_keys(&env_path(&harness_home, lookup), wanted_key);
         let value = |key: &str| values.get(key).map_or("", String::as_str);
         let mut command_placeholders = vec![
             ("HARNESS_HOME", harness_home.display().to_string()),
@@ -343,7 +237,7 @@ impl App {
         ];
         let mut bin_placeholders = command_placeholders.clone();
         bin_placeholders.push(("HOME", lookup("HOME").unwrap_or_default()));
-        let bin_text = env::expand(value("HARNESS_BIN"), &bin_placeholders);
+        let bin_text = config::expand(value("HARNESS_BIN"), &bin_placeholders);
         let bin_from_file = if bin_text.is_empty() {
             bin_text
         } else {
@@ -354,14 +248,15 @@ impl App {
         command_placeholders.push(("HARNESS_BIN", bin.clone()));
         let mut path_placeholders = command_placeholders.clone();
         path_placeholders.push(("HOME", lookup("HOME").unwrap_or_default()));
-        let path_setting =
-            |key: &str| lookup(key).unwrap_or_else(|| env::expand(value(key), &path_placeholders));
+        let path_setting = |key: &str| {
+            lookup(key).unwrap_or_else(|| config::expand(value(key), &path_placeholders))
+        };
         let command_setting = |key: &str| -> Result<Vec<String>, String> {
             let words = shlex::split(value(key))
                 .map_err(|error| format!("{key} does not parse: {error}"))?;
             Ok(words
                 .iter()
-                .map(|word| env::expand(word, &command_placeholders))
+                .map(|word| config::expand(word, &command_placeholders))
                 .collect())
         };
         let state_setting = path_setting("HARNESS_STATE");
@@ -383,7 +278,7 @@ impl App {
                     || USAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
             })
             .filter(|(key, _)| key.as_str() != "USAGE_CACHE")
-            .map(|(key, raw)| (key.clone(), env::expand(raw, &path_placeholders)))
+            .map(|(key, raw)| (key.clone(), config::expand(raw, &path_placeholders)))
             .collect();
         usage_settings.sort();
         let github_token = value("GH_TOKEN").to_owned();

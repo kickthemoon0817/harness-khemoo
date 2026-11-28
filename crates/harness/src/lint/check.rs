@@ -764,6 +764,9 @@ mod tests {
             "ran public-record-lint.py",
             "ran harness lint",
             "ran harness claimable",
+            "ran harness claim acquire 12",
+            "under harness merge-lock",
+            "harness usage check said go on",
         ] {
             assert!(
                 blocking_ids(&lint.lint(text, Kind::Comment)).contains("harness-file"),

@@ -24,13 +24,20 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # A body the supervisor posts is parsed as GitHub would, so no link or HTML hides in it.
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1.13.2"
-rustix = { workspace = true, features = ["param", "system"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2.6"
 time.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["param", "system"] }
+
+# Linux reads a process's identity from /proc, as the runner recorded it before; elsewhere the OS
+# keeps its creation time.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo.workspace = true
 
 [lints]
 workspace = true

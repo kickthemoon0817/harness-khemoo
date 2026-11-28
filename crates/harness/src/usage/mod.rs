@@ -12,10 +12,13 @@
 //! its own reading, cap, running count and cooldowns, and counts toward the pool as an agent of its
 //! own would. An account found signed out has a cap of 0.
 //!
-//! Settings come from the environment, as `bin/tick.sh` and `libexec/usage-ok.sh` export them from
-//! harness.env.
+//! The launcher's commands (the report, `pick` and `refresh`) read their settings from the
+//! environment `bin/tick.sh` builds for them, which narrows the model list and the lane as each
+//! call needs. `check` reads harness.env itself (`crate::config`), the environment winning, as a
+//! tick's own shell has none of it.
 
 pub mod sources;
+mod tick;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -47,7 +50,8 @@ pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
     after_help = "\
 With no subcommand, prints each agent and account of TICK_MODELS (and LANE_MODEL) with its windows
 and cap, and the pool's cap. Reads TICK_MODELS, TICK_AGENT, LANE_MODEL, MAX_SLOTS, TICK_WIDTH,
-AGENT_ACCOUNTS_DIR and the USAGE_* keys docs/INSTANCE.md gives from the environment."
+AGENT_ACCOUNTS_DIR and the USAGE_* keys docs/INSTANCE.md gives from the environment; check reads
+them from harness.env too, the environment winning."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -60,11 +64,12 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Sub {
     /// Exit 0 while every window of the agent is under its stand-down point, 1 at or past one, and
-    /// 2 without a fresh reading.
+    /// 2 without a fresh reading. Without --agent, as a tick runs it: first each operator's and the
+    /// supervisor's new note on the issue its tick claimed, then the test for the agent the tick runs.
     Check {
-        /// The agent, or `agent@account`.
+        /// The agent, or `agent@account`; the one the caller's tick runs unless given.
         #[arg(long)]
-        agent: String,
+        agent: Option<String>,
     },
     /// Print the best entry of the model list that is not cooling down and whose agent (or account)
     /// runs fewer ticks than its cap; exit 1 when there is none.
@@ -91,7 +96,19 @@ pub fn run(args: &Args) -> ExitCode {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let result = match &args.command {
         None => report(&env, args.json),
-        Some(Sub::Check { agent }) => check(&env, agent),
+        Some(Sub::Check { agent: None }) => return tick::check(),
+        Some(Sub::Check { agent: Some(agent) }) => {
+            let config = match crate::config::Config::load(|key| {
+                key.starts_with("USAGE_") || key == "AGENT_ACCOUNTS_DIR" || key == "HARNESS_STATE"
+            }) {
+                Ok(config) => config,
+                Err(message) => {
+                    eprintln!("harness usage: {message}");
+                    return ExitCode::from(2);
+                }
+            };
+            check(&|key: &str| config.get(key), agent)
+        }
         Some(Sub::Refresh) => refresh(&env),
         Some(Sub::Pick {
             agent,

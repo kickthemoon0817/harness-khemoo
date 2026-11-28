@@ -23,7 +23,8 @@ rollout() {  # $1 primary used %, $2 its reset in seconds from now, $3 age of th
     local f="$H/sessions/2026/11/28/rollout-a.jsonl"
     printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":%s,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
         "$1" "$(( $(date +%s) + $2 ))" > "$f"
-    touch -d "@$(( $(date +%s) - $3 ))" "$f"
+    local at=$(( $(date +%s) - $3 ))
+    touch -d "@$at" "$f" 2>/dev/null || touch -t "$(date -r "$at" +%Y%m%d%H%M.%S)" "$f"
 }
 # The pool's cap for the models $1, and each agent's cap, from the JSON report.
 pool() { TICK_MODELS="$1" "$HARNESS_BIN" usage --json | jq -r '"\(.pool_cap) " + ([.agents[] | "\(.agent)=\(.cap)"] | join(" "))'; }
@@ -70,11 +71,11 @@ rollout 95 -60 86400
 check "an old rollout whose window reset still allows only one tick" '[ "$(pool codex:gpt-5.5)" = "1 codex=1" ]' "$(pool codex:gpt-5.5)"
 rollout 82 3600 0
 mkfifo "$H/sessions/2026/11/28/rollout-z.jsonl"
-out=$(TICK_MODELS=codex:gpt-5.5 timeout 10 "$HARNESS_BIN" usage --json | jq -r '.agents[0].cap')
+out=$(TICK_MODELS=codex:gpt-5.5 "$HARNESS_BIN" timeout 10 "$HARNESS_BIN" usage --json | jq -r '.agents[0].cap')
 check "a FIFO among the rollouts is passed over, never waited on" '[ "$out" = 4 ]' "$out"
 rm -f "$H/sessions/2026/11/28/rollout-z.jsonl"
 mkfifo "$H/fifo.json"
-out=$(TICK_MODELS=claude:opus USAGE_CACHE="$H/fifo.json" timeout 10 "$HARNESS_BIN" usage --json | jq -r '.agents[0].reading.state')
+out=$(TICK_MODELS=claude:opus USAGE_CACHE="$H/fifo.json" "$HARNESS_BIN" timeout 10 "$HARNESS_BIN" usage --json | jq -r '.agents[0].reading.state')
 check "a FIFO as claude's cache is unreadable, never waited on" '[ "$out" = unreadable ]' "$out"
 rm -f "$H/fifo.json"
 rm -f "$H/sessions/2026/11/28/rollout-a.jsonl"

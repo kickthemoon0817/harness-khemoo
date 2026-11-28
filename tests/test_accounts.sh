@@ -139,8 +139,9 @@ check "each account's CLI was asked with its own folder" \
     "$(cat "$H/seen/claude.auth")"
 check "no email, organization or key the CLI printed reaches check or the state" \
     '! grep -rqE "example\.com|Example Org|0000" "$H/check.txt" "$S/accounts"' "$(cat "$S"/accounts/*.json)"
-check "the sign-in state is kept owner-only" '[ "$(stat -c %a "$S/accounts")" = 700 ] && [ "$(stat -c %a "$S/accounts/claude@work.json")" = 600 ]' \
-    "$(stat -c '%a %n' "$S/accounts" "$S"/accounts/*)"
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+check "the sign-in state is kept owner-only" '[ "$(mode "$S/accounts")" = 700 ] && [ "$(mode "$S/accounts/claude@work.json")" = 600 ]' \
+    "$(ls -la "$S/accounts")"
 check_with "TICK_MODELS='claude@work:model-a claude@gone:model-a'"
 check "check refuses an account whose folder is missing, and names it" \
     '[ "$rc" -eq 1 ] && grep -q "^missing: an account folder for claude@gone: $A/claude/claude-gone: " "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"

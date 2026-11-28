@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::config::RAIL_KEYS;
 use crate::dashboard::files;
 use crate::dashboard::text::{iso, parse_iso};
 use crate::home::harness_home;
@@ -52,33 +53,6 @@ const PLACE_KEYS: [&str; 5] = [
     "HOLD_TIMEOUT_S",
 ];
 
-/// The rails: what the supervisor and its directive may do. Read from harness.env only, never from
-/// the environment, which a process of this user could set to loosen them.
-const RAIL_KEYS: [&str; 22] = [
-    "SUPERVISOR_MAX_PARKS_PER_DAY",
-    "OPERATOR_LOGINS",
-    "ISSUE_LABEL",
-    "OPERATOR_LABEL",
-    "FIRST_LABEL",
-    "LOW_LABEL",
-    "LANE_LABEL",
-    "WIP_LABEL",
-    "TICK_MODELS",
-    "TICK_AGENT",
-    "MAX_SLOTS",
-    "TICK_WIDTH",
-    "MODEL_COOLDOWN_S",
-    "TICK_BUDGET_MIN",
-    "LONG_TICK_BUDGET_MIN",
-    "SUPERVISOR",
-    "SUPERVISOR_MODEL",
-    "SUPERVISOR_BUDGET_MIN",
-    "SUPERVISOR_INTERVAL_S",
-    "SUPERVISOR_MIN_INTERVAL_S",
-    "SUPERVISOR_MAX_DIRECTIVE_S",
-    "SUPERVISOR_STOP_GRACE_S",
-];
-
 /// A key as the supervisor's and the directive's commands read it: a rail ([`RAIL_KEYS`]) from
 /// harness.env only; a place ([`PLACE_KEYS`]) from the environment, else harness.env; anything else,
 /// the usage keys among them, from the environment, as `harness usage` reads it. harness.env is
@@ -86,8 +60,8 @@ const RAIL_KEYS: [&str; 22] = [
 pub fn config_lookup() -> impl Fn(&str) -> Option<String> {
     let file = harness_home()
         .map(|home| {
-            crate::dashboard::env::read_keys(
-                &crate::dashboard::env_path(&home, &crate::dashboard::env_nonempty),
+            crate::config::read_keys(
+                &crate::config::env_path(&home, &crate::config::env_nonempty),
                 |key| RAIL_KEYS.contains(&key) || PLACE_KEYS.contains(&key),
             )
         })

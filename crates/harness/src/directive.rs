@@ -1018,6 +1018,13 @@ pub fn pending_notes(directive: &Directive, issue: u64, tick: u32) -> Vec<String
     lines
 }
 
+/// Prints each note and stop notice for the tick `tick` working `issue` it has not seen; quiet on
+/// any failure, which must never stop the tick's own check.
+pub fn tick_notes(issue: u64, tick: u32) {
+    let env = supervisor::config_lookup();
+    let _ = Paths::from_env(&env).and_then(|paths| notes(&env, &paths, issue, tick));
+}
+
 fn notes(env: Lookup, paths: &Paths, issue: u64, tick: u32) -> Result<ExitCode, String> {
     let context = Context::from_env(env, paths, now_s())?;
     let Status::Active(directive) = status(paths, &context) else {

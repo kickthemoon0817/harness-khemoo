@@ -492,6 +492,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "sysinfo",
  "time",
  "tokio",
 ]

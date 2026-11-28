@@ -452,11 +452,8 @@ instance_missing() {
             else echo "$HARNESS_ENV_FILE: $name is not read; remove it"; fi
         done
     fi
-    # Every tick starts through it, with SIGINT and SIGQUIT restored (BusyBox's and coreutils' before
-    # 8.31 have no such option).
-    env --default-signal=INT,QUIT true >/dev/null 2>&1 \
-        || echo "an env that takes --default-signal (GNU coreutils 8.31 or later), which starts each tick"
-    # A tick runs the lint through it before every post, and the launcher counts ticks and usage with it.
+    # A tick runs the lint, its claims and its usage check through it, and the launcher its locks,
+    # its ticks' identities and sessions, and its count of ticks and usage.
     type -P -- "$HARNESS_BIN" >/dev/null || echo "an executable HARNESS_BIN ($HARNESS_BIN)"
     [ -r "$INSTANCE_PROMPT" ] || echo "$INSTANCE_PROMPT"
     [ -r "$CORE_PROMPT" ] || echo "$CORE_PROMPT"
@@ -500,24 +497,23 @@ if [ "${1:-}" != check ]; then
         || log_changed "hooks/env.sh failed (exit $rc); ticks run without it"
 fi
 
-# What every mode needs of the host, and the tools a tick's own shell needs on whichever host it
-# runs: a session and process group per tick (setsid), the slot and claim locks (flock), the
-# supervisor's and the hooks' time limits (timeout), and a tick's identity, its start time in
-# /proc, which `harness ticks` and libexec/tick-pid.sh read. None can be stood in for, so a host
-# without one runs nothing rather than failing partway (docs/INSTANCE.md, Platform). It is
-# diagnosed on the PATH ticks run with, HARNESS_PATH as hooks/env.sh leaves it; check sources no
-# hook, so it diagnoses HARNESS_PATH alone.
+# What every mode needs of the host: bash 4, which nothing stands in for, so a host without it runs
+# nothing rather than failing partway (docs/INSTANCE.md, Platform). The locks, a tick's identity
+# and session and the time limits are the harness binary's (`harness lock`, `identity`, `session`,
+# and `timeout` where the host has no timeout of its own). It is diagnosed on the PATH ticks run
+# with, HARNESS_PATH as hooks/env.sh leaves it; check sources no hook, so it diagnoses HARNESS_PATH
+# alone.
 platform_load
-platform_lacks=$(platform_missing procfs flock setsid timeout bash4)
+platform_lacks=$(platform_missing bash4)
 if [ -n "$platform_lacks" ]; then
     if [ "${1:-}" = check ]; then echo "missing: a host that runs ticks: $platform_lacks"; exit 1; fi
     log_changed "no tick runs here: $platform_lacks"
     exit 0
 fi
-# A FLEET_DISPATCH=1 tick's shell runs on the device, where libexec/claim.sh and merge-lock.sh
-# take their locks and libexec/tick-pid.sh reads the tick fleetd records, which fleetd writes from
-# /proc, under a time limit: fleet places such a tick only on a device whose platform offers these.
-FLEET_TICK_NEEDS="procfs flock timeout"
+# A FLEET_DISPATCH=1 tick's shell runs on the device, where `harness claim` and `merge-lock` find
+# the tick fleetd records, which fleetd writes from /proc: fleet places such a tick only on a device
+# whose platform offers it.
+FLEET_TICK_NEEDS="procfs"
 
 # What the core prompt, the lint and a tick's gh calls read; none of it is secret. No GitHub token
 # reaches a tick, whoever exported it: the config's is for the cron scripts and the dashboard.
@@ -525,7 +521,7 @@ export TARGET_REPO WORKTREE_ROOT GH_REPO PUBLIC_RECORD_RULES PUBLIC_RECORD_PR_SE
     ISSUE_LABEL WIP_LABEL READY_LABEL SIGNOFF_LABEL OPERATOR_LABEL LONG_LABEL FIRST_LABEL LOW_LABEL LANE_LABEL \
     TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN
 export -n GH_TOKEN GITHUB_TOKEN
-# What libexec/claim.sh needs to keep claims.log, the supervisor's loop signal; a tick sees it only
+# What `harness claim` needs to keep claims.log, the supervisor's loop signal; a tick sees it only
 # while the supervisor is on.
 [ -n "$supervisor" ] && export HARNESS_SUPERVISOR=1
 
@@ -750,10 +746,10 @@ compose_supervisor_prompt() {
 }
 
 # Records process $1 as this slot's tick, running agent $2 (agent@account on an account) on model $3
-# as a tick of kind $4: its pid, its start time, field 22 of /proc/<pid>/stat, which stays readable
-# for a non-dumpable process and which a reused pid does not share, and the boot that start time
-# counts from, so a file a crash left behind matches no process after a reboot. Written whole, by
-# rename, and readable by this user only.
+# as a tick of kind $4: its pid, its start time, which stays readable for a non-dumpable process and
+# which a reused pid does not share, and the boot that start time counts from, so a file a crash
+# left behind matches no process after a reboot (proc_identity). Written whole, by rename, and
+# readable by this user only.
 record_tick() {
     local start boot
     read -r start boot < <(proc_identity "$1") || return 0
@@ -908,7 +904,7 @@ fi
 # chaining ticks on the code it started with. After changing the block, stop the
 # runner shells (`kill` the `tick.sh runner` process, never its tick). A tick
 # outlives its runner and keeps the slot lock through the descriptor it
-# inherited, and cron starts runners on the new code.
+# inherited (`harness lock`), and cron starts runners on the new code.
 if [ "${1:-}" = "runner" ]; then
     slotmax=${2:-1}
     stagger=${3:-0}
@@ -924,7 +920,7 @@ if [ "${1:-}" = "runner" ]; then
     s=1
     while [ "$s" -le "$slotmax" ]; do
         exec {fd}>"$LOCKS/slot$s.lock"
-        if flock -n "$fd"; then slot=$s; break; fi
+        if "$HARNESS_BIN" lock take <&"$fd"; then slot=$s; break; fi
         eval "exec $fd>&-"
         s=$(( s + 1 ))
     done
@@ -987,7 +983,7 @@ if [ "${1:-}" = "runner" ]; then
                     continue
                 fi
             fi
-            # The tick's own description, for its tool shells (libexec/usage-ok.sh reads its agent).
+            # The tick's own description, for its tool shells (`harness usage check` reads its agent).
             marker="state=$HARNESS_STATE slot=$slot agent=$seat model=$model kind=$kind"
             run_s=$(date +%s)
             # Only this attempt's output may decide its fate: the log also holds earlier attempts.
@@ -1007,16 +1003,20 @@ if [ "${1:-}" = "runner" ]; then
             fi
             # The tick is this shell's own child, so its pid is known, and its prompt comes on a
             # pipe, never on disk or in argv. The slot file is how `harness ticks` and
-            # libexec/tick-pid.sh know it: they never read its environment, which a non-dumpable
+            # `harness tick-pid` know it: they never read its environment, which a non-dumpable
             # agent keeps private.
             # In a session and process group of its own, so stopping the tick (TERM to its group)
             # reaches the agent and its tools but never this runner, which then writes the trailer.
-            # setsid does not fork: a background job of a shell without job control is no group
-            # leader, so $! stays the agent's pid. A background job also starts with SIGINT and
-            # SIGQUIT ignored, which every tool would inherit, and the runner, started as one
-            # itself, cannot reset them (bash keeps a signal ignored on entry ignored); env can, so
-            # `kill -INT` and `timeout -s INT` reach the agent's tools.
-            setsid env --default-signal=INT,QUIT ${account_args[@]+"${account_args[@]}"} ${tick_env[@]+"${tick_env[@]}"} \
+            # `harness session` and env exec in place, so $! stays the agent's pid. A background job
+            # also starts with SIGINT and SIGQUIT ignored, which every tool would inherit, and the
+            # runner, started as one itself, cannot reset them (bash keeps a signal ignored on entry
+            # ignored); --default-signals does, so `kill -INT` and `timeout -s INT` reach the
+            # agent's tools. env takes an account's variables in the form every env reads (-u).
+            env_args=()
+            for word in ${account_args[@]+"${account_args[@]}"}; do
+                case $word in --unset=*) env_args+=(-u "${word#--unset=}") ;; *) env_args+=("$word") ;; esac
+            done
+            "$HARNESS_BIN" session --default-signals env ${env_args[@]+"${env_args[@]}"} ${tick_env[@]+"${tick_env[@]}"} \
                 HARNESS_TICK="$marker" "${argv[@]}" \
                 < <(agent_prompt "$agent" "$lane") >>"$log" 2>&1 &
             tick_pid=$!
@@ -1082,10 +1082,10 @@ fi
 # most one runs, and its run is recorded under $HARNESS_STATE/supervisor/ for the next `due`.
 if [ "${1:-}" = supervisor ]; then
     exec {sfd}>"$LOCKS/supervisor.lock"
-    flock -n "$sfd" || exit 0
+    "$HARNESS_BIN" lock take <&"$sfd" || exit 0
     entry=$(supervisor_entry); seat=${entry%%:*}; agent=${seat%%@*}; model=${entry#*:}
     # Recorded at once, as this shell, so the launcher that started it counts it toward its agent
-    # before it sizes the pool; the agent's own record replaces it once it runs. libexec/tick-pid.sh
+    # before it sizes the pool; the agent's own record replaces it once it runs. `harness tick-pid`
     # reads only the slots' files, so the record gives no claim.
     slot_file="$LOCKS/supervisor.tick"
     record_tick "$$" "$seat" "$model" supervisor
@@ -1114,8 +1114,9 @@ if [ "${1:-}" = supervisor ]; then
     done
     [ -n "$sup_account" ] && sup_env+=("$(grep -v '^--unset=' <<<"$sup_account")")
     # In a session and process group of its own, as a tick runs; the lock stays this shell's alone.
-    ( exec {sfd}>&-; cd "$work" && exec setsid env -i --default-signal=INT,QUIT "${sup_env[@]}" \
-        "$HARNESS_TIMEOUT" -k 30 "$(( SUPERVISOR_BUDGET_MIN * 60 ))" "${argv[@]}" ) \
+    budget=("$HARNESS_TIMEOUT"); [ -n "$HARNESS_TIMEOUT" ] || budget=("$HARNESS_BIN" timeout)
+    ( exec {sfd}>&-; cd "$work" && exec "$HARNESS_BIN" session --default-signals env -i "${sup_env[@]}" \
+        "${budget[@]}" -k 30 "$(( SUPERVISOR_BUDGET_MIN * 60 ))" "${argv[@]}" ) \
         < <(compose_supervisor_prompt) >"$answer" 2>>"$log" &
     tick_pid=$!
     record_tick "$tick_pid" "$seat" "$model" supervisor
@@ -1161,7 +1162,7 @@ if [ -n "$supervisor" ]; then
     err=$(mktemp)
     due=$(harness_supervisor --gh supervisor due 2>"$err"); rc=$?
     if [ "$rc" -eq 0 ]; then
-        setsid "$0" supervisor "${due#due }" >/dev/null 2>&1 & sup_pid=$!
+        start_detached "$0" supervisor "${due#due }" >/dev/null 2>&1 & sup_pid=$!
         # Counted before the pool is sized below: the supervisor records itself as it starts.
         n=0
         while [ ! -s "$LOCKS/supervisor.tick" ] && kill -0 "$sup_pid" 2>/dev/null && [ "$n" -lt 100 ]; do
@@ -1191,9 +1192,7 @@ fi
 # Cheapest gate: if every slot is held there is nothing to decide.
 busy=0; free=0; s=1
 while [ "$s" -le "$MAX_SLOTS" ]; do
-    exec {fd}>"$LOCKS/slot$s.lock"
-    if flock -n "$fd"; then flock -u "$fd"; free=$(( free + 1 )); else busy=$(( busy + 1 )); fi
-    eval "exec $fd>&-"
+    if "$HARNESS_BIN" lock test "$LOCKS/slot$s.lock"; then free=$(( free + 1 )); else busy=$(( busy + 1 )); fi
     s=$(( s + 1 ))
 done
 [ "$free" -eq 0 ] && exit 0
@@ -1255,7 +1254,7 @@ if [ "$spawn" -eq 0 ] && [ "$pool_cap" -gt 0 ] && [ "$d_width" != 0 ] && { [ "$b
         slotmax=$(( busy + 1 )); [ "$slotmax" -gt "$MAX_SLOTS" ] && slotmax=$MAX_SLOTS
         echo "$(date -u +%Y%m%dT%H%M%SZ) $usage_line pool=$pool_cap room=$room busy=$busy ready=$ready -> spawning 1 landing tick" \
             >>"$LOGS/allocator.log"
-        setsid "$0" runner "$slotmax" 0 landing >/dev/null 2>&1 &
+        start_detached "$0" runner "$slotmax" 0 landing >/dev/null 2>&1 &
         exit 0
     fi
 fi
@@ -1267,7 +1266,7 @@ echo "$ts $usage_line pool=$pool_cap room=$room busy=$busy claimable=$claimable 
 
 i=0
 while [ "$i" -lt "$spawn" ]; do
-    setsid "$0" runner "$width" $(( i * STAGGER_SECONDS )) >/dev/null 2>&1 &
+    start_detached "$0" runner "$width" $(( i * STAGGER_SECONDS )) >/dev/null 2>&1 &
     i=$(( i + 1 ))
 done
 exit 0

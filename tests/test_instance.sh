@@ -44,10 +44,14 @@ printf '%s\n' "$*" >> "$FAKE_AGENTS/$name.argv"
 cat > "$FAKE_AGENTS/$name.stdin"
 printf '%s\n' "${HARNESS_TICK:-unset}" > "$FAKE_AGENTS/$name.marker"
 printf '%s\n' "token=${GH_TOKEN:-unset}" > "$FAKE_AGENTS/$name.env"
-# What a tool the agent runs inherits: grep reads its own.
-grep '^SigIgn:' /proc/self/status | cut -f2 > "$FAKE_AGENTS/$name.sigign"
-# pid, pgid and session of this agent, then the pgid of the runner that started it.
-group() { local stat; stat=$(cat "/proc/$1/stat"); set -- ${stat##*) }; echo "$3 $4"; }
+# What a tool the agent runs inherits: a shell that sends itself SIGINT, then SIGQUIT, ends by it
+# unless it inherited the signal ignored (sh: bash ignores its own SIGQUIT).
+sh -c 'kill -INT $$; sleep 0.2' >/dev/null 2>&1; int=$?
+sh -c 'kill -QUIT $$; sleep 0.2' >/dev/null 2>&1; quit=$?
+echo "int=$int quit=$quit" > "$FAKE_AGENTS/$name.signals"
+# pid, pgid and session of this agent (the session where /proc names it), then the pgid of the
+# runner that started it.
+group() { local stat; stat=$(cat "/proc/$1/stat" 2>/dev/null) && { set -- ${stat##*) }; echo "$3 $4"; return; }; echo "$(ps -o pgid= -p "$1" | tr -d ' ') -"; }
 echo "$$ $(group $$) $(group $PPID | cut -d' ' -f1)" > "$FAKE_AGENTS/$name.group"
 # A tick that is stopped, with a tool of its own.
 [ -e "$FAKE_AGENTS/$name.hang" ] && { sleep 30 & wait; }
@@ -92,7 +96,7 @@ done
 cat > "$H/fakebin/queue" <<'EOF'
 #!/usr/bin/env bash
 [ -e "$FAKE_QUEUE_FAILS" ] && { echo "queue service unreachable" >&2; exit 1; }
-printf '%s\n' "argv=$(tr '\0' ' ' < /proc/$$/cmdline)" "token=${GH_TOKEN:-unset}" > "$FAKE_QUEUE_SEEN"
+printf '%s\n' "argv=$(ps -o args= -p $$)" "token=${GH_TOKEN:-unset}" > "$FAKE_QUEUE_SEEN"
 case "$ISSUE_LABEL" in ai:lane) cat "$FAKE_LANE" 2>/dev/null || echo 0 ;; ai:ready) echo 0 ;; *) cat "$FAKE_WORK" 2>/dev/null || echo 1 ;; esac
 EOF
 # docs/FLEET.md's CLI: status exits 1 when any device failed, its document complete; dispatch reads
@@ -256,7 +260,8 @@ check_with "TICK_MODELS='fake-model agy:model-g'" "AGENT_BIN_agy=$H/fakebin/coun
 "$H/bin/tick.sh" check >/dev/null 2>&1
 check "agy's --help is asked once for one binary, kept in the state" \
     '[ "$rc" -eq 0 ] && [ "$(wc -l < "$FAKE_AGENTS/count-agy.help")" = 1 ]' "rc=$rc $(cat "$FAKE_AGENTS/count-agy.help" 2>/dev/null)"
-touch -d "@$(( $(date +%s) - 60 ))" "$H/fakebin/count-agy"
+at=$(( $(date +%s) - 60 ))
+touch -d "@$at" "$H/fakebin/count-agy" 2>/dev/null || touch -t "$(date -r "$at" +%Y%m%d%H%M.%S)" "$H/fakebin/count-agy"
 "$H/bin/tick.sh" check >/dev/null 2>&1
 check "and again once the binary changes" '[ "$(wc -l < "$FAKE_AGENTS/count-agy.help")" = 2 ]' "$(cat "$FAKE_AGENTS/count-agy.help" 2>/dev/null)"
 # A --help that failed to answer is no verdict: the next check asks again.
@@ -483,11 +488,11 @@ check "agy's prompt is one stream-json line: a user message whose content is the
 check "the tick log keeps agy's events and gives its result's response as the summary" \
     'grep -qx "{\"event\":\"init\",\"init\":{\"tools\":\[\"command\",\"read_file\"\]}}" "$tick_log" && grep -qx "agy ran: one-line summary" "$tick_log"' "$(cat "$tick_log" 2>/dev/null)"
 check "a tick and every tool it runs take SIGINT and SIGQUIT" \
-    '[ $(( 16#$(cat "$FAKE_AGENTS/agy.sigign") & 6 )) -eq 0 ] && [ $(( 16#$(cat "$FAKE_AGENTS/codex.sigign") & 6 )) -eq 0 ]' \
-    "agy=$(cat "$FAKE_AGENTS/agy.sigign" 2>/dev/null) codex=$(cat "$FAKE_AGENTS/codex.sigign" 2>/dev/null)"
+    '! grep -q "=0" "$FAKE_AGENTS/agy.signals" "$FAKE_AGENTS/codex.signals"' \
+    "agy=$(cat "$FAKE_AGENTS/agy.signals" 2>/dev/null) codex=$(cat "$FAKE_AGENTS/codex.signals" 2>/dev/null)"
 read -r g_pid g_pgid g_sid g_runner < "$FAKE_AGENTS/agy.group"
 check "a tick leads a process group and session of its own, apart from its runner's" \
-    '[ "$g_pgid" = "$g_pid" ] && [ "$g_sid" = "$g_pid" ] && [ "$g_runner" != "$g_pid" ]' "$(cat "$FAKE_AGENTS/agy.group")"
+    '[ "$g_pgid" = "$g_pid" ] && { [ "$g_sid" = - ] || [ "$g_sid" = "$g_pid" ]; } && [ "$g_runner" != "$g_pid" ]' "$(cat "$FAKE_AGENTS/agy.group")"
 check "every agent's tick carries its marker and never GH_TOKEN" \
     '[ "$(cat "$FAKE_AGENTS/agy.marker")" = "state=$H/state slot=1 agent=agy model=model-g kind=work" ] && grep -qx "token=unset" "$FAKE_AGENTS/codex.env" && grep -qx "token=unset" "$FAKE_AGENTS/agy.env"' \
     "$(cat "$FAKE_AGENTS/agy.marker" 2>/dev/null)"
@@ -574,12 +579,10 @@ kill "$orphan" 2>/dev/null; rm -f "$FAKE_AGENTS/codex.orphan"
 
 holders=()
 trap 'for p in "${holders[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$H"' EXIT
-live() {  # $1 slot, $2 agent, $3 kind: holds the slot and records the holder as its tick
-    local stat; local -a f
-    flock -o "$H/state/locks/slot$1.lock" sleep 60 >/dev/null 2>&1 & holders+=($!)
-    until ! flock -n "$H/state/locks/slot$1.lock" true; do sleep 0.05; done
-    stat=$(cat "/proc/$!/stat"); read -ra f <<<"${stat##*) }"
-    printf '%s %s %s %s m %s\n' "$!" "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" "$2" "$3" > "$H/state/locks/slot$1.tick"
+live() {  # $1 slot, $2 agent, $3 kind: holds the slot, as a tick holds its runner's, and records the holder as its tick
+    bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 60' _ "$H/state/locks/slot$1.lock" >/dev/null 2>&1 & holders+=($!)
+    until ! "$HARNESS_BIN" lock test "$H/state/locks/slot$1.lock"; do sleep 0.05; done
+    printf '%s %s %s m %s\n' "$!" "$("$HARNESS_BIN" identity "$!")" "$2" "$3" > "$H/state/locks/slot$1.tick"
 }
 release() { for p in "${holders[@]}"; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done; holders=(); rm -f "$H"/state/locks/slot*.tick; }
 # claude at its cap 2 (65 %, half of 4) with two live ticks: the next tick runs on codex.
@@ -679,16 +682,14 @@ check "an agent without a default source must name one" \
     '[ "$rc" -eq 1 ] && grep -q "missing: .*USAGE_SOURCE_aider unset: name aider.s usage source, or none" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
 check_with "TICK_MODELS='fake-model agy:model-g'" "AGENT_BIN_agy=$H/fakebin/agy"
 check "agy needs no source: only its usage-limit cooldown gates it" '[ "$rc" -eq 0 ]' "rc=$rc $(cat "$H/check.txt")"
+# An env that takes only POSIX's options, as BusyBox's and macOS's do, starts ticks too.
 mkdir -p "$H/oldenv"
-printf '#!/bin/sh\ncase "$1" in --default-signal*) echo "env: unrecognized option" >&2; exit 125 ;; esac\nexec /usr/bin/env "$@"\n' > "$H/oldenv/env"
+printf '#!/bin/sh\ncase "$1" in --*) echo "env: unrecognized option" >&2; exit 125 ;; esac\nexec /usr/bin/env "$@"\n' > "$H/oldenv/env"
 chmod +x "$H/oldenv/env"
 check_with "HARNESS_PATH=$H/oldenv:$H/fakebin:$PATH"
-check "an env without --default-signal is named as missing" \
-    '[ "$rc" -eq 1 ] && grep -q "missing: an env that takes --default-signal (GNU coreutils 8.31 or later)" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
-rm -f "$H/state/locks/instance-incomplete.stamp"
+check "an env without GNU's options is no missing piece" '[ "$rc" -eq 0 ]' "rc=$rc $(cat "$H/check.txt")"
 launch
-check "the launcher logs that env as an incomplete instance and starts nothing" \
-    'grep -q "instance incomplete: an env that takes --default-signal" "$LOG" && [ ! -e "$FAKE_PROMPT" ]' "log=$(cat "$LOG")"
+check "and the launcher starts a tick through it" '[ -s "$FAKE_PROMPT" ]' "log=$(cat "$LOG")"
 write_env
 check_with "AGENT_LIMIT_RE_claude="
 check "an empty limit pattern is refused" '[ "$rc" -eq 1 ] && grep -q "missing: .*AGENT_LIMIT_RE_claude is empty" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"

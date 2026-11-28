@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# Exercises libexec/claim.sh in a scratch harness home, with a sleeping process as a live holder.
+# Exercises libexec/claim.sh, the wrapper of `harness claim`, in a scratch harness home, with a
+# sleeping process as a live holder.
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+: "${HARNESS_BIN:?run through tests/run.sh, which builds the harness binary}"
 H=$(mktemp -d)
 sleep 600 & A=$!
 trap 'kill $A 2>/dev/null; rm -rf "$H"' EXIT
 mkdir -p "$H/libexec" "$H/state/locks"
 cp "$here/libexec/claim.sh" "$H/libexec/claim.sh"
 export HARNESS_HOME="$H"
+unset HARNESS_STATE HARNESS_TICK FLEET_SESSION FLEET_SESSION_TICK HARNESS_SUPERVISOR
 L="$H/state/locks"; CLAIM="$H/libexec/claim.sh"
 pass=0; fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
+record() {  # $1 = pid, $2 = state directory: recorded as slot 1's tick, as the runner records the agent it starts
+    printf '%s %s codex m work\n' "$1" "$("$HARNESS_BIN" identity "$1")" > "$2/locks/slot1.tick"
+}
+# This shell is the tick each claim below is taken under.
+mkdir -p "$H/st/locks"; record $$ "$H/state"; record $$ "$H/st"
 
 out=$("$CLAIM" acquire 7); check "a free issue is claimed by this tick" '[[ "$out" == ACQUIRED ]] && grep -q "^7 $$ " "$L/claim.7"' "$out"
 out=$("$CLAIM" acquire 7); check "the holder may claim again" '[[ "$out" == ACQUIRED ]]' "$out"
@@ -24,28 +32,39 @@ out=$("$CLAIM" status 8); check "status names a live holder" '[[ "$out" == "HELD
 echo "10 $D 2026-09-28T00:00:00Z" > "$L/claim.10"
 out=$("$CLAIM" status 10); check "status names a dead holder" '[[ "$out" == "ORPHAN 10 $D "* ]]' "$out"
 out=$("$CLAIM" status 11); check "status of an unclaimed issue is free" '[[ "$out" == free ]]' "$out"
-mkdir -p "$H/st"
 out=$(HARNESS_STATE="$H/st" "$CLAIM" acquire 12); check "the claim lives under HARNESS_STATE when set" '[[ "$out" == ACQUIRED ]] && [ -s "$H/st/locks/claim.12" ] && [ ! -e "$L/claim.12" ]' "$out"
 "$CLAIM" acquire abc >/dev/null 2>&1; rc=$?; check "a non-numeric issue is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
 "$CLAIM" take 7 >/dev/null 2>&1; rc=$?; check "an unknown command is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
+out=$("$CLAIM" release 9); check "the holder releases its claim" '[[ "$out" == RELEASED ]] && [ ! -e "$L/claim.9" ]' "$out"
+out=$("$CLAIM" release 8); check "another tick's claim is not released" '[[ "$out" == NOT-HOLDER ]] && [ -s "$L/claim.8" ]' "$out"
+out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 16)
+check "with the supervisor on, a claim is logged" '[[ "$out" == ACQUIRED ]] && grep -q "^16 $$ " "$H/state/claims.log"' "$out $(cat "$H/state/claims.log" 2>/dev/null)"
+# The guard is the lock util-linux's flock takes, so a claim waits for a shell holding it.
+if type -P flock >/dev/null; then
+    flock -o "$L/claim.guard" sleep 1.5 & g=$!
+    sleep 0.3; "$CLAIM" status 7 > "$H/waiting" & w=$!
+    sleep 0.5; early=$(cat "$H/waiting"); wait "$w"; wait "$g"
+    check "a claim waits for the guard flock(1) holds, then goes on" '[ -z "$early" ] && grep -q "^HELD 7 " "$H/waiting"' "early=$early $(cat "$H/waiting")"
+fi
+rm -f "$L/slot1.tick"
 
-# With libexec/tick-pid.sh beside it, the claim belongs to the tick the runner recorded in its slot
-# file, whatever agent runs it, a non-dumpable one included, and a shell outside any tick takes none.
-cp "$here/libexec/tick-pid.sh" "$H/libexec/"
-cc -o "$H/nodump" "$here/tests/fixtures/nodump.c" || { echo "FAIL cc cannot build the non-dumpable stand-in"; exit 1; }
+# The claim belongs to the tick the runner recorded in its slot file, whatever agent runs it, a
+# non-dumpable one included (Linux, where that hides a process's /proc environ), and a shell
+# outside any tick takes none.
 export HARNESS_STATE="$H/state" CLAIM H
-unset HARNESS_TICK FLEET_SESSION
-record() {  # $1 = pid: recorded as slot 1's tick, as the runner records the agent it starts
-    local stat; local -a f
-    stat=$(cat "/proc/$1/stat"); read -ra f <<<"${stat##*) }"
-    printf '%s %s %s codex m work\n' "$1" "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" > "$L/slot1.tick"
-}
-"$H/nodump" 'until [ -s "$H/state/locks/slot1.tick" ]; do sleep 0.05; done; "$CLAIM" acquire 13 > "$H/out" 2>&1' 3 &
+if [ "$(uname -s)" = Linux ]; then
+    cc -o "$H/nodump" "$here/tests/fixtures/nodump.c" || { echo "FAIL cc cannot build the non-dumpable stand-in"; exit 1; }
+    agent_cmd=("$H/nodump")
+else
+    printf '#!/usr/bin/env bash\nbash -c "$1"\nsleep "$2"\n' > "$H/agent"; chmod +x "$H/agent"
+    agent_cmd=("$H/agent")
+fi
+"${agent_cmd[@]}" 'until [ -s "$H/state/locks/slot1.tick" ]; do sleep 0.05; done; "$CLAIM" acquire 13 > "$H/out" 2>&1' 3 &
 agent=$!
-sleep 0.2; record "$agent"
+sleep 0.2; record "$agent" "$H/state"
 for _ in $(seq 100); do [ -s "$H/out" ] && break; sleep 0.05; done
 status=$("$CLAIM" status 13)
-check "a non-dumpable agent's tool shell claims for the agent, held while it runs" \
+check "an agent's tool shell claims for the agent, held while it runs" \
     'grep -qx ACQUIRED "$H/out" && grep -q "^13 $agent " "$L/claim.13" && [[ "$status" == "HELD 13 $agent "* ]]' \
     "$(cat "$H/out") $(cat "$L/claim.13" 2>/dev/null) status=$status"
 kill "$agent" 2>/dev/null; wait "$agent" 2>/dev/null
