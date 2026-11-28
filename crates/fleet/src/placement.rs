@@ -61,6 +61,7 @@ mod tests {
                 arch: "x86_64".into(),
                 cpus,
                 fleetd_version: "0.1.0".into(),
+                platform: None,
             },
             metrics: Metrics {
                 sampled_at: 0,

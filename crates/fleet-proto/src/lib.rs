@@ -39,6 +39,11 @@ pub use valid::{
 /// do not talk: the connection closes after the hellos are exchanged.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The additions to [`PROTOCOL_VERSION`] this side reads, sent in its [`Hello`]. A peer sends a
+/// field added in revision n only to a peer whose hello names n or later, so a hub and its
+/// devices can be upgraded one at a time. Revision 1 adds [`DeviceInfo::platform`].
+pub const PROTOCOL_REVISION: u32 = 1;
+
 /// The largest frame payload either side sends or accepts, in bytes.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 

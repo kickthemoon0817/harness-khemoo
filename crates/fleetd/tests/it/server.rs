@@ -76,6 +76,35 @@ async fn status_reports_the_device() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_carries_the_platform_only_to_a_client_that_reads_it() {
+    let dir = TempDir::new();
+    let running = start(&base_config(&dir)).await;
+    let (mut conn, _) = connect(&running, Role::Monitor).await;
+    let resp = request(&mut conn, 1, json!({"op": "status"})).await;
+    let ResponseBody::Status(report) = resp.body else {
+        panic!("{resp:?}")
+    };
+    assert_eq!(
+        report.device.platform,
+        Some(fleet_proto::Platform::detect())
+    );
+
+    // A hub that predates revisions sends a hello without one, and decodes no platform.
+    let mut old = Connection::new(UnixStream::connect(running.socket()).await.unwrap());
+    old.send(&json!({"protocol_version": 1, "role": "monitor"}))
+        .await
+        .unwrap();
+    let _: Hello = old.recv().await.unwrap().unwrap();
+    old.send(&json!({"id": 1, "body": {"op": "status"}}))
+        .await
+        .unwrap();
+    let raw: serde_json::Value = old.recv().await.unwrap().unwrap();
+    assert_eq!(raw["body"]["device"]["name"], "dev-a");
+    assert!(raw["body"]["device"].get("platform").is_none(), "{raw}");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gpu_probe_is_parsed_and_bounded_by_its_timeout() {
     let dir = TempDir::new();
     let probe = dir.script(
