@@ -35,7 +35,7 @@ case "$cmd" in
     # Every claim, for the supervisor's loop signal: an issue claimed by tick after tick.
     if [ "${HARNESS_SUPERVISOR:-}" = 1 ]; then
       echo "$issue $pid $now" >> "$S/claims.log"
-      if [ "$(stat -c %s "$S/claims.log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+      if [ "$(wc -c 2>/dev/null <"$S/claims.log" || echo 0)" -gt 1048576 ]; then
         tail -n 2000 "$S/claims.log" > "$S/claims.log.new" && mv "$S/claims.log.new" "$S/claims.log"
       fi
     fi

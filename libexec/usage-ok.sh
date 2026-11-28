@@ -8,6 +8,7 @@ set -u
 # shellcheck source=/dev/null
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/instance.sh"
 harness_load
+platform_load
 
 # Sets iss, cpid and ctime from the claim of the tick this runs under: the first claim file whose
 # pid is the nearest of this script's ancestors to hold one. Returns 1 when no claim is found.
@@ -38,7 +39,7 @@ operator_notes() {
     [[ "$iss" =~ ^[0-9]+$ ]] && [[ "$since" =~ ^[0-9T:Z-]+$ ]] || return 0
     # Every page: a run of comments from anyone must not push a ruling off the first. Each comment is
     # cut to its first line here, so huge ones cannot crowd the others out of what is read.
-    page=$(GH_TOKEN="${GH_TOKEN:-}" timeout 15 gh api --paginate "repos/$GH_REPO/issues/$iss/comments?since=$since&per_page=100" \
+    page=$(GH_TOKEN="${GH_TOKEN:-}" with_timeout 15 gh api --paginate "repos/$GH_REPO/issues/$iss/comments?since=$since&per_page=100" \
         -q '.[] | {created_at, author_association, issue_url, user: {login: .user.login}, body: ((.body // "") | split("\n")[0] | .[0:400])}' \
         2>/dev/null < /dev/null) || return 0
     out=$(printf '%s' "$page" | OPERATOR_LOGINS="${OPERATOR_LOGINS:-}" "$HARNESS_BIN" operator notes --since "$since") || return 0
