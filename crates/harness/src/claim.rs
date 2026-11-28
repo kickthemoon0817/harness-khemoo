@@ -346,6 +346,7 @@ mod tests {
         ));
         drop(held);
         assert!(other.try_lock().is_ok());
+        drop(other);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

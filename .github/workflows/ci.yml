@@ -16,9 +16,16 @@ concurrency:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
+      # fleet and fleetd do not build for Windows yet (unix sockets, file modes, SIGTERM): there
+      # only the crates the tick-side tools live in are checked.
+      CRATES: ${{ matrix.os == 'windows-latest' && '-p fleet-proto -p harness' || '--workspace' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -26,12 +33,20 @@ jobs:
           toolchain: "1.94.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # Formatting does not differ by OS.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets $CRATES -- -D warnings
+        shell: bash
+      - run: cargo test --locked $CRATES
+        shell: bash
 
   core:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       # tests/run.sh builds the harness binary, and tests/test_fleet_e2e.sh fleet and fleetd.
@@ -40,10 +55,17 @@ jobs:
           toolchain: "1.94.1"
       - uses: Swatinem/rust-cache@v2
       # The runner image carries these; install only what a newer image dropped.
-      - run: |
+      - if: runner.os == 'Linux'
+        run: |
           declare -A pkg=([git]=git [flock]=util-linux [pgrep]=procps [bc]=bc [zstd]=zstd [jq]=jq [curl]=curl)
           missing=(); for cmd in "${!pkg[@]}"; do command -v "$cmd" >/dev/null || missing+=("${pkg[$cmd]}"); done
           if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends "${missing[@]}"
           fi
+      # macOS's own bash is 3.2; the harness needs 4 and nothing else from Homebrew.
+      - if: runner.os == 'macOS'
+        run: |
+          brew install bash
+          command -v jq >/dev/null || brew install jq
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - run: tests/run.sh

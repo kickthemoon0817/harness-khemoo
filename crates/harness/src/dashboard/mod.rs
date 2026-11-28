@@ -32,7 +32,8 @@ mod shlex;
 mod snapshot;
 #[cfg(test)]
 pub(crate) mod testkit;
-#[cfg(test)]
+// The dashboard's tests run its commands through sh.
+#[cfg(all(test, unix))]
 mod tests;
 pub(crate) mod text;
 
@@ -532,8 +533,12 @@ fn serve(
             config.labels.queue
         );
         let shutdown = async {
+            #[cfg(unix)]
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            #[cfg(not(unix))]
+            let mut terminate: Option<tokio::signal::windows::CtrlBreak> =
+                tokio::signal::windows::ctrl_break().ok();
             let terminated = async {
                 match terminate.as_mut() {
                     Some(signal) => {

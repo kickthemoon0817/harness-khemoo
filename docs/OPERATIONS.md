@@ -32,7 +32,8 @@ bin/tick.sh check | grep '^account:'       # each account's sign-in, its end and
 tail -5 state/logs/allocator.log           # sizing decisions
 ls -lt state/logs | head                   # recent ticks (0 bytes = still running)
 cat state/locks/claim.* 2>/dev/null        # local claims: issue, PID, since
-libexec/merge-lock.sh status                   # who holds the merge slot
+libexec/merge-lock.sh status               # who holds the merge slot
+target/release/harness config              # each setting's value and where it comes from
 gh issue list --label ai:wip               # what is claimed right now
 ```
 

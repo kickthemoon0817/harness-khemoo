@@ -259,11 +259,11 @@ chmod +x "$H/fakebin/count-agy"; rm -f "$FAKE_AGENTS/count-agy.help"
 check_with "TICK_MODELS='fake-model agy:model-g'" "AGENT_BIN_agy=$H/fakebin/count-agy"
 "$H/bin/tick.sh" check >/dev/null 2>&1
 check "agy's --help is asked once for one binary, kept in the state" \
-    '[ "$rc" -eq 0 ] && [ "$(wc -l < "$FAKE_AGENTS/count-agy.help")" = 1 ]' "rc=$rc $(cat "$FAKE_AGENTS/count-agy.help" 2>/dev/null)"
+    '[ "$rc" -eq 0 ] && [ "$(( $(wc -l < "$FAKE_AGENTS/count-agy.help") ))" = 1 ]' "rc=$rc $(cat "$FAKE_AGENTS/count-agy.help" 2>/dev/null)"
 at=$(( $(date +%s) - 60 ))
 touch -d "@$at" "$H/fakebin/count-agy" 2>/dev/null || touch -t "$(date -r "$at" +%Y%m%d%H%M.%S)" "$H/fakebin/count-agy"
 "$H/bin/tick.sh" check >/dev/null 2>&1
-check "and again once the binary changes" '[ "$(wc -l < "$FAKE_AGENTS/count-agy.help")" = 2 ]' "$(cat "$FAKE_AGENTS/count-agy.help" 2>/dev/null)"
+check "and again once the binary changes" '[ "$(( $(wc -l < "$FAKE_AGENTS/count-agy.help") ))" = 2 ]' "$(cat "$FAKE_AGENTS/count-agy.help" 2>/dev/null)"
 # A --help that failed to answer is no verdict: the next check asks again.
 cat > "$H/fakebin/mute-agy" <<'EOF'
 #!/usr/bin/env bash
@@ -274,7 +274,7 @@ chmod +x "$H/fakebin/mute-agy"; rm -f "$FAKE_AGENTS/mute-agy.help"
 check_with "TICK_MODELS='fake-model agy:model-g'" "AGENT_BIN_agy=$H/fakebin/mute-agy"
 "$H/bin/tick.sh" check >/dev/null 2>&1
 check "an agy whose --help says nothing is refused, and asked again at the next check" \
-    '[ "$rc" -eq 1 ] && [ "$(wc -l < "$FAKE_AGENTS/mute-agy.help")" = 2 ]' "rc=$rc $(cat "$FAKE_AGENTS/mute-agy.help" 2>/dev/null)"
+    '[ "$rc" -eq 1 ] && [ "$(( $(wc -l < "$FAKE_AGENTS/mute-agy.help") ))" = 2 ]' "rc=$rc $(cat "$FAKE_AGENTS/mute-agy.help" 2>/dev/null)"
 check_with "CLAUDE_FLAGS=" "WEEK_HALF_AT=64" "TICK_AGENT_EXES=claude:-p"
 check "check names each key it does not read, and the key to set instead" \
     '[ "$rc" -eq 1 ] && grep -q "missing: .*CLAUDE_FLAGS is not read; set AGENT_FLAGS_claude instead" "$H/check.txt" && grep -q "WEEK_HALF_AT is not read; set USAGE_STEPS_LONG instead" "$H/check.txt" && grep -q "TICK_AGENT_EXES is not read; remove it" "$H/check.txt"' \

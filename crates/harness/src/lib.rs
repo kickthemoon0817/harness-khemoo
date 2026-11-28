@@ -14,6 +14,7 @@ pub mod lint;
 #[cfg(unix)]
 pub mod lock;
 pub mod operator;
+mod os;
 pub mod platform;
 pub mod process;
 mod regular;

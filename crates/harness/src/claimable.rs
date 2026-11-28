@@ -301,6 +301,15 @@ fn alive(pid: &str) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
+    #[cfg(not(unix))]
+    return pid.parse().is_ok_and(crate::process::alive);
+    #[cfg(unix)]
+    alive_unix(pid)
+}
+
+/// A process of another user counts as alive here: its pid is taken.
+#[cfg(unix)]
+fn alive_unix(pid: &str) -> bool {
     let Some(pid) = pid
         .parse::<i32>()
         .ok()

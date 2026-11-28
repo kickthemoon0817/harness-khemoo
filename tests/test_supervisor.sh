@@ -6,6 +6,8 @@
 # issues; a fake gh knows three issues and records every write; processes a slot file records stand
 # for live ticks. Each launch waits for every runner and supervisor tick it started.
 set -u
+# A Unix time in UTC, formatted: GNU date's -d, else BSD's -r.
+utc_at() { date -u -d "@$1" "$2" 2>/dev/null || date -u -r "$1" "$2"; }
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${HARNESS_BIN:?tests/run.sh sets it}"
 H=$(mktemp -d)
@@ -105,7 +107,7 @@ pass=0; fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
 usage() {  # $1 = the 5-hour window's percent; $2, when given, its reset as Unix seconds
     local reset=""
-    [ -n "${2:-}" ] && reset=", \"fiveHourResetsAt\": \"$(date -u -d "@$2" +%Y-%m-%dT%H:%M:%S.000000+00:00)\""
+    [ -n "${2:-}" ] && reset=", \"fiveHourResetsAt\": \"$(utc_at "$2" +%Y-%m-%dT%H:%M:%S.000000+00:00)\""
     printf '{"timestamp": %s000, "data": {"fiveHourPercent": %s, "weeklyPercent": 10%s}}\n' "$(date +%s)" "$1" "$reset" > "$H/usage-cache.json"
 }
 until_ok() { local n=0; until "$@"; do [ "$n" -lt 400 ] || return 1; sleep 0.05; n=$((n + 1)); done; }
@@ -116,7 +118,7 @@ launch() {
     "$H/bin/tick.sh"
     until_ok no_runner
 }
-at() { date -u -d "@$(( $(date +%s) + $1 ))" +%Y-%m-%dT%H:%M:%SZ; }
+at() { utc_at "$(( $(date +%s) + $1 ))" +%Y-%m-%dT%H:%M:%SZ; }
 apply() {  # $1 = the directive's JSON; leaves the output in out and the status in rc
     printf '%s\n' "$1" > "$H/apply.json"
     out=$("$HARNESS_BIN" directive apply "$H/apply.json" 2>&1); rc=$?
@@ -369,7 +371,7 @@ rm -f "$S/paused"
 
 # --- fallback ------------------------------------------------------------------------------------
 now=$(date +%s)
-jq -n --arg a "$(date -u -d "@$((now - 7200))" +%FT%TZ)" --arg e "$(date -u -d "@$((now - 3600))" +%FT%TZ)" \
+jq -n --arg a "$(utc_at "$((now - 7200))" +%FT%TZ)" --arg e "$(utc_at "$((now - 3600))" +%FT%TZ)" \
     '{version: 1, reason: "old", applied_at: $a, expires_at: $e, width: 1}' > "$S/directive.json"
 launch; first=$(ticks_run); launch
 check "an expired directive is ignored: the defaults hold" '[ "$first" = 3 ] && [ "$(ticks_run)" = 3 ]' "first=$first then=$(ticks_run)"
@@ -409,7 +411,7 @@ reset_at=$(( $(date +%s) + 5400 ))
 usage 85 "$reset_at"
 launch; launch; launch
 check "every cap at 0 with a reset ahead is logged once, naming the reset" \
-    '[ "$(ticks_run)" = 0 ] && [ "$(grep -c "nothing starts before the earliest reset, $(date -u -d "@$reset_at" +%Y%m%dT%H%M%SZ)" "$S/logs/allocator.log")" -eq 1 ]' \
+    '[ "$(ticks_run)" = 0 ] && [ "$(grep -c "nothing starts before the earliest reset, $(utc_at "$reset_at" +%Y%m%dT%H%M%SZ)" "$S/logs/allocator.log")" -eq 1 ]' \
     "$(cat "$S/logs/allocator.log")"
 usage 10
 

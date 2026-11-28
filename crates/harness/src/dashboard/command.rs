@@ -5,7 +5,6 @@
 //! stops whatever it started too, and a grandchild holding its pipes open cannot hang the read.
 
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,12 +75,16 @@ pub enum Environment {
     Exactly(Vec<(String, String)>),
 }
 
+/// Windows starts no process group here: only the command itself is stopped there.
 fn kill_group(child: &Child) {
+    #[cfg(unix)]
     if let Ok(pid) = i32::try_from(child.id())
         && let Some(pid) = rustix::process::Pid::from_raw(pid)
     {
         rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).ok();
     }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 /// Kills the command's group while the command is still unreaped, so the group id is still its.
@@ -144,8 +147,9 @@ pub fn run(
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     match environment {
         Environment::Inherit(extra) => {
             command.envs(extra);
@@ -226,10 +230,13 @@ pub fn run(
             timeout,
         });
     }
+    #[cfg(unix)]
     let code = status.code().unwrap_or_else(|| {
         use std::os::unix::process::ExitStatusExt;
         -status.signal().unwrap_or(0)
     });
+    #[cfg(not(unix))]
+    let code = status.code().unwrap_or(-1);
     Ok(Output {
         status: code,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -237,7 +244,7 @@ pub fn run(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -6,6 +6,8 @@
 # with off-state.txt, printed by a tree without the supervisor: with the supervisor off, nothing may
 # differ, so never regenerate it from this tree.
 set -u
+# A Unix time in UTC, formatted: GNU date's -d, else BSD's -r.
+utc_at() { date -u -d "@$1" "$2" 2>/dev/null || date -u -r "$1" "$2"; }
 src=$1
 H=$(mktemp -d)
 trap 'rm -rf "$H"' EXIT
@@ -41,7 +43,7 @@ unset HARNESS_TICK FLEET_SESSION HARNESS_STATE GH_TOKEN SUPERVISOR
 export HARNESS_HOME="$H" HARNESS_PATH="$H/fakebin:$PATH" PATH="$H/fakebin:$PATH"
 usage() {  # $1 = the 5-hour window's percent; $2, when given, its reset as Unix seconds
     local reset=""
-    [ -n "${2:-}" ] && reset=", \"fiveHourResetsAt\": \"$(date -u -d "@$2" +%Y-%m-%dT%H:%M:%S.000000+00:00)\""
+    [ -n "${2:-}" ] && reset=", \"fiveHourResetsAt\": \"$(utc_at "$2" +%Y-%m-%dT%H:%M:%S.000000+00:00)\""
     printf '{"timestamp": %s000, "data": {"fiveHourPercent": %s, "weeklyPercent": 10%s}}\n' "$(date +%s)" "$1" "$reset" > "$H/usage-cache.json"
 }
 # pgrep can miss a process mid-exec, so it settles only after three empty looks in a row.

@@ -196,7 +196,7 @@ pub fn parent_of_self() -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -208,13 +208,27 @@ mod tests {
         assert!(age_s(first.start).is_some_and(|age| age < 3600));
     }
 
+    /// A command that runs for a few seconds.
+    pub(crate) fn sleeper() -> std::process::Child {
+        let mut command = if cfg!(windows) {
+            let mut ping = std::process::Command::new("ping");
+            ping.args(["-n", "5", "127.0.0.1"]);
+            ping
+        } else {
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("5");
+            sleep
+        };
+        command.stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
     #[test]
     fn a_child_names_this_process_as_its_parent() {
-        assert_eq!(
-            stat(parent_of_self()).map(|_| ()),
-            Some(()),
-            "the parent reads"
-        );
+        let mut child = sleeper();
+        let seen = stat(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(seen.and_then(|stat| stat.parent), Some(std::process::id()));
         assert_ne!(parent_of_self(), std::process::id());
     }
 

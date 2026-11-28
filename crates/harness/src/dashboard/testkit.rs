@@ -78,6 +78,7 @@ pub fn set_mtime(path: &Path, epoch: f64) {
     }
 }
 
+#[cfg(unix)]
 pub fn write_script(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));

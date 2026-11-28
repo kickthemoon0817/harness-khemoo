@@ -22,7 +22,6 @@ mod tick;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -656,8 +655,7 @@ fn read_refreshed(settings: &Settings, source: &AgentSource) -> Result<Reading, 
 }
 
 fn executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path).is_ok_and(|meta| crate::os::executable(&meta))
 }
 
 /// Runs the fetch command with no input or output, killing it past [`FETCH_TIMEOUT`]. Its failure
@@ -2006,6 +2004,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_claude_account_without_its_own_fetch_allows_nothing() {
         let dir = std::env::temp_dir().join(format!("usage-no-fetch-{}", std::process::id()));

@@ -11,7 +11,6 @@
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -199,7 +198,7 @@ impl Account {
 fn root(env: Lookup) -> Result<PathBuf, String> {
     let root = env("AGENT_ACCOUNTS_DIR").ok_or("AGENT_ACCOUNTS_DIR is not set")?;
     // The folder reaches a tick through `env VAR=folder`, one line of `harness accounts env`.
-    if !root.starts_with('/') || root.chars().any(char::is_control) {
+    if !Path::new(&root).is_absolute() || root.chars().any(char::is_control) {
         return Err(format!(
             "AGENT_ACCOUNTS_DIR: '{root}' is not an absolute path"
         ));
@@ -220,10 +219,10 @@ fn own_dir(path: &Path) -> Result<(), String> {
 }
 
 fn private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
-    if meta.uid() != rustix::process::geteuid().as_raw() {
+    if !crate::os::owned_by_me(meta) {
         return Err(format!("{} is another user's", path.display()));
     }
-    if meta.mode() & 0o022 != 0 {
+    if crate::os::others_may_write(meta) {
         return Err(format!(
             "{0} is writable by its group or every user: chmod go-w {0}",
             path.display()
@@ -440,15 +439,10 @@ pub struct Lock {
 pub fn lock(state: &Path) -> Option<Lock> {
     let dir = status_dir(state);
     files::prepare_private_dir(&dir).ok()?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+    let file = crate::os::private(OpenOptions::new().write(true).create(true).truncate(false))
         .open(dir.join("lock"))
         .ok()?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()?;
+    file.try_lock().ok()?;
     Some(Lock { _held: file })
 }
 
@@ -656,7 +650,8 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[cfg(test)]
+// The accounts' CLIs are stood in for by shell scripts.
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;

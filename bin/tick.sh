@@ -569,7 +569,8 @@ read_ticks() {
 # How many of the live ticks of kind $1 (any when empty) are younger than CLAIM_GRACE_S.
 young_ticks() {
     # The supervisor claims nothing, so it never stands for a queued issue.
-    awk -v grace="${CLAIM_GRACE_S:-360}" -v kind="$1" 'NF && $2 < grace && (kind == "" ? $6 != "supervisor" : $6 == kind)' <<<"$ticks" | wc -l
+    # Counted by awk: BSD's wc pads its count with spaces, which the allocator's log would keep.
+    awk -v grace="${CLAIM_GRACE_S:-360}" -v kind="$1" 'NF && $2 < grace && (kind == "" ? $6 != "supervisor" : $6 == kind) { n++ } END { print n + 0 }' <<<"$ticks"
 }
 
 # Sets claimable, young and want: queued issues not already about to be claimed.

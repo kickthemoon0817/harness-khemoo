@@ -296,23 +296,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let me = std::process::id();
-        let parent = process::parent_of_self();
+        let mut child = process::tests::sleeper();
         std::fs::write(
             dir.join("claim.9"),
-            format!("9 {parent} 2026-11-28T00:00:00Z\n"),
+            format!("9 {me} 2026-11-28T00:00:00Z\n"),
         )
         .unwrap();
-        let claim = find_claim(&dir, me).expect("the parent's claim");
-        assert_eq!(
-            (claim.issue.as_str(), claim.since.as_str()),
-            ("9", "2026-11-28T00:00:00Z")
-        );
+        let parents = find_claim(&dir, child.id()).map(|claim| (claim.issue, claim.since));
         std::fs::write(
             dir.join("claim.8"),
-            format!("8 {me} 2026-11-29T00:00:00Z\n"),
+            format!("8 {} 2026-11-29T00:00:00Z\n", child.id()),
         )
         .unwrap();
-        assert_eq!(find_claim(&dir, me).unwrap().issue, "8");
+        let own = find_claim(&dir, child.id()).map(|claim| claim.issue);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            parents,
+            Some(("9".to_owned(), "2026-11-28T00:00:00Z".to_owned()))
+        );
+        assert_eq!(own.as_deref(), Some("8"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(find_claim(&dir, me).is_none());
     }

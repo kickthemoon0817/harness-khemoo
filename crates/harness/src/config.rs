@@ -174,19 +174,6 @@ fn checkout_of_binary() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
 /// The harness binary as lib/instance.sh resolves it: harness.env's `HARNESS_BIN`, else the
 /// environment's, else this checkout's release build when it is executable, else `harness` from
 /// PATH.
@@ -198,7 +185,7 @@ pub fn harness_bin(harness_home: &Path, from_file: Option<&str>, lookup: Lookup<
         return bin;
     }
     let release = harness_home.join("target").join("release").join("harness");
-    if executable(&release) {
+    if std::fs::metadata(&release).is_ok_and(|meta| crate::os::executable(&meta)) {
         release.display().to_string()
     } else {
         "harness".to_owned()

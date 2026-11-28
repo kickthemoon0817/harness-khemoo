@@ -393,6 +393,8 @@ mod tests {
         );
     }
 
+    // The glob is a Unix path's: a Windows one's separators read as escapes.
+    #[cfg(unix)]
     #[test]
     fn read_queues_names_state_issue_and_liveness() {
         let root = TempDir::new();

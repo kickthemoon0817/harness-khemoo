@@ -27,7 +27,7 @@ if [ "${1:-}" = auth ]; then
         echo '{"loggedIn": false, "authMethod": "none", "loginExpiresAt": null}'
         exit 1
     fi
-    printf '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "%s", "email": "owner@example.com", "orgId": "0000", "orgName": "Example Org"}\n' \
+    printf '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "%s", "email": "owner@example.com", "orgId": "org-7f3a", "orgName": "Example Org"}\n' \
         "$(cat "$CLAUDE_CONFIG_DIR/expires" 2>/dev/null || echo 2099-01-01T00:00:00.000Z)"
     exit 0
 fi
@@ -138,7 +138,7 @@ check "each account's CLI was asked with its own folder" \
     'grep -qx "$A/claude/claude-work" "$H/seen/claude.auth" && grep -qx "$A/claude/claude-home" "$H/seen/claude.auth" && ! grep -qx default "$H/seen/claude.auth"' \
     "$(cat "$H/seen/claude.auth")"
 check "no email, organization or key the CLI printed reaches check or the state" \
-    '! grep -rqE "example\.com|Example Org|0000" "$H/check.txt" "$S/accounts"' "$(cat "$S"/accounts/*.json)"
+    '! grep -rqE "example\.com|Example Org|org-7f3a" "$H/check.txt" "$S/accounts"' "$(cat "$S"/accounts/*.json)"
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 check "the sign-in state is kept owner-only" '[ "$(mode "$S/accounts")" = 700 ] && [ "$(mode "$S/accounts/claude@work.json")" = 600 ]' \
     "$(ls -la "$S/accounts")"
@@ -299,7 +299,7 @@ rm -rf "$S/supervisor" "$H/seen/fetch"
 write_env "SUPERVISOR=1" "TICK_MODELS='claude@work:model-a claude@sup:model-s'" "USAGE_FETCH_claude_sup=$H/fakebin/fetch" \
     "USAGE_REFRESH_AFTER=0" "SUPERVISOR_MIN_INTERVAL_S=86400"
 printf '{"version": 1, "reason": "work only", "expires_at": "%s", "models": ["claude@work:model-a"]}\n' \
-    "$(date -u -d "@$(( $(date +%s) + 3600 ))" +%Y-%m-%dT%H:%M:%SZ)" > "$H/directive.json"
+    "$(t=$(( $(date +%s) + 3600 )); date -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$t" +%Y-%m-%dT%H:%M:%SZ)" > "$H/directive.json"
 "$HARNESS_BIN" directive apply "$H/directive.json" >/dev/null 2>&1
 launch
 check "the supervisor's default account is fetched while a directive narrows the list past it" \

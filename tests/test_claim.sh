@@ -45,6 +45,14 @@ if type -P flock >/dev/null; then
     sleep 0.3; "$CLAIM" status 7 > "$H/waiting" & w=$!
     sleep 0.5; early=$(cat "$H/waiting"); wait "$w"; wait "$g"
     check "a claim waits for the guard flock(1) holds, then goes on" '[ -z "$early" ] && grep -q "^HELD 7 " "$H/waiting"' "early=$early $(cat "$H/waiting")"
+    # A slot an old runner holds through flock(1) is held to the launcher's harness, and the reverse.
+    flock -o "$L/slot3.lock" sleep 1 & g=$!
+    sleep 0.3; "$HARNESS_BIN" lock test "$L/slot3.lock"; by_flock=$?; wait "$g"
+    bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && sleep 1' _ "$L/slot3.lock" & g=$!
+    sleep 0.3; flock -n "$L/slot3.lock" true; by_harness=$?; wait "$g"
+    "$HARNESS_BIN" lock test "$L/slot3.lock"; after=$?
+    check "a slot lock is one lock to flock(1) and to harness lock" \
+        '[ "$by_flock" -eq 1 ] && [ "$by_harness" -eq 1 ] && [ "$after" -eq 0 ]' "flock-held=$by_flock harness-held=$by_harness after=$after"
 fi
 rm -f "$L/slot1.tick"
 

@@ -1,5 +1,7 @@
 //! `harness dashboard` run as the built binary: `--once`, `--print-data-dir`, the server's
-//! request log, bin/dashboard.sh, and the queue count's parity with `harness claimable`.
+//! request log, bin/dashboard.sh, and the queue count's parity with `harness claimable`. Its
+//! fixtures are shell scripts.
+#![cfg(unix)]
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
