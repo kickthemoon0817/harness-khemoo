@@ -33,6 +33,11 @@ pub enum ErrorCode {
     Timeout,
     /// The device broke the protocol: a bad frame or an out-of-order reply. Hub only.
     Protocol,
+    /// Revision 2: the peer does not offer the request, such as a device before revision 2
+    /// asked for a lease, or a fleetd that runs no jobs yet.
+    NotSupported,
+    /// Revision 2: the lease ran out before the renewal arrived; its slot may be another's.
+    Expired,
 }
 
 impl ErrorCode {
@@ -50,6 +55,8 @@ impl ErrorCode {
             Self::Unreachable => "unreachable",
             Self::Timeout => "timeout",
             Self::Protocol => "protocol",
+            Self::NotSupported => "not_supported",
+            Self::Expired => "expired",
         }
     }
 }

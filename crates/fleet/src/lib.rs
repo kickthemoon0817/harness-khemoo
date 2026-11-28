@@ -5,6 +5,8 @@
 pub mod cli;
 pub mod client;
 mod files;
+pub mod lease;
+mod mux;
 pub mod pki;
 pub mod placement;
 pub mod query;

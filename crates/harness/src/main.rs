@@ -31,6 +31,8 @@ enum Command {
     Supervisor(harness::supervisor::Args),
     /// Pick an operator's comments out of an issue's.
     Operator(harness::operator::Args),
+    /// Run a command under a lease on a fleet resource, for the tick this runs under.
+    Lease(harness::lease::Args),
     /// Print this host's OS family, architecture and the capabilities the harness relies on.
     Platform(harness::platform::Args),
 }
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
         Command::Directive(args) => harness::directive::run(&args),
         Command::Supervisor(args) => harness::supervisor::run(&args),
         Command::Operator(args) => harness::operator::run(&args),
+        Command::Lease(args) => harness::lease::run(&args),
         Command::Platform(args) => harness::platform::run(&args),
     }
 }

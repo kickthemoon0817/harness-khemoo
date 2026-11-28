@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use fleet_proto::{Connection, ErrorCode, ProtoError, Role, WireError};
+use fleet_proto::{Connection, ErrorCode, Hello, ProtoError, Role, WireError};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -64,16 +64,17 @@ pub struct SshStream {
 }
 
 /// Opens a connection to `device` and runs the client `Hello`, asking for `role`, all
-/// within the connect timeout.
+/// within the connect timeout. Returns the connection and the device's hello, which names the
+/// role granted and the revision the device reads.
 pub async fn connect(
     device: &Device,
     timeouts: &Timeouts,
     role: Role,
-) -> Result<Connection<Stream>, WireError> {
+) -> Result<(Connection<Stream>, Hello), WireError> {
     let attempt = async {
         let mut conn = Connection::new(open(&device.transport).await?);
         match conn.client_hello(role).await {
-            Ok(_) => Ok(conn),
+            Ok(hello) => Ok((conn, hello)),
             Err(e) => Err(hello_failed(conn, e).await),
         }
     };

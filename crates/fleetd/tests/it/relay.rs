@@ -4,7 +4,7 @@ use fleet_proto::{Connection, Hello, Response, ResponseBody, Role};
 use serde_json::json;
 use tokio::process::{Child, Command};
 
-use crate::support::{TempDir, adapter, base_config, error_code, next, request, start};
+use crate::support::{TempDir, adapter, base_config, error_code, hello_at, next, request, start};
 
 fn relay(config: &std::path::Path, role: Option<&str>) -> Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetd"));
@@ -38,7 +38,7 @@ async fn the_relay_carries_the_protocol_with_its_role_capped() {
     let mut child = relay(&config, None);
     let mut conn = Connection::new(stdio(&mut child));
     assert_eq!(
-        conn.client_hello(Role::Dispatch).await.unwrap(),
+        conn.client_hello(Role::Dispatch).await.unwrap().role,
         Role::Dispatch
     );
     let resp = request(&mut conn, 1, spec.clone()).await;
@@ -66,7 +66,7 @@ async fn the_relay_carries_the_protocol_with_its_role_capped() {
     let mut child = relay(&config, Some("monitor"));
     let mut conn = Connection::new(stdio(&mut child));
     assert_eq!(
-        conn.client_hello(Role::Dispatch).await.unwrap(),
+        conn.client_hello(Role::Dispatch).await.unwrap().role,
         Role::Monitor
     );
     let resp = request(&mut conn, 3, spec.clone()).await;
@@ -85,7 +85,7 @@ async fn the_relay_carries_the_protocol_with_its_role_capped() {
     let mut child = relay(&config, Some("dispatch"));
     let mut conn = Connection::new(stdio(&mut child));
     assert_eq!(
-        conn.client_hello(Role::Dispatch).await.unwrap(),
+        conn.client_hello(Role::Dispatch).await.unwrap().role,
         Role::Monitor
     );
     drop(conn);
@@ -101,7 +101,7 @@ async fn without_a_daemon_the_relay_reports_unavailable() {
     let mut child = relay(&config, None);
     let mut conn = Connection::new(stdio(&mut child));
     assert_eq!(
-        conn.client_hello(Role::Dispatch).await.unwrap(),
+        conn.client_hello(Role::Dispatch).await.unwrap().role,
         Role::Monitor
     );
     let resp: Response = next(&mut conn).await;
@@ -134,7 +134,7 @@ async fn a_relay_whose_config_does_not_load_still_answers() {
     let mut child = relay(&config, None);
     let mut conn = Connection::new(stdio(&mut child));
     assert_eq!(
-        conn.client_hello(Role::Dispatch).await.unwrap(),
+        conn.client_hello(Role::Dispatch).await.unwrap().role,
         Role::Monitor
     );
     let resp: Response = next(&mut conn).await;
@@ -152,7 +152,9 @@ async fn the_relay_passes_on_the_revision_its_client_reads() {
     for (revision, has_platform) in [(0, false), (fleet_proto::PROTOCOL_REVISION, true)] {
         let mut child = relay(&config, None);
         let mut conn = Connection::new(stdio(&mut child));
-        conn.client_hello_at(Role::Monitor, revision).await.unwrap();
+        conn.client_hello_as(hello_at(Role::Monitor, revision))
+            .await
+            .unwrap();
         conn.send(&json!({"id": 1, "body": {"op": "status"}}))
             .await
             .unwrap();
@@ -163,5 +165,49 @@ async fn the_relay_passes_on_the_revision_its_client_reads() {
             "revision {revision}: {raw}"
         );
     }
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_lease_relay_names_its_key_to_the_daemon() {
+    let dir = TempDir::new();
+    let toml = base_config(&dir)
+        + "\n[resources.gpu0]\nkind = \"docker\"\nallow_clients = [\"ssh:hub-b\"]\n";
+    let config = dir.join("fleetd.toml");
+    std::fs::write(&config, &toml).unwrap();
+    let running = start(&toml).await;
+    let acquire = json!({"op": "lease_acquire", "kind": "docker", "priority": "work", "key": "k1",
+        "holder": {"boot_id": "b", "pid": 100, "start_ticks": 1, "project": "p"}});
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fleetd"))
+        .args([
+            "--stdio", "--role", "lease", "--client", "hub-b", "--config",
+        ])
+        .arg(&config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut conn = Connection::new(stdio(&mut child));
+    let hello = conn.client_hello(Role::Dispatch).await.unwrap();
+    assert_eq!(hello.role, Role::Lease, "--role lease caps the grant");
+    assert_eq!(hello.revision, fleet_proto::PROTOCOL_REVISION);
+    let resp = request(&mut conn, 1, acquire.clone()).await;
+    assert!(
+        matches!(resp.body, ResponseBody::Granted(_)),
+        "allow_clients admits ssh:hub-b: {:?}",
+        resp.body
+    );
+
+    // A relay without --client is a plain local peer, which the resource leaves out.
+    let mut child = relay(&config, Some("lease"));
+    let mut conn = Connection::new(stdio(&mut child));
+    conn.client_hello(Role::Lease).await.unwrap();
+    let mut other = acquire;
+    other["key"] = json!("k2");
+    let resp = request(&mut conn, 1, other).await;
+    assert_eq!(error_code(&resp.body), "forbidden");
     running.shutdown().await;
 }

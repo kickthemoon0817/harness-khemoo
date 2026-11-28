@@ -170,6 +170,235 @@ string_newtype!(
     }
 );
 
+/// A lowercase name: [`check_name`] with no upper-case letters.
+fn check_lower(field: &'static str, s: &str, max: usize, extra: &[u8]) -> Result<(), Invalid> {
+    check_name(field, s, max, extra)?;
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(Invalid::BadChar { field });
+    }
+    Ok(())
+}
+
+string_newtype!(
+    /// A resource's name, the key of its `[resources.<name>]` table: `[a-z0-9][a-z0-9_-]{0,31}`.
+    ResourceName,
+    |s| check_lower("resource", s, 32, b"_-")
+);
+
+string_newtype!(
+    /// A job runner's name, the key of its `[runners.<name>]` table: `[a-z0-9][a-z0-9_-]{0,31}`.
+    RunnerName,
+    |s| check_lower("runner", s, 32, b"_-")
+);
+
+string_newtype!(
+    /// The project a holder works for: `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`. Asserted by the
+    /// client, so fleetd orders waiters by it but never limits by it.
+    ProjectName,
+    |s| check_name("project", s, 100, b"._-")
+);
+
+string_newtype!(
+    /// The name an ssh relay's pinned command gives its key: `[a-z0-9][a-z0-9._-]{0,62}`.
+    ClientName,
+    |s| check_lower("client", s, 63, b"._-")
+);
+
+string_newtype!(
+    /// A boot id, `/proc/sys/kernel/random/boot_id`: `[A-Za-z0-9][A-Za-z0-9-]{0,63}`.
+    BootId,
+    |s| check_name("boot_id", s, 64, b"-")
+);
+
+string_newtype!(
+    /// What makes a retried acquire or submit the same request: the tick's identity and a
+    /// random value, `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`.
+    IdempotencyKey,
+    |s| check_name("key", s, 128, b"._:-")
+);
+
+string_newtype!(
+    /// A lease id: `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. fleetd mints `l-<unix grant>-<16 hex>`.
+    LeaseId,
+    |s| check_name("lease", s, 64, b"_-")
+);
+
+string_newtype!(
+    /// A job id: `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. fleetd mints `j-<unix submit>-<16 hex>`.
+    JobId,
+    |s| check_name("job", s, 64, b"_-")
+);
+
+string_newtype!(
+    /// A commit a runner fetches: 40 or 64 lowercase hex digits.
+    CommitRef,
+    |s| {
+        const FIELD: &str = "commit";
+        if s.len() != 40 && s.len() != 64 {
+            return Err(Invalid::BadChar { field: FIELD });
+        }
+        if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Invalid::BadChar { field: FIELD });
+        }
+        Ok(())
+    }
+);
+
+string_newtype!(
+    /// A job artifact's file name: `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, never a path.
+    ArtifactName,
+    |s| check_name("artifact", s, 128, b"._-")
+);
+
+string_newtype!(
+    /// The opaque holder a monitor sees in place of the project and issue: 16 lowercase hex.
+    HolderHash,
+    |s| {
+        if s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(())
+        } else {
+            Err(Invalid::BadChar { field: "holder" })
+        }
+    }
+);
+
+/// The secret that proves a renewal, release or cancel comes from whoever acquired: 32
+/// lowercase hex digits. fleetd mints it from the OS's random source, returns it only to the
+/// acquirer, and never logs it; its `Debug` hides it too.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct HolderToken(String);
+
+impl HolderToken {
+    pub const LEN: usize = 32;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for HolderToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HolderToken(..)")
+    }
+}
+
+impl TryFrom<String> for HolderToken {
+    type Error = Invalid;
+
+    fn try_from(s: String) -> Result<Self, Invalid> {
+        if s.len() == Self::LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(s))
+        } else {
+            Err(Invalid::BadChar { field: "token" })
+        }
+    }
+}
+
+impl FromStr for HolderToken {
+    type Err = Invalid;
+
+    fn from_str(s: &str) -> Result<Self, Invalid> {
+        Self::try_from(s.to_owned())
+    }
+}
+
+/// How a [`LabelMatch`] compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatchOp {
+    /// The label's value is exactly this string.
+    Eq,
+    /// Both are numbers and the label's is at least this one.
+    AtLeast,
+    /// Both are numbers and the label's is at most this one.
+    AtMost,
+}
+
+/// One condition on a resource's labels: `key=value`, `key>=number` or `key<=number`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LabelMatch {
+    pub key: LabelKey,
+    pub op: MatchOp,
+    pub value: String,
+}
+
+impl LabelMatch {
+    /// Whether a label of value `actual` meets it; a missing label meets nothing.
+    pub fn accepts(&self, actual: Option<&str>) -> bool {
+        let Some(actual) = actual else { return false };
+        let number = |s: &str| s.trim().parse::<f64>().ok();
+        match self.op {
+            MatchOp::Eq => actual == self.value,
+            MatchOp::AtLeast => {
+                matches!((number(actual), number(&self.value)), (Some(a), Some(b)) if a >= b)
+            }
+            MatchOp::AtMost => {
+                matches!((number(actual), number(&self.value)), (Some(a), Some(b)) if a <= b)
+            }
+        }
+    }
+}
+
+impl TryFrom<String> for LabelMatch {
+    type Error = Invalid;
+
+    fn try_from(s: String) -> Result<Self, Invalid> {
+        const FIELD: &str = "match";
+        let (key, op, value) = if let Some((k, v)) = s.split_once(">=") {
+            (k, MatchOp::AtLeast, v)
+        } else if let Some((k, v)) = s.split_once("<=") {
+            (k, MatchOp::AtMost, v)
+        } else if let Some((k, v)) = s.split_once('=') {
+            (k, MatchOp::Eq, v)
+        } else {
+            return Err(Invalid::BadChar { field: FIELD });
+        };
+        if value.len() > Labels::MAX_VALUE_LEN {
+            return Err(Invalid::TooLong {
+                field: FIELD,
+                max: Labels::MAX_VALUE_LEN,
+            });
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Invalid::BadChar { field: FIELD });
+        }
+        if op != MatchOp::Eq && value.trim().parse::<f64>().is_err() {
+            return Err(Invalid::BadChar { field: FIELD });
+        }
+        Ok(Self {
+            key: LabelKey::try_from(key.to_owned())?,
+            op,
+            value: value.to_owned(),
+        })
+    }
+}
+
+impl FromStr for LabelMatch {
+    type Err = Invalid;
+
+    fn from_str(s: &str) -> Result<Self, Invalid> {
+        Self::try_from(s.to_owned())
+    }
+}
+
+impl From<LabelMatch> for String {
+    fn from(m: LabelMatch) -> String {
+        let op = match m.op {
+            MatchOp::Eq => "=",
+            MatchOp::AtLeast => ">=",
+            MatchOp::AtMost => "<=",
+        };
+        format!("{}{op}{}", m.key, m.value)
+    }
+}
+
+impl fmt::Display for LabelMatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&String::from(self.clone()))
+    }
+}
+
 string_newtype!(
     /// A working directory as the requester names it: absolute, at most 4096 bytes, no NUL.
     /// It is not trusted as a location: the daemon canonicalizes it and checks it against
@@ -357,5 +586,21 @@ bounded_u32!(
 impl Default for LogLines {
     fn default() -> Self {
         Self(200)
+    }
+}
+
+bounded_u32!(
+    /// How long an acquire waits for a slot, in seconds: 0 (answer `busy` at once) to 3600.
+    WaitSecs,
+    "wait_s",
+    0,
+    3600
+);
+
+// The macro defines the type, so its uses cannot add a derive.
+#[allow(clippy::derivable_impls)]
+impl Default for WaitSecs {
+    fn default() -> Self {
+        Self(0)
     }
 }
