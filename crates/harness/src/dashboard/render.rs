@@ -376,6 +376,14 @@ pub fn document(
     )
 }
 
+/// A headline number with its label above and its detail under it; the label and value are
+/// already escaped.
+fn figure(label: &str, value: &str, detail: &str) -> String {
+    format!(
+        r#"<div class="figure"><span class="k">{label}</span><span class="v num">{value}</span>{detail}</div>"#
+    )
+}
+
 /// The top bar: harness state, tick width, work waiting, usage windows and models.
 fn header(snapshot: &Value) -> String {
     let harness = &snapshot["harness"];
@@ -387,32 +395,47 @@ fn header(snapshot: &Value) -> String {
     } else {
         pill("running", "running")
     };
-    let mut width_text = format!(
-        "{} ticks live",
-        t(or(&harness["live_ticks"], &Value::from(0)))
-    );
-    if !harness["last_allowed"].is_null() {
-        write!(
-            width_text,
-            " &middot; allocator allowed {} at {}",
+    let allowed = if harness["last_allowed"].is_null() {
+        String::new()
+    } else {
+        format!(
+            r#"<span class="note">allocator allowed {} at {}</span>"#,
             t(&harness["last_allowed"]),
             clock(&harness["last_allowed_at"], false)
         )
-        .ok();
-    }
+    };
+    let ticks = figure(
+        "Ticks live",
+        &t(or(&harness["live_ticks"], &Value::from(0))),
+        &allowed,
+    );
     let from_failing_read = if truthy(&harness["waiting_count_from_failing_read"]) {
         " at the last good read"
     } else {
         ""
     };
-    let waiting = t(&harness["waiting_count"]);
-    let waiting_pill = if truthy(&harness["work_waiting"]) {
-        pill(
-            "warning",
-            &format!("work waiting: {waiting} claimable{from_failing_read}, slots idle"),
+    let waiting = if truthy(&harness["work_waiting"]) {
+        figure(
+            "Claimable",
+            &t(&harness["waiting_count"]),
+            &pill(
+                "warning",
+                &format!("work waiting{from_failing_read}, slots idle"),
+            ),
         )
     } else if truthy(&harness["waiting_count"]) {
-        pill("info", &format!("{waiting} claimable{from_failing_read}"))
+        figure(
+            "Claimable",
+            &t(&harness["waiting_count"]),
+            &if from_failing_read.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<span class="note">{}</span>"#,
+                    from_failing_read.trim_start()
+                )
+            },
+        )
     } else {
         String::new()
     };
@@ -436,7 +459,7 @@ fn header(snapshot: &Value) -> String {
     let lane_label = s(&harness["labels"]["lane"]);
     let lane = if truthy(&harness["lane_model"]) && !lane_label.is_empty() {
         format!(
-            r#"<span class="flag sub">lane: {} for {}</span>"#,
+            "<span>lane: {} for {}</span>",
             escape(&entry_label(s(&harness["lane_model"]))),
             escape(lane_label)
         )
@@ -452,12 +475,11 @@ fn header(snapshot: &Value) -> String {
     };
     format!(
         concat!(
-            "<header><h1>{title}</h1>",
-            r#"<span class="sub">{repo} &middot; {home}</span>"#,
-            r#"<span class="flag">{state}{waiting}<span class="sub num">{width}</span></span>"#,
-            "{usage}",
-            r#"<span class="flag sub">models: {models}{cooling}</span>{lane}"#,
-            r#"<span class="sub num" style="margin-left:auto">updated {updated}</span></header>"#
+            r#"<header><div class="masthead"><h1>{title}</h1>{state}"#,
+            r#"<span class="sub">{repo} &middot; <span class="mono">{home}</span></span>"#,
+            r#"<span class="sub num updated">updated {updated}</span></div>"#,
+            r#"<div class="figures">{ticks}{waiting}{usage}</div>"#,
+            r#"<div class="flag sub">models: {models}{cooling}{lane}</div></header>"#
         ),
         title = escape(if title.is_empty() {
             "Harness status"
@@ -467,8 +489,8 @@ fn header(snapshot: &Value) -> String {
         repo = escape(if repo.is_empty() { "no repo" } else { repo }),
         home = e(&snapshot["harness_home"]),
         state = state_pill,
-        waiting = waiting_pill,
-        width = width_text,
+        ticks = ticks,
+        waiting = waiting,
         usage = usage_block(&snapshot["usage"]),
         models = escape(&models_text),
         cooling = cooling,
@@ -535,7 +557,7 @@ fn usage_block(usage: &Value) -> String {
         if windows.is_empty() {
             write!(
                 rows,
-                r#"<span class="sub">{name}</span><span class="meter"><b class="none"></b></span><span class="num">cap {} &middot; {}{cooling}</span>"#,
+                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">cap {} &middot; {}{cooling}</span></div>"#,
                 t(&agent["cap"]),
                 freshness_pill(agent)
             )
@@ -572,9 +594,9 @@ fn usage_block(usage: &Value) -> String {
             write!(
                 rows,
                 concat!(
-                    r#"<span class="sub">{name} {window}</span><span class="meter" title="steps {steps} %">"#,
-                    r#"<b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
-                    r#"<span class="num">{percent} &middot; cap {cap}{resets}{tail}</span>"#
+                    r#"<div class="figure"><span class="k">{name} {window}</span><span class="v num">{percent}</span>"#,
+                    r#"<span class="meter" title="steps {steps} %"><b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="note num">cap {cap}{resets}{tail}</span></div>"#
                 ),
                 name = name,
                 window = e(&window["name"]),
@@ -605,7 +627,7 @@ fn usage_block(usage: &Value) -> String {
             text_of(&usage["room"])
         ),
     );
-    format!(r#"<span class="usage">{rows}</span>{pool}"#)
+    format!(r#"{rows}<div class="figure"><span class="k">Pool</span>{pool}</div>"#)
 }
 
 fn meter_row(
@@ -849,7 +871,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     if !containers.is_empty() {
         write!(
             details,
-            r#"<li class="fold" data-key="containers"><details><summary>containers <span class="sub">{}</span></summary><ul class="containers">{}</ul></details></li>"#,
+            r#"<li data-key="containers"><details><summary>containers <span class="sub">{}</span></summary><ul class="containers">{}</ul></details></li>"#,
             containers.len(),
             containers.concat()
         )
@@ -879,7 +901,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     let slots = if slot_chips.is_empty() {
         String::new()
     } else {
-        format!(r#"<div style="margin-top:6px">{slot_chips}</div>"#)
+        format!(r#"<div class="slots">{slot_chips}</div>"#)
     };
     format!(
         concat!(
@@ -935,7 +957,7 @@ fn spark_row(
         );
     let svg = sparkline(points, now, hours, fixed_max, reference, unit, down);
     format!(
-        r#"<div class="spark"><span class="k">{label}<br>{window_text}</span>{svg}<span class="v"><b style="color:var(--ink)">{current}</b><br>{peak}</span></div>"#
+        r#"<div class="spark"><span class="k">{label}<br>{window_text}</span>{svg}<span class="v"><b>{current}</b><br>{peak}</span></div>"#
     )
 }
 
@@ -1154,7 +1176,7 @@ fn ticks_panel(snapshot: &Value) -> String {
         };
         write!(
             rows,
-            r#"<tr><td>{issue_cell}</td><td>{}</td><td>{slot}</td><td>{}</td>{leases}<td>{doing_cell}</td><td class="sub">{} <span class="chip">{source}</span></td></tr>"#,
+            r#"<tr><td>{issue_cell}</td><td>{}</td><td>{slot}</td><td>{}</td>{leases}<td>{doing_cell}</td><td class="sub"><span class="mono">{}</span> <span class="chip">{source}</span></td></tr>"#,
             pill(kind_level, &model_text),
             duration(&tick["age_s"]),
             t(&tick["pid"])
@@ -1166,12 +1188,12 @@ fn ticks_panel(snapshot: &Value) -> String {
     } else {
         format!(
             concat!(
-                r#"<table><colgroup><col style="width:34%"><col style="width:96px"><col style="width:40px">"#,
+                r#"<table><colgroup><col style="width:34%"><col style="width:140px"><col style="width:40px">"#,
                 r#"<col style="width:56px">{}<col><col style="width:118px"></colgroup>"#,
                 "<tr><th>Issue</th><th>Model</th><th>Slot</th><th>Age</th>{}<th>Now</th><th>PID / from</th></tr>{}</table>"
             ),
             if with_leases {
-                r#"<col style="width:56px">"#
+                r#"<col style="width:64px">"#
             } else {
                 ""
             },
@@ -1180,7 +1202,7 @@ fn ticks_panel(snapshot: &Value) -> String {
         )
     };
     format!(
-        r#"<article class="panel"><h2>Running ticks <span class="sub">{} live</span></h2><div class="hscroll">{table}</div></article>"#,
+        r#"<article class="panel"><h2>Running ticks <span class="sub">{} live</span></h2><div class="hscroll" tabindex="0" role="region" aria-label="Running ticks">{table}</div></article>"#,
         ticks.len()
     )
 }
@@ -1234,7 +1256,7 @@ fn leases_panel(snapshot: &Value) -> String {
     let table = format!(
         concat!(
             r#"<table><colgroup><col style="width:36px"><col style="width:27%"><col style="width:74px">"#,
-            r#"<col style="width:58px"><col><col style="width:52px"></colgroup>"#,
+            r#"<col style="width:58px"><col><col style="width:64px"></colgroup>"#,
             "<tr><th>Slot</th><th>Host</th><th>State</th><th>Issue</th><th>Holder and tags</th><th>Held</th></tr>{}</table>"
         ),
         rows
@@ -1328,7 +1350,7 @@ fn leases_panel(snapshot: &Value) -> String {
     let slots = list(&leases["slots"]);
     let held = slots.iter().filter(|slot| slot["state"] != "free").count();
     format!(
-        r#"<article class="panel"><h2>Resource slots and leases <span class="sub">{held} of {} held</span></h2><div class="hscroll">{table}</div><ul class="list">{}</ul>{error}</article>"#,
+        r#"<article class="panel"><h2>Resource slots and leases <span class="sub">{held} of {} held</span></h2><div class="hscroll" tabindex="0" role="region" aria-label="Resource slots">{table}</div><ul class="list">{}</ul>{error}</article>"#,
         slots.len(),
         notes.concat()
     )
@@ -1403,7 +1425,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             (
                 pill("good", "reachable"),
                 format!(
-                    r#"<td class="num">{} &middot; load {} / {cpus}</td><td class="num">{} / {} GB</td><td class="wrap">{gpus}</td><td class="wrap">{adapters}</td>"#,
+                    r#"<td class="num">{} &middot; load {} / {cpus}</td><td class="num">{} / {} GB</td><td>{gpus}</td><td>{adapters}</td>"#,
                     percent(&device["cpu_percent"]),
                     number(load.first().unwrap_or(&Value::Null), 2),
                     bytes_gb(&device["mem_used_bytes"]),
@@ -1418,7 +1440,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             .collect();
         write!(
             rows,
-            r#"<tr><td title="{0}"><b>{0}</b><div class="note line">{1}</div></td><td>{2}</td><td>{state}</td>{reading}</tr>"#,
+            r#"<tr><td title="{0}"><b>{0}</b><div class="note">{1}</div></td><td>{2}</td><td>{state}</td>{reading}</tr>"#,
             e(&device["name"]),
             host.join(" &middot; "),
             e(&device["transport"])
@@ -1442,7 +1464,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
         .filter(|device| !truthy(&device["error"]))
         .count();
     format!(
-        r#"<article class="panel"><h2>Devices <span class="sub">{reachable} of {} reachable through fleet</span></h2><div class="hscroll">{table}</div>{}</article>"#,
+        r#"<article class="panel"><h2>Devices <span class="sub">{reachable} of {} reachable through fleet</span></h2><div class="hscroll" tabindex="0" role="region" aria-label="Devices">{table}</div>{}</article>"#,
         devices.len(),
         fleet_read_note(fleet)
     )
@@ -1493,8 +1515,8 @@ fn fleet_sessions_panel(snapshot: &Value) -> String {
         write!(
             rows,
             concat!(
-                r#"<tr class="{dim}"><td>{device}</td><td>{adapter}{model}</td><td title="{id} {origin}: {summary}">{who}</td>"#,
-                r#"<td>{state}</td><td>{age}</td><td title="{cwd_title}">{cwd}</td><td title="{title}">{issue}</td></tr>"#
+                r#"<tr class="{dim}"><td>{device}</td><td>{adapter}{model}</td><td class="mono" title="{id} {origin}: {summary}">{who}</td>"#,
+                r#"<td>{state}</td><td>{age}</td><td class="mono" title="{cwd_title}">{cwd}</td><td title="{title}">{issue}</td></tr>"#
             ),
             dim = if running { "" } else { "dim" },
             device = e(&session["device"]),
@@ -1519,7 +1541,7 @@ fn fleet_sessions_panel(snapshot: &Value) -> String {
         format!(
             concat!(
                 r#"<table><colgroup><col style="width:14%"><col style="width:16%"><col style="width:16%">"#,
-                r#"<col style="width:100px"><col style="width:56px"><col><col style="width:110px"></colgroup>"#,
+                r#"<col style="width:100px"><col style="width:64px"><col><col style="width:110px"></colgroup>"#,
                 "<tr><th>Device</th><th>Adapter</th><th>Session</th><th>State</th><th>Age</th><th>Workdir</th><th>Issue</th></tr>{}</table>"
             ),
             rows
@@ -1549,7 +1571,7 @@ fn fleet_sessions_panel(snapshot: &Value) -> String {
         .filter(|session| truthy(&session["running"]))
         .count();
     format!(
-        r#"<article class="panel"><h2>Agent sessions <span class="sub">{running} running</span></h2><div class="hscroll">{table}</div>{notes}{}</article>"#,
+        r#"<article class="panel"><h2>Agent sessions <span class="sub">{running} running</span></h2><div class="hscroll" tabindex="0" role="region" aria-label="Agent sessions">{table}</div>{notes}{}</article>"#,
         fleet_read_note(fleet)
     )
 }
@@ -1596,7 +1618,7 @@ fn queue_section(snapshot: &Value) -> String {
         panels.push((
             name,
             format!(
-                r#"<article class="panel"><h2>{title} <span class="sub">{}{extra}</span></h2><div class="scroll"><table><colgroup><col><col style="width:60px"></colgroup>{rows}</table></div></article>"#,
+                r#"<article class="panel"><h2>{title} <span class="sub">{}{extra}</span></h2><div class="scroll" tabindex="0" role="region" aria-label="{title}"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
                 issues.len()
             ),
         ));
@@ -1619,7 +1641,7 @@ fn queue_section(snapshot: &Value) -> String {
         "issues not read yet".to_owned()
     };
     format!(
-        r#"<section><div class="note" style="margin:0 2px 6px">Issue queue &middot; {age}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        r#"<section><div class="note lede">Issue queue &middot; {age}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
         panel("running"),
         panel("claimable"),
         panel("signoff"),
@@ -1707,7 +1729,7 @@ fn issue_row(issue: &Value, labels: &Value) -> String {
     let last_comment = or(&issue["last_comment_at"], &issue["updated_at"]);
     let title = e(&issue["title"]);
     format!(
-        r#"<tr><td title="{title}">{} {title}<div class="note line">{flags}{}</div></td><td class="sub" title="last comment {}">{}</td></tr>"#,
+        r#"<tr><td title="{title}">{} {title}<div class="note">{flags}{}</div></td><td class="sub" title="last comment {}">{}</td></tr>"#,
         issue_link(&issue["number"], &issue["url"]),
         e(&issue["reason"]),
         e(last_comment),
@@ -1734,7 +1756,7 @@ fn landings_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">none in the last 24 h</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2>Landings <span class="sub">{} merged in 24 h</span></h2><div class="scroll"><table><colgroup><col><col style="width:110px"><col style="width:60px"></colgroup>{rows}</table></div></article>"#,
+        r#"<article class="panel"><h2>Landings <span class="sub">{} merged in 24 h</span></h2><div class="scroll" tabindex="0" role="region" aria-label="Landings"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
         landings.len()
     )
 }
@@ -1751,9 +1773,16 @@ fn stalls_panel(snapshot: &Value) -> String {
         .map(|stall| {
             let kind = s(&stall["kind"]);
             format!(
-                r#"<tr><td class="sub">{}</td><td>{}</td><td title="{}"><div class="clamp"><b>{}</b> {}</div></td></tr>"#,
+                r#"<tr><td class="sub">{}</td><td>{}</td><td title="{}"><b>{}</b> {}</td></tr>"#,
                 sample_time(&stall["time"]),
-                pill(if kind == "host_degraded" { "serious" } else { "warning" }, kind),
+                pill(
+                    if kind == "host_degraded" {
+                        "serious"
+                    } else {
+                        "warning"
+                    },
+                    kind
+                ),
                 e(&stall["detail"]),
                 escape(short_host(s(&stall["key"]))),
                 escape(&clip(s(&stall["detail"]), 220))
@@ -1764,7 +1793,7 @@ fn stalls_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">no stall logged</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2>Stalls <span class="sub">state/stalls.log, newest first</span></h2><div class="scroll"><table><colgroup><col style="width:60px"><col style="width:120px"><col></colgroup>{rows}</table></div></article>"#
+        r#"<article class="panel"><h2>Stalls <span class="sub">state/stalls.log, newest first</span></h2><div class="scroll" tabindex="0" role="region" aria-label="Stalls"><table><colgroup><col style="width:76px"><col style="width:120px"><col></colgroup>{rows}</table></div></article>"#
     )
 }
 
@@ -1830,13 +1859,13 @@ fn supervisor_panel(snapshot: &Value) -> String {
     let lines = |key: &str| -> String {
         list(&view[key])
             .iter()
-            .map(|line| format!(r#"<tr><td><div class="clamp">{}</div></td></tr>"#, e(line)))
+            .map(|line| format!("<tr><td>{}</td></tr>", e(line)))
             .collect()
     };
     format!(
         concat!(
             r#"<article class="panel"><h2>Supervisor <span class="sub">{state}</span></h2>"#,
-            r#"<p>{pill} {detail}</p><div class="scroll"><table>{stops}</table>"#,
+            r#"<p>{pill} {detail}</p><div class="scroll" tabindex="0" role="region" aria-label="Supervisor stops, runs and log"><table>{stops}</table>"#,
             r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3><table>{runs}</table>"#,
             r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3><table>{log}</table></div></article>"#
         ),
@@ -1898,7 +1927,7 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2>Accounts <span class="sub">sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll"><table><colgroup><col style="width:18%"><col style="width:22%"><col style="width:22%">"#,
+            r#"<div class="scroll" tabindex="0" role="region" aria-label="Accounts"><table><colgroup><col style="width:18%"><col style="width:22%"><col style="width:22%">"#,
             r#"<col style="width:70px"><col></colgroup>{rows}</table></div></article>"#
         ),
         error = error,
@@ -1969,7 +1998,7 @@ fn allocator_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">no allocator line</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2>Allocator <span class="sub">state/logs/allocator.log, newest first</span></h2><div class="scroll"><table><colgroup><col style="width:60px"><col style="width:110px"><col></colgroup>{rows}</table></div></article>"#
+        r#"<article class="panel"><h2>Allocator <span class="sub">state/logs/allocator.log, newest first</span></h2><div class="scroll" tabindex="0" role="region" aria-label="Allocator"><table><colgroup><col style="width:76px"><col style="width:110px"><col></colgroup>{rows}</table></div></article>"#
     )
 }
 
@@ -2089,7 +2118,7 @@ fn flow_section(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<section class="panel"><h2>Flow <span class="sub">issues by state, and the device each holds or waits for</span></h2>"#,
-            r#"{}<div class="flow-scroll"><div class="flow-canvas" style="width:{}px;height:{}px">{}</div></div><ol class="flow-trail">{}</ol></section>"#
+            r#"{}<div class="flow-scroll" tabindex="0" role="region" aria-label="Flow diagram"><div class="flow-canvas" style="width:{}px;height:{}px">{}</div></div><ol class="flow-trail">{}</ol></section>"#
         ),
         legend,
         width,
@@ -2138,7 +2167,7 @@ fn flow_device(device: &Value) -> String {
             "device".to_owned()
         };
         usage = format!(
-            r#"<div class="sub">{name}</div><div style="display:grid;grid-template-columns:auto 1fr auto;gap:6px;align-items:center"><span class="sub">Device</span><span class="meter"><b style="width:{width:.0}%"></b></span><span class="num">{}</span></div>"#,
+            r#"<div class="sub">{name}</div><div class="use"><span class="sub">Device</span><span class="meter"><b style="width:{width:.0}%"></b></span><span class="num">{}</span></div>"#,
             percent(util)
         );
         if !device["gpu_mem_total_mb"].is_null() {
@@ -2293,10 +2322,10 @@ fn sources_footer(snapshot: &Value, token_query: &str) -> String {
     }
     format!(
         concat!(
-            r#"<footer class="panel"><div class="hscroll"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
+            r#"<footer class="panel"><div class="hscroll" tabindex="0" role="region" aria-label="Sources"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
             r#"<col style="width:90px"><col style="width:70px"><col></colgroup>"#,
             "<tr><th>Source</th><th>Age</th><th>Cadence</th><th>Took</th><th>Last error</th></tr>{}</table></div>",
-            r#"<div style="margin-top:4px">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#
+            r#"<div class="json">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#
         ),
         rows,
         escape(token_query)

@@ -3044,13 +3044,21 @@ fn every_agents_windows_are_weighed_into_the_pool() {
         "claude five_hour",
         "claude weekly",
         "codex primary",
-        "82 % &middot; cap 3",
         "unmetered",
         "pool at most 6 of 6, room for 6",
         "codex gpt-5.5",
     ] {
         assert!(rendered.contains(text), "{text}");
     }
+    let figure = rendered
+        .split("<span class=\"v num\">82 %</span>")
+        .nth(1)
+        .and_then(|rest| rest.split("</div>").next())
+        .unwrap_or_default();
+    assert!(
+        figure.contains(">cap 3 ") || figure.contains(">cap 3<"),
+        "{figure}"
+    );
 }
 
 #[test]
