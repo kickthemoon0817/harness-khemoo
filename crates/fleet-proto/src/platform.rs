@@ -10,6 +10,8 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::str::FromStr;
+#[cfg(unix)]
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -194,11 +196,16 @@ impl Capabilities {
     /// absolute entries of `path` count: an empty or relative one names wherever this runs.
     #[cfg(unix)]
     pub fn detect_in(path: &std::ffi::OsStr, proc_root: &Path) -> Self {
+        Self::detect_within(path, proc_root, PROBE_LIMIT)
+    }
+
+    #[cfg(unix)]
+    fn detect_within(path: &std::ffi::OsStr, proc_root: &Path, limit: Duration) -> Self {
         let dirs: Vec<PathBuf> = std::env::split_paths(path)
             .filter(|dir| dir.is_absolute())
             .collect();
         let probe_path = std::env::join_paths(&dirs).unwrap_or_default();
-        let prints = |program: &Path, args: &[&str]| prints(program, args, &probe_path);
+        let prints = |program: &Path, args: &[&str]| prints(program, args, &probe_path, limit);
         let find = |name: &str| {
             dirs.iter()
                 .map(|dir| dir.join(name))
@@ -262,20 +269,31 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// How long one probe may run: a tool found on the `PATH` is not trusted to answer.
+/// How long one probe may run: a tool found on the `PATH` is not trusted to answer. It is
+/// generous because macOS scans an executable on its first run, which can take seconds, and a
+/// GNU `stat` that answered late would read as BSD's.
 #[cfg(unix)]
-const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
-/// What `program args` prints on stdout, trimmed, when it exits 0 within [`PROBE_LIMIT`]. It
-/// runs with only `path` and the C locale in its environment, so no credential of the caller's
-/// reaches a tool that merely sits on the `PATH`, and its first 4 KiB are read.
+/// What `program args` prints on stdout, trimmed, when it exits 0 within `limit`. It runs with
+/// only `path` and the C locale in its environment, so no credential of the caller's reaches a
+/// tool that merely sits on the `PATH`, and its first 4 KiB are read. It runs in a process group
+/// of its own, which is killed once it exits or its time is up, so nothing it started outlives it.
 #[cfg(unix)]
-fn prints(program: &Path, args: &[&str], path: &std::ffi::OsStr) -> Option<String> {
+fn prints(
+    program: &Path,
+    args: &[&str],
+    path: &std::ffi::OsStr,
+    limit: Duration,
+) -> Option<String> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    let deadline = Instant::now() + PROBE_LIMIT;
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    let deadline = Instant::now() + limit;
     let mut child = Command::new(program)
         .args(args)
         .env_clear()
@@ -284,10 +302,11 @@ fn prints(program: &Path, args: &[&str], path: &std::ffi::OsStr) -> Option<Strin
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
-    // Read on a thread of its own: a child that leaves a process holding its stdout would
-    // otherwise block the read past the deadline.
+    // Read on a thread of its own: a process the probe left holding its stdout would otherwise
+    // block the read until that process ends.
     let stdout = child.stdout.take()?;
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -295,19 +314,23 @@ fn prints(program: &Path, args: &[&str], path: &std::ffi::OsStr) -> Option<Strin
         let _ = stdout.take(4096).read_to_end(&mut out);
         let _ = sent.send(out);
     });
-    let out = received.recv_timeout(PROBE_LIMIT).ok();
     let status = loop {
         if let Ok(Some(status)) = child.try_wait() {
             break Some(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             break None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let out = out?;
+    // The group keeps the probe's pid as its id while any member lives, so no other process
+    // can hold it.
+    let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+    if status.is_none() {
+        let _ = child.wait();
+    }
+    // With the group gone nothing holds the pipe, so the read ends at once.
+    let out = received.recv_timeout(Duration::from_secs(1)).ok()?;
     status?
         .success()
         .then(|| String::from_utf8_lossy(&out).trim().to_owned())
@@ -316,6 +339,7 @@ fn prints(program: &Path, args: &[&str], path: &std::ffi::OsStr) -> Option<Strin
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
 
     use super::*;
 
@@ -390,24 +414,15 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_gets_no_environment_but_path_and_no_more_than_its_time() {
-        let dir = scratch("probe");
+    fn a_probe_gets_no_environment_but_path_and_the_c_locale() {
+        let dir = scratch("probe-env");
         let seen = dir.join("seen");
         script(
             &dir,
             "stat",
             &format!("/usr/bin/env > \"{}\"; echo 1700000000", seen.display()),
         );
-        // It answers --version, then hangs, as does a process it leaves holding its stdout.
-        script(
-            &dir,
-            "date",
-            r#"[ "$1" = --version ] && exit 0; /bin/sleep 30 & /bin/sleep 30"#,
-        );
-        let started = std::time::Instant::now();
-        let found = Capabilities::detect_in(dir.as_os_str(), &dir);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(found.gnu_stat && !found.gnu_date);
+        assert!(Capabilities::detect_in(dir.as_os_str(), &dir).gnu_stat);
         let env = std::fs::read_to_string(&seen).unwrap();
         assert!(env.lines().any(|l| l == "LC_ALL=C"), "{env}");
         assert!(
@@ -415,6 +430,45 @@ mod tests {
             "{env}"
         );
         assert!(!env.lines().any(|l| l.starts_with("HOME=")), "{env}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_probe_that_hangs_ends_at_its_limit_with_all_it_started() {
+        let dir = scratch("probe-hang");
+        let left = dir.join("left");
+        // It answers --version, then hangs, leaving a process that holds its stdout.
+        script(
+            &dir,
+            "date",
+            &format!(
+                r#"[ "$1" = --version ] && exit 0; /bin/sleep 30 & echo $! > "{}"; /bin/sleep 30"#,
+                left.display()
+            ),
+        );
+        // Run once first, so a first-run scan of the new script (macOS) is not what is timed.
+        Command::new(dir.join("date"))
+            .arg("--version")
+            .status()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let found = Capabilities::detect_within(dir.as_os_str(), &dir, Duration::from_secs(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!found.gnu_date);
+        let pid = std::fs::read_to_string(&left).unwrap();
+        let alive = Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap();
+        assert!(
+            !alive.success(),
+            "the process it left, {}, outlived it",
+            pid.trim()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

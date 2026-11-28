@@ -108,7 +108,8 @@ it then runs with: `HARNESS_PATH` for the cron scripts, and for `tick.sh` that P
 names the family and the same checks run in the shell. A helper stands in where only the form
 differs (`file_mtime`, `utc_date`, `with_timeout`, `proc_args`, `start_detached`), branching on the
 capability, never on the family, and reads the record itself in a script that has not. The probes
-`harness platform` runs (`stat`, `date`) get only `PATH` and the C locale, and 2 seconds each.
+`harness platform` runs (`stat`, `date`) get only `PATH` and the C locale, and 10 seconds each,
+in a process group that ends with them. Only absolute `PATH` entries count.
 What no helper can stand in for is refused up front:
 
 - `tick.sh`, in every mode, needs `procfs`, `flock`, `setsid`, `timeout` and bash 4. `check` prints
