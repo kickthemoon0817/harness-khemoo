@@ -41,9 +41,9 @@ infrastructure live in an instance directory that you own.
 ## Quickstart
 
 Ticks run on Linux, with bash 4+, `flock` and `setsid` (util-linux), `timeout` (coreutils) and
-`/proc`; Windows runs them through WSL, and macOS not yet. `harness platform` prints what a host has,
-and `bin/tick.sh check` refuses a host that lacks one, naming it and its install
-([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platforms)).
+`/proc`; Windows runs them through WSL, and macOS does not run them. `harness platform` prints
+what a host has, and `bin/tick.sh check` refuses a host that lacks one, naming it and its
+install ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platforms)).
 
 ```bash
 git clone <this repo> ~/harness && cd ~/harness

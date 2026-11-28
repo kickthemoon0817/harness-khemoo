@@ -231,11 +231,13 @@ reads that device's record, not the hub's.
   on macOS today.
 - **Devices** (fleetd and the agent CLIs) are meant to run on Linux, macOS and Windows. fleetd runs
   on Linux and macOS today; a Windows port is planned, and the wire protocol already carries a
-  Windows device's record. A harness tick is dispatched only to a device whose record offers what the
-  tick's own shell needs (`procfs`, `flock`, `timeout`), which today means Linux.
-- **The tick-side tools** (`libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh`, `usage-ok.sh`) are bash
-  scripts that need `flock`, `timeout` and `/proc`. They are to move into the `harness` binary, so a
-  tick can run them from any agent's shell, PowerShell included; that is the next change.
+  Windows device's record. A harness tick is dispatched only to a device whose record offers what
+  the tick's own shell needs (`procfs`, `flock`, `timeout`), which today means Linux.
+- **The tick-side tools** (`libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh`, `usage-ok.sh`) are
+  bash scripts, run from the agent's shell, that need `flock`, `timeout` and `/proc`; `tick-pid.sh`
+  reads `/proc` itself, as `worktree-gc.sh` does to find busy worktrees. So a tick runs only where
+  bash and those exist, and no agent's shell other than a POSIX one can run them. Moving them into
+  the `harness` binary, so any agent's shell runs them, PowerShell included, is planned.
 
 ## Failure model
 

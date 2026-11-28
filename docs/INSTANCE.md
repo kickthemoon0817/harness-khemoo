@@ -68,7 +68,8 @@ an older `harness.env` holds that the harness does not read (`CLAUDE_BIN`, `CLAU
 `TICK_AGENT_EXES`, `FIVE_*_AT`, `WEEK_*_AT`, `USAGE_TICK_STOP_WEEK_PCT`; `check` names the key to set
 instead). Until then the launcher starts nothing. It logs `instance incomplete: <first missing item>` to `$HARNESS_STATE/logs/allocator.log`
 at most once an hour. On a host that cannot run ticks at all ([Platform](#platform)), `bin/tick.sh
-check` prints only that, in one `missing:` line, and exits 1. Otherwise it prints the resolved paths, repository, queue command, the
+check` prints only that, in one `missing:` line, and exits 1. Otherwise it prints the resolved
+paths, repository, queue command, the
 default agent, where ticks run, each agent's command line, models, lane, each hook's state (`present`, `none`, `present but not executable (ignored)`, or for `env.sh`
 `present but not readable (ignored)`), the hold state,
 whether the harness is paused (`state/paused` exists, or no uncommented crontab line runs
@@ -97,15 +98,18 @@ harness relies on, found on the PATH it runs with:
 | `setsid` | util-linux's `setsid` | a session and process group per runner and tick; the dashboard's server, where present |
 | `gnu_stat` | a `stat` that takes `-c` | file times; BSD's `stat -f` otherwise |
 | `gnu_date` | a `date` that takes `-d @SECONDS` | log times; BSD's `date -r` otherwise |
-| `timeout` | `timeout`, or GNU coreutils' `gtimeout` beside a system's own tools (the value names it, or `no`) | the hooks, the supervisor's budget, the agy probe, the fleet check, the usage check's comment read |
+| `timeout` | `timeout`, or GNU coreutils' `gtimeout` beside a system's own tools (the value names it, or `no`) | the hooks, the supervisor's budget, the agy probe, the fleet check, the usage check's comment read, `libexec/tick-pid.sh`'s read of a tick file |
 | `pgrep` | procps' `pgrep` | the test suites |
 
 Each script that needs it reads the record once (`platform_load` in `lib/instance.sh`), on the PATH
-it then runs with, `HARNESS_PATH` for the cron scripts, and exports `HARNESS_OS`, `HARNESS_ARCH`,
+it then runs with: `HARNESS_PATH` for the cron scripts, and for `tick.sh` that PATH as
+`hooks/env.sh` leaves it (`check` sources no hook). It exports `HARNESS_OS`, `HARNESS_ARCH`,
 `HARNESS_CAPS` (the capabilities present) and `HARNESS_TIMEOUT`. Before the first build, `uname`
 names the family and the same checks run in the shell. A helper stands in where only the form
 differs (`file_mtime`, `utc_date`, `with_timeout`, `proc_args`, `start_detached`), branching on the
-capability, never on the family. What no helper can stand in for is refused up front:
+capability, never on the family, and reads the record itself in a script that has not. The probes
+`harness platform` runs (`stat`, `date`) get only `PATH` and the C locale, and 2 seconds each.
+What no helper can stand in for is refused up front:
 
 - `tick.sh`, in every mode, needs `procfs`, `flock`, `setsid`, `timeout` and bash 4. `check` prints
   `missing: a host that runs ticks: <what it lacks and how to get it>` and exits 1; the launcher
@@ -115,6 +119,8 @@ capability, never on the family. What no helper can stand in for is refused up f
   `HARNESS_PATH`, gives every tool, but no install gives it `/proc`, so ticks do not run there yet
   ([`docs/ARCHITECTURE.md`](ARCHITECTURE.md#platforms)).
 - `worktree-gc.sh` needs `procfs` and `timeout`, and removes nothing without them.
+- `libexec/claim.sh` and `merge-lock.sh` exit 2 with an `ERROR:` line, claiming nothing, when
+  `flock` cannot take their guard.
 - `dashboard.sh` runs anywhere: without `procfs` it reads a process's arguments from `ps`, which
   splits them at spaces.
 
@@ -498,7 +504,8 @@ as an argv, with the composed prompt on stdin and `FLEET_REQUIRE=procfs,flock,ti
 environment, instead of the agent's local command line: the tick's `libexec/claim.sh`,
 `merge-lock.sh` and `tick-pid.sh` run on the device, where they need those, so fleet places it only
 on a device whose platform offers them (a device whose fleetd reports no platform counts as
-offering them). The entry's agent is the adapter. fleet writes the agent's output to the tick log and exits with its
+offering them). The entry's agent is the adapter. fleet writes the agent's output to the tick log
+and exits with its
 status, so the model order, the usage-limit cooldown, the exit trailer and chaining work as they do
 locally. The device's `fleetd.toml` fixes the agent's command line, so `AGENT_BIN_<agent>` and
 `AGENT_FLAGS_<agent>` do not apply. `templates/instance/fleetd.toml.example` lists
@@ -552,7 +559,8 @@ issue. The dashboard reads the issue from the directory name the same way.
 
 `harness_hook <name> [args]` returns 3 when the hook is absent. A hook whose name ends in `.sh` is
 sourced into the caller's shell, with `set -u` lifted while it runs. Any other hook must be
-executable. It runs under the host's timeout command (`with_timeout HOOK_TIMEOUT_S`) when the caller sets that variable.
+executable. It runs under the host's timeout command (`with_timeout HOOK_TIMEOUT_S`) when the caller
+sets that variable.
 
 | Hook | Called | Contract |
 |---|---|---|

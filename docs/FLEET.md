@@ -56,9 +56,10 @@ followed by that many bytes holding exactly one JSON document (UTF-8). The lengt
 1 MiB (`MAX_FRAME_LEN`, 1048576). A peer that receives a longer length cannot resynchronise; it
 closes the connection, after sending an error frame if it is the server.
 
-Every inbound type rejects unknown fields, except `Hello`. Every string with a format is
-validated while it is decoded, so a frame that decodes holds only valid values. Any change to a
-wire type raises `PROTOCOL_VERSION`, except an optional field added as a [revision](#revisions).
+Every inbound type rejects unknown fields, except `Hello` and a platform's `capabilities`
+([Revisions](#revisions)). Every string with a format is validated while it is decoded, so a frame
+that decodes holds only valid values. Any change to a wire type raises `PROTOCOL_VERSION`, except
+an optional field added as a [revision](#revisions).
 
 ### Handshake
 
@@ -93,6 +94,11 @@ know, is never sent one, and a newer hub reads an older fleetd's report without 
 | Revision | Adds |
 |---|---|
 | 1 | `DeviceInfo.platform` |
+
+A later capability needs no revision: `capabilities` is the one report type that ignores a field
+it does not know, so an older hub reads a newer device's record without it, and could not require
+a capability it does not know anyway. A new family reads as `other` for the same reason. Any other
+field added to the record, or to another report type, is a new revision.
 
 Raising `PROTOCOL_VERSION` instead would make every hub and device of a fleet upgrade together, the
 peers of different versions refusing each other at the handshake. That is still the rule for a
@@ -236,10 +242,13 @@ agent's own output, and with its control characters replaced to a terminal (see
 - An `AdapterInfo` with `max_concurrent` 0 is discovery-only: it cannot be dispatched to.
   `models[0]` is the model a dispatch without `model` gets.
 - `platform` is the device's platform record, as `harness platform --json` prints a host's
-  (docs/INSTANCE.md, Platform): the family and the `arch` fleetd was built for, and each capability
-  the harness relies on, found once at fleetd's start on the `PATH` it runs with, which its agents
-  inherit unless an adapter's `env` sets another. A Windows device's record has every capability false and `timeout` null. Nothing
-  branches on the family; `--require` checks the capabilities.
+  (docs/INSTANCE.md, Platform): the family and the `arch` fleetd was built for, and each
+  capability the harness relies on, found once at fleetd's start on the `PATH` it runs with,
+  which its agents inherit unless an adapter's `env` sets another. `arch` is Rust's name for it,
+  `[a-z0-9][a-z0-9_]{0,31}` (`Arch`). A `family` this version does not name reads as `other`,
+  and `capabilities` ignores a capability it does not know (see [Revisions](#revisions)); every
+  other field is strict. A Windows device's record has every capability false and `timeout`
+  null. Nothing branches on the family; `--require` checks the capabilities.
 - `DeviceInfo.name`, fleetd's `device` key and the hub's registry keys are device names:
   `[a-z0-9][a-z0-9.-]{0,62}` (`DeviceName`).
 - A session id matches `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. fleetd mints `d-<unix start>-<8 hex>`
@@ -434,7 +443,8 @@ A dispatch only selects among what the operator configured. For an adapter:
   and removes when the session ends: the harness's
   `libexec/tick-pid.sh` takes the process it records as the tick. Without `/proc` no file is
   written, so a harness tick there could claim nothing; the harness dispatches its ticks with
-  `FLEET_REQUIRE=procfs,flock,timeout`. Secrets therefore come from the device, never from the request.
+  `FLEET_REQUIRE=procfs,flock,timeout`. Secrets therefore come from the device, never from the
+  request.
 - At most `max_concurrent` dispatched sessions of the adapter run at once.
 - The effective timeout is the lesser of the request's `timeout_s` and the adapter's.
 - The child runs in its own process group. Its stdout and stderr are pipes that fleetd drains
@@ -885,7 +895,8 @@ fleet --version | --help
   turn until one accepts. With none left it fails with `not_found` when no device offers the
   adapter, model and capabilities, `busy` when all that do are full, and `unreachable` when none
   answered.
-- `--require CAPABILITY` (repeatable; or `FLEET_REQUIRE`, comma-separated) names a capability of
+- `--require CAPABILITY` (repeatable; or `FLEET_REQUIRE`, comma-separated, each item trimmed and an
+  empty one skipped, so an empty `FLEET_REQUIRE` requires nothing) names a capability of
   [`platform`](#types) the device must offer: `procfs`, `flock`, `lslocks`, `setsid`, `gnu_stat`,
   `gnu_date`, `timeout` or `pgrep`. A named `--device` is asked for its status first, and one that
   lacks any fails with `not_found: the device's platform lacks <capabilities>` before anything is
