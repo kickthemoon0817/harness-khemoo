@@ -35,6 +35,8 @@ harness_load
 : "${LOG_RETENTION:=200}"
 : "${HOLD_TIMEOUT_S:=5}"
 : "${USAGE_CEILING_PCT:=90}"
+: "${NET_RETRY_S:=1800}"
+: "${NET_BACKOFF_S:=30}"
 # The supervisor (docs/ARCHITECTURE.md) runs only with SUPERVISOR=1. These defaults fill its prompt
 # and its budget; `harness` reads the rails they name from harness.env itself, never from here.
 : "${SUPERVISOR_BUDGET_MIN:=10}"
@@ -72,6 +74,12 @@ CODEX_LIMIT_RE="You've hit your usage limit|rate_limit_reached"
 # text, and none has been seen: these are the words a quota error is likely to carry, 429 as a word
 # only, so a trace id holding it is none.
 AGY_LIMIT_RE='RESOURCE_EXHAUSTED|quota|rate.?limit|\b429\b'
+# AGENT_NETERR_RE_<agent> is the extended regex its connection errors match: DNS, a connection reset
+# or refused, an API server out of reach, HTTP 5xx.
+CLAUDE_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|[Cc]onnection (reset|refused|error)|Can't reach the API server|API Error: 5[0-9][0-9]"
+CODEX_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|[Cc]onnection (reset|refused)|error sending request|stream disconnected|dns error|status:? 5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)"
+# Matched, case-insensitive, against the error of agy's ERROR result, as its limit is.
+AGY_NETERR_RE='EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|connection (reset|refused)|UNAVAILABLE|\b5(00|02|03|04)\b'
 agent_setting() {  # $1 = setting, $2 = agent, $3 = default when the setting is unset
     local name="$1_$2"
     if [ -n "${!name+x}" ]; then printf '%s' "${!name}"; else printf '%s' "$3"; fi
@@ -84,6 +92,14 @@ agent_limit_re() {
         agy) agent_setting AGENT_LIMIT_RE agy "$AGY_LIMIT_RE" ;;
         # A fleet adapter of another name runs one of these CLIs under it.
         *) agent_setting AGENT_LIMIT_RE "$1" "$CLAUDE_LIMIT_RE|$CODEX_LIMIT_RE" ;;
+    esac
+}
+agent_neterr_re() {
+    case $1 in
+        claude) agent_setting AGENT_NETERR_RE claude "$CLAUDE_NETERR_RE" ;;
+        codex) agent_setting AGENT_NETERR_RE codex "$CODEX_NETERR_RE" ;;
+        agy) agent_setting AGENT_NETERR_RE agy "$AGY_NETERR_RE" ;;
+        *) agent_setting AGENT_NETERR_RE "$1" "$CLAUDE_NETERR_RE|$CODEX_NETERR_RE" ;;
     esac
 }
 # Sets argv to the command line that runs agent $1 on model $2 here.
@@ -435,8 +451,9 @@ instance_missing() {
             [ -n "${!name:-}" ] || echo "$HARNESS_ENV_FILE: $name unset: name $a's usage source, or none" ;;
         esac
         # An empty pattern matches every line, so every attempt would read as a usage limit.
-        name="AGENT_LIMIT_RE_$a"
-        [ -n "${!name+x}" ] && [ -z "${!name}" ] && echo "$HARNESS_ENV_FILE: $name is empty"
+        for name in "AGENT_LIMIT_RE_$a" "AGENT_NETERR_RE_$a"; do
+            [ -n "${!name+x}" ] && [ -z "${!name}" ] && echo "$HARNESS_ENV_FILE: $name is empty"
+        done
     done
     # Keys this harness does not read, which an older harness.env may still set: a tick would run
     # without what they ask for, so each must move to the key named after it. Only the file is read
@@ -523,7 +540,7 @@ FLEET_TICK_NEEDS="procfs flock timeout"
 # reaches a tick, whoever exported it: the config's is for the cron scripts and the dashboard.
 export TARGET_REPO WORKTREE_ROOT GH_REPO PUBLIC_RECORD_RULES PUBLIC_RECORD_PR_SECTIONS PUBLIC_RECORD_ISSUE_SECTIONS \
     ISSUE_LABEL WIP_LABEL READY_LABEL SIGNOFF_LABEL OPERATOR_LABEL LONG_LABEL FIRST_LABEL LOW_LABEL LANE_LABEL \
-    TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN
+    TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN BRANCH_PREFIX
 export -n GH_TOKEN GITHUB_TOKEN
 # What libexec/claim.sh needs to keep claims.log, the supervisor's loop signal; a tick sees it only
 # while the supervisor is on.
@@ -595,6 +612,8 @@ compute_want() {
     young=$(young_ticks "")
     want=$(( claimable - young ))
     [ "$want" -lt 0 ] && want=0
+    resumes=$(resume_first | wc -l)
+    [ "$want" -lt "$resumes" ] && want=$resumes
 }
 
 # The best entry that is not cooling down and not among $1, the entries this tick tried, whose
@@ -617,17 +636,52 @@ cron_active() { crontab -l 2>/dev/null | grep -qE '^[[:space:]]*[^#[:space:]].*b
 # installation holds while something every tick needs is down, so no tick spends its claim
 # finding that out. The launcher starts nothing and a runner chains nothing while paused or held;
 # a tick already running finishes its own claim. A hook that fails or hangs past HOLD_TIMEOUT_S
-# holds nothing, so a broken hook cannot stop the harness.
+# holds nothing, so a broken hook cannot stop the harness. Sets held while the hook holds.
 harness_paused() {
     local out
+    held=""
     [ -e "$HARNESS_STATE/paused" ] && return 0
     if out=$(HOOK_TIMEOUT_S="$HOLD_TIMEOUT_S" harness_hook hold 2>/dev/null); then
         out=$(printf '%s\n' "$out" | head -1)
         log_changed "held: ${out:-hooks/hold}"
+        held=1
         return 0
     fi
+    [ -s "$HOLD_RELEASED" ] && hold_ended
     cron_active || return 0
     return 1
+}
+
+# A tick whose retry outlasted a hold gives its claims up into HOLD_RELEASED, `<issue> <pid>` a
+# line, the pid the attempt that died. The first caller to find the hold over moves them to RESUME_FIRST, which the next ticks are
+# told to resume before other work and the launcher counts as wanted, since a queue count leaves out
+# an issue that still carries the WIP label.
+HOLD_RELEASED="$LOCKS/hold-released"
+# Prints the issues of the whitespace-separated list $1 as ` #7 #9`.
+issue_refs() { local n; for n in $1; do printf ' #%s' "$n"; done; }
+RESUME_FIRST="$LOCKS/resume-first"
+hold_ended() {
+    local taken="$HOLD_RELEASED.$$"
+    mv -f "$HOLD_RELEASED" "$taken" 2>/dev/null || return 0
+    ( flock 9; cat "$taken" >&9 ) 9>>"$RESUME_FIRST"
+    log_changed "hold ended; the claims it released resume first:$(issue_refs "$(cut -d' ' -f1 "$taken")")"
+    rm -f "$taken"
+}
+# Prints, one a line, the issues of RESUME_FIRST whose claim is still the dead attempt's, and drops
+# the others, which a tick has claimed since.
+resume_first() {
+    [ -s "$RESUME_FIRST" ] || return 0
+    (
+        flock 9
+        keep=""
+        while read -r iss dead; do
+            pid=""
+            read -r _ pid _ <"$LOCKS/claim.$iss" 2>/dev/null
+            [ "${pid:-$dead}" = "$dead" ] && keep+="$iss $dead"$'\n'
+        done <"$RESUME_FIRST"
+        printf '%s' "$keep" >"$RESUME_FIRST"
+        printf '%s' "$keep" | cut -d' ' -f1
+    ) 9<"$RESUME_FIRST"
 }
 
 # Counts the claimable issues labelled $1 into queue_n, through QUEUE_DEPTH_CMD with the labels it
@@ -777,6 +831,91 @@ limit_message() {
 agy_limited() {
     [ "$(jq -r '.status // ""' <<<"$1" 2>/dev/null)" = ERROR ] \
         && jq -r '.error // "" | tostring' <<<"$1" | grep -qiE -- "$(agent_limit_re agy)"
+}
+# Whether the attempt's output, from byte $1, ends on agent $2's connection error: one of its last 5
+# non-empty lines holds it. Only a failed attempt is asked, so a summary that quotes one is none.
+neterr_message() {
+    tail -c +"$1" "$log" | grep -v '^[[:space:]]*$' | tail -n 5 | grep -qE -- "$(agent_neterr_re "$2")"
+}
+# Whether agy's result $1 is a connection error: ERROR, its error matching the regex.
+agy_neterr() {
+    [ "$(jq -r '.status // ""' <<<"$1" 2>/dev/null)" = ERROR ] \
+        && jq -r '.error // "" | tostring' <<<"$1" | grep -qiE -- "$(agent_neterr_re agy)"
+}
+
+# Moves each local claim of pid $1 to pid $2, its time kept, under claim.sh's guard, and prints each
+# issue moved.
+claims_move() {
+    (
+        flock 9 || exit 1
+        for f in "$LOCKS"/claim.*; do
+            [ -s "$f" ] || continue
+            read -r iss pid since <"$f" || continue
+            [ "$pid" = "$1" ] && echo "$iss $2 $since" >"$f" && echo "$iss"
+        done
+    ) 9>"$LOCKS/claim.guard"
+}
+# Only `harness net`'s exit 1 means down: a check that fails some other way never holds a retry.
+net_up() {
+    local out
+    out=$("$HARNESS_BIN" net 2>&1)
+    [ $? -ne 1 ] && return 0
+    log_changed "slot$slot waits for the local network: $(printf '%s' "$out" | head -1 | cut -c1-200)"
+    return 1
+}
+# Gives the claims the runner holds for a retry back to the attempt that died, as a failed tick
+# leaves them.
+net_release() {
+    [ -n "$net_claims" ] && claims_move "$$" "$tick_pid" >/dev/null
+    net_claims=""
+    rm -f "$slot_file"
+}
+# Called when an attempt ended on a connection error. Returns 0 once the same tick may run again:
+# after a backoff from NET_BACKOFF_S doubling to 300 s, with the local network up, the harness
+# neither paused nor held and its agent under its usage stand-down point, all within NET_RETRY_S
+# of the first error and the longest tick budget. Meanwhile the runner stands in for the tick in
+# its slot file and holds its claims, so no other tick resumes them. Returns 1 when it gives up,
+# the claims released; one released while the harness is held resumes first after the hold.
+net_retry() {
+    local now end pause_s why="" iss released
+    now=$(date +%s)
+    [ -n "$net_deadline" ] || net_deadline=$(( now + NET_RETRY_S ))
+    end=$(( start_s + LONG_TICK_BUDGET_MIN * 60 ))
+    [ "$net_deadline" -lt "$end" ] && end=$net_deadline
+    net_claims=$(claims_move "$tick_pid" "$$")
+    record_tick "$$" "$seat" "$model" "$kind"
+    net_tries=$(( net_tries + 1 ))
+    echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry ended on a connection error; retry $net_tries in ${net_wait}s, until $(utc_date "$end" +%Y%m%dT%H%M%SZ)${net_claims:+, holding$(issue_refs "$net_claims")}" \
+        >>"$LOGS/allocator.log"
+    pause_s=$net_wait
+    [ $(( now + pause_s )) -gt "$end" ] && pause_s=$(( end - now ))
+    [ "$pause_s" -gt 0 ] && sleep "$pause_s"
+    net_wait=$(( net_wait * 2 )); [ "$net_wait" -gt 300 ] && net_wait=300
+    held=""
+    while :; do
+        now=$(date +%s)
+        if [ "$now" -ge "$end" ]; then
+            if [ "$now" -ge "$net_deadline" ]; then why="NET_RETRY_S (${NET_RETRY_S}s) passed"
+            else why="the longest tick budget (${LONG_TICK_BUDGET_MIN} min) passed"; fi
+            break
+        fi
+        net_up && ! harness_paused && break
+        pause_s=$NET_BACKOFF_S; [ $(( now + pause_s )) -gt "$end" ] && pause_s=$(( end - now ))
+        sleep "$pause_s"
+    done
+    if [ -z "$why" ]; then
+        usage_refresh
+        harness_usage check --agent "$seat" >/dev/null 2>&1 || why="its usage is at its stand-down point or unread"
+    fi
+    [ -z "$why" ] && return 0
+    released=$net_claims
+    net_release
+    if [ -n "$held" ] && [ -n "$released" ]; then
+        for iss in $released; do echo "$iss $tick_pid"; done >>"$HOLD_RELEASED"
+    fi
+    echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry gives up on connection error $net_tries: $why" >>"$LOGS/allocator.log"
+    net_gave_up=1
+    return 1
 }
 
 # Prints each device `fleet status --json` reports, with its platform when its fleetd reports one,
@@ -943,10 +1082,15 @@ if [ "${1:-}" = "runner" ]; then
         start_s=$(date +%s)
         # Run on the best entry that is not cooling down and whose agent has room under its usage
         # windows. A tick that dies on its usage limit cools that entry and re-runs at once on the
-        # next one, which may be another agent's.
+        # next one, which may be another agent's. One that ends on a connection error runs again,
+        # the same tick on the same entry (net_retry).
         tried=""; entry=""; rc=0
+        net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_gave_up=""; net_again=""
         while :; do
-            if [ -n "$landing" ]; then
+            if [ -n "$net_again" ]; then
+                net_again=""
+                lane=$tick_lane
+            elif [ -n "$landing" ]; then
                 kind=landing
                 entry=$(pick_model "$tried" --landing)
                 lane="$LANDING_LANE"
@@ -967,7 +1111,13 @@ if [ "${1:-}" = "runner" ]; then
                     lane="This tick runs on ${entry#*:}: never claim an issue labelled \`$LANE_LABEL\`; those are worked on the model lane."
                 fi
             fi
+            tick_lane=$lane
             lane+=$(directive_lane)
+            [ -n "$net_claims" ] && lane+=" A connection error ended this tick's previous attempt. Its claim on$(issue_refs "$net_claims") is still this tick's: resume it from its recorded state, and claim nothing else."
+            if [ "$kind" != landing ] && [ -z "$net_claims" ]; then
+                resumes=$(resume_first)
+                [ -n "$resumes" ] && lane+=" A hold released the claims on$(issue_refs "$resumes"): among the issues you may claim, resume those first."
+            fi
             if [ -z "$entry" ]; then
                 # Logged once, not as a tick log of its own: those would push real ones out.
                 log_changed "no entry of '$(model_list)' can run: each cools down or its agent is at its usage cap; nothing run"
@@ -1021,9 +1171,11 @@ if [ "${1:-}" = "runner" ]; then
                 < <(agent_prompt "$agent" "$lane") >>"$log" 2>&1 &
             tick_pid=$!
             record_tick "$tick_pid" "$seat" "$model" "$kind"
+            # Before the agent can reach claim.sh, as its slot record is.
+            [ -n "$net_claims" ] && claims_move "$$" "$tick_pid" >/dev/null && net_claims=""
             wait "$tick_pid"; rc=$?
             rm -f "$slot_file"
-            limited=""
+            limited=""; neterr=""
             short=""; [ $(( $(date +%s) - run_s )) -lt "${CHAIN_MIN_TICK_S:-180}" ] && short=1
             if [ "$agent" = agy ]; then
                 # Its result decides: a turn that ended in ERROR failed whatever agy exited with,
@@ -1033,9 +1185,11 @@ if [ "${1:-}" = "runner" ]; then
                 result=$(agy_result "$log_from")
                 [ "$(jq -r '.status // ""' <<<"$result" 2>/dev/null)" = SUCCESS ] || { [ "$rc" -eq 0 ] && rc=1; }
                 [ -n "$short" ] && agy_limited "$result" && limited=1
+                [ -z "$limited" ] && agy_neterr "$result" && neterr=1
                 jq -r '.response // empty | tostring' <<<"$result" 2>/dev/null >>"$log"
             else
                 [ -n "$short" ] && limit_message "$log_from" "$agent" && limited=1
+                [ -z "$limited" ] && [ "$rc" -ne 0 ] && neterr_message "$log_from" "$agent" && neterr=1
             fi
             # The trailer makes a silently dead tick distinguishable from a quiet one.
             echo "[tick.sh] exit=$rc duration=$(( $(date +%s) - run_s ))s agent=$seat model=$model" >>"$log"
@@ -1045,8 +1199,11 @@ if [ "${1:-}" = "runner" ]; then
                 tried="$tried $entry"
                 continue
             fi
+            [ -n "$neterr" ] && net_retry && { net_again=1; continue; }
             break
         done
+        # No entry could run the retry.
+        [ -n "$net_claims" ] && net_release
 
         # Only tick logs: the allocator's, the directive's and the supervisor's own logs live beside them.
         ls -1t "$LOGS"/tick-* 2>/dev/null | tail -n +$(( LOG_RETENTION + 1 )) | while read -r old; do rm -f "$old"; done
@@ -1054,6 +1211,8 @@ if [ "${1:-}" = "runner" ]; then
         dur=$(( $(date +%s) - start_s ))
         # A short tick found nothing to claim or failed: leave the retry to cron.
         [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && break
+        # As after a short one: the network or the API is still out.
+        [ -n "$net_gave_up" ] && break
         [ -n "$landing" ] && break
         [ "$chain" -ge "${MAX_CHAIN:-24}" ] && break
         harness_paused && break
