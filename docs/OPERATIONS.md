@@ -49,7 +49,8 @@ runs keep their newest 20 logs, `supervisor-*`.
 Each agent's cap and the usage of its windows (`unknown` without a fresh reading), each account
 counted as its own (`claude@work=4[...]`), the pool's cap they sum to, how many slots are held, how many issues are unclaimed, and what it did. No line means the firing was a no-op — that is the normal case.
 Other lines name a state the launcher noticed, logged once rather than at every firing: `held: <reason>`
-(the instance's `hooks/hold`), `no tick runs here: <what this host lacks>`, `instance incomplete: <item>`, `hooks/env.sh failed`, a model that
+(the instance's `hooks/hold`), `no tick runs here: <what this host lacks>`, `instance incomplete:
+<item>`, `hooks/env.sh failed`, a model that
 hit its usage limit, an account signed out or signed in again, or no fresh usage reading. A line with `ERROR queue count failed` means the
 queue count could not be read (a GitHub outage, or a broken `QUEUE_DEPTH_CMD`); the launcher then
 counts one claimable issue so a tick still runs.

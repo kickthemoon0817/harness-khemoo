@@ -25,7 +25,8 @@ elif [ -x "$H/libexec/tick-pid.sh" ]; then
 else
   pid=$PPID
 fi
-exec 8>"$L/merge.guard"; flock 8
+# Without the guard two ticks could both take the slot: no lock, no merge slot.
+exec 8>"$L/merge.guard"; flock 8 || { echo "ERROR: flock could not take $L/merge.guard" >&2; exit 2; }
 case "${1:-}" in
   acquire)
     issue=$2

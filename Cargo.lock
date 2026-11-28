@@ -380,6 +380,7 @@ name = "fleet-proto"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

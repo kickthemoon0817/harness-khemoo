@@ -86,9 +86,11 @@ harness_hook() {
 # Sets and exports HARNESS_OS (linux, macos, freebsd, windows or other), HARNESS_ARCH, HARNESS_CAPS
 # (the capabilities present, space-separated; docs/INSTANCE.md, Platform) and HARNESS_TIMEOUT (the
 # timeout command, or empty), from `harness platform` with the PATH in force. Without a binary that
-# answers, as before the first build, uname names the family and the same checks run here.
+# answers, as before the first build, uname names the family and the same checks run here. A
+# script calls it once its PATH is final; a helper called before that loads it on the PATH then in
+# force, so a script that only sources this file still gets an answer.
 platform_load() {
-    local out k v os="" arch="" caps="" timeout=""
+    local out k v os="" arch="" caps="" timeout="" rest entry dirs=""
     if out=$("${HARNESS_BIN:-harness}" platform 2>/dev/null); then
         while read -r k v; do
             case $k in
@@ -107,26 +109,41 @@ platform_load() {
         case $(uname -m) in
             arm64) arch=aarch64 ;; amd64) arch=x86_64 ;; i?86) arch=x86 ;; armv*) arch=arm ;; *) arch=$(uname -m) ;;
         esac
+        # Only the absolute entries of PATH count, as `harness platform` counts them. The probes
+        # keep this script's environment and have no time limit: this runs only before the first
+        # build, on the operator's own PATH.
+        rest=$PATH:
+        while [ -n "$rest" ]; do
+            entry=${rest%%:*}; rest=${rest#*:}
+            [[ "$entry" == /* ]] && dirs+="${dirs:+:}$entry"
+        done
         [ -f /proc/self/stat ] && [ -f /proc/sys/kernel/random/boot_id ] && caps+="procfs "
-        for k in flock lslocks setsid; do type -P "$k" >/dev/null && caps+="$k "; done
-        [[ "$(stat -L -c %Y / 2>/dev/null)" =~ ^[0-9]+$ ]] && caps+="gnu_stat "
-        date --version >/dev/null 2>&1 && [ "$(date -u -d @0 +%s 2>/dev/null)" = 0 ] && caps+="gnu_date "
-        if type -P timeout >/dev/null; then timeout=timeout
-        elif type -P gtimeout >/dev/null; then timeout=gtimeout; fi
+        for k in flock lslocks setsid; do PATH=$dirs type -P "$k" >/dev/null && caps+="$k "; done
+        [[ "$(PATH=$dirs stat -L -c %Y / 2>/dev/null)" =~ ^[0-9]+$ ]] && caps+="gnu_stat "
+        PATH=$dirs date --version >/dev/null 2>&1 && [ "$(PATH=$dirs date -u -d @0 +%s 2>/dev/null)" = 0 ] \
+            && caps+="gnu_date "
+        if PATH=$dirs type -P timeout >/dev/null; then timeout=timeout
+        elif PATH=$dirs type -P gtimeout >/dev/null; then timeout=gtimeout; fi
         [ -n "$timeout" ] && caps+="timeout "
-        type -P pgrep >/dev/null && caps+="pgrep "
+        PATH=$dirs type -P pgrep >/dev/null && caps+="pgrep "
     fi
     HARNESS_OS=$os HARNESS_ARCH=$arch HARNESS_CAPS=${caps% } HARNESS_TIMEOUT=$timeout
     export HARNESS_OS HARNESS_ARCH HARNESS_CAPS HARNESS_TIMEOUT
+    platform_loaded=1
 }
 
-platform_has() { [[ " ${HARNESS_CAPS:-} " == *" $1 "* ]]; }
+# Exported values alone are not this script's diagnosis: they may come from a parent whose PATH
+# differed.
+platform_ready() { [ -n "${platform_loaded:-}" ] || platform_load; }
+
+platform_has() { platform_ready; [[ " $HARNESS_CAPS " == *" $1 "* ]]; }
 
 # Prints one line when this host lacks any of the capabilities $@, `bash4` (a bash of version 4 or
 # later running this script) among them: what it lacks, and how to get each, or that it cannot be
 # had here. Prints nothing when it lacks none. The family picks only the advice.
 platform_missing() {
     local c lack="" pkgs="" none="" mount="" dirs=""
+    platform_ready
     for c in "$@"; do
         if [ "$c" = bash4 ]; then [ "${BASH_VERSINFO[0]}" -ge 4 ] && continue
         else platform_has "$c" && continue; fi
@@ -170,7 +187,8 @@ utc_date() {
 # with_timeout SECONDS COMMAND...: COMMAND under the host's timeout command, with its options and
 # exit codes (124 on expiry). Fails as a missing command does where the host has none.
 with_timeout() {
-    if [ -n "${HARNESS_TIMEOUT:-}" ]; then "$HARNESS_TIMEOUT" "$@"
+    platform_ready
+    if [ -n "$HARNESS_TIMEOUT" ]; then "$HARNESS_TIMEOUT" "$@"
     else echo "with_timeout: this host has no timeout or gtimeout on PATH" >&2; return 127; fi
 }
 

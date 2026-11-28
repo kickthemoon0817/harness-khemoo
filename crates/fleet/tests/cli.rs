@@ -345,7 +345,7 @@ fn without_procfs(family: fleet_proto::Family, load: f64) -> MockDevice {
     let mut mock = adapters(16, load, 2, 0);
     mock.status.device.platform = Some(fleet_proto::Platform {
         family,
-        arch: "aarch64".into(),
+        arch: "aarch64".parse().unwrap(),
         capabilities: fleet_proto::Capabilities {
             timeout: Some(fleet_proto::TimeoutCommand::Gtimeout),
             pgrep: true,
@@ -455,6 +455,17 @@ async fn require_keeps_a_dispatch_off_a_device_that_lacks_a_capability() {
         "{}",
         run.stderr
     );
+    let env = [("FLEET_REQUIRE", " procfs , flock,")];
+    let run = run_fleet(&config, &dispatch_args("auto", &[]), b"go", &env).await;
+    assert!(
+        run.stderr.contains("on a platform with procfs, flock"),
+        "{}",
+        run.stderr
+    );
+    // Empty, it requires nothing.
+    let env = [("FLEET_REQUIRE", "")];
+    let run = run_fleet(&config, &dispatch_args("auto", &["--json"]), b"go", &env).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
 }
 
 #[tokio::test(flavor = "multi_thread")]

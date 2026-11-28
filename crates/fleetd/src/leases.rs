@@ -192,7 +192,7 @@ impl Leases {
                 if let Some(p) = platform {
                     for (k, v) in PLATFORM_LABELS
                         .iter()
-                        .zip([p.family.to_string(), p.arch.clone()])
+                        .zip([p.family.to_string(), p.arch.to_string()])
                     {
                         if let Ok(k) = k.parse() {
                             labels.insert(k, v);

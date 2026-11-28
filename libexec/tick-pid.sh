@@ -10,12 +10,15 @@ set -u
 H="${HARNESS_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 state="${HARNESS_STATE:-$H/state}"
 boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+# Found here rather than taken from the diagnosis: on a fleet device fleetd clears the agent's
+# environment, and a device whose only timeout is GNU coreutils' gtimeout runs ticks too.
+timeout_cmd=$(command -v timeout || command -v gtimeout)
 declare -A recorded=()
 record() {  # $1 = a tick file, `pid starttime bootid ...`; one of another boot is a crash's leftover
     local line pid start fboot
     [ -f "$1" ] && [ ! -h "$1" ] && [ -O "$1" ] || return 0
     # Read under a timeout: a FIFO swapped in after the checks would block an open for good.
-    line=$(timeout 1 head -c 512 -- "$1" 2>/dev/null) || return 0
+    line=$("$timeout_cmd" 1 head -c 512 -- "$1" 2>/dev/null) || return 0
     read -r pid start fboot _ <<<"$line"
     [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$start" =~ ^[0-9]+$ ]] && [ -n "$boot" ] && [ "$fboot" = "$boot" ] \
         && recorded[$pid]=$start

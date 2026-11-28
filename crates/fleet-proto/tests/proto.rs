@@ -62,7 +62,7 @@ fn session() -> Session {
 fn linux() -> Platform {
     Platform {
         family: Family::Linux,
-        arch: "x86_64".into(),
+        arch: "x86_64".parse().unwrap(),
         capabilities: Capabilities {
             procfs: true,
             flock: true,
@@ -838,7 +838,7 @@ fn the_platform_reaches_only_a_client_that_reads_it() {
 fn a_windows_and_a_macos_device_report_their_records_unchanged() {
     let windows = Platform {
         family: Family::Windows,
-        arch: "x86_64".into(),
+        arch: "x86_64".parse().unwrap(),
         capabilities: Capabilities::default(),
     };
     let sent = json!({"family": "windows", "arch": "x86_64", "capabilities": {
@@ -850,7 +850,7 @@ fn a_windows_and_a_macos_device_report_their_records_unchanged() {
     let mut device = status_report().device;
     device.platform = Some(Platform {
         family: Family::Macos,
-        arch: "aarch64".into(),
+        arch: "aarch64".parse().unwrap(),
         capabilities: Capabilities {
             timeout: Some(TimeoutCommand::Gtimeout),
             pgrep: true,
@@ -858,9 +858,49 @@ fn a_windows_and_a_macos_device_report_their_records_unchanged() {
         },
     });
     round_trip(&device);
-    let mut extra = serde_json::to_value(&device).unwrap();
-    extra["platform"]["capabilities"]["fuse"] = json!(true);
+}
+
+#[test]
+fn a_later_fleetd_s_capability_or_family_still_reads_and_the_rest_is_strict() {
+    let mut sent = serde_json::to_value(status_report().device).unwrap();
+    sent["platform"]["capabilities"]["fuse"] = json!(true);
+    sent["platform"]["family"] = json!("haiku");
+    let read: DeviceInfo = serde_json::from_value(sent.clone()).unwrap();
+    let platform = read.platform.unwrap();
+    assert_eq!(platform.family, Family::Other);
+    assert!(platform.capabilities.flock);
+
+    let mut missing = sent.clone();
+    missing["platform"]["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .remove("flock");
+    assert!(serde_json::from_value::<DeviceInfo>(missing).is_err());
+    let mut extra = sent;
+    extra["platform"]["kernel_flags"] = json!([]);
     assert!(serde_json::from_value::<DeviceInfo>(extra).is_err());
+}
+
+#[test]
+fn a_platform_s_arch_is_validated() {
+    let platform = |arch: Value| {
+        serde_json::from_value::<Platform>(json!({"family": "linux", "arch": arch,
+            "capabilities": serde_json::to_value(Capabilities::default()).unwrap()}))
+    };
+    for good in ["x86_64", "aarch64", "riscv64", "x86"] {
+        assert!(platform(json!(good)).is_ok(), "{good}");
+    }
+    for bad in [
+        json!(""),
+        json!("x".repeat(200 * 1024)),
+        json!("x86_64\u{202e}"),
+        json!("X86_64"),
+        json!("aarch64\u{1b}]0;x"),
+        json!("_x86"),
+        json!(64),
+    ] {
+        assert!(platform(bad.clone()).is_err(), "{bad}");
+    }
 }
 
 #[test]

@@ -177,7 +177,7 @@ mod tests {
             let mut r = report(4, 0.0, &[("claude", &["sonnet"], 1, 0)]);
             r.device.platform = Some(Platform {
                 family,
-                arch: "aarch64".into(),
+                arch: "aarch64".parse().unwrap(),
                 capabilities,
             });
             r

@@ -38,10 +38,10 @@ pub use platform::{Capabilities, Capability, Family, Platform, TimeoutCommand, U
 pub use request::{DispatchSpec, Request, RequestBody, RequestId};
 pub use response::{Response, ResponseBody};
 pub use valid::{
-    AdapterName, ArtifactName, BootId, ClientName, CommitRef, DeviceName, HolderHash, HolderToken,
-    IdempotencyKey, Invalid, JobId, LabelKey, LabelMatch, Labels, LeaseId, LogLines, MatchOp,
-    ModelName, ProjectName, Prompt, ResourceName, RunnerName, SessionId, TimeoutSecs, WaitSecs,
-    Workdir,
+    AdapterName, Arch, ArtifactName, BootId, ClientName, CommitRef, DeviceName, HolderHash,
+    HolderToken, IdempotencyKey, Invalid, JobId, LabelKey, LabelMatch, Labels, LeaseId, LogLines,
+    MatchOp, ModelName, ProjectName, Prompt, ResourceName, RunnerName, SessionId, TimeoutSecs,
+    WaitSecs, Workdir,
 };
 
 /// The protocol version both peers send in their [`Hello`]. Peers with different versions
