@@ -49,8 +49,8 @@ pub fn rank(
     Ok(eligible.into_iter().map(|(_, i)| i).collect())
 }
 
-/// Those of `require` the device's platform lacks. A device whose fleetd reports no platform
-/// predates the record and lacks none: it stays placeable as it was before the record existed.
+/// Those of `require` the device's platform lacks. A device whose fleetd reports no platform is
+/// taken to lack none, so a fleet whose devices are upgraded one at a time keeps placing on them.
 pub fn lacking(device: &DeviceInfo, require: &[Capability]) -> Vec<Capability> {
     device
         .platform

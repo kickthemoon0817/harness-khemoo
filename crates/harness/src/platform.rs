@@ -1,5 +1,5 @@
 //! `harness platform`: this host's platform record (fleet-proto's [`Platform`]), which
-//! lib/platform.sh reads once per script and fleetd reports for its device.
+//! `platform_load` in lib/instance.sh reads once per script and fleetd reports for its device.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;

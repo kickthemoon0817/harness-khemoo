@@ -40,7 +40,8 @@ impl Inventory {
             arch: std::env::consts::ARCH.to_owned(),
             cpus: u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX),
             fleetd_version: env!("CARGO_PKG_VERSION").to_owned(),
-            // Once, on the PATH fleetd runs with, which the agents it starts inherit.
+            // Once, on the PATH fleetd runs with, which the agents it starts inherit unless an
+            // adapter's env replaces it.
             platform: Some(Platform::detect()),
         };
         Self {

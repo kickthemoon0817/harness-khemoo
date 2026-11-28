@@ -216,6 +216,27 @@ are the output. Nothing about a run lives only in a tick's context: a claim is a
 comment with a PID, progress is comments and evidence, results are PRs. A human can read the
 entire history in the GitHub UI, and any tick can resume any other tick's work from it.
 
+## Platforms
+
+The harness diagnoses each host once, as a platform record: its OS family, its architecture and
+the capabilities the harness relies on (`harness platform`, docs/INSTANCE.md). Behaviour branches on
+a capability, never on the family. fleetd reports its device's record, so whatever acts on a device
+reads that device's record, not the hub's.
+
+- **The launcher host** (cron and `tick.sh`) runs on Linux today, and on Windows through WSL, which
+  is Linux. It is meant to run on macOS too. There `tick.sh` refuses to start: a tick's identity is
+  its process start time in `/proc`, which no install gives macOS, and nothing emulates it in shell.
+  Ticks will run on macOS once the `harness` binary reads process start times, and the lock holders
+  `lslocks` reads from `/proc/locks` for the dashboard, itself. The dashboard and the fleet hub run
+  on macOS today.
+- **Devices** (fleetd and the agent CLIs) are meant to run on Linux, macOS and Windows. fleetd runs
+  on Linux and macOS today; a Windows port is planned, and the wire protocol already carries a
+  Windows device's record. A harness tick is dispatched only to a device whose record offers what the
+  tick's own shell needs (`procfs`, `flock`, `timeout`), which today means Linux.
+- **The tick-side tools** (`libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh`, `usage-ok.sh`) are bash
+  scripts that need `flock`, `timeout` and `/proc`. They are to move into the `harness` binary, so a
+  tick can run them from any agent's shell, PowerShell included; that is the next change.
+
 ## Failure model
 
 | Failure | Handling |

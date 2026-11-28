@@ -3,6 +3,7 @@
 ## Starting and stopping
 
 ```bash
+target/release/harness platform   # this host's OS, arch and the tools the harness relies on
 ./bin/tick.sh check           # what the instance resolves to; exit 1 names what is missing
 ./bin/tick.sh                 # one firing, right now
 crontab -e                    # */2 * * * * /path/to/harness/bin/tick.sh
@@ -48,7 +49,7 @@ runs keep their newest 20 logs, `supervisor-*`.
 Each agent's cap and the usage of its windows (`unknown` without a fresh reading), each account
 counted as its own (`claude@work=4[...]`), the pool's cap they sum to, how many slots are held, how many issues are unclaimed, and what it did. No line means the firing was a no-op — that is the normal case.
 Other lines name a state the launcher noticed, logged once rather than at every firing: `held: <reason>`
-(the instance's `hooks/hold`), `instance incomplete: <item>`, `hooks/env.sh failed`, a model that
+(the instance's `hooks/hold`), `no tick runs here: <what this host lacks>`, `instance incomplete: <item>`, `hooks/env.sh failed`, a model that
 hit its usage limit, an account signed out or signed in again, or no fresh usage reading. A line with `ERROR queue count failed` means the
 queue count could not be read (a GitHub outage, or a broken `QUEUE_DEPTH_CMD`); the launcher then
 counts one claimable issue so a tick still runs.
@@ -106,9 +107,12 @@ Usually not. Check in this order:
    an `exit=1` trailer with a short duration means API or network failure — cron retries by
    itself. No trailer at all means the tick died without finishing; see LESSONS.
 2. **A tick has run for ages.** Check what it holds and whether its process is alive. Long verification runs are expected; compare against your budget.
-3. **Nothing spawns although slots are free.** Check `allocator.log`: the instance may be held
-   or incomplete, usage may have hit a band that caps at 0, or `claimable` may be 0 because every
-   issue carries the WIP label.
+3. **Nothing spawns although slots are free.** Check `allocator.log`: the host may lack a tool
+   ticks need (`no tick runs here`; `harness platform` shows what it has, on the PATH it runs
+   with, so run it under `HARNESS_PATH` to see what cron sees), the instance may be held or
+   incomplete, usage may have hit a band that caps at 0, or `claimable` may be 0 because every
+   issue carries the WIP label. With fleet, `bin/tick.sh check` names each device's platform and
+   what a tick lacks there.
 4. **Everything looks idle mid-turn.** You are probably between firings. Wait two minutes.
 
 ## Accounts
