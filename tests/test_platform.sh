@@ -51,10 +51,10 @@ fi
 if [ "$(uname -s)" = Linux ]; then
     check "proc_args keeps each argument whole" '[ "$(sed -n 5p <<<"$helpers")" = "-c|sleep 5; :|two words|" ]' "$helpers"
 fi
-nohelper=$(bash -c '. "$1/lib/instance.sh"; HARNESS_TIMEOUT=; with_timeout 1 true; echo "rc=$?"' _ "$H" 2>&1)
+nohelper=$(bash -c '. "$1/lib/instance.sh"; platform_loaded=1 HARNESS_TIMEOUT=; with_timeout 1 true; echo "rc=$?"' _ "$H" 2>&1)
 check "with_timeout fails, as a missing command does, on a host without one" \
     'grep -qx "rc=127" <<<"$nohelper" && grep -q "no timeout or gtimeout" <<<"$nohelper"' "$nohelper"
-missing=$(bash -c '. "$1/lib/instance.sh"
+missing=$(bash -c '. "$1/lib/instance.sh"; platform_loaded=1
     HARNESS_OS=macos HARNESS_CAPS="pgrep"; platform_missing procfs flock timeout pgrep
     HARNESS_OS=linux HARNESS_CAPS="procfs gnu_stat"; platform_missing procfs flock setsid lslocks timeout
     HARNESS_OS=windows HARNESS_CAPS=""; platform_missing procfs
@@ -65,6 +65,12 @@ check "platform_missing names each Linux package once" \
     '[ "$(sed -n 2p <<<"$missing")" = "this linux host lacks flock, setsid, lslocks, timeout; install the distribution'"'"'s util-linux coreutils" ]' "$missing"
 check "platform_missing gives a host without the tools no install" \
     '[ "$(sed -n 3p <<<"$missing")" = "this windows host lacks procfs; no install gives a windows host procfs (docs/ARCHITECTURE.md, Platforms)" ] && [ "$(wc -l <<<"$missing")" -eq 3 ]' "$missing"
+
+mkdir -p "$H/hookdir/hooks"; printf '#!/bin/sh\necho held by the hook\n' > "$H/hookdir/hooks/hold"; chmod +x "$H/hookdir/hooks/hold"
+hooked=$(bash -c '. "$1/lib/instance.sh"; HARNESS_INSTANCE_DIR=$1/hookdir HOOK_TIMEOUT_S=5 harness_hook hold' _ "$H" 2>&1)
+if [ -n "${binary##*|}" ]; then
+    check "a hook runs under its time limit in a script that never called platform_load" '[ "$hooked" = "held by the hook" ]' "$hooked"
+fi
 
 # --- a Linux host without one of the tools ---------------------------------------------------------
 # A PATH holding every command of this one but those named.
@@ -99,6 +105,25 @@ if [ "$(uname -s)" = Linux ]; then
         "rc=$rc $(cat "$H/state/logs/allocator.log" 2>/dev/null)"
     HARNESS_PATH="$noflock" "$H/bin/tick.sh"
     check "a refusal that persists is logged once" '[ "$(grep -c "no tick runs here" "$H/state/logs/allocator.log")" -eq 1 ]' "$(cat "$H/state/logs/allocator.log")"
+    mkdir -p "$H/libexec"; cp "$here/libexec/claim.sh" "$here/libexec/merge-lock.sh" "$H/libexec/"
+    out=$(PATH="$noflock" HARNESS_STATE="$H/claims" "$H/libexec/claim.sh" acquire 5 2>&1); rc=$?
+    check "claim.sh takes no claim when flock cannot take its guard" \
+        '[ "$rc" -eq 2 ] && [ ! -e "$H/claims/locks/claim.5" ] && grep -q "^ERROR: flock could not take" <<<"$out"' "rc=$rc $out"
+    out=$(PATH="$noflock" HARNESS_STATE="$H/claims" "$H/libexec/merge-lock.sh" acquire 5 2>&1); rc=$?
+    check "merge-lock.sh takes no slot when flock cannot take its guard" \
+        '[ "$rc" -eq 2 ] && [ ! -e "$H/claims/locks/merge.lock" ] && grep -q "^ERROR: flock could not take" <<<"$out"' "rc=$rc $out"
+    out=$(HARNESS_STATE="$H/claims" "$H/libexec/claim.sh" acquire 5 2>&1)
+    check "with flock, claim.sh takes the claim" '[ "$out" = ACQUIRED ] && [ -s "$H/claims/locks/claim.5" ]' "$out"
+    # A hooks/env.sh that puts flock on the PATH is heard before the host is diagnosed.
+    mkdir -p "$H/flockdir" "$H/instance/hooks"; ln -s "$(type -P flock)" "$H/flockdir/flock"
+    printf 'export PATH="%s:$PATH"\n' "$H/flockdir" > "$H/instance/hooks/env.sh"
+    rm -f "$H/state/logs/allocator.log"
+    printf '#!/usr/bin/env bash\necho "*/2 * * * * $HARNESS_HOME/bin/tick.sh"\n' > "$H/fakebin/crontab"; chmod +x "$H/fakebin/crontab"
+    HARNESS_PATH="$noflock" "$H/bin/tick.sh"
+    check "the launcher diagnoses the PATH hooks/env.sh leaves" \
+        '! grep -q "no tick runs here" "$H/state/logs/allocator.log" && grep -q "instance incomplete" "$H/state/logs/allocator.log"' \
+        "$(cat "$H/state/logs/allocator.log" 2>/dev/null)"
+    rm -f "$H/instance/hooks/env.sh"
     nolslocks=$(path_without lslocks lslocks pgrep)
     HARNESS_PATH="$nolslocks" "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
     check "a Linux host without lslocks or pgrep still runs ticks: tick.sh needs neither" \
@@ -107,6 +132,30 @@ if [ "$(uname -s)" = Linux ]; then
     out=$(HARNESS_PATH="$notimeout" "$H/bin/worktree-gc.sh" 2>&1); rc=$?
     check "worktree-gc.sh refuses a host without timeout, removing nothing" \
         '[ "$rc" -eq 1 ] && [ "$out" = "worktree-gc.sh: this linux host lacks timeout; install the distribution'"'"'s coreutils; nothing removed" ]' "rc=$rc $out"
+fi
+
+# --- dashboard.sh's detached server, with and without setsid -------------------------------------
+cp "$here/bin/dashboard.sh" "$H/bin/"
+# Starts the dashboard on PATH $1, then prints `<status exit> <its session is its own: yes/no>
+# <stop exit> <alive after stop: yes/no>`.
+dashboard_cycle() {
+    local data="$H/dash-$2" pid sid own alive status stop
+    PATH="$1" DASHBOARD_DATA_DIR="$data" "$H/bin/dashboard.sh" --port 0 --remote-interval 0 --claimable-interval 0 >/dev/null 2>&1 || { echo "start failed: $(tail -3 "$data/dashboard.log" 2>/dev/null)"; return; }
+    PATH="$1" DASHBOARD_DATA_DIR="$data" "$H/bin/dashboard.sh" status >/dev/null; status=$?
+    pid=$(cut -d' ' -f1 "$data/dashboard.pid"); sid=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d ' ')
+    own=no; [ "$sid" = "$pid" ] && own=yes
+    PATH="$1" DASHBOARD_DATA_DIR="$data" "$H/bin/dashboard.sh" stop >/dev/null; stop=$?
+    alive=no; kill -0 "$pid" 2>/dev/null && alive=yes
+    echo "$status $own $stop $alive"
+}
+if [ "$(uname -s)" = Linux ]; then
+    out=$(dashboard_cycle "$PATH" setsid)
+    check "dashboard.sh starts its server in a session of its own, reports it and stops it" '[ "$out" = "0 yes 0 no" ]' "$out"
+    out=$(dashboard_cycle "$(path_without setsid setsid)" nosetsid)
+    check "without setsid, dashboard.sh still starts, reports and stops its server, in the caller's session" '[ "$out" = "0 no 0 no" ]' "$out"
+else
+    out=$(dashboard_cycle "$PATH" here)
+    check "dashboard.sh starts, reports and stops its server" '[ "${out%% *}" = 0 ] && [ "${out##* }" = no ] && [ "$(cut -d" " -f3 <<<"$out")" = 0 ]' "$out"
 fi
 
 # --- each fleet device's own platform -------------------------------------------------------------
@@ -148,6 +197,10 @@ if [ "$(uname -s)" = Linux ]; then
     check "check names each device's platform and what a tick lacks there" \
         'grep -qx "fleet device:  mac (ssh) reachable, macos aarch64, lacks procfs, flock for a tick, claude 0/1 running" "$H/check.txt" && grep -qx "fleet device:  older (ssh) reachable, claude 0/1 running" "$H/check.txt" && grep -qx "fleet device:  lin (ssh) reachable, linux aarch64, claude 0/1 running" "$H/check.txt" && ! grep -q "missing: a fleet device" "$H/check.txt"' \
         "$(cat "$H/check.txt")"
+    printf '{"version": 1, "generated_at": 0, "devices": [{"name": "bad", "transport": "ssh", "ok": false, "error": {"code": "internal", "message": "x\\u001b]0;owned\\u0007\\u202ey"}, "status": null, "sessions": [], "sessions_truncated": false}]}\n' > "$H/status.json"
+    "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
+    check "a device's error message reaches the terminal without control or bidi characters" \
+        'grep -q "^fleet device:  bad (ssh) unreachable: internal: x�\]0;owned��y$" "$H/check.txt"' "$(cat -v "$H/check.txt")"
     write_status "$(device mac "$(platform macos false false '"gtimeout"')")"
     "$H/bin/tick.sh" check >"$H/check.txt" 2>&1; rc=$?
     check "check fails when the only device's platform cannot run a tick" \

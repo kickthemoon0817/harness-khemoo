@@ -49,8 +49,6 @@ fleet=""; [ "${FLEET_DISPATCH:-}" = 1 ] && fleet=1
 [ -n "${FLEET_CONFIG:-}" ] || unset FLEET_CONFIG
 # Cron gives a bare PATH; the instance's bin/ stays first, as harness_load put it.
 export PATH="$HARNESS_INSTANCE_DIR/bin:${HARNESS_PATH:-$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin}"
-# On the PATH every tick runs with.
-platform_load
 
 LOGS="$HARNESS_STATE/logs"
 LOCKS="$HARNESS_STATE/locks"
@@ -496,11 +494,21 @@ instance_missing() {
     fi
 }
 
+
+if [ "${1:-}" != check ]; then
+    harness_hook env.sh; rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] \
+        || log_changed "hooks/env.sh failed (exit $rc); ticks run without it"
+fi
+
 # What every mode needs of the host, and the tools a tick's own shell needs on whichever host it
 # runs: a session and process group per tick (setsid), the slot and claim locks (flock), the
 # supervisor's and the hooks' time limits (timeout), and a tick's identity, its start time in
 # /proc, which `harness ticks` and libexec/tick-pid.sh read. None can be stood in for, so a host
-# without one runs nothing rather than failing partway (docs/INSTANCE.md, Platform).
+# without one runs nothing rather than failing partway (docs/INSTANCE.md, Platform). It is
+# diagnosed on the PATH ticks run with, HARNESS_PATH as hooks/env.sh leaves it; check sources no
+# hook, so it diagnoses HARNESS_PATH alone.
+platform_load
 platform_lacks=$(platform_missing procfs flock setsid timeout bash4)
 if [ -n "$platform_lacks" ]; then
     if [ "${1:-}" = check ]; then echo "missing: a host that runs ticks: $platform_lacks"; exit 1; fi
@@ -512,11 +520,6 @@ fi
 # /proc, under a time limit: fleet places such a tick only on a device whose platform offers these.
 FLEET_TICK_NEEDS="procfs flock timeout"
 
-if [ "${1:-}" != check ]; then
-    harness_hook env.sh; rc=$?
-    [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] \
-        || log_changed "hooks/env.sh failed (exit $rc); ticks run without it"
-fi
 # What the core prompt, the lint and a tick's gh calls read; none of it is secret. No GitHub token
 # reaches a tick, whoever exported it: the config's is for the cron scripts and the dashboard.
 export TARGET_REPO WORKTREE_ROOT GH_REPO PUBLIC_RECORD_RULES PUBLIC_RECORD_PR_SECTIONS PUBLIC_RECORD_ISSUE_SECTIONS \
@@ -791,12 +794,13 @@ fleet_check() {
         def need($k): if type == "object" and has($k) then .[$k] else error("no \($k) in \(type)") end;
         def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
         def str: if type == "string" then . else tojson end;
-        # What the device reports, apart from what fleet validated, may hold terminal escapes.
-        def clean: str | gsub("[[:cntrl:]]"; "\ufffd");
+        # The strings a device reports reach the terminal, so control and format characters (bidi,
+        # zero-width, BOM, tag) are replaced, as in the tables fleet prints.
+        def clean: str | gsub("[\\p{Cc}\\p{Cf}]"; "\ufffd");
         def device:
             if need("ok") | truthy | not then
                 need("error") as $e
-                | {line: "fleet device:  \(need("name") | str) (\(need("transport") | str)) unreachable: \($e | need("code") | str): \($e | need("message") | str)",
+                | {line: "fleet device:  \(need("name") | clean) (\(need("transport") | clean)) unreachable: \($e | need("code") | clean): \($e | need("message") | clean)",
                    usable: []}
             else
                 . as $d
@@ -806,10 +810,10 @@ fleet_check() {
                 | [$agents[] as $agent
                    | ([$adapters[] | select(need("name") == $agent)] | first) as $a
                    | {agent: $agent,
-                      offer: (if $a then "\($agent) \($a | need("running") | str)/\($a | need("max_concurrent") | str) running" else "no \($agent) adapter" end),
+                      offer: (if $a then "\($agent) \($a | need("running") | clean)/\($a | need("max_concurrent") | clean) running" else "no \($agent) adapter" end),
                       usable: ($a != null and ($a.max_concurrent | if type == "number" then . > 0 else error("max_concurrent is not a number") end)
                                and ($wanted == "auto" or $wanted == $d.name) and ($lacks | length) == 0)}] as $offers
-                | {line: ("fleet device:  \($d | need("name") | str) (\($d | need("transport") | str)) reachable, "
+                | {line: ("fleet device:  \($d | need("name") | clean) (\($d | need("transport") | clean)) reachable, "
                           + (if $p == null then "" else "\($p | need("family") | clean) \($p | need("arch") | clean), " end)
                           + (if ($lacks | length) == 0 then "" else "lacks \($lacks | join(", ")) for a tick, " end)
                           + ([$offers[].offer] | join(", "))),
@@ -817,11 +821,11 @@ fleet_check() {
             end;
         [try (
             (if test("^\\s*$") then error("empty output") else fromjson end)
-            | if need("version") != 1 then error("version \(.version | str), not 1") else . end
+            | if need("version") != 1 then error("version \(.version | clean), not 1") else . end
             | need("devices") | if type == "array" then .[] else error("devices is not a list") end
             | device
         ) catch {error: (tostring | gsub("\\s+"; " ") | .[:160])}] as $items
-        | ($items[] | if has("error") then "fleet:         fleet status --json gave no status document (\(.error))" else .line end),
+        | ($items[] | if has("error") then "fleet:         fleet status --json gave no status document (\(.error | clean))" else .line end),
           ([$items[] | .usable[]?] as $ok
            | $agents[] | select(. as $agent | any($items[]; has("error")) or ($ok | any(. == $agent) | not))
            | "@missing \(.)")'

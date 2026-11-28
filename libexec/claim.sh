@@ -23,7 +23,8 @@ else
   pid=$PPID
 fi
 mkdir -p "$L"
-exec 8>"$L/claim.guard"; flock 8
+# Without the guard two ticks could both take one issue: no lock, no claim.
+exec 8>"$L/claim.guard"; flock 8 || { echo "ERROR: flock could not take $L/claim.guard" >&2; exit 2; }
 case "$cmd" in
   acquire)
     if [ -s "$F" ]; then

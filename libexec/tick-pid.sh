@@ -14,8 +14,9 @@ declare -A recorded=()
 record() {  # $1 = a tick file, `pid starttime bootid ...`; one of another boot is a crash's leftover
     local line pid start fboot
     [ -f "$1" ] && [ ! -h "$1" ] && [ -O "$1" ] || return 0
-    # Read under a timeout: a FIFO swapped in after the checks would block an open for good.
-    line=$(timeout 1 head -c 512 -- "$1" 2>/dev/null) || return 0
+    # Read under a timeout: a FIFO swapped in after the checks would block an open for good. The
+    # command is the one platform_load found (gtimeout where only GNU coreutils' is installed).
+    line=$("${HARNESS_TIMEOUT:-timeout}" 1 head -c 512 -- "$1" 2>/dev/null) || return 0
     read -r pid start fboot _ <<<"$line"
     [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$start" =~ ^[0-9]+$ ]] && [ -n "$boot" ] && [ "$fboot" = "$boot" ] \
         && recorded[$pid]=$start
