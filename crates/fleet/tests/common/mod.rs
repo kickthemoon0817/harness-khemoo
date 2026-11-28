@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use fleet::pki;
 use fleet_proto::{
-    AdapterInfo, Connection, DeviceInfo, Labels, Memory, Metrics, Origin, Request, RequestBody,
-    Response, ResponseBody, Role, Session, SessionState, StatusReport, WireError,
+    AdapterInfo, Capabilities, Connection, DeviceInfo, Family, Labels, Memory, Metrics, Origin,
+    Platform, Request, RequestBody, Response, ResponseBody, Role, Session, SessionState,
+    StatusReport, TimeoutCommand, WireError,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::PrivateKeyDer;
@@ -74,6 +75,20 @@ pub fn status_report(
             arch: "x86_64".into(),
             cpus,
             fleetd_version: "0.1.0".into(),
+            platform: Some(Platform {
+                family: Family::Linux,
+                arch: "x86_64".parse().unwrap(),
+                capabilities: Capabilities {
+                    procfs: true,
+                    flock: true,
+                    lslocks: true,
+                    setsid: true,
+                    gnu_stat: true,
+                    gnu_date: true,
+                    timeout: Some(TimeoutCommand::Timeout),
+                    pgrep: true,
+                },
+            }),
         },
         metrics: Metrics {
             sampled_at: 1_700_000_000,
@@ -181,9 +196,10 @@ impl MockDevice {
 pub async fn serve<T: AsyncRead + AsyncWrite + Unpin>(io: T, mock: Arc<MockDevice>) {
     mock.connections.fetch_add(1, Ordering::SeqCst);
     let mut conn = Connection::new(io);
-    let Ok(role) = conn.server_hello(Role::Dispatch).await else {
+    let Ok(hello) = conn.server_hello(Role::Dispatch).await else {
         return;
     };
+    let role = hello.role;
     mock.roles.lock().unwrap().push(role);
     if let Some(e) = &mock.refuse {
         let _ = conn
@@ -205,7 +221,7 @@ pub async fn serve<T: AsyncRead + AsyncWrite + Unpin>(io: T, mock: Arc<MockDevic
             return;
         }
         let replies = if role.permits(req.body.op()) {
-            answer(&mock, req.body).await
+            answer(&mock, req.body, hello.revision).await
         } else {
             vec![ResponseBody::Error(WireError::new(
                 fleet_proto::ErrorCode::Unauthorized,
@@ -228,11 +244,13 @@ async fn hang<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut Connection<T>) {
     let _ = conn.recv::<Request>().await;
 }
 
-async fn answer(mock: &MockDevice, body: RequestBody) -> Vec<ResponseBody> {
+async fn answer(mock: &MockDevice, body: RequestBody, revision: u32) -> Vec<ResponseBody> {
     match body {
         RequestBody::Status {} => {
             tokio::time::sleep(mock.delay).await;
-            vec![ResponseBody::Status(Box::new(mock.status.clone()))]
+            let mut status = mock.status.clone();
+            status.device = status.device.for_revision(revision);
+            vec![ResponseBody::Status(Box::new(status))]
         }
         RequestBody::Sessions {} => vec![ResponseBody::Sessions {
             sessions: mock.sessions.clone(),

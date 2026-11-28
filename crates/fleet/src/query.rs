@@ -1,9 +1,13 @@
 //! Asking many devices at once, and dispatching to one of them.
 
+use std::fmt::Write as _;
+
 use fleet_proto::output::{
     DeviceError, DeviceReport, DeviceSession, OUTPUT_VERSION, SessionsOutput, StatusOutput,
 };
-use fleet_proto::{DispatchSpec, ErrorCode, Role, Session, SessionId, StatusReport, WireError};
+use fleet_proto::{
+    Capability, DispatchSpec, ErrorCode, Role, Session, SessionId, StatusReport, WireError,
+};
 use futures_util::stream::{self, StreamExt};
 
 use crate::client::Client;
@@ -115,12 +119,25 @@ pub struct Dispatched<'a> {
     pub client: Client,
 }
 
-pub async fn dispatch_to(
-    device: &Device,
+/// Dispatches to `device`, after checking its platform offers each of `require`
+/// ([`placement::lacking`]); one that does not is refused with `not_found`.
+pub async fn dispatch_to<'a>(
+    device: &'a Device,
     timeouts: Timeouts,
     spec: DispatchSpec,
-) -> Result<Dispatched<'_>, WireError> {
+    require: &[Capability],
+) -> Result<Dispatched<'a>, WireError> {
     let mut client = Client::connect(device, timeouts, Role::Dispatch).await?;
+    if !require.is_empty() {
+        let lacking = placement::lacking(&client.status().await?.device, require);
+        if !lacking.is_empty() {
+            let names: Vec<&str> = lacking.iter().map(|c| c.as_str()).collect();
+            return Err(WireError::new(
+                ErrorCode::NotFound,
+                format!("the device's platform lacks {}", names.join(", ")),
+            ));
+        }
+    }
     let session = client.dispatch(spec).await?;
     Ok(Dispatched {
         device,
@@ -136,6 +153,7 @@ pub async fn dispatch_auto<'a>(
     devices: &[&'a Device],
     timeouts: Timeouts,
     spec: &DispatchSpec,
+    require: &[Capability],
 ) -> Result<Dispatched<'a>, (Option<&'a Device>, WireError)> {
     let candidates: Vec<&Device> = devices.iter().copied().filter(|d| d.auto).collect();
     let probes: Vec<Option<StatusReport>> = each(&candidates, |device| async move {
@@ -146,18 +164,23 @@ pub async fn dispatch_auto<'a>(
     })
     .await;
     let refs: Vec<Option<&StatusReport>> = probes.iter().map(Option::as_ref).collect();
-    let order = placement::rank(&refs, &spec.adapter, spec.model.as_ref()).map_err(|code| {
-        let what = match &spec.model {
-            Some(m) => format!("adapter {} with model {m}", spec.adapter),
-            None => format!("adapter {}", spec.adapter),
-        };
-        let message = match code {
-            ErrorCode::Unreachable => "no auto device answered".to_owned(),
-            ErrorCode::Busy => format!("every auto device with {what} is at capacity"),
-            _ => format!("no auto device offers {what}"),
-        };
-        (None, WireError::new(code, message))
-    })?;
+    let order =
+        placement::rank(&refs, &spec.adapter, spec.model.as_ref(), require).map_err(|code| {
+            let mut what = match &spec.model {
+                Some(m) => format!("adapter {} with model {m}", spec.adapter),
+                None => format!("adapter {}", spec.adapter),
+            };
+            if !require.is_empty() {
+                let names: Vec<&str> = require.iter().map(|c| c.as_str()).collect();
+                let _ = write!(what, " on a platform with {}", names.join(", "));
+            }
+            let message = match code {
+                ErrorCode::Unreachable => "no auto device answered".to_owned(),
+                ErrorCode::Busy => format!("every auto device with {what} is at capacity"),
+                _ => format!("no auto device offers {what}"),
+            };
+            (None, WireError::new(code, message))
+        })?;
     let (last, rest) = order
         .split_last()
         .expect("rank returns at least one device");
@@ -182,7 +205,7 @@ pub async fn dispatch_auto<'a>(
         }
     }
     let device = candidates[*last];
-    dispatch_to(device, timeouts, spec.clone())
+    dispatch_to(device, timeouts, spec.clone(), &[])
         .await
         .map_err(|e| (Some(device), e))
 }

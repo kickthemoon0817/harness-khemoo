@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform::Platform;
 use crate::valid::{AdapterName, DeviceName, Labels, ModelName, SessionId};
 
 /// The answer to a `status` request.
@@ -28,6 +29,22 @@ pub struct DeviceInfo {
     /// Logical CPUs.
     pub cpus: u32,
     pub fleetd_version: String,
+    /// What the device offers the harness. Absent from a fleetd that predates it, and left out
+    /// for a client whose hello names a revision before 1 ([`DeviceInfo::for_revision`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
+}
+
+impl DeviceInfo {
+    /// This report as a client of protocol revision `revision` decodes it: an older client
+    /// rejects the fields it does not know, so those added after its revision are left out.
+    #[must_use]
+    pub fn for_revision(mut self, revision: u32) -> Self {
+        if revision < 1 {
+            self.platform = None;
+        }
+        self
+    }
 }
 
 /// A point-in-time sample.

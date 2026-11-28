@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use fleet_proto::{DeviceInfo, DeviceName, Disk, Gpu, Memory, Metrics};
+use fleet_proto::{DeviceInfo, DeviceName, Disk, Gpu, Memory, Metrics, Platform};
 use sysinfo::{Disks, System};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -40,6 +40,9 @@ impl Inventory {
             arch: std::env::consts::ARCH.to_owned(),
             cpus: u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX),
             fleetd_version: env!("CARGO_PKG_VERSION").to_owned(),
+            // Once, on the PATH fleetd runs with, which the agents it starts inherit unless an
+            // adapter's env replaces it.
+            platform: Some(Platform::detect()),
         };
         Self {
             device,

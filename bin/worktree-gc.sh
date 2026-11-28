@@ -21,6 +21,10 @@ set -u
 # Cron gives no environment: every key exported, so gh reads GH_TOKEN from the config.
 set -a; harness_load; set +a
 export PATH="$HARNESS_INSTANCE_DIR/bin:${HARNESS_PATH:-$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin}"
+platform_load
+# Which worktrees a process runs in comes from /proc, and the hooks run under a time limit.
+lacks=$(platform_missing procfs timeout)
+[ -z "$lacks" ] || { echo "worktree-gc.sh: $lacks; nothing removed" >&2; exit 1; }
 WT="${WORKTREE_ROOT:?set WORKTREE_ROOT in the instance harness.env}"
 REPO="${TARGET_REPO:?set TARGET_REPO in the instance harness.env}"
 : "${KEEP_HEADS:=3}"; : "${KEEP_HOURS:=6}"; : "${WORK_BRANCH:=}"; : "${WORKTREE_KEEP:=}"

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use fleet_proto::{
-    Connection, DispatchSpec, ErrorCode, Hello, ModelName, PROTOCOL_VERSION, ProtoError, Request,
-    RequestBody, Response, ResponseBody, Role, Session, SessionId, StatusReport, WireError,
+    Connection, DispatchSpec, ErrorCode, Hello, ModelName, PROTOCOL_REVISION, PROTOCOL_VERSION,
+    ProtoError, Request, RequestBody, Response, ResponseBody, Role, Session, SessionId,
+    StatusReport, WireError,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -241,12 +242,12 @@ impl Daemon {
             .await;
             return;
         };
-        let Ok(Some(role)) =
+        let Ok(Some(hello)) =
             tokio::time::timeout(limit, handshake(&mut conn, self.cfg.unix.max_role)).await
         else {
             return;
         };
-        self.serve(conn, role, &Peer::Unix { uid }, permit).await;
+        self.serve(conn, hello, &Peer::Unix { uid }, permit).await;
     }
 
     async fn tls_loop(
@@ -328,8 +329,8 @@ impl Daemon {
             let mut conn = Connection::new(stream);
             match identity {
                 Ok(id) => {
-                    let role = handshake(&mut conn, id.role).await?;
-                    Some((conn, role, id))
+                    let hello = handshake(&mut conn, id.role).await?;
+                    Some((conn, hello, id))
                 }
                 Err(why) => {
                     tracing::info!(reason = why, "refused a tls client certificate");
@@ -340,19 +341,21 @@ impl Daemon {
         };
         let setup = tokio::time::timeout(self.cfg.handshake_timeout, setup).await;
         drop(handshaking);
-        if let Ok(Some((conn, role, id))) = setup {
-            self.serve(conn, role, &Peer::Tls(id), permit).await;
+        if let Ok(Some((conn, hello, id))) = setup {
+            self.serve(conn, hello, &Peer::Tls(id), permit).await;
         }
     }
 
-    /// The request loop. `_permit` holds the connection's place in its transport's budget.
+    /// The request loop for a client whose hello, its role the one granted, is `hello`.
+    /// `_permit` holds the connection's place in its transport's budget.
     async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
         &self,
         mut conn: Connection<T>,
-        role: Role,
+        hello: Hello,
         peer: &Peer,
         _permit: OwnedSemaphorePermit,
     ) {
+        let Hello { role, revision, .. } = hello;
         let idle = self.cfg.idle_timeout;
         loop {
             let req = match tokio::time::timeout(idle, conn.recv::<Request>()).await {
@@ -377,7 +380,7 @@ impl Daemon {
             }
             let ok = match req.body {
                 RequestBody::Status {} => {
-                    let body = ResponseBody::Status(Box::new(self.status()));
+                    let body = ResponseBody::Status(Box::new(self.status(revision)));
                     send(&mut conn, &Response { id, body }, idle).await
                 }
                 RequestBody::Sessions {} => {
@@ -417,9 +420,9 @@ impl Daemon {
         }
     }
 
-    fn status(&self) -> StatusReport {
+    fn status(&self, revision: u32) -> StatusReport {
         StatusReport {
-            device: self.inventory.device().clone(),
+            device: self.inventory.device().clone().for_revision(revision),
             metrics: self.inventory.metrics(),
             adapters: self.sessions.adapter_infos(),
         }
@@ -591,13 +594,14 @@ async fn fail<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// The server side of the `Hello` exchange, reporting a failed one to the client where the
-/// protocol says to. `None` if the connection is done.
+/// protocol says to: the client's hello with its role lowered to the grant, or `None` if the
+/// connection is done.
 pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
     conn: &mut Connection<T>,
     max_role: Role,
-) -> Option<Role> {
+) -> Option<Hello> {
     match conn.server_hello(max_role).await {
-        Ok(role) => Some(role),
+        Ok(hello) => Some(hello),
         Err(ProtoError::VersionMismatch { theirs, .. }) => {
             let msg = format!("fleetd speaks protocol {PROTOCOL_VERSION}, the client {theirs}");
             let _ = conn
@@ -622,6 +626,7 @@ pub(crate) async fn send_hello<T: AsyncRead + AsyncWrite + Unpin>(
     conn.send(&Hello {
         protocol_version: PROTOCOL_VERSION,
         role,
+        revision: PROTOCOL_REVISION,
     })
     .await
     .is_ok()
