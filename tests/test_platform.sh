@@ -111,8 +111,11 @@ if [ "$(uname -s)" = Linux ]; then
     fallback=$(cd "$H/rel" && PATH=".:$noflock" HARNESS_BIN=/nonexistent bash -c '. "$1/lib/instance.sh"; platform_load; echo "$HARNESS_CAPS"' _ "$H")
     check "a relative PATH entry's flock is no flock, to harness platform or the shell" \
         '[ "$out" = "flock no" ] && [[ " $fallback " != *" flock "* ]] && [[ " $fallback " == *" setsid "* ]]' "out=$out fallback=$fallback"
-    # On a device whose only timeout is gtimeout, with the environment fleetd gives an agent.
-    gtonly=$(path_without gtimeout-only timeout gtimeout); ln -s "$(type -P timeout)" "$H/path-without-gtimeout-only/gtimeout"
+    # On a device whose only timeout is gtimeout, with the environment fleetd gives an agent. A
+    # wrapper, not a link: a multicall coreutils (uutils) picks its tool by the name it runs as.
+    gtonly=$(path_without gtimeout-only timeout gtimeout)
+    printf '#!/bin/sh\nexec %s "$@"\n' "$(type -P timeout)" > "$H/path-without-gtimeout-only/gtimeout"
+    chmod +x "$H/path-without-gtimeout-only/gtimeout"
     mkdir -p "$H/tp/libexec" "$H/tp/state/locks"; cp "$here/libexec/tick-pid.sh" "$H/tp/libexec/"
     out=$(env -i PATH="$gtonly" HARNESS_HOME="$H/tp" HARNESS_STATE="$H/tp/state" bash -c '
         stat=$(cat /proc/$$/stat); read -ra f <<<"${stat##*) }"
