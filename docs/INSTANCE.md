@@ -195,7 +195,9 @@ Another agent, through fleet, takes claude's and codex's joined.
 
 The attempt's claims never look free. Until the runner has decided on a retry, its slot file still
 records the dead attempt, and `claim.sh` counts a dead holder's claim held while a slot file records
-it and that slot's runner holds the slot lock. A retry then moves the claims to the runner's own
+it and that slot's runner lives: the runner writes its pid, start time and boot to
+`$HARNESS_STATE/locks/slot<n>.runner` when it takes the slot and removes it when it exits, so a
+leftover child that inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
 pid, which stands for the tick in the slot file while it waits, and to the next attempt as soon as
 its process starts, before it can reach `claim.sh`; that attempt's lane line names them, and its
 `claim.sh acquire` of a claim it already holds is logged as no new claim (the supervisor's loop
@@ -207,8 +209,10 @@ The runner waits `NET_BACKOFF_S` (default 30 s), doubling at each retry to at mo
 that the agent's usage is under its stand-down point (`harness usage check`) and gives up when it
 is not. A stop sent to the tick while it waits (TERM to its process group) ends it as a stopped
 tick, an `exit=143` trailer and its claims released. The runner gives up `NET_RETRY_S` (default
-1800 s) after an outage's first error, or at `LONG_TICK_BUDGET_MIN` after the tick started, or when
-the usage check fails: the claims go back to the attempt that died, as a failed tick leaves them,
+1800 s) after an outage's first error, or once the tick's own budget has passed since it started
+(`LONG_TICK_BUDGET_MIN` when an issue it holds carries `LONG_LABEL`, which `gh` is asked once the
+network is back, else `TICK_BUDGET_MIN`; the longer one until `gh` answers), or when the usage
+check fails: the claims go back to the attempt that died, as a failed tick leaves them,
 and the slot chains no further tick. An attempt that ran for at least 300 s, or half of
 `NET_RETRY_S` when that is less, had the network back, so its error starts a new outage with a
 bound and a backoff of its own. A claim given up while the harness is held resumes first when the
@@ -222,7 +226,8 @@ which the lock allows.
 
 `harness net` (Starting and stopping in docs/OPERATIONS.md) runs with `NET_CHECK`. A host that
 reaches GitHub only through a proxy has no default route or DNS for it: with `HTTPS_PROXY` or
-`HTTP_PROXY` set and `NET_CHECK` unset, the check is that the proxy resolves and takes a TCP
+`HTTP_PROXY` set, `NET_CHECK` unset and no `NO_PROXY` entry for `api.github.com` (`*`,
+`github.com` or `.github.com` among them), the check is that the proxy resolves and takes a TCP
 connection; set `NET_CHECK=off` where no check fits, and every connection error is retried at once
 on its backoff.
 

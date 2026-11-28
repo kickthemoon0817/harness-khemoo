@@ -19,13 +19,15 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// nothing is ever sent there.
 const ROUTE_PROBES: [&str; 2] = ["192.0.2.1:53", "[2001:db8::1]:53"];
 const PROXY_VARIABLES: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+const NO_PROXY_VARIABLES: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
 #[derive(clap::Args)]
 #[command(after_help = "\
 Prints `up` or `down: <why>`, and exits 0 when up, 1 when down and 2 on a NET_CHECK it does not
 know. NET_CHECK picks the check: `dns`, a default route and api.github.com resolving within 3 s;
 `route`, the default route alone; `off`, always up; `auto` or unset, the proxy that HTTPS_PROXY or
-HTTP_PROXY names when one is set (it resolves and takes a TCP connection within 3 s), else `dns`.
+HTTP_PROXY names when one is set and NO_PROXY does not exempt api.github.com (it resolves and takes
+a TCP connection within 3 s), else `dns`.
 A host that reaches GitHub only through a proxy has neither a default route nor DNS for it.")]
 pub struct Args {
     /// Print the reading as one JSON document.
@@ -54,10 +56,15 @@ pub struct Reading {
 
 pub fn run(args: &Args) -> ExitCode {
     let setting = env_nonempty("NET_CHECK").map(|value| value.to_string_lossy().into_owned());
+    let exempt = NO_PROXY_VARIABLES
+        .iter()
+        .find_map(|name| env_nonempty(name))
+        .is_some_and(|list| exempts(&list.to_string_lossy(), DNS_HOST));
     let proxy = PROXY_VARIABLES
         .iter()
         .find_map(|name| env_nonempty(name))
-        .map(|value| value.to_string_lossy().into_owned());
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|_| !exempt);
     let check = match choose(setting.as_deref(), proxy.as_deref()) {
         Ok(check) => check,
         Err(message) => {
@@ -99,13 +106,28 @@ fn choose(setting: Option<&str>, proxy: Option<&str>) -> Result<Check, String> {
     }
 }
 
+/// Whether a `NO_PROXY` list, `*` or comma-separated hosts and domains (`github.com`,
+/// `.github.com`), sends `host` around the proxy.
+fn exempts(list: &str, host: &str) -> bool {
+    list.split(',').map(str::trim).any(|entry| {
+        let domain = entry.trim_start_matches('.');
+        entry == "*"
+            || (!domain.is_empty()
+                && (host.eq_ignore_ascii_case(domain)
+                    || host
+                        .to_ascii_lowercase()
+                        .ends_with(&format!(".{}", domain.to_ascii_lowercase()))))
+    })
+}
+
 /// The host and port of a proxy URL, `[scheme://][user[:password]@]host[:port][/...]`; the port
 /// defaults to the scheme's.
 fn proxy_of(url: &str) -> Result<(String, u16), String> {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let scheme = scheme.to_ascii_lowercase();
     let rest = rest.split('/').next().unwrap_or_default();
     let authority = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-    let default_port = match scheme {
+    let default_port = match scheme.as_str() {
         "https" => 443,
         s if s.starts_with("socks") => 1080,
         _ => 80,
@@ -240,10 +262,26 @@ mod tests {
     }
 
     #[test]
+    fn no_proxy_exempts_the_api_host() {
+        for list in [
+            "*",
+            "api.github.com",
+            "localhost, .github.com",
+            "GitHub.com",
+        ] {
+            assert!(exempts(list, DNS_HOST), "{list}");
+        }
+        for list in ["", "example.com", "hub.com", ".", "github.com.example"] {
+            assert!(!exempts(list, DNS_HOST), "{list}");
+        }
+    }
+
+    #[test]
     fn reads_a_proxy_url() {
         for (url, host, port) in [
             ("proxy.example:8080", "proxy.example", 8080),
             ("https://proxy.example", "proxy.example", 443),
+            ("HTTPS://proxy.example", "proxy.example", 443),
             ("http://proxy.example", "proxy.example", 80),
             ("socks5://u:p@10.0.0.1", "10.0.0.1", 1080),
             ("http://[2001:db8::2]:3128/", "2001:db8::2", 3128),

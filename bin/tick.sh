@@ -890,12 +890,26 @@ net_release() {
     net_claims=""; net_standin=""
     rm -f "$slot_file"
 }
+# Sets net_budget, once a tick, to its own budget: LONG_TICK_BUDGET_MIN when an issue it holds
+# carries LONG_LABEL, else TICK_BUDGET_MIN, so an API that fails now and then is not retried past
+# it. Left empty while GitHub does not answer, to be asked again before the next retry.
+net_budget_read() {
+    local iss out long=""
+    [ -z "$net_budget" ] || return 0
+    for iss in $net_claims; do
+        out=$( [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN; cd "$TARGET_REPO" \
+            && with_timeout 20 gh issue view "$iss" --repo "${GH_REPO:-}" --json labels \
+                --jq "[.labels[].name] | index(\"$LONG_LABEL\") != null" 2>/dev/null ) || return 0
+        [ "$out" = true ] && long=1
+    done
+    if [ -n "$long" ]; then net_budget=$LONG_TICK_BUDGET_MIN; else net_budget=$TICK_BUDGET_MIN; fi
+}
 # Called when an attempt ended on a connection error. Returns 0 once the same tick may run again:
 # after a backoff from NET_BACKOFF_S doubling to 300 s, with the local network up, the harness
 # neither paused nor held and its agent under its usage stand-down point, all within NET_RETRY_S
-# of the first error and the longest tick budget. Meanwhile the runner stands in for the tick in
-# its slot file and holds its claims, so no other tick resumes them. Returns 1 when it gives up,
-# the claims released; one released while the harness is held resumes first after the hold.
+# of the outage's first error and the tick's own budget. Meanwhile the runner stands in for the
+# tick in its slot file and holds its claims, so no other tick resumes them. Returns 1 when it gives
+# up, the claims released; one released while the harness is held resumes first after the hold.
 net_retry() {
     local now end pause_s why="" iss released fresh n since
     now=$(date +%s); since=$now
@@ -904,7 +918,8 @@ net_retry() {
     fresh=300; [ $(( NET_RETRY_S / 2 )) -lt "$fresh" ] && fresh=$(( NET_RETRY_S / 2 ))
     [ $(( now - run_s )) -ge "$fresh" ] && { net_deadline=""; net_wait=$NET_BACKOFF_S; }
     [ -n "$net_deadline" ] || net_deadline=$(( now + NET_RETRY_S ))
-    end=$(( start_s + LONG_TICK_BUDGET_MIN * 60 ))
+    # Until GitHub has said whether the tick's issue is a long one, the longest budget bounds it.
+    end=$(( start_s + ${net_budget:-$LONG_TICK_BUDGET_MIN} * 60 ))
     [ "$net_deadline" -lt "$end" ] && end=$net_deadline
     net_claims=$(claims_move "$tick_pid" "$$")
     record_tick "$$" "$seat" "$model" "$kind"; net_standin=1
@@ -929,13 +944,17 @@ net_retry() {
         now=$(date +%s)
         if [ "$now" -ge "$end" ]; then
             if [ "$now" -ge "$net_deadline" ]; then why="NET_RETRY_S (${NET_RETRY_S}s) passed"
-            else why="the longest tick budget (${LONG_TICK_BUDGET_MIN} min) passed"; fi
+            else why="the tick's budget (${net_budget:-$LONG_TICK_BUDGET_MIN} min) passed"; fi
             break
         fi
         net_up && ! harness_paused && break
         pause_s=$NET_BACKOFF_S; [ $(( now + pause_s )) -gt "$end" ] && pause_s=$(( end - now ))
         sleep "$pause_s"
     done
+    if [ -z "$why" ]; then
+        net_budget_read
+        [ -n "$net_budget" ] && [ $(( now - start_s )) -ge $(( net_budget * 60 )) ] && why="the tick's budget ($net_budget min) passed"
+    fi
     if [ -z "$why" ]; then
         usage_refresh
         harness_usage check --agent "$seat" >/dev/null 2>&1 || why="its usage is at its stand-down point or unread"
@@ -1106,6 +1125,12 @@ if [ "${1:-}" = "runner" ]; then
     # No free slot: another runner won the race.
     [ -z "$slot" ] && exit 0
     slot_file="$LOCKS/slot$slot.tick"
+    # The runner's own identity, which claim.sh weighs while the slot file still records a dead
+    # tick: the slot lock alone is no sign of the runner, since every child inherits it.
+    runner_file="$LOCKS/slot$slot.runner"
+    read -r rstart rboot < <(proc_identity "$$") \
+        && (umask 077 && printf '%s %s %s\n' "$$" "$rstart" "$rboot" >"$runner_file")
+    trap 'rm -f "$runner_file"' EXIT
     usage_refresh
 
     # A slot does not wait for the next cron firing: when a tick ends early and work is
@@ -1121,7 +1146,7 @@ if [ "${1:-}" = "runner" ]; then
         # next one, which may be another agent's. One that ends on a connection error runs again,
         # the same tick on the same entry (net_retry).
         tried=""; entry=""; rc=0
-        net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""
+        net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""; net_budget=""
         while :; do
             if [ -n "$net_again" ]; then
                 net_again=""

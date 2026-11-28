@@ -55,6 +55,11 @@ if [ "\$1" = net ]; then
 fi
 exec "$HARNESS_BIN" "\$@"
 EOF
+# gh answers whether an issue carries the long label from $H/long.
+cat > "$H/fakebin/gh" <<EOF
+#!/usr/bin/env bash
+[ -e "$H/long" ] && echo true || echo false
+EOF
 cat > "$H/fakebin/crontab" <<'EOF'
 #!/usr/bin/env bash
 echo "*/2 * * * * $HARNESS_HOME/bin/tick.sh"
@@ -245,6 +250,13 @@ for mode in ctxwin limitnet; do
     check "codex: $mode is not retried as a connection error" \
         '[ "$(cat "$H/attempts")" = 1 ] && ! grep -q "connection error" "$LOG" 2>/dev/null' "$(state)"
 done
+
+# An API that fails now and then: each failure is a new outage, but the tick's own budget bounds them.
+fresh $(printf 'slowneterr %.0s' $(seq 25))
+env_file claude:model-a NET_RETRY_S=4 TICK_BUDGET_MIN=1 LONG_TICK_BUDGET_MIN=3
+start=$(date +%s); runner; took=$(( $(date +%s) - start ))
+check "a flapping API is retried no longer than the tick's own budget" \
+    'grep -q "gives up on connection error [0-9]*: the tick.s budget (1 min) passed" "$LOG" && [ "$took" -lt 90 ]' "took=${took}s $(state)"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
