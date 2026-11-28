@@ -91,6 +91,16 @@
         }
     }
 
+    // A scroll area takes the keyboard only while it overflows; a tab stop on one that cannot
+    // scroll would be an empty stop. Patching restores the markup's attributes, so this reruns.
+    function markScrollers() {
+        for (const area of document.querySelectorAll(".scroll,.hscroll,.flow-scroll")) {
+            const overflows = area.scrollHeight > area.clientHeight || area.scrollWidth > area.clientWidth;
+            if (overflows) area.tabIndex = 0;
+            else area.removeAttribute("tabindex");
+        }
+    }
+
     async function poll() {
         clearTimeout(timer);
         if (polling || document.hidden) return;
@@ -137,6 +147,7 @@
             console.warn("Dashboard update deferred", error.message);
         } finally {
             polling = false;
+            markScrollers();
             if (!document.hidden) {
                 updateAges();
                 timer = setTimeout(poll, interval);
@@ -148,6 +159,8 @@
         clearTimeout(timer);
         if (!document.hidden) poll();
     });
+    addEventListener("resize", markScrollers);
+    markScrollers();
     updateAges();
     if (!document.hidden) timer = setTimeout(poll, interval);
 })();
