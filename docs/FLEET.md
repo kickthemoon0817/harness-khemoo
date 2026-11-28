@@ -249,15 +249,18 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   any `lane` one, every `lane` one before any `work` one, a `work` waiter counting as `lane` once
   it has waited `aging_s` (600 by default) and never above `landing`. Within a class, the waiter
   whose project holds fewer leases at that resource goes first, then the one that has waited
-  longest.
+  longest. A waiter that gives its wait up and queues again with the same `key`, as the hub does
+  to place a request again, keeps the time it first queued.
 - **Renewal.** `lease_renew` with the lease's token extends it to `ttl_s` from fleetd's receipt.
   One that arrives after the expiry is `expired`, as is one for a lease that has already ended;
   one with another token is `not_found`. Past the resource's `max_hold_s` renewal is `forbidden`,
   and the lease runs out at its expiry.
 - **Release.** `lease_release` with the token ends it; its slot goes to the next waiter.
 - **The holder on its own device.** When the holder's `boot_id` is the device's own, fleetd
-  checks every second that a process with its `pid` and `start_ticks` still runs, and ends the
-  lease at once when none does; an acquire for such a holder that is not running is `forbidden`.
+  checks every second that a process with its `pid` and `start_ticks` still runs. Once none does,
+  it renews the lease no more: a renewal is `expired`, so the command, which can outlive its tick,
+  fences itself, and the slot frees when the lease is released or runs out, never before. An
+  acquire for such a holder that is not running is `forbidden`.
 - **Limits.** fleetd refuses an acquire, `forbidden`, when the client already holds or waits for
   `max_per_client` leases, or the holder (its boot, pid and start time) `max_per_holder`, and
   answers `busy` when `max_waiters` acquires already wait. It counts by the authenticated client
@@ -633,13 +636,18 @@ A lease must never have two holders, nor outlive its holder.
 - **The holder fences itself.** A lease that is not renewed ends `ttl_s` after the last renewal
   fleetd received. The holder renews every quarter of `ttl_s` and checks before each renewal that
   its command is still the process it started; once renewals have failed for half of `ttl_s`,
-  counted on the monotonic clock from the send of the last one that succeeded, it sends TERM to
+  counted from the send of the last one that succeeded on the monotonic clock and on the wall
+  clock, whichever reaches it first (the monotonic one stands still while a host is suspended), it
+  sends TERM to
   the command's process group, and KILL after at most a quarter of `ttl_s`. A renewal answered
   `expired` or `not_found` stops the command at once. The command is therefore gone at three
   quarters of `ttl_s` after the last renewal fleetd could have received, before it can hand the
   slot on.
 - **fleetd checks the holder on its own device.** A holder whose boot id is the device's is
-  checked every second by its pid and start time; once no such process runs, its leases end.
+  checked every second by its pid and start time; once no such process runs, its leases are
+  renewed no more, and their slots free when they are released or run out.
+- **A grant never waits on a client that is gone.** A grant whose connection closes before it is
+  sent, or that reaches a waiter whose connection has closed, is given back at once.
 - **The generation** goes into the holder's environment as `FLEET_LEASE_GEN`, so whatever the
   holder drives and can compare generations can refuse a holder that was fenced.
 - **Durable before the answer.** A grant, renewal or release is synced to disk before it is

@@ -863,6 +863,14 @@ async fn a_revision_2_hub_works_with_revision_0_and_1_devices() {
         assert_eq!(doc["devices"][d]["error"]["code"], "not_supported", "{doc}");
     }
     assert_eq!(doc["devices"][2]["ok"], true);
+    // Asking for the lease role, which they cannot decode, they are still told apart cleanly.
+    let detail = json(&run_fleet(&config, &["leases", "--json", "--detail"], b"", &[]).await);
+    for d in 0..2 {
+        assert_eq!(
+            detail["devices"][d]["error"]["code"], "not_supported",
+            "{detail}"
+        );
+    }
 
     let reg = registry(&config);
     let devices: Vec<_> = reg.devices.iter().collect();
@@ -871,4 +879,22 @@ async fn a_revision_2_hub_works_with_revision_0_and_1_devices() {
         .unwrap();
     assert_eq!(held.device.name.as_str(), "new");
     drop(daemons);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_checked_for_a_while_refreshes_before_its_command_starts() {
+    let dir = TempDir::new();
+    let d = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, GPU, fleetd_bin()).await;
+    let config = write_config(dir.path(), &local("dev-a", &d));
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let mut held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
+        .await
+        .unwrap();
+    // Past half the TTL since the grant, as slow post-grant checks would leave it.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    held.refresh(reg.timeouts).await.unwrap();
+    let child = fleet::lease::spawn(sh(dir.path(), "sleep 1"), &held).unwrap();
+    let ended = held.run(child, reg.timeouts).await;
+    assert_eq!(exit_code(&ended), Some(0), "{ended:?}");
 }

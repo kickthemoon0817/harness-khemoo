@@ -782,7 +782,7 @@ async fn jobs_and_records_are_not_supported_yet() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lease_ends_when_its_holder_on_this_device_is_gone() {
+async fn a_lease_whose_holder_on_this_device_is_gone_is_not_renewed_nor_handed_on_early() {
     let dir = TempDir::new();
     let running = start(&config(&dir, "", GPU)).await;
     let mut child = std::process::Command::new("sleep")
@@ -808,20 +808,30 @@ async fn a_lease_ends_when_its_holder_on_this_device_is_gone() {
     conn.send(&json!({"id": 1, "body": body.clone()}))
         .await
         .unwrap();
-    granted(&mut conn, 1).await;
+    let g = granted(&mut conn, 1).await;
     child.kill().unwrap();
     child.wait().unwrap();
-    let mut held = 1;
-    for _ in 0..50 {
-        held = list(&mut conn).await["resources"][0]["held"]
-            .as_u64()
-            .unwrap();
-        if held == 0 {
+    // Within a sweep or two the holder is found gone: its command, which may outlive it, is
+    // told the lease has ended at its next renewal, and so fences itself.
+    let mut code = "";
+    for n in 0..50 {
+        code = match renew(&mut conn, 10 + n, &g, g.token.as_str()).await.body {
+            ResponseBody::Error(e) => e.code.as_str(),
+            _ => "renewed",
+        };
+        if code != "renewed" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(held, 0, "the dead holder's lease ended before its TTL");
+    assert_eq!(code, "expired");
+    // The slot is not another's until the command has been fenced and the lease released.
+    assert_eq!(list(&mut conn).await["resources"][0]["held"], 1);
+    assert!(matches!(
+        release(&mut conn, 90, &g).await.body,
+        ResponseBody::Released { .. }
+    ));
+    assert_eq!(list(&mut conn).await["resources"][0]["held"], 0);
     // A holder that names this device but is no live process is refused outright.
     let resp = ask(&mut conn, 2, body).await;
     assert_eq!(error_code(&resp.body), "forbidden");
@@ -889,4 +899,66 @@ async fn an_unreadable_leases_file_stops_the_daemon_from_starting() {
     let cfg = Config::parse(&config(&dir, "", GPU)).unwrap();
     let e = fleetd::server::start(cfg, None).await.err().unwrap();
     assert!(format!("{e:#}").contains("leases.json"), "{e:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiter_that_queues_again_with_its_key_keeps_its_age() {
+    let dir = TempDir::new();
+    let running = start(&long_config(&dir, "aging_s = 2", GPU)).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p0", "k0", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut holder, 1).await;
+    // The work waiter gives its wait up after a second, as the hub does to place it again.
+    let mut first = lease_conn(&running).await;
+    let mut resp = ask(&mut first, 1, acquire(101, "p1", "w101", "work", 1)).await;
+    while matches!(resp.body, ResponseBody::Waiting {}) {
+        resp = next(&mut first).await;
+    }
+    assert_eq!(error_code(&resp.body), "busy");
+    let mut waiters = queue(&running, &mut holder, &[(102, "p2", "lane")]).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Queued again with the same key, it counts from its first wait: aged into lane, and older.
+    let again = queue(&running, &mut holder, &[(101, "p1", "work")]).await;
+    waiters.extend(again);
+    let mut left = vec![0, 1];
+    let (i, _) = served(&mut holder, &g, &mut waiters, &mut left).await;
+    assert_eq!(i, 1);
+    running.shutdown().await;
+}
+
+#[test]
+fn a_grant_that_reaches_a_waiter_already_gone_is_given_back() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::set_permissions(dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = std::sync::Arc::new(Config::parse(&config(&dir, "", GPU)).unwrap());
+    let leases = fleetd::leases::Leases::open(cfg, None).unwrap();
+    let spec = |pid: u32, key: &str, wait_s: u64| {
+        let mut body = acquire(pid, "p", key, "work", wait_s);
+        body.as_object_mut().unwrap().remove("op");
+        serde_json::from_value::<fleet_proto::AcquireSpec>(body).unwrap()
+    };
+    let now = std::time::Instant::now();
+    let fleetd::leases::Acquired::Granted(first) =
+        leases.acquire(spec(100, "k1", 0), "unix", now).unwrap()
+    else {
+        panic!("the free slot was not granted")
+    };
+    let fleetd::leases::Acquired::Waiting(wait) =
+        leases.acquire(spec(101, "k2", 60), "unix", now).unwrap()
+    else {
+        panic!("the held slot was granted")
+    };
+    // The slot frees and goes to the waiter, whose connection closes before it reads it.
+    leases.release(&first.lease, &first.token, now).unwrap();
+    assert_eq!(leases.list(false, now).0[0].held, 1);
+    drop(wait);
+    assert_eq!(
+        leases.list(false, now).0[0].held,
+        0,
+        "no slot is held for a waiter that is gone"
+    );
 }

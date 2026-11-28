@@ -674,6 +674,13 @@ impl Daemon {
         }
     }
 
+    fn unsent(&self, grant: fleet_proto::Grant) -> Unsent {
+        Unsent {
+            leases: Arc::clone(&self.leases),
+            grant: Some(grant),
+        }
+    }
+
     /// Runs a `lease_acquire`: a grant at once, or `waiting` frames every `keepalive_s` until
     /// a slot frees or `wait_s` passes. The waiter leaves the queue when this ends, as it does
     /// when the connection closes.
@@ -681,16 +688,23 @@ impl Daemon {
         let wait_for = Duration::from_secs(spec.wait_s.get().into());
         let leases = Arc::clone(&self.leases);
         let client = peer.client_id();
-        let got =
-            tokio::task::spawn_blocking(move || leases.acquire(spec, &client, Instant::now()))
-                .await
-                .unwrap_or_else(|_| Err(lost()));
+        // A grant is guarded from the moment it is made, so one whose request was abandoned
+        // while it was being made is given back too.
+        let got = tokio::task::spawn_blocking(move || {
+            let made = leases.acquire(spec, &client, Instant::now());
+            made.map(|a| match a {
+                Acquired::Granted(grant) => Ok(Unsent {
+                    leases,
+                    grant: Some(grant),
+                }),
+                Acquired::Waiting(wait) => Err(wait),
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err(lost()));
         let mut wait = match got {
-            Ok(Acquired::Granted(grant)) => {
-                reply.send(ResponseBody::Granted(grant)).await;
-                return;
-            }
-            Ok(Acquired::Waiting(wait)) => wait,
+            Ok(Ok(unsent)) => return hand_over(&reply, unsent).await,
+            Ok(Err(wait)) => wait,
             Err(e) => {
                 reply.send(ResponseBody::Error(e)).await;
                 return;
@@ -702,26 +716,30 @@ impl Daemon {
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
         loop {
             tokio::select! {
-                got = &mut wait.rx => {
-                    let body = match got {
-                        Ok(Ok(grant)) => ResponseBody::Granted(grant),
-                        Ok(Err(e)) => ResponseBody::Error(e),
-                        Err(_) => ResponseBody::Error(lost()),
-                    };
-                    reply.send(body).await;
+                got = wait.granted() => {
+                    match got {
+                        Ok(grant) => hand_over(&reply, self.unsent(grant)).await,
+                        Err(e) => drop(reply.send(ResponseBody::Error(e)).await),
+                    }
                     return;
                 }
                 () = &mut deadline => {
                     // A grant made in the same instant is the holder's; otherwise it is busy.
-                    let body = match wait.give_up() {
-                        Some(Ok(grant)) => ResponseBody::Granted(grant),
-                        Some(Err(e)) => ResponseBody::Error(e),
-                        None => ResponseBody::Error(WireError::new(
-                            ErrorCode::Busy,
-                            "no matching slot freed within wait_s",
-                        )),
-                    };
-                    reply.send(body).await;
+                    let left = tokio::task::spawn_blocking(move || wait.give_up())
+                        .await
+                        .unwrap_or_else(|_| Some(Err(lost())));
+                    match left {
+                        Some(Ok(grant)) => hand_over(&reply, self.unsent(grant)).await,
+                        Some(Err(e)) => drop(reply.send(ResponseBody::Error(e)).await),
+                        None => drop(
+                            reply
+                                .send(ResponseBody::Error(WireError::new(
+                                    ErrorCode::Busy,
+                                    "no matching slot freed within wait_s",
+                                )))
+                                .await,
+                        ),
+                    }
                     return;
                 }
                 _ = beat.tick() => {
@@ -865,6 +883,34 @@ impl Daemon {
                 }
             }
         }
+    }
+}
+
+/// A grant on its way to its client. Dropped before it is handed over, as when the
+/// connection closes first, it is given back, so no slot is held for a client that is gone.
+struct Unsent {
+    leases: Arc<Leases>,
+    grant: Option<fleet_proto::Grant>,
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if let Some(g) = self.grant.take() {
+            let leases = Arc::clone(&self.leases);
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = leases.release(&g.lease, &g.token, Instant::now());
+            }));
+        }
+    }
+}
+
+/// Sends the grant, giving it back if the connection is gone first.
+async fn hand_over(reply: &Reply, mut unsent: Unsent) {
+    let Some(grant) = unsent.grant.clone() else {
+        return;
+    };
+    if reply.send(ResponseBody::Granted(grant)).await {
+        unsent.grant = None;
     }
 }
 

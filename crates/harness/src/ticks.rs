@@ -261,11 +261,16 @@ pub struct Enclosing {
     pub slot: Option<u32>,
     /// The kind its slot file records; a session's tick file records none.
     pub kind: Option<Kind>,
+    /// For a tick fleetd started, its session: the name of the directory its tick file is in,
+    /// which fleetd names after the session.
+    pub session: Option<String>,
     pub age_s: u64,
 }
 
-/// The tick above process `from`, from the slot files under `state` and the tick file
-/// `session_tick` names, if any. Only files of this user count, as for [`scan`].
+/// The tick above process `from`: the nearest ancestor a slot file under `state` records,
+/// else the one the tick file `session_tick` names, if any. A slot file comes first, so a
+/// tick of this host's runner cannot pass for a session by naming a file of its own. Only
+/// files of this user count, as for [`scan`].
 pub fn enclosing(
     state: &Path,
     session_tick: Option<&Path>,
@@ -285,7 +290,7 @@ fn enclosing_in(
     let own = |path: &Path| {
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.uid() == uid)
     };
-    let mut recorded: Vec<(u32, u64, Option<u32>, Option<Kind>)> = Vec::new();
+    let mut slots: Vec<(u32, u64, u32, Kind)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(state.join("locks")) {
         for entry in entries.take(LOCKS_LIMIT).flatten() {
             let Some(slot) = entry.file_name().to_str().and_then(|n| {
@@ -305,55 +310,77 @@ fn enclosing_in(
                 .and_then(|t| Record::parse(&t))
                 .filter(|r| r.boot_id == boot)
             {
-                recorded.push((r.pid, r.start_ticks, Some(slot), Some(r.kind)));
+                slots.push((r.pid, r.start_ticks, slot, r.kind));
             }
         }
     }
-    if let Some(path) = session_tick.filter(|p| own(p))
-        && let Some(text) = read_regular(path, SLOT_FILE_LIMIT)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-    {
-        let mut fields = text.split_whitespace();
-        if let (Some(Ok(pid)), Some(Ok(start)), Some(b)) = (
-            fields.next().map(str::parse::<u32>),
-            fields.next().map(str::parse::<u64>),
-            fields.next(),
-        ) && b == boot
-        {
-            recorded.push((pid, start, None, None));
-        }
+    let found = |pid: u32, start: u64, slot, kind, session| -> io::Result<Enclosing> {
+        let uptime = uptime_s(proc_root)?;
+        #[allow(clippy::cast_precision_loss)]
+        let started = start as f64 / rustix::param::clock_ticks_per_second() as f64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let age_s = (uptime - started).max(0.0) as u64;
+        Ok(Enclosing {
+            pid,
+            start_ticks: start,
+            boot_id: boot.clone(),
+            slot,
+            kind,
+            session,
+            age_s,
+        })
+    };
+    let recorded: Vec<(u32, u64)> = slots.iter().map(|r| (r.0, r.1)).collect();
+    if let Some((pid, start)) = nearest(proc_root, from, &recorded) {
+        let &(_, _, slot, kind) = slots
+            .iter()
+            .find(|r| r.0 == pid && r.1 == start)
+            .expect("nearest returns a recorded process");
+        return found(pid, start, Some(slot), Some(kind), None).map(Some);
     }
+    let Some(path) = session_tick.filter(|p| own(p)) else {
+        return Ok(None);
+    };
+    let Some(text) = read_regular(path, SLOT_FILE_LIMIT)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    else {
+        return Ok(None);
+    };
+    let mut fields = text.split_whitespace();
+    let (Some(Ok(pid)), Some(Ok(start)), Some(b)) = (
+        fields.next().map(str::parse::<u32>),
+        fields.next().map(str::parse::<u64>),
+        fields.next(),
+    ) else {
+        return Ok(None);
+    };
+    if b != boot || nearest(proc_root, from, &[(pid, start)]).is_none() {
+        return Ok(None);
+    }
+    let session = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned());
+    found(pid, start, None, None, session).map(Some)
+}
+
+/// The nearest of `from` and its ancestors whose pid and start time are one of `recorded`.
+fn nearest(proc_root: &Path, from: u32, recorded: &[(u32, u64)]) -> Option<(u32, u64)> {
     let mut pid = from;
     for _ in 0..64 {
         if pid <= 1 {
-            break;
+            return None;
         }
-        let Some((ppid, start)) =
-            read_limited(&proc_root.join(pid.to_string()).join("stat"), STAT_LIMIT)
-                .ok()
-                .and_then(|stat| Some((parse_ppid(&stat)?, parse_start(&stat)?)))
-        else {
-            break;
-        };
-        if let Some(&(_, _, slot, kind)) = recorded.iter().find(|r| r.0 == pid && r.1 == start) {
-            let uptime = uptime_s(proc_root)?;
-            #[allow(clippy::cast_precision_loss)]
-            let started = start as f64 / rustix::param::clock_ticks_per_second() as f64;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let age_s = (uptime - started).max(0.0) as u64;
-            return Ok(Some(Enclosing {
-                pid,
-                start_ticks: start,
-                boot_id: boot,
-                slot,
-                kind,
-                age_s,
-            }));
+        let (ppid, start) = read_limited(&proc_root.join(pid.to_string()).join("stat"), STAT_LIMIT)
+            .ok()
+            .and_then(|stat| Some((parse_ppid(&stat)?, parse_start(&stat)?)))?;
+        if recorded.contains(&(pid, start)) {
+            return Some((pid, start));
         }
         pid = ppid;
     }
-    Ok(None)
+    None
 }
 
 /// The parent pid, field 4 of `/proc/<pid>/stat`.
@@ -484,7 +511,9 @@ mod tests {
         }
         std::fs::create_dir_all(root.join("state/locks")).unwrap();
         for (path, text) in files {
-            std::fs::write(root.join("state").join(path), text).unwrap();
+            let path = root.join("state").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         root
     }
@@ -515,6 +544,7 @@ mod tests {
                 boot_id: "b00t".to_owned(),
                 slot: Some(2),
                 kind: Some(Kind::Lane),
+                session: None,
                 age_s: age,
             }
         );
@@ -533,21 +563,31 @@ mod tests {
     }
 
     #[test]
-    fn on_a_device_the_session_tick_file_names_the_tick() {
+    fn on_a_device_the_session_tick_file_names_the_tick_but_a_slot_file_comes_first() {
         let root = fixture(
             "session",
-            &[(300, 100, 9), (100, 1, 42)],
-            &[("tick", "100 42 b00t\n")],
+            &[(300, 200, 9), (200, 100, 8), (100, 1, 42)],
+            &[("d-1-ab/tick", "100 42 b00t\n")],
         );
-        let found = enclosing_in(
-            &root.join("proc"),
-            &root.join("state"),
-            Some(&root.join("state/tick")),
-            300,
+        let tick = root.join("state/d-1-ab/tick");
+        let found = enclosing_in(&root.join("proc"), &root.join("state"), Some(&tick), 300)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.pid, found.slot, found.kind, found.session.as_deref()),
+            (100, None, None, Some("d-1-ab"))
+        );
+        // A session file naming a nearer process does not beat the slot file of this host's tick.
+        std::fs::write(&tick, "200 8 b00t\n").unwrap();
+        std::fs::write(
+            root.join("state/locks/slot1.tick"),
+            "100 42 b00t fake m landing\n",
         )
-        .unwrap()
         .unwrap();
-        assert_eq!((found.pid, found.slot, found.kind), (100, None, None));
+        let found = enclosing_in(&root.join("proc"), &root.join("state"), Some(&tick), 300)
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.pid, found.slot), (100, Some(1)));
         let _ = std::fs::remove_dir_all(root);
     }
 

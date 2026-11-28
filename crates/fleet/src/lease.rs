@@ -3,12 +3,14 @@
 //! The holder fences itself: it renews every quarter of the TTL, and once renewals have failed
 //! for half of it, measured on the monotonic clock from the send of the last one that
 //! succeeded, it stops the command's process group, TERM and then KILL. fleetd ends the lease
-//! only after the whole TTL, so the command is gone before the slot can be another's.
+//! only after the whole TTL, so the command is gone before the slot can be another's. The wall
+//! clock is checked too, since the monotonic one stands still while the host is suspended and
+//! the device's does not; a wall clock set forward only fences early.
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::process::ExitStatus;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fleet_proto::{
     AcquireSpec, ErrorCode, Grant, Holder, IdempotencyKey, LabelMatch, LeaseId, LeaseInfo,
@@ -48,8 +50,10 @@ pub struct Held<'a> {
     pub device: &'a Device,
     pub grant: Grant,
     mux: Option<Mux>,
-    /// When the acquire that got it was sent: the start of its first deadline.
-    sent: Instant,
+    /// When the last request that extended it, the acquire or a renewal, was sent: what its
+    /// deadline counts from, on both clocks.
+    renewed: Instant,
+    renewed_wall: SystemTime,
 }
 
 /// One device's lease answer, for placement.
@@ -170,8 +174,7 @@ async fn ask<'a>(
     wait: Duration,
 ) -> Result<Held<'a>, WireError> {
     let mux = Mux::connect(device, timeouts, Role::Lease).await?;
-    let wait_s =
-        WaitSecs::try_from(wait.as_secs()).unwrap_or(WaitSecs::try_from(3600).unwrap_or_default());
+    let wait_s = WaitSecs::try_from(wait.as_secs().min(WaitSecs::MAX.into())).unwrap_or_default();
     let spec = AcquireSpec {
         kind: want.kind,
         matches: want.matches.clone(),
@@ -181,6 +184,7 @@ async fn ask<'a>(
         wait_s,
     };
     let sent = Instant::now();
+    let sent_wall = SystemTime::now();
     let mut frames = mux.start(RequestBody::LeaseAcquire(spec)).await?;
     let grant = loop {
         match timeout(timeouts.stream_idle, frames.recv()).await {
@@ -201,7 +205,8 @@ async fn ask<'a>(
         device,
         grant,
         mux: Some(mux),
-        sent,
+        renewed: sent,
+        renewed_wall: sent_wall,
     };
     if let Err(e) = check(&held.grant, want.kind) {
         held.release().await;
@@ -261,8 +266,10 @@ impl Held<'_> {
         let every = ttl / 4;
         let fence_after = ttl / 2;
         let grace = (ttl / 4).min(MAX_GRACE);
-        let mut last_ok = self.sent;
-        let mut next = self.sent + every;
+        let mut last_ok = self.renewed;
+        let mut last_ok_wall = self.renewed_wall;
+        let mut next = self.renewed + every;
+        let mut wall = tokio::time::interval(Duration::from_secs(1));
         let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
             signal(SignalKind::terminate()),
             signal(SignalKind::interrupt()),
@@ -287,11 +294,14 @@ impl Held<'_> {
                         Ended::Exited,
                     );
                 }
-                () = sleep_until(last_ok + fence_after) => {
-                    break WireError::new(
-                        ErrorCode::Timeout,
-                        format!("no renewal succeeded for {}s, half the lease's TTL", fence_after.as_secs()),
-                    );
+                () = sleep_until(last_ok + fence_after) => break overdue(fence_after),
+                _ = wall.tick() => {
+                    if SystemTime::now()
+                        .duration_since(last_ok_wall)
+                        .is_ok_and(|d| d >= fence_after)
+                    {
+                        break overdue(fence_after);
+                    }
                 }
                 () = sleep_until(next) => {
                     // A command that has exited cannot be renewed for; its exit is taken above.
@@ -300,10 +310,12 @@ impl Held<'_> {
                         continue;
                     }
                     let attempt = Instant::now();
+                    let attempt_wall = SystemTime::now();
                     let limit = (last_ok + fence_after).saturating_duration_since(attempt);
                     match timeout(limit, self.renew(timeouts)).await {
                         Ok(Ok(())) => {
                             last_ok = attempt;
+                            last_ok_wall = attempt_wall;
                             next = attempt + every;
                         }
                         Ok(Err(e)) if matches!(e.code, ErrorCode::Expired | ErrorCode::NotFound) => break e,
@@ -318,6 +330,16 @@ impl Held<'_> {
         stop_group(&mut child, pgid, grace).await;
         self.release().await;
         Ended::Fenced(lost)
+    }
+
+    /// Renews once now: for a holder that has spent time on its own checks since the grant,
+    /// so its command starts with the whole TTL ahead.
+    pub async fn refresh(&mut self, timeouts: Timeouts) -> Result<(), WireError> {
+        let (attempt, attempt_wall) = (Instant::now(), SystemTime::now());
+        self.renew(timeouts).await?;
+        self.renewed = attempt;
+        self.renewed_wall = attempt_wall;
+        Ok(())
     }
 
     async fn renew(&mut self, timeouts: Timeouts) -> Result<(), WireError> {
@@ -380,6 +402,16 @@ pub async fn release_once(device: &Device, id: &LeaseId, token: &fleet_proto::Ho
         };
         let _ = mux.call(body, timeouts.request).await;
     }
+}
+
+fn overdue(fence_after: Duration) -> WireError {
+    WireError::new(
+        ErrorCode::Timeout,
+        format!(
+            "no renewal succeeded for {}s, half the lease's TTL",
+            fence_after.as_secs()
+        ),
+    )
 }
 
 fn pass_on(pgid: Pid) {

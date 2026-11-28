@@ -7,7 +7,7 @@
 //! lease the lesser of what it had left and the TTL, so a wall clock set back can never stretch
 //! one. Waiters live only in memory: a restart drops them, and their holders ask again.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
@@ -29,6 +29,10 @@ use crate::unix_now;
 const FILE: &str = "leases.json";
 /// The leases file holds at most a few hundred leases; anything larger is not one fleetd wrote.
 const MAX_FILE: u64 = 16 << 20;
+/// How long, and for how many requests, a first queueing is remembered: past the longest wait,
+/// and bounded however many keys clients make.
+const FIRST_SEEN_KEPT: Duration = Duration::from_secs(2 * 3600);
+const FIRST_SEEN_MAX: usize = 4096;
 /// How many ended lease ids are remembered, so a renewal that comes late is told `expired`
 /// rather than `not_found`.
 const GONE_KEPT: usize = 1024;
@@ -54,6 +58,9 @@ struct State {
     waiters: Vec<Waiter>,
     next_waiter: u64,
     gone: VecDeque<LeaseId>,
+    /// When each (client, key) first queued: a holder that gives up a wait and queues again,
+    /// as the hub does to place a request again, keeps its age.
+    first_seen: HashMap<(String, IdempotencyKey), Instant>,
 }
 
 struct Lease {
@@ -68,6 +75,10 @@ struct Lease {
     expires: Instant,
     /// Past it, renewal is refused.
     hold_until: Instant,
+    /// Its holder ran on this device and is gone. The slot stays held until the lease runs
+    /// out or is released, since its command may outlive the holder until it is fenced, but
+    /// no renewal is granted.
+    orphaned: bool,
 }
 
 struct Waiter {
@@ -81,36 +92,52 @@ struct Waiter {
 /// What an acquire got.
 pub enum Acquired {
     Granted(Grant),
-    /// No slot was free: the grant arrives on `rx`. Dropping it, as a closed connection does,
-    /// takes the waiter out of the queue.
+    /// No slot was free: the grant arrives through the [`Wait`].
     Waiting(Wait),
 }
 
+/// A queued acquire. Dropping it, as a closed connection does, takes it out of the queue and
+/// gives back a grant that reached it too late, so no slot is held for a waiter that is gone.
 pub struct Wait {
-    pub rx: oneshot::Receiver<Result<Grant, WireError>>,
-    _guard: WaiterGuard,
-}
-
-impl Wait {
-    /// Leaves the queue, returning a grant made before it did.
-    pub fn give_up(self) -> Option<Result<Grant, WireError>> {
-        let Self {
-            mut rx,
-            _guard: guard,
-        } = self;
-        drop(guard);
-        rx.try_recv().ok()
-    }
-}
-
-struct WaiterGuard {
+    rx: Option<oneshot::Receiver<Result<Grant, WireError>>>,
     leases: Arc<Leases>,
     id: u64,
 }
 
-impl Drop for WaiterGuard {
+impl Wait {
+    /// The grant, once a slot frees for this waiter.
+    pub async fn granted(&mut self) -> Result<Grant, WireError> {
+        let Some(rx) = self.rx.as_mut() else {
+            return Err(err(ErrorCode::Internal, "the wait has ended"));
+        };
+        let got = rx.await;
+        self.rx = None;
+        got.unwrap_or_else(|_| Err(err(ErrorCode::Internal, "the waiter was dropped")))
+    }
+
+    /// Leaves the queue, returning a grant made before it did. It takes the leases' lock.
+    pub fn give_up(mut self) -> Option<Result<Grant, WireError>> {
+        self.leases.leave(self.id);
+        self.rx.take().and_then(|mut rx| rx.try_recv().ok())
+    }
+}
+
+impl Drop for Wait {
     fn drop(&mut self) {
-        self.leases.state().waiters.retain(|w| w.id != self.id);
+        let leases = Arc::clone(&self.leases);
+        let id = self.id;
+        let rx = self.rx.take();
+        let leave = move || {
+            leases.leave(id);
+            if let Some(Ok(Ok(grant))) = rx.map(|mut rx| rx.try_recv()) {
+                let _ = leases.release(&grant.lease, &grant.token, Instant::now());
+            }
+        };
+        // Off the async workers: the lock can be held across a sync to disk.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(leave)),
+            Err(_) => leave(),
+        }
     }
 }
 
@@ -189,6 +216,7 @@ impl Leases {
             waiters: Vec::new(),
             next_waiter: 0,
             gone: VecDeque::new(),
+            first_seen: HashMap::new(),
         };
         let index = |name: &ResourceName| cfg.resources.iter().position(|r| &r.name == name);
         for (name, generation) in &saved.generations {
@@ -227,6 +255,7 @@ impl Leases {
                     hash: l.holder_hash,
                     expires: now + left,
                     hold_until: now + hold_left,
+                    orphaned: false,
                 },
             );
         }
@@ -342,20 +371,33 @@ impl Leases {
         let (tx, rx) = oneshot::channel();
         st.next_waiter += 1;
         let id = st.next_waiter;
+        st.first_seen
+            .retain(|_, at| now.saturating_duration_since(*at) < FIRST_SEEN_KEPT);
+        let seen = (client.to_owned(), spec.key.clone());
+        let since = match st.first_seen.get(&seen) {
+            Some(at) => *at,
+            None if st.first_seen.len() < FIRST_SEEN_MAX => {
+                *st.first_seen.entry(seen).or_insert(now)
+            }
+            None => now,
+        };
         st.waiters.push(Waiter {
             id,
             spec,
             client: client.to_owned(),
-            since: now,
+            since,
             tx,
         });
         Ok(Acquired::Waiting(Wait {
-            rx,
-            _guard: WaiterGuard {
-                leases: Arc::clone(self),
-                id,
-            },
+            rx: Some(rx),
+            leases: Arc::clone(self),
+            id,
         }))
+    }
+
+    /// Takes waiter `id` out of the queue, if it is still in it.
+    fn leave(&self, id: u64) {
+        self.state().waiters.retain(|w| w.id != id);
     }
 
     /// Extends a lease by the TTL. A lease past its expiry is gone, `expired`, even if the
@@ -363,12 +405,18 @@ impl Leases {
     pub fn renew(&self, id: &LeaseId, token: &HolderToken, now: Instant) -> Result<u64, WireError> {
         let mut st = self.state();
         let lease = held(&st, id, token)?;
-        let (expires, hold_until) = (lease.expires, lease.hold_until);
+        let (expires, hold_until, orphaned) = (lease.expires, lease.hold_until, lease.orphaned);
         if expires <= now {
             self.end(&mut st, id, now);
             return Err(err(
                 ErrorCode::Expired,
                 "the lease ran out before the renewal",
+            ));
+        }
+        if orphaned {
+            return Err(err(
+                ErrorCode::Expired,
+                "the lease's holder on this device is gone",
             ));
         }
         if hold_until <= now {
@@ -406,21 +454,29 @@ impl Leases {
         }
     }
 
-    /// Ends leases that ran out, and, for holders on this device, those whose holder is gone.
+    /// Ends leases that ran out, and stops renewing those whose holder on this device is
+    /// gone: their slot frees when they run out or are released, once their command, which
+    /// can outlive the holder, has been fenced.
     pub fn sweep(&self, now: Instant) {
         let mut st = self.state();
         self.sweep_locked(&mut st, now);
     }
 
     fn sweep_locked(&self, st: &mut State, now: Instant) {
+        for (id, l) in &mut st.leases {
+            if !l.orphaned && self.is_local(&l.holder) && !alive(&l.holder) {
+                tracing::info!(lease = %id, "the lease's holder is gone; it will not be renewed");
+                l.orphaned = true;
+            }
+        }
         let doomed: Vec<LeaseId> = st
             .leases
             .iter()
-            .filter(|(_, l)| l.expires <= now || (self.is_local(&l.holder) && !alive(&l.holder)))
+            .filter(|(_, l)| l.expires <= now)
             .map(|(id, _)| id.clone())
             .collect();
         for id in doomed {
-            tracing::info!(lease = %id, "lease ended: it ran out, or its holder is gone");
+            tracing::info!(lease = %id, "lease ended: it ran out");
             self.end(st, &id, now);
         }
     }
@@ -508,6 +564,7 @@ impl Leases {
             hash,
             expires: now + self.cfg.leases.ttl,
             hold_until: now + self.resource(i).max_hold,
+            orphaned: false,
         };
         st.slots[i][slot as usize] = Some(id.clone());
         st.leases.insert(id.clone(), lease);
@@ -575,6 +632,8 @@ impl Leases {
                 .map(|(n, _)| n);
             let Some(n) = best else { return };
             let waiter = st.waiters.remove(n);
+            st.first_seen
+                .remove(&(waiter.client.clone(), waiter.spec.key.clone()));
             let granted = self.grant(st, i, &waiter.spec, &waiter.client, now);
             let lease = granted.as_ref().ok().map(|g| g.lease.clone());
             if waiter.tx.send(granted).is_err()

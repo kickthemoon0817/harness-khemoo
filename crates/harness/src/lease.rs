@@ -213,7 +213,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         Some(Kind::Lane) => Priority::Lane,
         Some(Kind::Work) => Priority::Work,
         Some(Kind::Supervisor) => return fail(EXIT_USAGE, "the supervisor takes no leases"),
-        None => session_priority(&registry).await,
+        None => session_priority(&registry, &tick).await,
     };
     let issue = claimed_issue(&state, tick.pid);
     let holder = Holder {
@@ -286,6 +286,19 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         return fail(
             EXIT_NO_LEASE,
             format!("{why}; post the pause with the resume recipe and end the tick"),
+        );
+    }
+    // The checks above can take a while; the command starts with the whole TTL ahead.
+    let mut held = held;
+    if let Err(e) = held.refresh(registry.timeouts).await {
+        held.release().await;
+        remove_record(&holder_dir, &record.lease);
+        return fail(
+            EXIT_NO_LEASE,
+            format!(
+                "the lease ended before the command started ({}: {}); post the pause with the resume recipe and end the tick",
+                e.code, e.message
+            ),
         );
     }
     run_held(held, registry.timeouts, cmd, &holder_dir, record).await
@@ -395,9 +408,10 @@ fn project(lookup: Lookup<'_>) -> Option<ProjectName> {
 }
 
 /// A tick fleetd started is a landing when its dispatch said so, else work: the runner on the
-/// hub labels only landing ticks.
-async fn session_priority(registry: &Registry) -> Priority {
-    let Some(session) = std::env::var("FLEET_SESSION").ok() else {
+/// hub labels only landing ticks. Only fleetd's own record of the session counts, and only when
+/// its process is the tick: neither the environment nor a file the tick could write decides it.
+async fn session_priority(registry: &Registry, tick: &Enclosing) -> Priority {
+    let Some(session) = tick.session.as_deref() else {
         return Priority::Work;
     };
     for device in registry
@@ -412,7 +426,9 @@ async fn session_priority(registry: &Registry) -> Priority {
             continue;
         };
         if let Ok((sessions, _)) = client.sessions().await
-            && let Some(s) = sessions.iter().find(|s| s.id.as_str() == session)
+            && let Some(s) = sessions.iter().find(|s| {
+                s.id.as_str() == session && s.state.is_running() && s.pid == Some(tick.pid)
+            })
         {
             return if s.labels.get("tick") == Some("landing") {
                 Priority::Landing
