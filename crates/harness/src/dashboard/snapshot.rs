@@ -378,6 +378,8 @@ impl Collector {
                         view["error"] = to_value(&redact_option(device.error.as_deref()));
                         view["hostname"] = Value::String(redact(&device.hostname));
                         view["os"] = Value::String(redact(&device.os));
+                        view["family"] = to_value(&redact_option(device.family.as_deref()));
+                        view["arch"] = Value::String(redact(&device.arch));
                         view["gpus"] = Value::Array(
                             device
                                 .gpus

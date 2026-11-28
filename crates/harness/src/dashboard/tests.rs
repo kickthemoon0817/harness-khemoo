@@ -2212,6 +2212,9 @@ fn device_strings_are_redacted_and_escaped() {
     let fleet = FleetFixture::new();
     let mut document = status_document();
     document["devices"][0]["status"]["device"]["hostname"] = json!("<script>alert(1)</script>");
+    document["devices"][0]["status"]["device"]["arch"] = json!(format!("<b>{SECRET_TOKEN}"));
+    document["devices"][0]["status"]["device"]["platform"] =
+        json!({"family": format!("<i>{SECRET_KEY}")});
     document["devices"][0]["sessions"][0]["cwd"] = json!(format!("/srv/work/{SECRET_TOKEN}"));
     document["devices"][0]["sessions"][1]["summary"] =
         json!(format!("aider --api-key={SECRET_KEY}"));
@@ -2223,6 +2226,10 @@ fn device_strings_are_redacted_and_escaped() {
     }
     assert!(!rendered.contains("<script>alert"));
     assert!(rendered.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(
+        rendered.contains("&lt;i&gt;[redacted] &lt;b&gt;[redacted]"),
+        "{rendered}"
+    );
     assert!(rendered.contains("/srv/work/[redacted]"));
 }
 
