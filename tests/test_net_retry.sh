@@ -164,6 +164,37 @@ rm -f "$H/attempts"; : > "$H/seen"
 runner
 check "once claimed again, it is no longer named" '! grep -q "A hold released" "$H/seen"' "$(state)"
 
+# The network down and the harness held through the whole wait: the hold still gets the claim.
+fresh holdneterr
+env_file claude:model-a NET_RETRY_S=3
+touch "$H/netdown"
+runner
+check "a claim given up with the network down while held resumes first after the hold" \
+    'grep -q "gives up on connection error 1" "$LOG" && grep -q "^7 " "$L/hold-released"' "$(state)"
+
+# An entry no tick claims lasts an hour, so it cannot keep the launcher starting ticks.
+fresh ok
+mkdir -p "$L"; echo "7 1 $(( $(date +%s) - 4000 ))" > "$L/resume-first"
+runner
+check "a resume-first entry over an hour old is no longer named" '! grep -q "A hold released" "$H/seen" && [ ! -s "$L/resume-first" ]' "$(state)"
+
+# A stop sent to the tick while its retry waits reaches the runner, which stands in for it.
+fresh neterr ok
+env_file claude:model-a NET_RETRY_S=60 NET_BACKOFF_S=30
+# As the launcher starts it, in a session of its own.
+setsid bash "$H/bin/tick.sh" runner 1 0 & rpid=$!
+n=0; until grep -q "retry 1 in 30s" "$LOG" 2>/dev/null || [ "$n" -ge 200 ]; do sleep 0.05; n=$((n + 1)); done
+standin=$(cut -d' ' -f1 "$L/slot1.tick" 2>/dev/null)
+kill -TERM -- "-$standin" 2>/dev/null
+wait "$rpid"; rc=$?
+check "a stop during the wait ends the tick as a stopped one, its claim released" \
+    '[ "$standin" = "$rpid" ] && [ "$rc" = 143 ] && tail -1 "$S"/logs/tick-*.log | grep -q "exit=143" && [ ! -e "$L/slot1.tick" ] \
+     && "$H/libexec/claim.sh" status 7 | grep -q "^ORPHAN 7 " && [ "$(cat "$H/attempts")" = 1 ]' "standin=$standin rpid=$rpid rc=$rc $(state)"
+
+env_file claude:model-a NET_BACKOFF_S=0
+out=$(bash "$H/bin/tick.sh" check 2>&1)
+check "check refuses a NET_BACKOFF_S of 0" 'echo "$out" | grep -q "NET_BACKOFF_S must be a whole number of seconds above 0"' "$out"
+
 # A hold that ends inside the retry's bound: the same tick goes on, its claim kept.
 fresh holdneterr ok
 env_file claude:model-a NET_RETRY_S=60

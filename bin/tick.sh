@@ -76,10 +76,10 @@ CODEX_LIMIT_RE="You've hit your usage limit|rate_limit_reached"
 AGY_LIMIT_RE='RESOURCE_EXHAUSTED|quota|rate.?limit|\b429\b'
 # AGENT_NETERR_RE_<agent> is the extended regex its connection errors match: DNS, a connection reset
 # or refused, an API server out of reach, HTTP 5xx.
-CLAUDE_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|[Cc]onnection (reset|refused|error)|Can't reach the API server|API Error: 5[0-9][0-9]"
-CODEX_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|[Cc]onnection (reset|refused)|error sending request|stream disconnected|dns error|status:? 5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)"
+CLAUDE_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|[Cc]onnection (reset|refused|error)|Can't reach the API server|API Error: (5[0-9][0-9]|Request timed out)"
+CODEX_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|[Cc]onnection (reset|refused)|error sending request|stream disconnected|dns error|status:? 5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)"
 # Matched, case-insensitive, against the error of agy's ERROR result, as its limit is.
-AGY_NETERR_RE='EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|connection (reset|refused)|UNAVAILABLE|\b5(00|02|03|04)\b'
+AGY_NETERR_RE='EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|connection (reset|refused)|service unavailable|\b5(00|02|03|04)\b'
 agent_setting() {  # $1 = setting, $2 = agent, $3 = default when the setting is unset
     local name="$1_$2"
     if [ -n "${!name+x}" ]; then printf '%s' "${!name}"; else printf '%s' "$3"; fi
@@ -450,10 +450,15 @@ instance_missing() {
         case $a in claude|codex|agy) ;; *)
             [ -n "${!name:-}" ] || echo "$HARNESS_ENV_FILE: $name unset: name $a's usage source, or none" ;;
         esac
-        # An empty pattern matches every line, so every attempt would read as a usage limit.
+        # An empty pattern matches every line, so every attempt would read as a usage limit or a
+        # connection error.
         for name in "AGENT_LIMIT_RE_$a" "AGENT_NETERR_RE_$a"; do
             [ -n "${!name+x}" ] && [ -z "${!name}" ] && echo "$HARNESS_ENV_FILE: $name is empty"
         done
+    done
+    # A retry that waits 0 s would ask the network and the hold, or rerun its agent, without pause.
+    for name in NET_RETRY_S NET_BACKOFF_S; do
+        [[ "${!name}" =~ ^[1-9][0-9]*$ ]] || echo "$HARNESS_ENV_FILE: $name must be a whole number of seconds above 0"
     done
     # Keys this harness does not read, which an older harness.env may still set: a tick would run
     # without what they ask for, so each must move to the key named after it. Only the file is read
@@ -612,7 +617,7 @@ compute_want() {
     young=$(young_ticks "")
     want=$(( claimable - young ))
     [ "$want" -lt 0 ] && want=0
-    resumes=$(resume_first | wc -l)
+    resumes=$(( $(resume_first | wc -l) - young ))
     [ "$want" -lt "$resumes" ] && want=$resumes
 }
 
@@ -653,31 +658,34 @@ harness_paused() {
 }
 
 # A tick whose retry outlasted a hold gives its claims up into HOLD_RELEASED, `<issue> <pid>` a
-# line, the pid the attempt that died. The first caller to find the hold over moves them to RESUME_FIRST, which the next ticks are
-# told to resume before other work and the launcher counts as wanted, since a queue count leaves out
-# an issue that still carries the WIP label.
+# line, the pid of the attempt that died. The first caller to find the hold over moves them to
+# RESUME_FIRST, stamped with the time, where the next ticks are told to resume them before other
+# work and the launcher wants a tick for each: a queue count leaves out an issue that still carries
+# the WIP label.
 HOLD_RELEASED="$LOCKS/hold-released"
+RESUME_FIRST="$LOCKS/resume-first"
 # Prints the issues of the whitespace-separated list $1 as ` #7 #9`.
 issue_refs() { local n; for n in $1; do printf ' #%s' "$n"; done; }
-RESUME_FIRST="$LOCKS/resume-first"
 hold_ended() {
-    local taken="$HOLD_RELEASED.$$"
+    local taken="$HOLD_RELEASED.$$" now
     mv -f "$HOLD_RELEASED" "$taken" 2>/dev/null || return 0
-    ( flock 9; cat "$taken" >&9 ) 9>>"$RESUME_FIRST"
+    now=$(date +%s)
+    ( flock 9; sed "s/\$/ $now/" "$taken" >&9 ) 9>>"$RESUME_FIRST"
     log_changed "hold ended; the claims it released resume first:$(issue_refs "$(cut -d' ' -f1 "$taken")")"
     rm -f "$taken"
 }
 # Prints, one a line, the issues of RESUME_FIRST whose claim is still the dead attempt's, and drops
-# the others, which a tick has claimed since.
+# the others, which a tick has claimed since. An entry lasts an hour at most: an issue no tick may
+# claim (closed, parked, a lane issue with no lane tick) must not keep the launcher starting ticks.
 resume_first() {
     [ -s "$RESUME_FIRST" ] || return 0
     (
         flock 9
-        keep=""
-        while read -r iss dead; do
+        keep=""; now=$(date +%s)
+        while read -r iss dead at; do
             pid=""
-            read -r _ pid _ <"$LOCKS/claim.$iss" 2>/dev/null
-            [ "${pid:-$dead}" = "$dead" ] && keep+="$iss $dead"$'\n'
+            read -r _ pid _ 2>/dev/null <"$LOCKS/claim.$iss"
+            [ "${pid:-$dead}" = "$dead" ] && [ $(( now - at )) -lt 3600 ] && keep+="$iss $dead $at"$'\n'
         done <"$RESUME_FIRST"
         printf '%s' "$keep" >"$RESUME_FIRST"
         printf '%s' "$keep" | cut -d' ' -f1
@@ -867,7 +875,7 @@ net_up() {
 # leaves them.
 net_release() {
     [ -n "$net_claims" ] && claims_move "$$" "$tick_pid" >/dev/null
-    net_claims=""
+    net_claims=""; net_standin=""
     rm -f "$slot_file"
 }
 # Called when an attempt ended on a connection error. Returns 0 once the same tick may run again:
@@ -883,7 +891,10 @@ net_retry() {
     end=$(( start_s + LONG_TICK_BUDGET_MIN * 60 ))
     [ "$net_deadline" -lt "$end" ] && end=$net_deadline
     net_claims=$(claims_move "$tick_pid" "$$")
-    record_tick "$$" "$seat" "$model" "$kind"
+    record_tick "$$" "$seat" "$model" "$kind"; net_standin=1
+    # The slot file names the runner now, so a stop meant for the tick (TERM to its group) reaches
+    # it: the tick ends as a stopped one, its claims released.
+    trap 'net_release; echo "[tick.sh] exit=143 duration=0s agent=$seat model=$model" >>"$log"; exit 143' TERM
     net_tries=$(( net_tries + 1 ))
     echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry ended on a connection error; retry $net_tries in ${net_wait}s, until $(utc_date "$end" +%Y%m%dT%H%M%SZ)${net_claims:+, holding$(issue_refs "$net_claims")}" \
         >>"$LOGS/allocator.log"
@@ -891,7 +902,6 @@ net_retry() {
     [ $(( now + pause_s )) -gt "$end" ] && pause_s=$(( end - now ))
     [ "$pause_s" -gt 0 ] && sleep "$pause_s"
     net_wait=$(( net_wait * 2 )); [ "$net_wait" -gt 300 ] && net_wait=300
-    held=""
     while :; do
         now=$(date +%s)
         if [ "$now" -ge "$end" ]; then
@@ -907,7 +917,10 @@ net_retry() {
         usage_refresh
         harness_usage check --agent "$seat" >/dev/null 2>&1 || why="its usage is at its stand-down point or unread"
     fi
+    trap - TERM
     [ -z "$why" ] && return 0
+    # A wait on the network never asked about the hold, which may hold through the same outage.
+    harness_paused >/dev/null
     released=$net_claims
     net_release
     if [ -n "$held" ] && [ -n "$released" ]; then
@@ -1085,7 +1098,7 @@ if [ "${1:-}" = "runner" ]; then
         # next one, which may be another agent's. One that ends on a connection error runs again,
         # the same tick on the same entry (net_retry).
         tried=""; entry=""; rc=0
-        net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_gave_up=""; net_again=""
+        net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""
         while :; do
             if [ -n "$net_again" ]; then
                 net_again=""
@@ -1173,6 +1186,7 @@ if [ "${1:-}" = "runner" ]; then
             record_tick "$tick_pid" "$seat" "$model" "$kind"
             # Before the agent can reach claim.sh, as its slot record is.
             [ -n "$net_claims" ] && claims_move "$$" "$tick_pid" >/dev/null && net_claims=""
+            net_standin=""
             wait "$tick_pid"; rc=$?
             rm -f "$slot_file"
             limited=""; neterr=""
@@ -1203,7 +1217,7 @@ if [ "${1:-}" = "runner" ]; then
             break
         done
         # No entry could run the retry.
-        [ -n "$net_claims" ] && net_release
+        [ -n "$net_standin" ] && net_release
 
         # Only tick logs: the allocator's, the directive's and the supervisor's own logs live beside them.
         ls -1t "$LOGS"/tick-* 2>/dev/null | tail -n +$(( LOG_RETENTION + 1 )) | while read -r old; do rm -f "$old"; done

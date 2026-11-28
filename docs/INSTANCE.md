@@ -188,20 +188,23 @@ codex's joined.
 
 | Agent | `AGENT_NETERR_RE_<agent>` default |
 |---|---|
-| `claude` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|[Cc]onnection (reset\|refused\|error)\|Can't reach the API server\|API Error: 5[0-9][0-9]` |
-| `codex` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|[Cc]onnection (reset\|refused)\|error sending request\|stream disconnected\|dns error\|status:? 5[0-9][0-9]\|5[0-9][0-9] (Internal Server Error\|Bad Gateway\|Service Unavailable\|Gateway Timeout)` |
-| `agy` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|connection (reset\|refused)\|UNAVAILABLE\|\b5(00\|02\|03\|04)\b` |
+| `claude` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|[Cc]onnection (reset\|refused\|error)\|Can't reach the API server\|API Error: (5[0-9][0-9]\|Request timed out)` |
+| `codex` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|[Cc]onnection (reset\|refused)\|error sending request\|stream disconnected\|dns error\|status:? 5[0-9][0-9]\|5[0-9][0-9] (Internal Server Error\|Bad Gateway\|Service Unavailable\|Gateway Timeout)` |
+| `agy` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|connection (reset\|refused)\|service unavailable\|\b5(00\|02\|03\|04)\b` |
 
 Between attempts the runner waits `NET_BACKOFF_S` (default 30 s), doubling at each retry to at most
 300 s, then until `harness net` finds the local network up and the harness is neither paused nor
-held, and runs the attempt once the agent's usage is under its stand-down point (`harness usage
-check`). Meanwhile its own pid stands for the tick in the slot file and in the claims the attempt
-held, so no other tick resumes them; the next attempt gets them before it starts, and its lane
-line names them. The runner gives up `NET_RETRY_S` (default 1800 s) after the first error, or at
-`LONG_TICK_BUDGET_MIN` after the tick started, or when the usage check fails: the claims go back to
-the attempt that died, as a failed tick leaves them, and the slot chains no further tick. A claim
-given up while the harness is held resumes first when the hold ends (Hooks, below). Nothing is
-posted to GitHub by the runner either way.
+held, then checks that the agent's usage is under its stand-down point (`harness usage check`)
+and gives up when it is not. Meanwhile its own pid stands for the tick in the slot file and in the
+claims the attempt held, so no other tick resumes them, and a stop sent to the tick (TERM to its
+process group) ends it as a stopped tick, an `exit=143` trailer and its claims released. The
+claims move to the next attempt as soon as its process starts, before it can reach `claim.sh`, and
+its lane line names them. The runner gives up `NET_RETRY_S` (default 1800 s) after the first
+error, or at `LONG_TICK_BUDGET_MIN` after the tick started, or when the usage check fails: the
+claims go back to the attempt that died, as a failed tick leaves them, and the slot chains no
+further tick. A claim given up while the harness is held resumes first when the hold ends (Hooks,
+below). Nothing is posted to GitHub by the runner either way. `check` refuses either key unless it
+is a whole number of seconds above 0.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -606,7 +609,7 @@ sets that variable.
 | Hook | Called | Contract |
 |---|---|---|
 | `hooks/env.sh` | sourced by `tick.sh` after the config, in launcher and runner mode (not in `check`) | what it exports reaches every tick; a non-zero status is logged once as `hooks/env.sh failed (exit N); ticks run without it` |
-| `hooks/hold` | executed with no arguments, under `HOLD_TIMEOUT_S` (default 5 s), when the launcher starts, when a runner starts, before each chained tick and while a retry waits | exit 0 means held: the launcher starts nothing, runners chain nothing and a retry waits. The first line of stdout is the reason, logged as `held: <reason>` once until the state changes. Any other exit, or a timeout, means not held. A claim that a retry gave up while held is kept in `$HARNESS_STATE/locks/hold-released`; when the hold ends it moves to `resume-first`, logged as `hold ended; the claims it released resume first: #<n> ...`, and the launcher wants a tick for each and every tick's lane line names them until one claims it |
+| `hooks/hold` | executed with no arguments, under `HOLD_TIMEOUT_S` (default 5 s), when the launcher starts, when a runner starts, before each chained tick and while a retry waits | exit 0 means held: the launcher starts nothing, runners chain nothing and a retry waits. The first line of stdout is the reason, logged as `held: <reason>` once until the state changes. Any other exit, or a timeout, means not held. A claim that a retry gave up while held is kept in `$HARNESS_STATE/locks/hold-released`; when the hold ends it moves to `resume-first`, logged as `hold ended; the claims it released resume first: #<n> ...`; until a tick claims one, or for an hour at most, the launcher wants a tick for each and the lane line of every work or lane tick names them |
 | `hooks/worktree-busy` | executed by `worktree-gc.sh` with no arguments, under `WORKTREE_BUSY_TIMEOUT_S` (default 30 s) | prints paths in use, one a line (for example what containers mount, or the trees a queued run still names while its holder lives); a worktree that holds one of them is kept. A non-zero exit or a timeout removes nothing |
 | `hooks/worktree-remove` | executed by `worktree-gc.sh --apply` with every removed worktree's path | removes what `git worktree remove --force` could not, such as root-owned files or copies elsewhere; its output and status are ignored |
 
