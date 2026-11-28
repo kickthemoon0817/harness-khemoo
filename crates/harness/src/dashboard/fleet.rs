@@ -37,6 +37,10 @@ pub struct FleetDevice {
     pub error: Option<String>,
     pub hostname: String,
     pub os: String,
+    /// The platform's family (linux, macos, windows, …); none from a fleetd that reports no
+    /// platform.
+    pub family: Option<String>,
+    pub arch: String,
     pub cpus: Option<i64>,
     pub load: Vec<f64>,
     pub cpu_percent: Option<f64>,
@@ -335,6 +339,17 @@ fn parse_device(entry: &Object, path: &str) -> Result<(FleetDevice, Vec<FleetSes
             error: None,
             hostname: string(info, "hostname", &device_path)?,
             os: string(info, "os", &device_path)?,
+            family: if info.contains_key("platform") {
+                let platform = dict(info, "platform", &device_path)?;
+                Some(string(
+                    platform,
+                    "family",
+                    &format!("{device_path}.platform"),
+                )?)
+            } else {
+                None
+            },
+            arch: string(info, "arch", &device_path)?,
             cpus: Some(int(info, "cpus", &device_path)?),
             load,
             cpu_percent: Some(float(metrics, "cpu_percent", &metrics_path)?),
