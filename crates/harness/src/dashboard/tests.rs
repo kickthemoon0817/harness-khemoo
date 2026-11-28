@@ -1842,6 +1842,7 @@ fn labels_come_from_the_env_file_and_the_flag_overrides_the_queue_label() {
         "BUILD_LOCK_NAMES",
         "FLEET_STATUS_CMD",
         "FLEET_CONFIG",
+        "NET_CHECK",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);
@@ -2241,10 +2242,12 @@ fn a_device_cut_off_by_the_local_network_is_not_blamed() {
     collector_config.net_command = vec![
         "bash".to_owned(),
         "-c".to_owned(),
-        "exit \"$(cat \"$1\")\"".to_owned(),
+        // Only with harness.env's NET_CHECK can it answer 1.
+        "[ \"$NET_CHECK\" = route ] || exit 3; exit \"$(cat \"$1\")\"".to_owned(),
         "_".to_owned(),
         net_rc.display().to_string(),
     ];
+    collector_config.net_environment = vec![("NET_CHECK".to_owned(), "route".to_owned())];
     fleet.collector = Collector::new(collector_config, None, pinned());
 
     std::fs::write(&net_rc, "1").ok();

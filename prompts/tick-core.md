@@ -37,11 +37,14 @@ first line of this prompt names a lane, it decides which issues you may claim.
 
 PAUSED EDITS: every worktree of the repository shares one `git stash` list, so a stash can hand one
 issue's edits to another. Never `git stash` to pause. Pausing an issue keeps its edits with
-`"$HARNESS_BIN" pause-edits <worktree>`, a WIP commit on the issue's own branch (it runs no hook,
-skips a clean tree and pushes nothing; push the branch only if this tick already pushes it), and
-the resume recipe names that commit. Resuming continues from it. If you ever meet a stash entry,
-apply only the one whose line reads `On <the issue's branch>:`, by its `stash@{n}`, and never
-`git stash pop` the top entry.
+`"$HARNESS_BIN" pause-edits <worktree>`, a WIP commit on the issue's own branch: it commits the
+tracked files' changes, runs no hook and pushes nothing, and names the untracked files it left out.
+Add `--include-untracked` only when every untracked file it would name belongs to the fix: delete
+logs, outputs and scratch files first, since a commit may become public. The resume recipe names
+the WIP commit, and resuming continues from it. Never push a WIP commit: before the branch's next
+push, fold it into a real commit (`git reset --soft HEAD~1` and commit again, or squash it). If
+you ever meet a stash entry, apply only the one whose line reads `On <the issue's branch>:`, by its
+`stash@{n}`, and never `git stash pop` the top entry.
 
 You are a FINITE BATCH RUN under a non-interactive agent CLI: the process terminates the moment your turn ends, and
 nothing scheduled survives it. Therefore:

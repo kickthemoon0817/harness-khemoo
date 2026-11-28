@@ -4,7 +4,7 @@
 
 ```bash
 target/release/harness platform   # this host's OS, arch and the tools the harness relies on
-target/release/harness net        # this host's default route and DNS: `up`, or `down: <why>` (exit 1)
+target/release/harness net        # this host's network (NET_CHECK): `up`, or `down: <why>` (exit 1)
 ./bin/tick.sh check           # what the instance resolves to; exit 1 names what is missing
 ./bin/tick.sh                 # one firing, right now
 crontab -e                    # */2 * * * * /path/to/harness/bin/tick.sh
@@ -74,7 +74,11 @@ held; a claim it gives up then resumes first after the hold, logged as `hold end
 released resume first: #41`. While the local network is down (`harness net` exits 1), the
 dashboard shows each fleet device it cannot ask as `unreachable (local network)`, not as a failed
 device: the outage is this host's. A script of the instance that scores remote hosts should skip
-its probe while `harness net` exits 1, so no host is marked down for it.
+its probe while `harness net` exits 1, so no host is marked down for it; ordering hosts is the
+instance's, not the core's. On a host that reaches GitHub only through a proxy, `harness net`
+checks the proxy that `HTTPS_PROXY` or `HTTP_PROXY` names; where that does not fit either, set
+`NET_CHECK` ([`docs/INSTANCE.md`](INSTANCE.md#connection-errors)), or every outage reads as this
+host's.
 
 ## The supervisor
 

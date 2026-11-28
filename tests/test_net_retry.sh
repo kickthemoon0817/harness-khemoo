@@ -24,9 +24,14 @@ sleep 0.3
     echo "lane: $lane"
     echo "before: $("$HARNESS_HOME/libexec/claim.sh" status 7)"
     echo "acquire: $("$HARNESS_HOME/libexec/claim.sh" acquire 7)"
+    [ -s "$HARNESS_HOME/leftover" ] && { kill -0 "$(cat "$HARNESS_HOME/leftover")" 2>/dev/null && echo "leftover: alive" || echo "leftover: gone"; }
 } >> "$HARNESS_HOME/seen"
 case $(sed -n "${n}p" "$HARNESS_HOME/script") in
     holdneterr) touch "$HARNESS_HOME/held"; echo "API Error: Connection error."; exit 1 ;;
+    leftover) sleep 300 & echo "$!" > "$HARNESS_HOME/leftover"; echo "API Error: Connection error."; exit 1 ;;
+    slowneterr) sleep 3; echo "API Error: Connection error."; exit 1 ;;
+    ctxwin) echo "ERROR: stream disconnected before completion: Your input exceeds the context window of this model."; exit 1 ;;
+    limitnet) echo "ERROR: error sending request: rate_limit_reached"; exit 1 ;;
     neterr) echo "working on #7"; echo "API Error: Can't reach the API server (getaddrinfo EAI_AGAIN api.anthropic.com)"; exit 1 ;;
     quoted) echo "Summary: #7 now retries on ECONNRESET."; exit 0 ;;
     *) echo "Summary: #7 done."; exit 0 ;;
@@ -44,7 +49,7 @@ EOF
 cat > "$H/fakebin/harness" <<EOF
 #!/usr/bin/env bash
 if [ "\$1" = net ]; then
-    date +%s >> "$H/net-calls"
+    echo "\$(date +%s) \${NET_CHECK:-}" >> "$H/net-calls"
     [ -e "$H/netdown" ] && { echo "down: no default route (test)"; exit 1; }
     echo up; exit 0
 fi
@@ -60,7 +65,11 @@ cat > "$H/instance/hooks/hold" <<EOF
 [ -e "$H/held" ] && { echo "a dependency is down"; exit 0; }
 exit 1
 EOF
+ln -s claude "$H/fakebin/codex"
 chmod +x "$H/fakebin/"* "$H/instance/hooks/hold"
+mkdir -p "$H/home/.codex/sessions/2026/11/28"
+printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+    "$(( $(date +%s) + 86400 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
 git -C "$H/target" init -q
 env_file() {  # $1 = TICK_MODELS, then extra lines
     local models=$1; shift
@@ -71,6 +80,8 @@ GH_REPO=example-org/example-repo
 HARNESS_BIN=$H/fakebin/harness
 AGENT_BIN_claude=$H/fakebin/claude
 AGENT_BIN_agy=$H/fakebin/agy
+AGENT_BIN_codex=$H/fakebin/codex
+AGENT_FLAGS_codex=
 AGENT_FLAGS_claude=
 AGENT_FLAGS_agy=
 TICK_MODELS=$models
@@ -83,12 +94,12 @@ EOF
     printf '%s\n' "$@" >> "$H/instance/harness.env"
 }
 unset HARNESS_TICK FLEET_SESSION HARNESS_STATE SUPERVISOR
-export HARNESS_HOME="$H" HARNESS_PATH="$H/fakebin:$PATH"
+export HARNESS_HOME="$H" HARNESS_PATH="$H/fakebin:$PATH" HOME="$H/home"
 S="$H/state"; L="$S/locks"; LOG="$S/logs/allocator.log"
 pass=0; fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
 fresh() {  # $@ = the attempts' script
-    rm -rf "$S" "$H/seen" "$H/attempts" "$H/net-calls" "$H/netdown" "$H/held"
+    rm -rf "$S" "$H/seen" "$H/attempts" "$H/net-calls" "$H/netdown" "$H/held" "$H/leftover"
     printf '%s\n' "$@" > "$H/script"
     printf '{"timestamp": %s000, "data": {"fiveHourPercent": 10, "weeklyPercent": 20}}\n' "$(date +%s)" > "$H/usage-cache.json"
 }
@@ -203,6 +214,37 @@ runner
 wait
 check "a hold that ends in time lets the retry go on with its claim" \
     '[ "$(cat "$H/attempts")" = 2 ] && grep "^lane: " "$H/seen" | sed -n 2p | grep -q "Its claim on #7" && [ ! -s "$L/hold-released" ]' "$(state)"
+
+# A retried tick re-takes the claim its runner handed it: no new claim for the supervisor's loop signal.
+fresh neterr neterr ok
+env_file claude:model-a NET_RETRY_S=60 SUPERVISOR=1
+SUPERVISOR=1 runner
+check "with the supervisor on, a retried tick logs one claim, not one per attempt" \
+    '[ "$(cat "$H/attempts")" = 3 ] && [ "$(grep -c "^7 " "$S/claims.log")" = 1 ]' "$(cat "$S/claims.log" 2>/dev/null) $(state)"
+
+# What a dead attempt left running is stopped before the retry.
+fresh leftover ok
+env_file claude:model-a NET_RETRY_S=60 NET_CHECK=route
+runner
+check "the dead attempt's leftovers are stopped before the retry" \
+    '[ "$(cat "$H/attempts")" = 2 ] && grep -q "^leftover: gone" "$H/seen"' "$(state)"
+check "harness net is asked with the instance's NET_CHECK" 'grep -q " route$" "$H/net-calls"' "$(cat "$H/net-calls")"
+
+# An attempt that ran a while met a new outage: it gets its own bound.
+fresh neterr slowneterr ok
+env_file claude:model-a NET_RETRY_S=4
+runner
+check "a later, separate outage gets a bound of its own" \
+    '[ "$(cat "$H/attempts")" = 3 ] && ! grep -q "gives up" "$LOG"' "$(state)"
+
+# codex: a stream cut off by the context window, or a usage limit, is no connection error.
+for mode in ctxwin limitnet; do
+    fresh "$mode"
+    env_file codex:model-x NET_RETRY_S=60 CHAIN_MIN_TICK_S=0 MAX_CHAIN=1
+    runner
+    check "codex: $mode is not retried as a connection error" \
+        '[ "$(cat "$H/attempts")" = 1 ] && ! grep -q "connection error" "$LOG" 2>/dev/null' "$(state)"
+done
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

@@ -141,7 +141,8 @@ fn secret_variable(name: &str, value: &str) -> bool {
 /// `fleet_status_command` is an argv printing `fleet status --json` or `fleet sessions --json`
 /// (docs/FLEET.md); `fleet_environment` is set for it, as a tick's fleet gets it, so fleet finds
 /// the instance's fleet.toml; a variable whose name looks secret is left out. `net_command` is
-/// `harness net`, run when a device could not be asked; empty, it is never run.
+/// `harness net`, run when a device could not be asked with `net_environment` set (harness.env's
+/// `NET_CHECK`); empty, it is never run.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub harness_home: PathBuf,
@@ -196,6 +197,7 @@ pub struct Config {
     pub fleet_interval_s: f64,
     pub fleet_timeout_s: f64,
     pub net_command: Vec<String>,
+    pub net_environment: Vec<(String, String)>,
     pub flow_animate_s: f64,
     pub activity_ttl_s: f64,
 }
@@ -257,6 +259,7 @@ impl Config {
             fleet_interval_s: 30.0,
             fleet_timeout_s: 45.0,
             net_command: Vec::new(),
+            net_environment: Vec::new(),
             flow_animate_s: 20.0,
             activity_ttl_s: 10.0,
         }
@@ -1221,7 +1224,7 @@ impl Collector {
             && self
                 .run(
                     &self.config.net_command,
-                    Environment::Inherit(Vec::new()),
+                    Environment::Inherit(self.config.net_environment.clone()),
                     seconds(10.0),
                     4096,
                 )

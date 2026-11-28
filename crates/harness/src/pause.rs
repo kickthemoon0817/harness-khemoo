@@ -9,17 +9,23 @@ use crate::home::env_nonempty;
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Commits every change in the worktree, untracked files included and ignored ones not, as one WIP
-commit on its branch, which must be an issue branch, <BRANCH_PREFIX><issue>-<slug> (BRANCH_PREFIX
-defaults to ai/). No hook runs and nothing is pushed. With nothing to commit it commits nothing.
-Refuses a detached HEAD, another branch, and a merge, cherry-pick or revert in progress.")]
+Commits the worktree's changes to tracked files as one WIP commit on its branch, which must be an
+issue branch, <BRANCH_PREFIX><issue>-<slug> (BRANCH_PREFIX defaults to ai/), in a worktree under
+WORKTREE_ROOT. Untracked files are left out and named, unless --include-untracked adds those git
+does not ignore. No hook runs, the commit is not signed and nothing is pushed. With nothing to
+commit it commits nothing. Refuses a detached HEAD, another branch, unmerged paths, and a merge,
+cherry-pick, revert, rebase or `git am` in progress. A submodule keeps only its recorded commit:
+edits inside it are not committed.")]
 pub struct Args {
     /// The issue's worktree, or a directory inside it.
     worktree: PathBuf,
+    /// Commit untracked files too, except those git ignores.
+    #[arg(long)]
+    include_untracked: bool,
 }
 
 pub fn run(args: &Args) -> ExitCode {
-    match pause(&args.worktree) {
+    match pause(&args.worktree, args.include_untracked) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
@@ -31,10 +37,24 @@ pub fn run(args: &Args) -> ExitCode {
     }
 }
 
-fn pause(worktree: &Path) -> Result<String, String> {
+fn pause(worktree: &Path, include_untracked: bool) -> Result<String, String> {
     let top = git(worktree, &["rev-parse", "--show-toplevel"])
         .map_err(|why| format!("{} is no git worktree: {why}", worktree.display()))?;
     let top = Path::new(&top);
+    let root = env_nonempty("WORKTREE_ROOT")
+        .ok_or("WORKTREE_ROOT is not set: it names where issue worktrees live")?;
+    let inside = Path::new(&root)
+        .canonicalize()
+        .ok()
+        .zip(top.canonicalize().ok())
+        .is_some_and(|(root, top)| top != root && top.starts_with(&root));
+    if !inside {
+        return Err(format!(
+            "{} is not under WORKTREE_ROOT ({}): no issue worktree",
+            top.display(),
+            Path::new(&root).display()
+        ));
+    }
     let branch = git(top, &["symbolic-ref", "-q", "--short", "HEAD"])
         .map_err(|_| "HEAD is detached: no issue branch to commit on".to_owned())?;
     let prefix = env_nonempty("BRANCH_PREFIX")
@@ -47,9 +67,34 @@ fn pause(worktree: &Path) -> Result<String, String> {
             return Err(format!("a {head} is in progress: finish or abort it first"));
         }
     }
-    git(top, &["add", "-A"])?;
+    // `git am` and a rebase stopped on a commit keep the branch checked out.
+    for (state, what) in [
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase or `git am`"),
+    ] {
+        let path = top.join(git(top, &["rev-parse", "--git-path", state])?);
+        if path.exists() {
+            return Err(format!("{what} is in progress: finish or abort it first"));
+        }
+    }
+    if !git(top, &["ls-files", "--unmerged"])?.is_empty() {
+        return Err("the index has unmerged paths: resolve them first".to_owned());
+    }
+    git(top, &["add", if include_untracked { "-A" } else { "-u" }])?;
+    let left = git(top, &["ls-files", "--others", "--exclude-standard"])?;
+    let left = if left.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = left.lines().collect();
+        let more = if names.len() > 10 { ", ..." } else { "" };
+        format!(
+            "; {} untracked file(s) left out, not committed: {}{more}",
+            names.len(),
+            names[..names.len().min(10)].join(", ")
+        )
+    };
     if git(top, &["diff", "--cached", "--quiet"]).is_ok() {
-        return Ok(format!("nothing to commit on {branch}"));
+        return Ok(format!("nothing to commit on {branch}{left}"));
     }
     // core.hooksPath to an empty place skips every hook, which --no-verify alone does not.
     let message = format!("WIP: paused edits of #{issue}");
@@ -58,6 +103,8 @@ fn pause(worktree: &Path) -> Result<String, String> {
         &[
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-q",
             "--no-verify",
@@ -66,7 +113,7 @@ fn pause(worktree: &Path) -> Result<String, String> {
         ],
     )?;
     let head = git(top, &["rev-parse", "--short", "HEAD"])?;
-    Ok(format!("committed {head} on {branch}: {message}"))
+    Ok(format!("committed {head} on {branch}: {message}{left}"))
 }
 
 /// The issue number of `<prefix><issue>-<slug>`.

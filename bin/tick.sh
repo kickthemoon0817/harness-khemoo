@@ -77,7 +77,7 @@ AGY_LIMIT_RE='RESOURCE_EXHAUSTED|quota|rate.?limit|\b429\b'
 # AGENT_NETERR_RE_<agent> is the extended regex its connection errors match: DNS, a connection reset
 # or refused, an API server out of reach, HTTP 5xx.
 CLAUDE_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|[Cc]onnection (reset|refused|error)|Can't reach the API server|API Error: (5[0-9][0-9]|Request timed out)"
-CODEX_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|[Cc]onnection (reset|refused)|error sending request|stream disconnected|dns error|status:? 5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)"
+CODEX_NETERR_RE="EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|[Cc]onnection (reset|refused)|error sending request|dns error|status:? 5[0-9][0-9]|5[0-9][0-9] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)"
 # Matched, case-insensitive, against the error of agy's ERROR result, as its limit is.
 AGY_NETERR_RE='EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|connection (reset|refused)|service unavailable|\b5(00|02|03|04)\b'
 agent_setting() {  # $1 = setting, $2 = agent, $3 = default when the setting is unset
@@ -460,6 +460,7 @@ instance_missing() {
     for name in NET_RETRY_S NET_BACKOFF_S; do
         [[ "${!name}" =~ ^[1-9][0-9]*$ ]] || echo "$HARNESS_ENV_FILE: $name must be a whole number of seconds above 0"
     done
+    case ${NET_CHECK:-auto} in off|route|dns|auto) ;; *) echo "$HARNESS_ENV_FILE: NET_CHECK must be off, route, dns or auto" ;; esac
     # Keys this harness does not read, which an older harness.env may still set: a tick would run
     # without what they ask for, so each must move to the key named after it. Only the file is read
     # for them: an environment that happens to carry one is not this config.
@@ -666,13 +667,17 @@ HOLD_RELEASED="$LOCKS/hold-released"
 RESUME_FIRST="$LOCKS/resume-first"
 # Prints the issues of the whitespace-separated list $1 as ` #7 #9`.
 issue_refs() { local n; for n in $1; do printf ' #%s' "$n"; done; }
+# Both files change under RESUME_FIRST's lock, so a claim given up while the hold ends is never lost.
 hold_ended() {
-    local taken="$HOLD_RELEASED.$$" now
-    mv -f "$HOLD_RELEASED" "$taken" 2>/dev/null || return 0
-    now=$(date +%s)
-    ( flock 9; sed "s/\$/ $now/" "$taken" >&9 ) 9>>"$RESUME_FIRST"
-    log_changed "hold ended; the claims it released resume first:$(issue_refs "$(cut -d' ' -f1 "$taken")")"
-    rm -f "$taken"
+    local moved
+    moved=$( (
+        flock 9
+        [ -s "$HOLD_RELEASED" ] || exit 0
+        sed "s/\$/ $(date +%s)/" "$HOLD_RELEASED" >&9
+        cut -d' ' -f1 "$HOLD_RELEASED"
+        : >"$HOLD_RELEASED"
+    ) 9>>"$RESUME_FIRST" )
+    [ -n "$moved" ] && log_changed "hold ended; the claims it released resume first:$(issue_refs "$moved")"
 }
 # Prints, one a line, the issues of RESUME_FIRST whose claim is still the dead attempt's, and drops
 # the others, which a tick has claimed since. An entry lasts an hour at most: an issue no tick may
@@ -841,14 +846,21 @@ agy_limited() {
         && jq -r '.error // "" | tostring' <<<"$1" | grep -qiE -- "$(agent_limit_re agy)"
 }
 # Whether the attempt's output, from byte $1, ends on agent $2's connection error: one of its last 5
-# non-empty lines holds it. Only a failed attempt is asked, so a summary that quotes one is none.
+# non-empty lines holds it, and none holds its usage limit, which a long attempt's limit check
+# never asks about and a retry would only meet again. Only a failed attempt is asked, so a summary
+# that quotes one is none.
 neterr_message() {
-    tail -c +"$1" "$log" | grep -v '^[[:space:]]*$' | tail -n 5 | grep -qE -- "$(agent_neterr_re "$2")"
+    local last
+    last=$(tail -c +"$1" "$log" | grep -v '^[[:space:]]*$' | tail -n 5)
+    grep -qE -- "$(agent_neterr_re "$2")" <<<"$last" && ! grep -qE -- "$(agent_limit_re "$2")" <<<"$last"
 }
-# Whether agy's result $1 is a connection error: ERROR, its error matching the regex.
+# Whether agy's result $1 is a connection error: ERROR, its error matching the regex and not the
+# limit's.
 agy_neterr() {
-    [ "$(jq -r '.status // ""' <<<"$1" 2>/dev/null)" = ERROR ] \
-        && jq -r '.error // "" | tostring' <<<"$1" | grep -qiE -- "$(agent_neterr_re agy)"
+    local error
+    [ "$(jq -r '.status // ""' <<<"$1" 2>/dev/null)" = ERROR ] || return 1
+    error=$(jq -r '.error // "" | tostring' <<<"$1")
+    grep -qiE -- "$(agent_neterr_re agy)" <<<"$error" && ! grep -qiE -- "$(agent_limit_re agy)" <<<"$error"
 }
 
 # Moves each local claim of pid $1 to pid $2, its time kept, under claim.sh's guard, and prints each
@@ -866,7 +878,7 @@ claims_move() {
 # Only `harness net`'s exit 1 means down: a check that fails some other way never holds a retry.
 net_up() {
     local out
-    out=$("$HARNESS_BIN" net 2>&1)
+    out=$(NET_CHECK="${NET_CHECK:-}" "$HARNESS_BIN" net 2>&1)
     [ $? -ne 1 ] && return 0
     log_changed "slot$slot waits for the local network: $(printf '%s' "$out" | head -1 | cut -c1-200)"
     return 1
@@ -885,8 +897,12 @@ net_release() {
 # its slot file and holds its claims, so no other tick resumes them. Returns 1 when it gives up,
 # the claims released; one released while the harness is held resumes first after the hold.
 net_retry() {
-    local now end pause_s why="" iss released
-    now=$(date +%s)
+    local now end pause_s why="" iss released fresh n since
+    now=$(date +%s); since=$now
+    # An attempt that ran past the backoff's cap, or half of NET_RETRY_S, had the network back: its
+    # error is a new outage, with a bound and a backoff of its own.
+    fresh=300; [ $(( NET_RETRY_S / 2 )) -lt "$fresh" ] && fresh=$(( NET_RETRY_S / 2 ))
+    [ $(( now - run_s )) -ge "$fresh" ] && { net_deadline=""; net_wait=$NET_BACKOFF_S; }
     [ -n "$net_deadline" ] || net_deadline=$(( now + NET_RETRY_S ))
     end=$(( start_s + LONG_TICK_BUDGET_MIN * 60 ))
     [ "$net_deadline" -lt "$end" ] && end=$net_deadline
@@ -894,7 +910,14 @@ net_retry() {
     record_tick "$$" "$seat" "$model" "$kind"; net_standin=1
     # The slot file names the runner now, so a stop meant for the tick (TERM to its group) reaches
     # it: the tick ends as a stopped one, its claims released.
-    trap 'net_release; echo "[tick.sh] exit=143 duration=0s agent=$seat model=$model" >>"$log"; exit 143' TERM
+    trap 'net_release; echo "[tick.sh] exit=143 duration=$(( $(date +%s) - since ))s agent=$seat model=$model" >>"$log"; exit 143' TERM
+    # What the dead attempt left running, a build or a session, would run on into the retry.
+    if kill -0 -- "-$tick_pid" 2>/dev/null; then
+        kill -TERM -- "-$tick_pid" 2>/dev/null
+        n=0
+        while kill -0 -- "-$tick_pid" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$(( n + 1 )); done
+        kill -KILL -- "-$tick_pid" 2>/dev/null
+    fi
     net_tries=$(( net_tries + 1 ))
     echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry ended on a connection error; retry $net_tries in ${net_wait}s, until $(utc_date "$end" +%Y%m%dT%H%M%SZ)${net_claims:+, holding$(issue_refs "$net_claims")}" \
         >>"$LOGS/allocator.log"
@@ -924,7 +947,7 @@ net_retry() {
     released=$net_claims
     net_release
     if [ -n "$held" ] && [ -n "$released" ]; then
-        for iss in $released; do echo "$iss $tick_pid"; done >>"$HOLD_RELEASED"
+        ( flock 9; for iss in $released; do echo "$iss $tick_pid"; done >>"$HOLD_RELEASED" ) 9>>"$RESUME_FIRST"
     fi
     echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry gives up on connection error $net_tries: $why" >>"$LOGS/allocator.log"
     net_gave_up=1
@@ -1187,8 +1210,9 @@ if [ "${1:-}" = "runner" ]; then
             # Before the agent can reach claim.sh, as its slot record is.
             [ -n "$net_claims" ] && claims_move "$$" "$tick_pid" >/dev/null && net_claims=""
             net_standin=""
+            # The slot file still records the dead tick until the runner decides on a retry: claim.sh
+            # counts its claims held while this runner holds the slot.
             wait "$tick_pid"; rc=$?
-            rm -f "$slot_file"
             limited=""; neterr=""
             short=""; [ $(( $(date +%s) - run_s )) -lt "${CHAIN_MIN_TICK_S:-180}" ] && short=1
             if [ "$agent" = agy ]; then
@@ -1205,6 +1229,7 @@ if [ "${1:-}" = "runner" ]; then
                 [ -n "$short" ] && limit_message "$log_from" "$agent" && limited=1
                 [ -z "$limited" ] && [ "$rc" -ne 0 ] && neterr_message "$log_from" "$agent" && neterr=1
             fi
+            [ -n "$neterr" ] || rm -f "$slot_file"
             # The trailer makes a silently dead tick distinguishable from a quiet one.
             echo "[tick.sh] exit=$rc duration=$(( $(date +%s) - run_s ))s agent=$seat model=$model" >>"$log"
             if [ -n "$limited" ]; then
