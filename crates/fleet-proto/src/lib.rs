@@ -1,5 +1,6 @@
 //! The fleet wire protocol: every type that crosses a connection between the hub and fleetd,
-//! the length-delimited JSON framing, and the hub's machine-readable output.
+//! the length-delimited JSON framing, and the hub's machine-readable output; and the platform
+//! record a device reports, with its detection, which the harness uses for its own host.
 //!
 //! Decoding is validation. Every inbound string with a format is a newtype whose
 //! deserializer enforces it, so a [`Request`] that decodes is one a daemon may act on, apart
@@ -14,6 +15,7 @@ mod frame;
 mod hello;
 mod model;
 pub mod output;
+mod platform;
 mod request;
 mod response;
 mod valid;
@@ -25,6 +27,7 @@ pub use model::{
     AdapterInfo, DeviceInfo, Disk, Gpu, Memory, Metrics, Origin, Session, SessionState,
     StatusReport,
 };
+pub use platform::{Capabilities, Capability, Family, Platform, TimeoutCommand, UnknownCapability};
 pub use request::{DispatchSpec, Request, RequestBody, RequestId};
 pub use response::{Response, ResponseBody};
 pub use valid::{

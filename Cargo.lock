@@ -478,6 +478,7 @@ dependencies = [
  "clap",
  "fancy-regex",
  "flate2",
+ "fleet-proto",
  "getrandom",
  "glob",
  "http-body-util",
