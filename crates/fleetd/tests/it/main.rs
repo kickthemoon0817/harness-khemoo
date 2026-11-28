@@ -3,6 +3,7 @@
 
 mod config;
 mod dispatch;
+mod leases;
 mod relay;
 mod server;
 mod support;

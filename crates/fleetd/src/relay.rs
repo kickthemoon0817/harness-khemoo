@@ -2,16 +2,24 @@
 
 use std::path::Path;
 
-use fleet_proto::{Connection, ErrorCode, PROTOCOL_VERSION, ProtoError, Response, Role};
+use fleet_proto::{
+    ClientName, Connection, ErrorCode, Hello, PROTOCOL_VERSION, ProtoError, Response, Role,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::server::send_hello;
 
 /// Relays one connection from `client` (stdin and stdout, under ssh) to the daemon at
-/// `socket`, asking for at most `cap`. Returns the process exit code: 0 once either side
-/// has closed, 1 if the relay could not be set up.
-pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(client: T, socket: &Path, cap: Role) -> i32 {
+/// `socket`, asking for at most `cap`, and naming the key `name` when its pinned command gives
+/// one. Returns the process exit code: 0 once either side has closed, 1 if the relay could not
+/// be set up.
+pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(
+    client: T,
+    socket: &Path,
+    cap: Role,
+    name: Option<ClientName>,
+) -> i32 {
     let mut client = Connection::new(client);
     let (asked, revision) = match client.recv_hello().await {
         Ok(hello) => (hello.role, hello.revision),
@@ -40,8 +48,14 @@ pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(client: T, socket: &Path, ca
         return 1;
     };
     let mut daemon = Connection::new(stream);
-    let granted = match daemon.client_hello_at(asked.min(cap), revision).await {
-        Ok(role) => role,
+    let ours = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        role: asked.min(cap),
+        revision,
+        client: name,
+    };
+    let granted = match daemon.client_hello_as(ours).await {
+        Ok(hello) => hello,
         Err(ProtoError::VersionMismatch { theirs, .. }) => {
             let msg = format!("the relay speaks protocol {PROTOCOL_VERSION}, the daemon {theirs}");
             refuse(&mut client, ErrorCode::VersionMismatch, &msg).await;
@@ -57,10 +71,11 @@ pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(client: T, socket: &Path, ca
             return 1;
         }
     };
-    if !send_hello(&mut client, granted).await {
+    // The daemon's own hello, so the client learns the revision it is served at.
+    if client.send(&granted).await.is_err() {
         return 1;
     }
-    tracing::info!(role = %granted, "stdio relay connected");
+    tracing::info!(role = %granted.role, "stdio relay connected");
 
     let (client, client_early) = client.into_parts();
     let (daemon, daemon_early) = daemon.into_parts();

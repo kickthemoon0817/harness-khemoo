@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use fleet_proto::output::{
-    DeviceError, DeviceReport, DeviceSession, OUTPUT_VERSION, SessionsOutput, StatusOutput,
+    DeviceError, DeviceLeases, DeviceReport, DeviceSession, LeasesOutput, OUTPUT_VERSION,
+    SessionsOutput, StatusOutput,
 };
 use fleet_proto::{
     Capability, DispatchSpec, ErrorCode, Role, Session, SessionId, StatusReport, WireError,
@@ -109,6 +110,30 @@ pub async fn sessions(
         }
     }
     out
+}
+
+/// `fleet leases`: every device's resources and leases, asked at `role`.
+pub async fn leases(devices: &[&Device], timeouts: Timeouts, now: u64, role: Role) -> LeasesOutput {
+    let reports = each(devices, |device| async move {
+        let (ok, error, resources, leases) = match crate::lease::list(device, timeouts, role).await
+        {
+            Ok((resources, leases)) => (true, None, resources, leases),
+            Err(e) => (false, Some(e), Vec::new(), Vec::new()),
+        };
+        DeviceLeases {
+            name: device.name.clone(),
+            ok,
+            error,
+            resources,
+            leases,
+        }
+    })
+    .await;
+    LeasesOutput {
+        version: OUTPUT_VERSION,
+        generated_at: now,
+        devices: reports,
+    }
 }
 
 /// A dispatch that a device accepted, with the dispatch-role connection it went over,

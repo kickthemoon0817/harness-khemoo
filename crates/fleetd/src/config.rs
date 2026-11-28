@@ -7,7 +7,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fleet_proto::{AdapterName, DeviceName, ErrorCode, ModelName, Role, WireError};
+use fleet_proto::{
+    AdapterName, DeviceName, ErrorCode, LabelKey, Labels, ModelName, ResourceKind, ResourceName,
+    Role, WireError, check_grant_env,
+};
 use ipnet::IpNet;
 use serde::Deserialize;
 
@@ -50,6 +53,93 @@ pub struct Config {
     pub tls: Option<TlsConfig>,
     /// In name order.
     pub adapters: Vec<Adapter>,
+    pub leases: LeaseConfig,
+    /// In name order; empty without `[resources]`, and then no lease is ever granted.
+    pub resources: Vec<Resource>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LeaseConfig {
+    /// How long a lease lasts without a renewal. Its holder fences itself after half of it
+    /// without one, so the lease never outlives what it guards.
+    pub ttl: Duration,
+    /// How long a `work` waiter waits before it is served as `lane`.
+    pub aging: Duration,
+    /// How often a waiting acquire is sent `waiting`.
+    pub keepalive: Duration,
+    pub max_per_client: usize,
+    pub max_per_holder: usize,
+    pub max_waiters: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub name: ResourceName,
+    pub kind: ResourceKind,
+    pub slots: u32,
+    /// The operator's; fleetd adds the platform's `family` and `arch` when it starts.
+    pub labels: BTreeMap<LabelKey, String>,
+    pub max_hold: Duration,
+    pub grant_env: BTreeMap<String, EnvTemplate>,
+    /// Empty admits every client.
+    pub allow_clients: Vec<String>,
+}
+
+/// A `grant_env` value, parsed at load so that rendering cannot meet an unknown placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvTemplate(Vec<EnvPiece>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvPiece {
+    Text(String),
+    Slot,
+}
+
+impl EnvTemplate {
+    fn parse(key: &str, s: &str) -> Result<Self, ConfigError> {
+        let mut pieces = Vec::new();
+        let mut rest = s;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("{slot}") {
+                pieces.push(EnvPiece::Slot);
+                rest = after;
+            } else if rest.starts_with(['{', '}']) {
+                return Err(invalid(key, "only {slot} may appear in braces"));
+            } else {
+                let end = rest.find(['{', '}']).unwrap_or(rest.len());
+                pieces.push(EnvPiece::Text(rest[..end].to_owned()));
+                rest = &rest[end..];
+            }
+        }
+        Ok(Self(pieces))
+    }
+
+    pub fn render(&self, slot: u32) -> String {
+        self.0
+            .iter()
+            .map(|p| match p {
+                EnvPiece::Text(t) => t.clone(),
+                EnvPiece::Slot => slot.to_string(),
+            })
+            .collect()
+    }
+}
+
+/// The variables fleetd itself sets in a grant; `grant_env` may not name them.
+pub const GRANT_VARS: [&str; 3] = [
+    "FLEET_LEASE_GEN",
+    "FLEET_LEASE_SLOT",
+    "FLEET_LEASE_RESOURCE",
+];
+
+/// Labels fleetd sets from the device's platform; a resource may not set them itself.
+pub const PLATFORM_LABELS: [&str; 2] = ["family", "arch"];
+
+impl Resource {
+    /// Whether `client` (as [`client_id`](crate::server) names peers) may lease it.
+    pub fn admits(&self, client: &str) -> bool {
+        self.allow_clients.is_empty() || self.allow_clients.iter().any(|c| c == client)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +330,35 @@ struct Raw {
     tls: Option<RawTls>,
     #[serde(default)]
     adapters: BTreeMap<String, RawAdapter>,
+    #[serde(default)]
+    leases: RawLeases,
+    #[serde(default)]
+    resources: BTreeMap<String, RawResource>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLeases {
+    ttl_s: Option<u64>,
+    aging_s: Option<u64>,
+    keepalive_s: Option<u64>,
+    max_per_client: Option<u64>,
+    max_per_holder: Option<u64>,
+    max_waiters: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResource {
+    kind: ResourceKind,
+    slots: Option<u64>,
+    #[serde(default)]
+    labels: BTreeMap<String, toml::Value>,
+    max_hold_s: Option<u64>,
+    #[serde(default)]
+    grant_env: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_clients: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -438,6 +557,12 @@ impl Config {
             .into_iter()
             .map(|(name, a)| parse_adapter(&name, a))
             .collect::<Result<_, _>>()?;
+        let leases = parse_leases(&raw.leases)?;
+        let resources = raw
+            .resources
+            .into_iter()
+            .map(|(name, r)| parse_resource(&name, r))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             device,
             state_dir,
@@ -465,7 +590,13 @@ impl Config {
             all_users: raw.discovery.all_users,
             tls,
             adapters,
+            leases,
+            resources,
         })
+    }
+
+    pub fn resource(&self, name: &ResourceName) -> Option<&Resource> {
+        self.resources.iter().find(|r| &r.name == name)
     }
 
     pub fn adapter(&self, name: &AdapterName) -> Option<&Adapter> {
@@ -707,6 +838,119 @@ fn parse_adapter(name: &str, raw: RawAdapter) -> Result<Adapter, ConfigError> {
             )?,
             rlimit_nofile: ranged(&key("rlimit_nofile"), raw.rlimit_nofile, 4096, 64, u64::MAX)?,
         }),
+    })
+}
+
+fn parse_leases(raw: &RawLeases) -> Result<LeaseConfig, ConfigError> {
+    let ttl = secs("leases.ttl_s", raw.ttl_s, 120, 2, 3600)?;
+    Ok(LeaseConfig {
+        ttl,
+        aging: secs("leases.aging_s", raw.aging_s, 600, 0, u64::MAX)?,
+        keepalive: secs("leases.keepalive_s", raw.keepalive_s, 15, 1, 60)?,
+        max_per_client: usize_of(ranged(
+            "leases.max_per_client",
+            raw.max_per_client,
+            16,
+            1,
+            4096,
+        )?),
+        max_per_holder: usize_of(ranged(
+            "leases.max_per_holder",
+            raw.max_per_holder,
+            4,
+            1,
+            4096,
+        )?),
+        max_waiters: usize_of(ranged("leases.max_waiters", raw.max_waiters, 64, 1, 4096)?),
+    })
+}
+
+/// A client named in `allow_clients`: `unix` (a local peer, or an ssh relay without
+/// `--client`), `ssh:<name>` (a relay with `--client <name>`) or `tls:<common name>`.
+fn is_client_id(s: &str) -> bool {
+    if s == "unix" {
+        return true;
+    }
+    match s.split_once(':') {
+        Some(("ssh", name)) => name.parse::<fleet_proto::ClientName>().is_ok(),
+        Some(("tls", cn)) => !cn.is_empty() && !cn.chars().any(char::is_control),
+        _ => false,
+    }
+}
+
+fn parse_resource(name: &str, raw: RawResource) -> Result<Resource, ConfigError> {
+    let key = |field: &str| format!("resources.{name}.{field}");
+    let resource_name: ResourceName = name
+        .parse()
+        .map_err(|e: fleet_proto::Invalid| invalid(format!("resources.{name}"), e.to_string()))?;
+    let slots = u32::try_from(ranged(&key("slots"), raw.slots, 1, 1, 64)?).unwrap_or(64);
+    let mut labels = BTreeMap::new();
+    for (k, v) in raw.labels {
+        let label: LabelKey = k
+            .parse()
+            .map_err(|e: fleet_proto::Invalid| invalid(key("labels"), e.to_string()))?;
+        if PLATFORM_LABELS.contains(&label.as_str()) {
+            return Err(invalid(
+                key("labels"),
+                format!("{label} is set from the device's platform"),
+            ));
+        }
+        let value = match v {
+            toml::Value::String(s) => s,
+            toml::Value::Integer(n) => n.to_string(),
+            toml::Value::Float(f) => f.to_string(),
+            _ => return Err(invalid(key("labels"), "values must be strings or numbers")),
+        };
+        if value.len() > Labels::MAX_VALUE_LEN || value.chars().any(char::is_control) {
+            return Err(invalid(
+                key("labels"),
+                format!(
+                    "the value of {label} must be at most {} bytes without control characters",
+                    Labels::MAX_VALUE_LEN
+                ),
+            ));
+        }
+        labels.insert(label, value);
+    }
+    let mut grant_env = BTreeMap::new();
+    for (var, value) in raw.grant_env {
+        if GRANT_VARS.contains(&var.as_str()) {
+            return Err(invalid(key("grant_env"), format!("{var} is fleetd's own")));
+        }
+        grant_env.insert(var, EnvTemplate::parse(&key("grant_env"), &value)?);
+    }
+    // The hub refuses a grant whose environment fails this check, so a config that would fail
+    // it is refused here, where the operator sees why.
+    let rendered: BTreeMap<String, String> = grant_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.render(slots - 1)))
+        .chain(GRANT_VARS.iter().map(|v| ((*v).to_owned(), "0".to_owned())))
+        .collect();
+    check_grant_env(raw.kind, &rendered).map_err(|_| {
+        let allowed: Vec<&str> = raw.kind.grant_env_names().to_vec();
+        invalid(
+            key("grant_env"),
+            format!(
+                "a {} resource may set only FLEET_LEASE_* and {:?}, none naming a credential, \
+                 with values of at most 1024 bytes without control characters or a password",
+                raw.kind, allowed
+            ),
+        )
+    })?;
+    if let Some(bad) = raw.allow_clients.iter().find(|c| !is_client_id(c)) {
+        return Err(invalid(
+            key("allow_clients"),
+            format!("{bad:?} is not unix, ssh:<name> or tls:<common name>"),
+        ));
+    }
+    Ok(Resource {
+        name: resource_name,
+        kind: raw.kind,
+        slots,
+        labels,
+        max_hold: secs(&key("max_hold_s"), raw.max_hold_s, 86_400, 1, 30 * 86_400)?,
+        grant_env,
+        allow_clients: raw.allow_clients,
     })
 }
 

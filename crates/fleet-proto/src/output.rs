@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::WireError;
+use crate::lease::{LeaseInfo, ResourceInfo};
 use crate::model::{Session, StatusReport};
 use crate::valid::DeviceName;
 
@@ -70,4 +71,25 @@ pub struct DeviceSession {
 pub struct DeviceError {
     pub device: DeviceName,
     pub error: WireError,
+}
+
+/// `fleet leases --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeasesOutput {
+    pub version: u32,
+    /// Unix seconds.
+    pub generated_at: u64,
+    /// In registry order.
+    pub devices: Vec<DeviceLeases>,
+}
+
+/// One device in `fleet leases`. `error` is set when the device could not be asked, a device
+/// before revision 2 among them (`not_supported`); `resources` and `leases` are then empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceLeases {
+    pub name: DeviceName,
+    pub ok: bool,
+    pub error: Option<WireError>,
+    pub resources: Vec<ResourceInfo>,
+    pub leases: Vec<LeaseInfo>,
 }

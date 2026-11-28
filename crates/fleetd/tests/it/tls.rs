@@ -136,7 +136,11 @@ async fn session(
         .await
         .map_err(|e| e.to_string())?;
     let mut conn = Connection::new(tls);
-    let granted = conn.client_hello(role).await.map_err(|e| e.to_string())?;
+    let granted = conn
+        .client_hello(role)
+        .await
+        .map_err(|e| e.to_string())?
+        .role;
     Ok((conn, granted))
 }
 
@@ -399,5 +403,67 @@ async fn connections_past_max_handshakes_are_dropped_at_once() {
         .unwrap();
     // A finished handshake gives its slot back while the connection stays open.
     assert!(works(addr, cfg).await);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_certificate_leases_as_its_common_name() {
+    let pki = Pki::new();
+    let toml =
+        pki.config("") + "\n[resources.gpu0]\nkind = \"gpu\"\nallow_clients = [\"tls:hub-b\"]\n";
+    let running = start(&toml).await;
+    let addr = running.tls_addr().unwrap();
+    let named = |cn: &str| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params.subject_alt_names = vec![uri("fleet:role:lease")];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &*pki.ca).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let acquire = |key: &str| {
+        json!({"op": "lease_acquire", "kind": "gpu", "priority": "work", "key": key,
+            "holder": {"boot_id": "b", "pid": 100, "start_ticks": 1, "project": "p"}})
+    };
+
+    let (mut conn, role) = session(
+        addr,
+        client_config(&pki.ca, Some(named("hub-b"))),
+        Role::Dispatch,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        role,
+        Role::Lease,
+        "a lease certificate grants no more than lease"
+    );
+    let resp = request(&mut conn, 1, acquire("k1")).await;
+    assert!(
+        matches!(resp.body, ResponseBody::Granted(_)),
+        "{:?}",
+        resp.body
+    );
+    let spec = json!({"op": "dispatch", "adapter": "a", "workdir": "/", "prompt": "p"});
+    assert_eq!(
+        error_code(&request(&mut conn, 2, spec).await.body),
+        "unauthorized"
+    );
+
+    let (mut other, _) = session(
+        addr,
+        client_config(&pki.ca, Some(named("hub-c"))),
+        Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        error_code(&request(&mut other, 1, acquire("k2")).await.body),
+        "forbidden"
+    );
     running.shutdown().await;
 }

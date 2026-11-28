@@ -1,0 +1,892 @@
+//! Leases: grants, tokens and generations, waiting and its order, durability, roles, limits
+//! and what each role sees.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
+use fleet_proto::{Connection, Grant, Hello, PROTOCOL_VERSION, Response, ResponseBody, Role};
+use fleetd::config::Config;
+use fleetd::server::Running;
+use serde_json::{Value, json};
+use tokio::net::UnixStream;
+
+use crate::support::{
+    TempDir, base_config, connect, connect_rev, error_code, next, request, start,
+};
+
+const GPU: &str = r#"
+[resources.gpu0]
+kind = "gpu"
+slots = 1
+labels = { vram_gb = 24, model = "a6000" }
+grant_env = { CUDA_VISIBLE_DEVICES = "{slot}" }
+"#;
+
+/// The scheduling tests take seconds to line their waiters up; the holder must not run out
+/// meanwhile.
+fn long_config(dir: &TempDir, leases: &str, resources: &str) -> String {
+    config(dir, leases, resources).replace("ttl_s = 4", "ttl_s = 60")
+}
+
+fn config(dir: &TempDir, leases: &str, resources: &str) -> String {
+    format!(
+        "{}\n[leases]\nttl_s = 4\nkeepalive_s = 1\n{leases}\n{resources}",
+        base_config(dir)
+    )
+}
+
+fn holder(pid: u32, project: &str) -> Value {
+    json!({"boot_id": "test-boot", "pid": pid, "start_ticks": 1, "project": project, "issue": 42})
+}
+
+fn acquire(pid: u32, project: &str, key: &str, priority: &str, wait_s: u64) -> Value {
+    json!({"op": "lease_acquire", "kind": "gpu", "holder": holder(pid, project),
+           "priority": priority, "key": key, "wait_s": wait_s})
+}
+
+async fn lease_conn(running: &Running) -> Connection<UnixStream> {
+    let (conn, role) = connect(running, Role::Lease).await;
+    assert_eq!(role, Role::Lease);
+    conn
+}
+
+/// A connection whose hello names `client`, as a relay with `--client` sends.
+async fn named(running: &Running, client: &str) -> Connection<UnixStream> {
+    let mut conn = Connection::new(UnixStream::connect(running.socket()).await.unwrap());
+    conn.client_hello_as(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        role: Role::Lease,
+        revision: fleet_proto::PROTOCOL_REVISION,
+        client: Some(client.parse().unwrap()),
+    })
+    .await
+    .unwrap();
+    conn
+}
+
+/// The grant answering request `id`, past any `waiting` frames.
+async fn granted(conn: &mut Connection<UnixStream>, id: u64) -> Grant {
+    loop {
+        let resp = next(conn).await;
+        assert_eq!(resp.id, id);
+        match resp.body {
+            ResponseBody::Waiting {} => {}
+            ResponseBody::Granted(g) => return g,
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+}
+
+async fn ask(conn: &mut Connection<UnixStream>, id: u64, body: Value) -> Response {
+    conn.send(&json!({"id": id, "body": body})).await.unwrap();
+    next(conn).await
+}
+
+async fn renew(conn: &mut Connection<UnixStream>, id: u64, g: &Grant, token: &str) -> Response {
+    let body = json!({"op": "lease_renew", "lease": g.lease, "token": token});
+    ask(conn, id, body).await
+}
+
+async fn release(conn: &mut Connection<UnixStream>, id: u64, g: &Grant) -> Response {
+    let body = json!({"op": "lease_release", "lease": g.lease, "token": g.token.as_str()});
+    ask(conn, id, body).await
+}
+
+async fn list(conn: &mut Connection<UnixStream>) -> Value {
+    let resp = ask(conn, 99, json!({"op": "leases"})).await;
+    let ResponseBody::Leases { .. } = &resp.body else {
+        panic!("expected leases, got {:?}", resp.body)
+    };
+    serde_json::to_value(&resp.body).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_carries_a_token_a_rising_generation_and_its_environment() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let first = granted(&mut conn, 1).await;
+    assert_eq!((first.resource.as_str(), first.slot), ("gpu0", 0));
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.ttl_s, 4);
+    assert_eq!(first.token.as_str().len(), 32);
+    assert_eq!(first.env["CUDA_VISIBLE_DEVICES"], "0");
+    assert_eq!(first.env["FLEET_LEASE_GEN"], "1");
+    assert_eq!(first.env["FLEET_LEASE_RESOURCE"], "gpu0");
+    fleet_proto::check_grant_env(first.resource_kind, &first.env).unwrap();
+
+    // The slot is held: another acquire that will not wait is busy.
+    let resp = ask(&mut conn, 2, acquire(101, "p1", "k2", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "busy");
+
+    let resp = release(&mut conn, 3, &first).await;
+    assert!(matches!(resp.body, ResponseBody::Released { .. }));
+    conn.send(&json!({"id": 4, "body": acquire(101, "p1", "k3", "work", 0)}))
+        .await
+        .unwrap();
+    let second = granted(&mut conn, 4).await;
+    assert_eq!(second.generation, 2, "the generation only goes up");
+    assert_eq!(second.env["FLEET_LEASE_GEN"], "2");
+    assert_ne!(second.token, first.token);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_acquire_gets_the_same_lease_and_another_client_cannot_take_it() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "tick:1:abc", "work", 0)}))
+        .await
+        .unwrap();
+    let first = granted(&mut conn, 1).await;
+    // The reply was lost, say, and the holder asks again on a new connection.
+    let mut again = lease_conn(&running).await;
+    again
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "tick:1:abc", "work", 0)}))
+        .await
+        .unwrap();
+    let second = granted(&mut again, 1).await;
+    assert_eq!(second.lease, first.lease);
+    assert_eq!(second.token, first.token);
+    assert_eq!(second.generation, first.generation);
+
+    let mut other = named(&running, "hub-b").await;
+    let resp = ask(&mut other, 1, acquire(100, "p1", "tick:1:abc", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "forbidden");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewals_and_releases_need_the_holder_token() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut conn, 1).await;
+    let wrong = "0".repeat(32);
+    assert_eq!(
+        error_code(&renew(&mut conn, 2, &g, &wrong).await.body),
+        "not_found"
+    );
+    let resp = ask(
+        &mut conn,
+        3,
+        json!({"op": "lease_release", "lease": g.lease, "token": wrong}),
+    )
+    .await;
+    assert_eq!(error_code(&resp.body), "not_found");
+    let resp = renew(&mut conn, 4, &g, g.token.as_str()).await;
+    let ResponseBody::Renewed { expires_at, .. } = resp.body else {
+        panic!("{:?}", resp.body)
+    };
+    assert!(expires_at >= g.expires_at);
+    assert!(matches!(
+        release(&mut conn, 5, &g).await.body,
+        ResponseBody::Released { .. }
+    ));
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_after_the_expiry_is_expired_and_the_slot_is_free() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "ttl_s = 2", GPU).replace("ttl_s = 4\n", "")).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut conn, 1).await;
+    assert_eq!(g.ttl_s, 2);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let resp = renew(&mut conn, 2, &g, g.token.as_str()).await;
+    assert_eq!(error_code(&resp.body), "expired");
+    conn.send(&json!({"id": 3, "body": acquire(101, "p1", "k2", "work", 0)}))
+        .await
+        .unwrap();
+    let next_holder = granted(&mut conn, 3).await;
+    assert_eq!(next_holder.generation, 2);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_is_refused_past_max_hold_s() {
+    let dir = TempDir::new();
+    let gpu = GPU.replace("slots = 1", "slots = 1\nmax_hold_s = 1");
+    let running = start(&config(&dir, "", &gpu)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut conn, 1).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let resp = renew(&mut conn, 2, &g, g.token.as_str()).await;
+    assert_eq!(error_code(&resp.body), "forbidden");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lease_is_on_disk_before_the_grant_is_sent() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut conn, 1).await;
+    // Read at once: the reply left only after the write was synced.
+    let path = dir.join("state/leases.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["leases"][0]["lease"], g.lease.as_str());
+    assert_eq!(saved["leases"][0]["token"], g.token.as_str());
+    assert_eq!(saved["generations"]["gpu0"], 1);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_keeps_leases_for_at_most_the_ttl_and_the_generation() {
+    let dir = TempDir::new();
+    let toml = config(&dir, "", &(GPU.to_owned() + &GPU.replace("gpu0", "gpu1")));
+    let running = start(&toml).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut conn, 1).await;
+    running.shutdown().await;
+
+    // A wall clock set forward must not stretch the lease: the file claims hours are left.
+    let path = dir.join("state/leases.json");
+    let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    saved["leases"][0]["expires_at"] = json!(now + 36_000);
+    // A second lease that had run out by the restart is not brought back.
+    let mut gone = saved["leases"][0].clone();
+    gone["lease"] = json!("l-1-ffffffffffffffff");
+    gone["resource"] = json!("gpu1");
+    gone["key"] = json!("k-gone");
+    gone["expires_at"] = json!(now - 5);
+    saved["leases"].as_array_mut().unwrap().push(gone);
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let running = start(&toml).await;
+    let mut conn = lease_conn(&running).await;
+    let listed = list(&mut conn).await;
+    let leases = listed["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1, "{listed}");
+    assert_eq!(leases[0]["resource"], "gpu0");
+    let expires = leases[0]["expires_at"].as_u64().unwrap();
+    assert!(
+        expires <= now + 4 + 2,
+        "the TTL caps what a restart restores"
+    );
+    // The holder renews it as before.
+    let resp = renew(&mut conn, 2, &g, g.token.as_str()).await;
+    assert!(
+        matches!(resp.body, ResponseBody::Renewed { .. }),
+        "{:?}",
+        resp.body
+    );
+    // The generation goes on from the saved one.
+    let resp = release(&mut conn, 3, &g).await;
+    assert!(matches!(resp.body, ResponseBody::Released { .. }));
+    conn.send(&json!({"id": 4, "body": acquire(101, "p1", "k2", "work", 0)}))
+        .await
+        .unwrap();
+    assert_eq!(granted(&mut conn, 4).await.generation, 2);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_drops_the_waiting_queue() {
+    let dir = TempDir::new();
+    let toml = config(&dir, "", GPU);
+    let running = start(&toml).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut holder, 1).await;
+    let mut waiter = lease_conn(&running).await;
+    waiter
+        .send(&json!({"id": 1, "body": acquire(101, "p2", "k2", "work", 60)}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut waiter).await.body,
+        ResponseBody::Waiting {}
+    ));
+    running.shutdown().await;
+    // The waiter's connection is gone with the daemon.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), waiter.recv::<Response>())
+            .await
+            .unwrap()
+            .map_or(true, |r| r.is_none())
+    );
+    let running = start(&toml).await;
+    let mut conn = lease_conn(&running).await;
+    let listed = list(&mut conn).await;
+    assert_eq!(listed["resources"][0]["waiting"], 0);
+    assert_eq!(listed["resources"][0]["held"], 1);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiter_is_kept_alive_and_gets_the_slot_once_it_frees() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut holder, 1).await;
+    let mut waiter = lease_conn(&running).await;
+    waiter
+        .send(&json!({"id": 7, "body": acquire(101, "p2", "k2", "work", 30)}))
+        .await
+        .unwrap();
+    // keepalive_s is 1: two keep-alives before anything frees.
+    for _ in 0..2 {
+        let resp = next(&mut waiter).await;
+        assert_eq!((resp.id, &resp.body), (7, &ResponseBody::Waiting {}));
+    }
+    // The same connection answers other requests while it waits.
+    let listed = list(&mut waiter).await;
+    assert_eq!(listed["resources"][0]["waiting"], 1);
+    release(&mut holder, 2, &g).await;
+    let got = granted(&mut waiter, 7).await;
+    assert_eq!(got.generation, 2);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_connection_takes_its_waiter_out_of_the_queue() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut holder, 1).await;
+    let mut waiter = lease_conn(&running).await;
+    waiter
+        .send(&json!({"id": 1, "body": acquire(101, "p2", "k2", "work", 30)}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut waiter).await.body,
+        ResponseBody::Waiting {}
+    ));
+    drop(waiter);
+    let mut seen = Value::Null;
+    for _ in 0..50 {
+        seen = list(&mut holder).await;
+        if seen["resources"][0]["waiting"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen["resources"][0]["waiting"], 0);
+    // So the freed slot is not granted to a holder that is gone.
+    release(&mut holder, 2, &g).await;
+    let listed = list(&mut holder).await;
+    assert_eq!(listed["resources"][0]["held"], 0);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_that_runs_out_is_busy() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut holder, 1).await;
+    let mut waiter = lease_conn(&running).await;
+    waiter
+        .send(&json!({"id": 1, "body": acquire(101, "p2", "k2", "work", 1)}))
+        .await
+        .unwrap();
+    let mut resp = next(&mut waiter).await;
+    while matches!(resp.body, ResponseBody::Waiting {}) {
+        resp = next(&mut waiter).await;
+    }
+    assert_eq!(error_code(&resp.body), "busy");
+    let listed = list(&mut holder).await;
+    assert_eq!(listed["resources"][0]["waiting"], 0);
+    running.shutdown().await;
+}
+
+/// Starts waiters in order, each on its own connection, waiting until fleetd counts it.
+async fn queue(
+    running: &Running,
+    watcher: &mut Connection<UnixStream>,
+    waiters: &[(u32, &str, &str)],
+) -> Vec<Connection<UnixStream>> {
+    let mut conns = Vec::new();
+    let before = list(watcher).await["resources"][0]["waiting"]
+        .as_u64()
+        .unwrap();
+    for (n, &(pid, project, priority)) in (0u64..).zip(waiters) {
+        let mut c = lease_conn(running).await;
+        let key = format!("w{pid}");
+        c.send(&json!({"id": 1, "body": acquire(pid, project, &key, priority, 60)}))
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut c).await.body, ResponseBody::Waiting {}));
+        let listed = list(watcher).await;
+        assert_eq!(listed["resources"][0]["waiting"], before + n + 1);
+        conns.push(c);
+    }
+    conns
+}
+
+/// Frees `holder`'s lease and returns which of `waiters` got the slot, and its grant.
+async fn served(
+    holder: &mut Connection<UnixStream>,
+    g: &Grant,
+    waiters: &mut [Connection<UnixStream>],
+    left: &mut Vec<usize>,
+) -> (usize, Grant) {
+    release(holder, 50, g).await;
+    loop {
+        for &i in left.iter() {
+            if let Ok(Ok(Some(resp))) =
+                tokio::time::timeout(Duration::from_millis(100), waiters[i].recv::<Response>())
+                    .await
+                && let ResponseBody::Granted(grant) = resp.body
+            {
+                left.retain(|&j| j != i);
+                return (i, grant);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_are_served_landing_then_lane_then_work() {
+    let dir = TempDir::new();
+    let running = start(&long_config(&dir, "", GPU)).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p0", "k0", "work", 0)}))
+        .await
+        .unwrap();
+    let mut g = granted(&mut holder, 1).await;
+    let mut waiters = queue(
+        &running,
+        &mut holder,
+        &[
+            (101, "p1", "work"),
+            (102, "p2", "lane"),
+            (103, "p3", "landing"),
+        ],
+    )
+    .await;
+    let mut left = vec![0, 1, 2];
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        let (i, grant) = served(&mut holder, &g, &mut waiters, &mut left).await;
+        order.push(i);
+        // The winner's lease is freed in turn, through its own token.
+        g = grant;
+    }
+    assert_eq!(order, [2, 1, 0]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_work_waiter_ages_into_lane_but_never_above_landing() {
+    let dir = TempDir::new();
+    let running = start(&long_config(&dir, "aging_s = 1", GPU)).await;
+    let mut holder = lease_conn(&running).await;
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p0", "k0", "work", 0)}))
+        .await
+        .unwrap();
+    let mut g = granted(&mut holder, 1).await;
+    let mut waiters = queue(&running, &mut holder, &[(101, "p1", "work")]).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Younger lane and landing waiters arrive after the work waiter has aged.
+    let more = queue(
+        &running,
+        &mut holder,
+        &[(102, "p2", "lane"), (103, "p3", "landing")],
+    )
+    .await;
+    waiters.extend(more);
+    let mut left = vec![0, 1, 2];
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        let (i, grant) = served(&mut holder, &g, &mut waiters, &mut left).await;
+        order.push(i);
+        g = grant;
+    }
+    // Landing first; the aged work waiter is lane now, and older than the lane one.
+    assert_eq!(order, [2, 0, 1]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn within_a_class_the_project_holding_fewer_goes_first_then_the_oldest() {
+    let dir = TempDir::new();
+    let gpu = GPU.replace("slots = 1", "slots = 2");
+    let running = start(&long_config(&dir, "", &gpu)).await;
+    let mut holder = lease_conn(&running).await;
+    // p1 holds one slot; the other is the one that will free.
+    holder
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "k0", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut holder, 1).await;
+    holder
+        .send(&json!({"id": 2, "body": acquire(99, "p0", "k9", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut holder, 2).await;
+    let mut waiters = queue(
+        &running,
+        &mut holder,
+        &[
+            (101, "p1", "work"),
+            (102, "p2", "work"),
+            (103, "p2", "work"),
+        ],
+    )
+    .await;
+    let mut left = vec![0, 1, 2];
+    let (first, _) = served(&mut holder, &g, &mut waiters, &mut left).await;
+    // p1 already holds a slot there; of p2's two, the older.
+    assert_eq!(first, 1);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roles_nest_monitor_in_lease_in_dispatch() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let (mut monitor, role) = connect(&running, Role::Monitor).await;
+    assert_eq!(role, Role::Monitor);
+    let resp = ask(&mut monitor, 1, acquire(100, "p1", "k1", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "unauthorized");
+    list(&mut monitor).await;
+
+    let mut lease = lease_conn(&running).await;
+    let resp = request(
+        &mut lease,
+        2,
+        json!({"op": "dispatch", "adapter": "a", "workdir": "/", "prompt": "p"}),
+    )
+    .await;
+    assert_eq!(error_code(&resp.body), "unauthorized");
+    lease
+        .send(&json!({"id": 3, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut lease, 3).await;
+
+    let (mut dispatch, role) = connect(&running, Role::Dispatch).await;
+    assert_eq!(role, Role::Dispatch);
+    dispatch
+        .send(&json!({"id": 4, "body": acquire(101, "p1", "k2", "work", 0)}))
+        .await
+        .unwrap();
+    let resp = next(&mut dispatch).await;
+    assert_eq!(
+        error_code(&resp.body),
+        "busy",
+        "the dispatch role may lease too"
+    );
+
+    // A client before revision 2 cannot decode `lease`, so it is granted monitor instead,
+    // and its lease requests are refused.
+    let (mut old, role) = connect_rev(&running, Role::Lease, 1).await;
+    assert_eq!(role, Role::Monitor);
+    let (mut old_dispatch, _) = connect_rev(&running, Role::Dispatch, 1).await;
+    let resp = request(&mut old_dispatch, 5, acquire(102, "p1", "k3", "work", 0)).await;
+    assert_eq!(
+        (resp.id, error_code(&resp.body)),
+        (5, "bad_request"),
+        "lease requests need revision 2"
+    );
+    let resp = request(&mut old, 6, json!({"op": "status"})).await;
+    assert!(matches!(resp.body, ResponseBody::Status(_)));
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_count_per_authenticated_client_and_per_holder() {
+    let dir = TempDir::new();
+    let gpu = GPU.replace("slots = 1", "slots = 8");
+    let running = start(&config(
+        &dir,
+        "max_per_client = 2\nmax_per_holder = 1",
+        &gpu,
+    ))
+    .await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut conn, 1).await;
+    let resp = ask(&mut conn, 2, acquire(100, "p1", "k2", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "forbidden", "one lease per holder");
+    conn.send(&json!({"id": 3, "body": acquire(101, "p1", "k3", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut conn, 3).await;
+    // A third holder of the same client is over max_per_client, whatever project it names.
+    let resp = ask(&mut conn, 4, acquire(102, "other-project", "k4", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "forbidden");
+    // Another authenticated client has its own count.
+    let mut other = named(&running, "hub-b").await;
+    other
+        .send(&json!({"id": 1, "body": acquire(102, "p1", "k5", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut other, 1).await;
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_clients_admits_only_the_clients_it_names() {
+    let dir = TempDir::new();
+    let gpu = GPU.replace("slots = 1", "slots = 1\nallow_clients = [\"ssh:hub-b\"]");
+    let running = start(&config(&dir, "", &gpu)).await;
+    let mut local = lease_conn(&running).await;
+    let resp = ask(&mut local, 1, acquire(100, "p1", "k1", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "forbidden");
+    let mut named_conn = named(&running, "hub-b").await;
+    named_conn
+        .send(&json!({"id": 1, "body": acquire(100, "p1", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    granted(&mut named_conn, 1).await;
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_monitor_sees_only_the_resource_slot_expiry_and_an_opaque_holder() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut lease = lease_conn(&running).await;
+    lease
+        .send(&json!({"id": 1, "body": acquire(100, "secret-project", "k1", "work", 0)}))
+        .await
+        .unwrap();
+    let g = granted(&mut lease, 1).await;
+
+    let (mut monitor, _) = connect(&running, Role::Monitor).await;
+    let listed = list(&mut monitor).await;
+    let shown = &listed["leases"][0];
+    let mut keys: Vec<&str> = shown
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["expires_at", "holder", "resource", "slot"]);
+    assert_eq!(shown["holder"].as_str().unwrap().len(), 16);
+    let text = listed.to_string();
+    for hidden in [
+        "secret-project",
+        g.token.as_str(),
+        g.lease.as_str(),
+        "test-boot",
+    ] {
+        assert!(!text.contains(hidden), "a monitor saw {hidden}: {text}");
+    }
+    assert_eq!(listed["resources"][0]["labels"]["vram_gb"], "24");
+    assert_eq!(listed["resources"][0]["labels"]["model"], "a6000");
+    assert!(listed["resources"][0]["labels"]["family"].is_string());
+
+    let full = list(&mut lease).await;
+    assert_eq!(full["leases"][0]["project"], "secret-project");
+    assert_eq!(full["leases"][0]["issue"], 42);
+    assert!(!full.to_string().contains(g.token.as_str()));
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matches_pick_the_resource_and_none_matching_is_not_found() {
+    let dir = TempDir::new();
+    let big = GPU
+        .replace("gpu0", "big")
+        .replace("vram_gb = 24", "vram_gb = 80");
+    let running = start(&config(&dir, "", &(GPU.to_owned() + &big))).await;
+    let mut conn = lease_conn(&running).await;
+    let mut body = acquire(100, "p1", "k1", "work", 0);
+    body["matches"] = json!(["vram_gb>=48"]);
+    conn.send(&json!({"id": 1, "body": body})).await.unwrap();
+    assert_eq!(granted(&mut conn, 1).await.resource.as_str(), "big");
+    let mut body = acquire(101, "p1", "k2", "work", 0);
+    body["matches"] = json!(["model=h100"]);
+    let resp = ask(&mut conn, 2, body).await;
+    assert_eq!(error_code(&resp.body), "not_found");
+    let mut body = acquire(101, "p1", "k3", "work", 0);
+    body["kind"] = json!("docker");
+    assert_eq!(error_code(&ask(&mut conn, 3, body).await.body), "not_found");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_resources_no_lease_is_granted() {
+    let dir = TempDir::new();
+    let running = start(&base_config(&dir)).await;
+    let mut conn = lease_conn(&running).await;
+    let resp = ask(&mut conn, 1, acquire(100, "p1", "k1", "work", 0)).await;
+    assert_eq!(error_code(&resp.body), "not_found");
+    let listed = list(&mut conn).await;
+    assert_eq!(listed["resources"], json!([]));
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_and_records_are_not_supported_yet() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut conn = lease_conn(&running).await;
+    for (id, body) in [
+        (1, json!({"op": "jobs"})),
+        (2, json!({"op": "job_status", "job": "j-1-00"})),
+        (3, json!({"op": "records", "since": 0})),
+        (
+            4,
+            json!({"op": "job_submit", "runner": "train", "params": {"steps": "10"},
+                   "commit": "a".repeat(40), "deadline": 1, "holder": holder(100, "p1"),
+                   "priority": "work", "key": "j1"}),
+        ),
+    ] {
+        let resp = ask(&mut conn, id, body).await;
+        assert_eq!((resp.id, error_code(&resp.body)), (id, "not_supported"));
+    }
+    running.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_ends_when_its_holder_on_this_device_is_gone() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, "", GPU)).await;
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start_ticks: u64 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let mut body = acquire(pid, "p1", "k1", "work", 0);
+    body["holder"]["boot_id"] = json!(boot.trim());
+    body["holder"]["start_ticks"] = json!(start_ticks);
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": body.clone()}))
+        .await
+        .unwrap();
+    granted(&mut conn, 1).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut held = 1;
+    for _ in 0..50 {
+        held = list(&mut conn).await["resources"][0]["held"]
+            .as_u64()
+            .unwrap();
+        if held == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(held, 0, "the dead holder's lease ended before its TTL");
+    // A holder that names this device but is no live process is refused outright.
+    let resp = ask(&mut conn, 2, body).await;
+    assert_eq!(error_code(&resp.body), "forbidden");
+    running.shutdown().await;
+}
+
+#[test]
+fn resource_config_is_checked() {
+    let dir = TempDir::new();
+    let ok = Config::parse(&config(&dir, "", GPU)).unwrap();
+    assert_eq!(ok.resources.len(), 1);
+    assert_eq!(ok.leases.ttl, Duration::from_secs(4));
+    for (bad, key) in [
+        (GPU.replace("{slot}", "{device}"), "grant_env"),
+        (
+            GPU.replace("CUDA_VISIBLE_DEVICES", "LD_PRELOAD"),
+            "grant_env",
+        ),
+        (
+            GPU.replace("CUDA_VISIBLE_DEVICES", "FLEET_LEASE_TOKEN"),
+            "grant_env",
+        ),
+        (
+            GPU.replace("CUDA_VISIBLE_DEVICES", "FLEET_LEASE_GEN"),
+            "grant_env",
+        ),
+        (
+            GPU.replace("\"{slot}\"", "\"https://user:pw@registry\""),
+            "grant_env",
+        ),
+        (
+            GPU.replace("kind = \"gpu\"", "kind = \"docker\""),
+            "grant_env",
+        ),
+        (GPU.replace("vram_gb = 24", "family = \"linux\""), "labels"),
+        (GPU.replace("slots = 1", "slots = 0"), "slots"),
+        (
+            GPU.replace("slots = 1", "slots = 1\nallow_clients = [\"everyone\"]"),
+            "allow_clients",
+        ),
+        (
+            GPU.replace("[resources.gpu0]", "[resources.GPU]"),
+            "resources.GPU",
+        ),
+    ] {
+        let e = Config::parse(&config(&dir, "", &bad))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(key), "{key}: {e}");
+    }
+    let docker = "[resources.dock]\nkind = \"docker\"\ngrant_env = { DOCKER_HOST = \"unix:///run/d{slot}.sock\" }\n";
+    Config::parse(&config(&dir, "", docker)).unwrap();
+    let e = Config::parse(&config(&dir, "ttl_s = 1", GPU).replace("ttl_s = 4\n", ""))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("leases.ttl_s"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_leases_file_stops_the_daemon_from_starting() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::set_permissions(dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join("state/leases.json"), b"{not json").unwrap();
+    let cfg = Config::parse(&config(&dir, "", GPU)).unwrap();
+    let e = fleetd::server::start(cfg, None).await.err().unwrap();
+    assert!(format!("{e:#}").contains("leases.json"), "{e:#}");
+}

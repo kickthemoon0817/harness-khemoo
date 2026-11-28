@@ -16,6 +16,7 @@ pub struct Client {
     conn: Connection<Stream>,
     last_id: u64,
     timeouts: Timeouts,
+    revision: u32,
 }
 
 /// One item of a `logs` or `wait` stream. Empty keep-alive events are never returned.
@@ -25,11 +26,11 @@ pub enum Chunk {
     End(SessionState),
 }
 
-fn protocol(msg: impl Into<String>) -> WireError {
+pub(crate) fn protocol(msg: impl Into<String>) -> WireError {
     WireError::new(ErrorCode::Protocol, msg)
 }
 
-fn unexpected(body: &ResponseBody) -> WireError {
+pub(crate) fn unexpected(body: &ResponseBody) -> WireError {
     let kind = match body {
         ResponseBody::Status(_) => "status",
         ResponseBody::Sessions { .. } => "sessions",
@@ -38,6 +39,18 @@ fn unexpected(body: &ResponseBody) -> WireError {
         ResponseBody::Event { .. } => "event",
         ResponseBody::End { .. } => "end",
         ResponseBody::Error(_) => "error",
+        ResponseBody::Leases { .. } => "leases",
+        ResponseBody::Waiting {} => "waiting",
+        ResponseBody::Granted(_) => "granted",
+        ResponseBody::Renewed { .. } => "renewed",
+        ResponseBody::Released { .. } => "released",
+        ResponseBody::Submitted { .. } => "submitted",
+        ResponseBody::Job(_) => "job",
+        ResponseBody::Jobs { .. } => "jobs",
+        ResponseBody::Artifact(_) => "artifact",
+        ResponseBody::JobEnd(_) => "job_end",
+        ResponseBody::JobCancelled { .. } => "job_cancelled",
+        ResponseBody::Records { .. } => "records",
     };
     protocol(format!("unexpected {kind} frame"))
 }
@@ -48,12 +61,18 @@ impl Client {
         timeouts: Timeouts,
         role: Role,
     ) -> Result<Self, WireError> {
-        let conn = transport::connect(device, &timeouts, role).await?;
+        let (conn, hello) = transport::connect(device, &timeouts, role).await?;
         Ok(Self {
             conn,
             last_id: 0,
             timeouts,
+            revision: hello.revision,
         })
+    }
+
+    /// The protocol revision the device reads, from its hello.
+    pub fn revision(&self) -> u32 {
+        self.revision
     }
 
     pub async fn status(&mut self) -> Result<StatusReport, WireError> {

@@ -3,8 +3,11 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 
 use crate::hello::Op;
+use crate::job::JobSpec;
+use crate::lease::AcquireSpec;
 use crate::valid::{
-    AdapterName, Labels, LogLines, ModelName, Prompt, SessionId, TimeoutSecs, Workdir,
+    AdapterName, HolderToken, JobId, Labels, LeaseId, LogLines, ModelName, Prompt, SessionId,
+    TimeoutSecs, Workdir,
 };
 
 /// A request id, chosen by the client and echoed in every response frame to it. Zero is
@@ -44,6 +47,29 @@ pub enum RequestBody {
     /// Answered by `event` frames holding the session's whole log from its start, then its
     /// output as it arrives, then `end` when it has ended.
     Wait { session: SessionId },
+    /// Revision 2. Answered by one `leases` frame: the device's resources and the leases
+    /// held on them.
+    Leases {},
+    /// Revision 2. Answered by one `granted` frame, or, while it waits, by `waiting` frames
+    /// and then `granted`; `busy` when no slot freed within `wait_s`.
+    LeaseAcquire(AcquireSpec),
+    /// Revision 2. Answered by one `renewed` frame; `expired` once the lease has run out.
+    LeaseRenew { lease: LeaseId, token: HolderToken },
+    /// Revision 2. Answered by one `released` frame.
+    LeaseRelease { lease: LeaseId, token: HolderToken },
+    /// Revision 2. Answered by one `jobs` frame.
+    Jobs {},
+    /// Revision 2. Answered by one `submitted` frame.
+    JobSubmit(JobSpec),
+    /// Revision 2. Answered by one `job` frame.
+    JobStatus { job: JobId },
+    /// Revision 2. Answered by `event` frames with the job's output, `artifact` frames, then
+    /// `job_end`.
+    JobWait { job: JobId },
+    /// Revision 2. Answered by one `job_cancelled` frame.
+    JobCancel { job: JobId, token: HolderToken },
+    /// Revision 2. Answered by one `records` frame: the resource samples since `since`.
+    Records { since: u64 },
 }
 
 impl RequestBody {
@@ -55,6 +81,16 @@ impl RequestBody {
             Self::Logs { .. } => Op::Logs,
             Self::Cancel { .. } => Op::Cancel,
             Self::Wait { .. } => Op::Wait,
+            Self::Leases {} => Op::Leases,
+            Self::LeaseAcquire(_) => Op::LeaseAcquire,
+            Self::LeaseRenew { .. } => Op::LeaseRenew,
+            Self::LeaseRelease { .. } => Op::LeaseRelease,
+            Self::Jobs {} => Op::Jobs,
+            Self::JobSubmit(_) => Op::JobSubmit,
+            Self::JobStatus { .. } => Op::JobStatus,
+            Self::JobWait { .. } => Op::JobWait,
+            Self::JobCancel { .. } => Op::JobCancel,
+            Self::Records { .. } => Op::Records,
         }
     }
 }

@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, WireError};
+use crate::job::{Artifact, JobEnd, JobInfo, ResourceSample};
+use crate::lease::{Grant, LeaseInfo, ResourceInfo};
 use crate::model::{Session, SessionState, StatusReport};
-use crate::valid::SessionId;
+use crate::valid::{HolderToken, JobId, LeaseId, SessionId};
 use crate::{MAX_FRAME_LEN, MAX_SESSIONS};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +91,43 @@ pub enum ResponseBody {
     },
     /// The request failed. For a stream, this frame ends it in place of `end`.
     Error(WireError),
+    /// Revision 2: the device's resources, and the leases held on them.
+    Leases {
+        resources: Vec<ResourceInfo>,
+        leases: Vec<LeaseInfo>,
+    },
+    /// Revision 2: an acquire is still waiting for a slot. Sent every `keepalive_s` while it
+    /// waits, so the hub can tell a waiting device from a dead one.
+    Waiting {},
+    /// Revision 2: the lease an acquire got.
+    Granted(Grant),
+    /// Revision 2: the lease's new expiry, in Unix seconds.
+    Renewed {
+        lease: LeaseId,
+        expires_at: u64,
+    },
+    Released {
+        lease: LeaseId,
+    },
+    /// Revision 2: a queued job, and the token that cancels it.
+    Submitted {
+        job: JobId,
+        token: HolderToken,
+    },
+    Job(JobInfo),
+    Jobs {
+        jobs: Vec<JobInfo>,
+    },
+    /// Revision 2: a file a job left, in a `job_wait` stream before `job_end`.
+    Artifact(Artifact),
+    /// Revision 2: the last frame of a `job_wait` stream.
+    JobEnd(JobEnd),
+    JobCancelled {
+        job: JobId,
+    },
+    Records {
+        samples: Vec<ResourceSample>,
+    },
 }
 
 #[cfg(test)]

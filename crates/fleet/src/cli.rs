@@ -85,6 +85,16 @@ enum Command {
         #[arg(long, conflicts_with = "json")]
         raw: bool,
     },
+    /// Every device's resources and the leases held on them.
+    Leases {
+        #[arg(long)]
+        json: bool,
+        #[arg(long = "device", value_name = "NAME")]
+        devices: Vec<DeviceName>,
+        /// Ask with the lease role, which also shows each lease's project and issue.
+        #[arg(long)]
+        detail: bool,
+    },
     /// Cancel a dispatched session.
     Cancel {
         device: DeviceName,
@@ -248,6 +258,11 @@ async fn run(cli: Cli) -> u8 {
             session,
             json,
         } => cancel(config, &env, &device, session, json).await,
+        Command::Leases {
+            json,
+            devices,
+            detail,
+        } => leases(config, &env, json, &devices, detail).await,
         Command::Pki { command } => pki_command(config, &env, command),
     };
     match result {
@@ -636,6 +651,32 @@ async fn logs(
         .map_err(op)?;
     pump(&mut client, name, output).await?;
     Ok(EXIT_OK)
+}
+
+async fn leases(
+    config: Option<&Path>,
+    env: Env<'_>,
+    json: bool,
+    names: &[DeviceName],
+    detail: bool,
+) -> Result<u8, Failure> {
+    let registry = load(config, env)?;
+    let devices = select(&registry, names)?;
+    let role = if detail { Role::Lease } else { Role::Monitor };
+    let doc = query::leases(&devices, registry.timeouts, now(), role).await;
+    if json {
+        out(&format!("{}\n", to_json(&doc)));
+    } else {
+        out(&render::leases_table(&doc));
+    }
+    let mut code = EXIT_OK;
+    for d in &doc.devices {
+        if let Some(e) = &d.error {
+            Failure::Op(Some(d.name.clone()), e.clone()).report();
+            code = EXIT_FAILED;
+        }
+    }
+    Ok(code)
 }
 
 async fn cancel(

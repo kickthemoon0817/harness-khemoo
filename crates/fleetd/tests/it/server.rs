@@ -8,8 +8,8 @@ use serde_json::json;
 use tokio::net::UnixStream;
 
 use crate::support::{
-    TempDir, adapter, base_config, connect, connect_at, dispatch, error_code, eventually, next,
-    request, start, wait,
+    TempDir, adapter, base_config, connect, connect_at, connect_rev, dispatch, error_code,
+    eventually, next, request, start, wait,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,13 +292,13 @@ async fn a_bad_frame_closes_the_connection_with_an_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_during_a_stream_breaks_the_connection() {
+async fn before_revision_2_a_request_during_a_stream_breaks_the_connection() {
     let dir = TempDir::new();
     let root = dir.mkdir("root");
     let agent = dir.script("agent", "exec sleep 60\n");
     let toml = base_config(&dir) + &adapter("a", &agent, &[], &root, "");
     let running = start(&toml).await;
-    let (mut conn, _) = connect(&running, Role::Dispatch).await;
+    let (mut conn, _) = connect_rev(&running, Role::Dispatch, 1).await;
     let id = dispatch(
         &mut conn,
         json!({"adapter": "a", "workdir": root, "prompt": "p"}),
@@ -448,4 +448,54 @@ async fn the_child_gets_a_cleared_environment_and_sigterm_exits_cleanly() {
     assert!(status.success(), "{status}");
     assert!(!socket.exists(), "the socket is removed on shutdown");
     assert!(conn.recv::<Response>().await.unwrap_or(None).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn from_revision_2_requests_run_side_by_side_on_one_connection() {
+    let dir = TempDir::new();
+    let root = dir.mkdir("root");
+    let agent = dir.script("agent", "echo started; exec sleep 60\n");
+    let toml = base_config(&dir) + &adapter("a", &agent, &[], &root, "");
+    let running = start(&toml).await;
+    let (mut conn, _) = connect(&running, Role::Dispatch).await;
+    let id = dispatch(
+        &mut conn,
+        json!({"adapter": "a", "workdir": root, "prompt": "p"}),
+    )
+    .await
+    .unwrap();
+    conn.send(&json!({"id": 2, "body": {"op": "wait", "session": id}}))
+        .await
+        .unwrap();
+    conn.send(&json!({"id": 3, "body": {"op": "status"}}))
+        .await
+        .unwrap();
+    // The status answer arrives while the wait stream is still open, each frame under its id.
+    let mut status = false;
+    while !status {
+        let resp = next(&mut conn).await;
+        match (resp.id, &resp.body) {
+            (3, ResponseBody::Status(_)) => status = true,
+            (2, ResponseBody::Event { .. }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    conn.send(&json!({"id": 4, "body": {"op": "cancel", "session": id}}))
+        .await
+        .unwrap();
+    let mut ended = false;
+    let mut cancelled = false;
+    while !(ended && cancelled) {
+        let resp = next(&mut conn).await;
+        match (resp.id, resp.body) {
+            (4, ResponseBody::Cancelled { .. }) => cancelled = true,
+            (2, ResponseBody::End { state }) => {
+                assert_eq!(state, SessionState::Cancelled {});
+                ended = true;
+            }
+            (2, ResponseBody::Event { .. }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    running.shutdown().await;
 }

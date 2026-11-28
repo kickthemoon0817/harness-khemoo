@@ -13,6 +13,8 @@
 mod error;
 mod frame;
 mod hello;
+mod job;
+mod lease;
 mod model;
 pub mod output;
 mod platform;
@@ -23,6 +25,11 @@ mod valid;
 pub use error::{ErrorCode, WireError};
 pub use frame::{Connection, ProtoError};
 pub use hello::{Hello, Op, ROLE_URI_PREFIX, Role, UnknownRole};
+pub use job::{Artifact, JobEnd, JobInfo, JobPhase, JobRecord, JobSpec, ResourceSample};
+pub use lease::{
+    AcquireSpec, Grant, Holder, LeaseInfo, MAX_GRANT_ENV, MAX_MATCHES, Priority, ResourceInfo,
+    ResourceKind, check_grant_env,
+};
 pub use model::{
     AdapterInfo, DeviceInfo, Disk, Gpu, Memory, Metrics, Origin, Session, SessionState,
     StatusReport,
@@ -31,8 +38,10 @@ pub use platform::{Capabilities, Capability, Family, Platform, TimeoutCommand, U
 pub use request::{DispatchSpec, Request, RequestBody, RequestId};
 pub use response::{Response, ResponseBody};
 pub use valid::{
-    AdapterName, DeviceName, Invalid, LabelKey, Labels, LogLines, ModelName, Prompt, SessionId,
-    TimeoutSecs, Workdir,
+    AdapterName, ArtifactName, BootId, ClientName, CommitRef, DeviceName, HolderHash, HolderToken,
+    IdempotencyKey, Invalid, JobId, LabelKey, LabelMatch, Labels, LeaseId, LogLines, MatchOp,
+    ModelName, ProjectName, Prompt, ResourceName, RunnerName, SessionId, TimeoutSecs, WaitSecs,
+    Workdir,
 };
 
 /// The protocol version both peers send in their [`Hello`]. Peers with different versions
@@ -41,8 +50,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The additions to [`PROTOCOL_VERSION`] this side reads, sent in its [`Hello`]. A peer sends a
 /// field added in revision n only to a peer whose hello names n or later, so a hub and its
-/// devices can be upgraded one at a time. Revision 1 adds [`DeviceInfo::platform`].
-pub const PROTOCOL_REVISION: u32 = 1;
+/// devices can be upgraded one at a time. Revision 1 adds [`DeviceInfo::platform`]; revision 2
+/// ([`LEASE_REVISION`]) adds leases, jobs and records, the `lease` role and `Hello::client`.
+pub const PROTOCOL_REVISION: u32 = 2;
+
+/// The revision that added leases and jobs: a hub sends their requests, or asks for the
+/// `lease` role, only to a device whose hello names it, and fleetd answers them only for a
+/// client that does.
+pub const LEASE_REVISION: u32 = 2;
 
 /// The largest frame payload either side sends or accepts, in bytes.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
