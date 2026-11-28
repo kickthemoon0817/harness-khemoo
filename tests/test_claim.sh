@@ -35,10 +35,30 @@ out=$("$CLAIM" status 11); check "status of an unclaimed issue is free" '[[ "$ou
 out=$(HARNESS_STATE="$H/st" "$CLAIM" acquire 12); check "the claim lives under HARNESS_STATE when set" '[[ "$out" == ACQUIRED ]] && [ -s "$H/st/locks/claim.12" ] && [ ! -e "$L/claim.12" ]' "$out"
 "$CLAIM" acquire abc >/dev/null 2>&1; rc=$?; check "a non-numeric issue is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
 "$CLAIM" take 7 >/dev/null 2>&1; rc=$?; check "an unknown command is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
+
+# A dead holder that a slot file still records is held while that slot's runner holds its lock: the
+# runner is deciding whether to retry the tick.
+echo "16 $D 2026-09-28T00:00:00Z" > "$L/claim.16"
+echo "$D 1 x claude m work" > "$L/slot2.tick"
+bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 30' _ "$L/slot2.lock" & R=$!
+until ! "$HARNESS_BIN" lock test "$L/slot2.lock"; do sleep 0.05; done
+out=$("$CLAIM" acquire 16); rc=$?; st=$("$CLAIM" status 16)
+check "a dead holder whose runner still holds its slot keeps the issue" '[ "$rc" -eq 1 ] && [[ "$out" == "BUSY 16 $D "* ]] && [[ "$st" == "HELD 16 $D "* ]]' "rc=$rc $out $st"
+kill "$R"; wait "$R" 2>/dev/null
+out=$("$CLAIM" acquire 16); check "once the runner lets the slot go, the issue is free" '[[ "$out" == ACQUIRED ]]' "$out"
+rm -f "$L/slot2.tick"
+
+# With the supervisor on every new claim is logged for its loop signal, a holder's own again none.
+out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17; HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17)
+echo "18 $D 2026-09-28T00:00:00Z" > "$L/claim.18"
+HARNESS_SUPERVISOR=1 "$CLAIM" acquire 18 >/dev/null
+check "a holder taking its own claim again logs no new claim" \
+    '[ "$(grep -c "^17 " "$H/state/claims.log")" = 1 ] && [ "$(grep -c "^18 " "$H/state/claims.log")" = 1 ]' "$(cat "$H/state/claims.log" 2>/dev/null)"
+
 out=$("$CLAIM" release 9); check "the holder releases its claim" '[[ "$out" == RELEASED ]] && [ ! -e "$L/claim.9" ]' "$out"
 out=$("$CLAIM" release 8); check "another tick's claim is not released" '[[ "$out" == NOT-HOLDER ]] && [ -s "$L/claim.8" ]' "$out"
-out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 16)
-check "with the supervisor on, a claim is logged" '[[ "$out" == ACQUIRED ]] && grep -q "^16 $$ " "$H/state/claims.log"' "$out $(cat "$H/state/claims.log" 2>/dev/null)"
+out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 19)
+check "with the supervisor on, a claim is logged" '[[ "$out" == ACQUIRED ]] && grep -q "^19 $$ " "$H/state/claims.log"' "$out $(cat "$H/state/claims.log" 2>/dev/null)"
 # The guard is the lock util-linux's flock takes, so a claim waits for a shell holding it.
 if type -P flock >/dev/null; then
     flock -o "$L/claim.guard" sleep 1.5 & g=$!

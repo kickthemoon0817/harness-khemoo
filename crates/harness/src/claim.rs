@@ -102,8 +102,10 @@ struct Hold {
     tool: &'static str,
     record: PathBuf,
     guard: PathBuf,
-    /// Every acquire is appended here, for the supervisor's loop signal.
+    /// Every new claim is appended here, for the supervisor's loop signal.
     log: Option<PathBuf>,
+    /// Where a slot file may still record a holder that is dead: a claim's, not the merge lock's.
+    slots: Option<PathBuf>,
 }
 
 pub fn claim(args: &ClaimArgs) -> ExitCode {
@@ -126,6 +128,7 @@ pub fn claim(args: &ClaimArgs) -> ExitCode {
         record: locks.join(format!("claim.{issue}")),
         guard: locks.join("claim.guard"),
         log: supervised.then(|| state.join("claims.log")),
+        slots: Some(locks.clone()),
     };
     run(&state, &hold, &act, issue)
 }
@@ -151,6 +154,7 @@ pub fn merge_lock(args: &MergeLockArgs) -> ExitCode {
         record: locks.join("merge.lock"),
         guard: locks.join("merge.guard"),
         log: None,
+        slots: None,
     };
     run(&state, &hold, &act, issue)
 }
@@ -195,12 +199,12 @@ fn run(state: &Path, hold: &Hold, act: &Act, issue: &str) -> ExitCode {
         (Act::Acquire, Some(tick)) => {
             if let (Some(text), Some(holder)) = (&held, holder)
                 && holder != tick
-                && alive(holder)
+                && holding(hold, holder)
             {
                 println!("BUSY {text}");
                 return ExitCode::from(1);
             }
-            acquire(hold, issue, &tick)
+            acquire(hold, issue, &tick, holder == Some(tick.as_str()))
         }
         (Act::Release, Some(tick)) => {
             if holder == Some(tick.as_str()) {
@@ -214,7 +218,7 @@ fn run(state: &Path, hold: &Hold, act: &Act, issue: &str) -> ExitCode {
         }
         _ => {
             match (&held, holder) {
-                (Some(text), Some(holder)) if alive(holder) => println!("HELD {text}"),
+                (Some(text), Some(holder)) if holding(hold, holder) => println!("HELD {text}"),
                 (Some(text), _) => println!("ORPHAN {text}"),
                 (None, _) => println!("free"),
             }
@@ -230,11 +234,13 @@ fn run(state: &Path, hold: &Hold, act: &Act, issue: &str) -> ExitCode {
     }
 }
 
-fn acquire(hold: &Hold, issue: &str, tick: &str) -> Result<(), String> {
+/// Takes the record for `tick`. A tick taking again what it holds, as a retried attempt takes the
+/// claim its runner handed it, is no new claim for the loop signal.
+fn acquire(hold: &Hold, issue: &str, tick: &str, again: bool) -> Result<(), String> {
     let line = format!("{issue} {tick} {}\n", iso_of(now_s()));
     std::fs::write(&hold.record, &line)
         .map_err(|error| format!("{}: {error}", hold.record.display()))?;
-    if let Some(log) = &hold.log {
+    if let Some(log) = hold.log.as_ref().filter(|_| !again) {
         append_trimmed(log, &line).map_err(|error| format!("{}: {error}", log.display()))?;
     }
     println!("ACQUIRED");
@@ -281,6 +287,44 @@ fn holder_of(text: &str) -> &str {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("")
+}
+
+/// Whether `holder` holds a record: alive, or, for a claim, the tick a slot file still records
+/// while that slot's runner holds the slot's lock. The runner is then deciding whether to retry
+/// that tick, and hands it the claim if it does (bin/tick.sh).
+fn holding(hold: &Hold, holder: &str) -> bool {
+    alive(holder)
+        || hold
+            .slots
+            .as_deref()
+            .is_some_and(|locks| slot_holds(locks, holder))
+}
+
+fn slot_holds(locks: &Path, holder: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(locks) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(slot) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("slot")?.strip_suffix(".tick"))
+        else {
+            return false;
+        };
+        let recorded = read_record(&entry.path()).is_some_and(|text| {
+            text.lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next())
+                == Some(holder)
+        });
+        // A lock file no one made is one no runner holds.
+        recorded
+            && OpenOptions::new()
+                .write(true)
+                .open(locks.join(format!("slot{slot}.lock")))
+                .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    })
 }
 
 fn alive(holder: &str) -> bool {
