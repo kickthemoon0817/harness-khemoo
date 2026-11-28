@@ -15,8 +15,9 @@ use std::process::ExitCode;
 #[derive(clap::Args)]
 #[command(after_help = "\
 take locks the file open on stdin (`harness lock take <&\"$fd\"` after `exec {fd}>file`) and exits 0,
-or exits 1 when another open file holds it. test exits 0 when no one holds FILE's lock, creating the
-file, else 1. Either exits 2 when the lock cannot be tried.")]
+or exits 1 when another open file holds it; wait waits for that lock instead, as `flock FD` does.
+test exits 0 when no one holds FILE's lock, creating the file, else 1. Each exits 2 when the lock
+cannot be tried.")]
 pub struct Args {
     #[command(subcommand)]
     command: Command,
@@ -26,13 +27,15 @@ pub struct Args {
 enum Command {
     /// Take the lock of the file open on stdin, without waiting.
     Take,
+    /// Take the lock of the file open on stdin, waiting for it.
+    Wait,
     /// Whether FILE's lock is free.
     Test { file: PathBuf },
 }
 
 pub fn run(args: &Args) -> ExitCode {
     let file = match &args.command {
-        Command::Take => std::io::stdin()
+        Command::Take | Command::Wait => std::io::stdin()
             .as_fd()
             .try_clone_to_owned()
             .map(File::from)
@@ -44,10 +47,18 @@ pub fn run(args: &Args) -> ExitCode {
             .open(file)
             .map_err(|error| format!("{}: {error}", file.display())),
     };
-    let result = file.and_then(|file| match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.to_string()),
+    let wait = matches!(args.command, Command::Wait);
+    let result = file.and_then(|file| {
+        let taken = if wait {
+            file.lock().map_err(TryLockError::Error)
+        } else {
+            file.try_lock()
+        };
+        match taken {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(error)) => Err(error.to_string()),
+        }
     });
     match result {
         Ok(true) => ExitCode::SUCCESS,
