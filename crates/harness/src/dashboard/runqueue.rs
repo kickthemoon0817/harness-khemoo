@@ -281,6 +281,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg(unix)]
     fn holder(pid: i64) -> (i64, ProcessInfo) {
         let argv = ["bash", "/h/bin/run_queue.sh", "--issue", "2502"]
             .map(str::to_owned)
