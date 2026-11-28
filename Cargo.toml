@@ -13,7 +13,7 @@ publish = false
 fleet-proto = { path = "crates/fleet-proto" }
 
 anyhow = "1.0.105"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 ipnet = "2.12.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }

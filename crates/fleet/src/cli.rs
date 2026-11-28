@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use fleet_proto::{
-    AdapterName, DeviceName, DispatchSpec, Labels, LogLines, ModelName, Prompt, RequestBody, Role,
-    SessionId, SessionState, TimeoutSecs, WireError, Workdir,
+    AdapterName, Capability, DeviceName, DispatchSpec, Labels, LogLines, ModelName, Prompt,
+    RequestBody, Role, SessionId, SessionState, TimeoutSecs, WireError, Workdir,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -117,6 +117,16 @@ struct DispatchArgs {
     /// A label for the session; repeatable.
     #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label)]
     labels: Vec<(String, String)>,
+    /// A capability the device's platform must offer (`harness platform` names them);
+    /// repeatable, or comma-separated in `FLEET_REQUIRE`. A device whose fleetd reports no
+    /// platform is taken to offer it.
+    #[arg(
+        long = "require",
+        value_name = "CAPABILITY",
+        env = "FLEET_REQUIRE",
+        value_delimiter = ','
+    )]
+    require: Vec<Capability>,
     /// Stream the session's output and exit with the agent's status.
     #[arg(long)]
     wait: bool,
@@ -412,12 +422,12 @@ async fn dispatch(config: Option<&Path>, env: Env<'_>, args: DispatchArgs) -> u8
     };
     let timeouts = registry.timeouts;
     let result = if let Some(d) = target {
-        query::dispatch_to(d, timeouts, spec)
+        query::dispatch_to(d, timeouts, spec, &args.require)
             .await
             .map_err(|e| Failure::Op(Some(d.name.clone()), e))
     } else {
         let all: Vec<&Device> = registry.devices.iter().collect();
-        query::dispatch_auto(&all, timeouts, &spec)
+        query::dispatch_auto(&all, timeouts, &spec, &args.require)
             .await
             .map_err(|(d, e)| Failure::Op(d.map(|d| d.name.clone()), e))
     };
