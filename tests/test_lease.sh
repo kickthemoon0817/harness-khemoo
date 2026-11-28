@@ -27,7 +27,7 @@ device = "dev-a"
 state_dir = "$H/fleetd"
 
 [leases]
-ttl_s = 4
+ttl_s = 10
 keepalive_s = 1
 
 [resources.gpu0]
@@ -135,10 +135,11 @@ kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
 LINGER=1 "$H/tick" 1 work "$HARNESS_BIN" lease run -- sleep 60 2>/dev/null & first=$!
 for _ in $(seq 50); do [ -n "$(group_of)" ] && [ "$(group_of)" != null ] && break; sleep 0.1; done
 keeper=$(group_of)
-# Past the first renewal, which tells the device the command's group.
-sleep 1.5
+# As soon as the command runs: the device was told its group before it started.
+for _ in $(seq 50); do [ "$(pgrep -g "$keeper" | wc -l)" -ge 2 ] && break; sleep 0.05; done
 kill -KILL "$keeper" "$(jq -r .renewer "$H"/state/leases/slot1/*.json)"
-sleep 5.5
+# Past the lease's 10 s TTL.
+sleep 11
 check "the command outlives its keeper and renewer, which the test killed" 'kill -0 -- "-$keeper" 2>/dev/null' "no group $keeper"
 # Another instance's tick on this host, with a state directory of its own, so only the device
 # stands between it and the slot.
@@ -151,6 +152,15 @@ check "release --slot stops the whole group before it gives the lease back" \
     '! kill -0 -- "-$keeper" 2>/dev/null && [ "$(held)" = 0 ] && [ ! -d "$H/state/leases/slot1" ]' \
     "held=$(held) $(cat "$H/err4")"
 kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
+
+# The keeper alone is killed: its renewer stops the group and says it was fenced.
+"$H/tick" 1 work "$HARNESS_BIN" lease run -- sleep 60 2>"$H/err9" & first=$!
+for _ in $(seq 50); do keeper=$(group_of); [ -n "$keeper" ] && [ "$keeper" != null ] && [ "$(pgrep -g "$keeper" | wc -l)" -ge 2 ] && break; sleep 0.1; done
+kill -KILL "$keeper"
+wait "$first"; rc=$?
+check "a keeper killed under its command ends the run as fenced, 76" \
+    '[ "$rc" -eq 76 ] && grep -q "^harness lease: fenced: the keeper was killed" "$H/err9" && [ "$(held)" = 0 ]' \
+    "rc=$rc held=$(held) $(cat "$H/err9")"
 
 # A holder that left no runner to clean up, as a tick fleetd started does: the next `lease run`, or
 # `release --gone`, stops what it left once its renewer is gone.

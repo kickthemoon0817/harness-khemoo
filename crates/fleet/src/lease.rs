@@ -52,9 +52,8 @@ pub struct Held<'a> {
     pub grant: Grant,
     mux: Option<Mux>,
     /// When the last request that extended it, the acquire or a renewal, was sent: what its
-    /// deadline counts from, on both clocks.
+    /// deadline counts from.
     renewed: Instant,
-    renewed_wall: SystemTime,
 }
 
 /// One device's lease answer, for placement.
@@ -206,7 +205,6 @@ async fn ask<'a>(
         wait_s,
     };
     let sent = Instant::now();
-    let sent_wall = SystemTime::now();
     let mut frames = mux.start(RequestBody::LeaseAcquire(spec)).await?;
     let grant = loop {
         match timeout(timeouts.stream_idle, frames.recv()).await {
@@ -228,7 +226,6 @@ async fn ask<'a>(
         grant,
         mux: Some(mux),
         renewed: sent,
-        renewed_wall: sent_wall,
     };
     if let Err(e) = check(&held.grant, want.kind) {
         held.release().await;
@@ -271,7 +268,14 @@ impl Held<'_> {
 
     /// Runs `cmd`, already spawned in its own process group, under the lease: renews, fences,
     /// passes TERM, INT and HUP on to its group, and releases the lease once the group is gone.
-    pub async fn run(mut self, mut child: Child, timeouts: Timeouts) -> Ended {
+    /// It first names the group to the device in a renewal, and calls `ready` once the device
+    /// has it: a child that waits for that before it starts its work is never unwatched.
+    pub async fn run(
+        mut self,
+        mut child: Child,
+        timeouts: Timeouts,
+        ready: impl FnOnce(),
+    ) -> Ended {
         let Some(pgid) = child
             .id()
             .and_then(|p| i32::try_from(p).ok())
@@ -286,10 +290,12 @@ impl Held<'_> {
         };
         let group = u32::try_from(pgid.as_raw_nonzero().get()).ok();
         let mut ttl = Duration::from_secs(self.grant.ttl_s.into());
-        let (mut every, mut fence_after, mut grace) = timings(ttl);
+        let (_, mut fence_after, mut grace) = timings(ttl);
+        let mut every;
         let mut last_ok = self.renewed;
-        let mut last_ok_wall = self.renewed_wall;
-        let mut next = self.renewed + every;
+        // Both are set by the renewal that names the group, before anything reads them.
+        let mut last_ok_wall;
+        let mut next;
         let mut wall = tokio::time::interval(Duration::from_secs(1));
         let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
             signal(SignalKind::terminate()),
@@ -303,61 +309,95 @@ impl Held<'_> {
                 "could not watch for signals",
             ));
         };
-        let lost = loop {
-            tokio::select! {
-                status = child.wait() => {
-                    // The lease lives exactly as long as the command: whatever it left in its
-                    // group goes with it.
-                    stop_group(&mut child, pgid, grace).await;
-                    self.release().await;
-                    return status.map_or_else(
-                        |e| Ended::Fenced(WireError::new(ErrorCode::Internal, e.to_string())),
-                        Ended::Exited,
-                    );
+        let lost = 'run: {
+            // Until the device has the group, nothing on it keeps the slot for the command.
+            loop {
+                let attempt = Instant::now();
+                let attempt_wall = SystemTime::now();
+                let left = (last_ok + fence_after).saturating_duration_since(attempt);
+                if left.is_zero() {
+                    break 'run overdue(fence_after);
                 }
-                () = sleep_until(last_ok + fence_after) => break overdue(fence_after),
-                _ = wall.tick() => {
-                    if SystemTime::now()
-                        .duration_since(last_ok_wall)
-                        .is_ok_and(|d| d >= fence_after)
+                let per_try = retry_after(ttl).min(timeouts.request).min(left);
+                match timeout(per_try, self.renew(timeouts, group, per_try)).await {
+                    Ok(Ok(adopted)) => {
+                        ttl = adopted;
+                        (every, fence_after, grace) = timings(ttl);
+                        last_ok = attempt;
+                        last_ok_wall = attempt_wall;
+                        next = attempt + every;
+                        break;
+                    }
+                    Ok(Err(e))
+                        if matches!(
+                            e.code,
+                            ErrorCode::Expired | ErrorCode::NotFound | ErrorCode::Forbidden
+                        ) =>
                     {
-                        break overdue(fence_after);
+                        break 'run e;
                     }
+                    Ok(Err(_)) => {}
+                    Err(_) => self.mux = None,
                 }
-                () = sleep_until(next) => {
-                    // A command that has exited cannot be renewed for; its exit is taken above.
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        next = Instant::now() + RETRY;
-                        continue;
+                tokio::time::sleep(per_try).await;
+            }
+            ready();
+            loop {
+                tokio::select! {
+                    status = child.wait() => {
+                        // The lease lives exactly as long as the command: whatever it left in its
+                        // group goes with it.
+                        stop_group(&mut child, pgid, grace).await;
+                        self.release().await;
+                        return status.map_or_else(
+                            |e| Ended::Fenced(WireError::new(ErrorCode::Internal, e.to_string())),
+                            Ended::Exited,
+                        );
                     }
-                    let attempt = Instant::now();
-                    let attempt_wall = SystemTime::now();
-                    // A sixteenth of the TTL, so a stalled connection is dropped and several
-                    // attempts on new ones fit before the fence.
-                    let try_for = retry_after(ttl);
-                    let per_try = try_for
-                        .min(timeouts.request)
-                        .min((last_ok + fence_after).saturating_duration_since(attempt));
-                    match timeout(per_try, self.renew(timeouts, group, per_try)).await {
-                        Ok(Ok(adopted)) => {
-                            // The device's TTL from now on, which may differ from the grant's.
-                            ttl = adopted;
-                            (every, fence_after, grace) = timings(ttl);
-                            last_ok = attempt;
-                            last_ok_wall = attempt_wall;
-                            next = attempt + every;
-                        }
-                        Ok(Err(e)) if matches!(e.code, ErrorCode::Expired | ErrorCode::NotFound | ErrorCode::Forbidden) => break e,
-                        Ok(Err(_)) => next = Instant::now() + try_for,
-                        Err(_) => {
-                            self.mux = None;
-                            next = Instant::now() + try_for;
+                    () = sleep_until(last_ok + fence_after) => break overdue(fence_after),
+                    _ = wall.tick() => {
+                        if SystemTime::now()
+                            .duration_since(last_ok_wall)
+                            .is_ok_and(|d| d >= fence_after)
+                        {
+                            break overdue(fence_after);
                         }
                     }
+                    () = sleep_until(next) => {
+                        // A command that has exited cannot be renewed for; its exit is taken above.
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            next = Instant::now() + RETRY;
+                            continue;
+                        }
+                        let attempt = Instant::now();
+                        let attempt_wall = SystemTime::now();
+                        // A sixteenth of the TTL, so a stalled connection is dropped and several
+                        // attempts on new ones fit before the fence.
+                        let try_for = retry_after(ttl);
+                        let per_try = try_for
+                            .min(timeouts.request)
+                            .min((last_ok + fence_after).saturating_duration_since(attempt));
+                        match timeout(per_try, self.renew(timeouts, group, per_try)).await {
+                            Ok(Ok(adopted)) => {
+                                // The device's TTL from now on, which may differ from the grant's.
+                                ttl = adopted;
+                                (every, fence_after, grace) = timings(ttl);
+                                last_ok = attempt;
+                                last_ok_wall = attempt_wall;
+                                next = attempt + every;
+                            }
+                            Ok(Err(e)) if matches!(e.code, ErrorCode::Expired | ErrorCode::NotFound | ErrorCode::Forbidden) => break e,
+                            Ok(Err(_)) => next = Instant::now() + try_for,
+                            Err(_) => {
+                                self.mux = None;
+                                next = Instant::now() + try_for;
+                            }
+                        }
+                    }
+                    _ = term.recv() => pass_on(pgid),
+                    _ = int.recv() => pass_on(pgid),
+                    _ = hup.recv() => pass_on(pgid),
                 }
-                _ = term.recv() => pass_on(pgid),
-                _ = int.recv() => pass_on(pgid),
-                _ = hup.recv() => pass_on(pgid),
             }
         };
         stop_group(&mut child, pgid, grace).await;
@@ -368,11 +408,10 @@ impl Held<'_> {
     /// Renews once now: for a holder that has spent time on its own checks since the grant,
     /// so its command starts with the whole TTL ahead.
     pub async fn refresh(&mut self, timeouts: Timeouts) -> Result<(), WireError> {
-        let (attempt, attempt_wall) = (Instant::now(), SystemTime::now());
+        let attempt = Instant::now();
         let ttl = self.renew(timeouts, None, timeouts.request).await?;
         self.grant.ttl_s = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
         self.renewed = attempt;
-        self.renewed_wall = attempt_wall;
         Ok(())
     }
 

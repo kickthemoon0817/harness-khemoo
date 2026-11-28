@@ -44,6 +44,8 @@ const WRAP_UP_S: u64 = 300;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How often the keeper looks at its parent where no parent-death signal exists.
 const KEEP_POLL: Duration = Duration::from_millis(200);
+/// How long the keeper waits to be told the device has its group, past any renewal's time.
+const KEEP_GO_WAIT: Duration = Duration::from_secs(120);
 
 /// What the holder's identity comes from: harness.env first, so a tick cannot pick its state
 /// directory or repository, and with it its slot record and project, from its environment.
@@ -107,11 +109,14 @@ enum Sub {
         #[arg(long)]
         gone: bool,
     },
-    /// Internal: lead the command's process group and kill it once process PARENT is gone.
+    /// Internal: lead the command's process group, start the command once file GO exists, and
+    /// kill the group once process PARENT is gone.
     #[command(hide = true)]
     Keep {
         #[arg(long)]
         parent: u32,
+        #[arg(long)]
+        go: PathBuf,
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<OsString>,
     },
@@ -119,6 +124,10 @@ enum Sub {
 
 pub fn run(args: &Args) -> ExitCode {
     let lookup = config_lookup();
+    // A current-thread runtime, so the keeper is spawned from the process's main thread: the
+    // keeper's parent-death signal fires when the thread that spawned it ends, and only the
+    // main thread lives exactly as long as the renewer. A multi-threaded runtime would kill the
+    // command whenever a worker thread retired.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -149,7 +158,7 @@ pub fn run(args: &Args) -> ExitCode {
             runtime.block_on(run_leased(&lookup, &ask, cmd))
         }
         Sub::Release { slot, gone } => runtime.block_on(release(&lookup, *slot, *gone)),
-        Sub::Keep { parent, cmd } => runtime.block_on(keep(*parent, cmd)),
+        Sub::Keep { parent, go, cmd } => runtime.block_on(keep(*parent, go, cmd)),
     };
     ExitCode::from(code)
 }
@@ -359,6 +368,10 @@ async fn run_held(
             return fail(EXIT_FAILED, format!("finding this binary: {e}"));
         }
     };
+    // The keeper starts the command only once this file exists, which it does once the device
+    // has the command's group.
+    let go = holder_dir.join(format!("{}.go", record.lease));
+    let _ = std::fs::remove_file(&go);
     let mut command = tokio::process::Command::new(me);
     command
         .args([
@@ -366,8 +379,10 @@ async fn run_held(
             "keep",
             "--parent",
             &std::process::id().to_string(),
-            "--",
+            "--go",
         ])
+        .arg(&go)
+        .arg("--")
         .args(cmd);
     let child = match fleet::lease::spawn(command, &held) {
         Ok(c) => c,
@@ -386,14 +401,28 @@ async fn run_held(
     if let Err(e) = write_record(holder_dir, &record) {
         eprintln!("harness lease: recording the command: {e}");
     }
-    let ended = held.run(child, timeouts).await;
+    let ended = held
+        .run(child, timeouts, || {
+            if let Err(e) = write_go(&go) {
+                eprintln!("harness lease: starting the command: {e}");
+            }
+        })
+        .await;
+    let _ = std::fs::remove_file(&go);
     remove_record(holder_dir, &record.lease);
     match ended {
+        // The keeper passes the command's exit on as a code, even a signal's; it dies of a
+        // signal only when something killed it, and with it its group's watch.
         Ended::Exited(status) => {
             use std::os::unix::process::ExitStatusExt;
             match (status.code(), status.signal()) {
                 (Some(code), _) => u8::try_from(code).unwrap_or(EXIT_FAILED),
-                (None, Some(sig)) => u8::try_from(128 + sig).unwrap_or(EXIT_FAILED),
+                (None, Some(sig)) => fail(
+                    EXIT_FENCED,
+                    format!(
+                        "fenced: the keeper was killed by signal {sig}; the command's group was stopped"
+                    ),
+                ),
                 (None, None) => EXIT_FAILED,
             }
         }
@@ -679,11 +708,21 @@ async fn stop(pid: u32, start: u64) -> bool {
     !alive()
 }
 
-/// `harness lease keep`: runs `cmd` in this process's group, which it leads, mirrors its exit,
-/// and kills the whole group, itself included, once `parent`, the renewer, is no longer its
-/// parent. TERM, INT and HUP are caught, so the keeper outlives a signal its command gets, as
-/// the group does, and goes on watching.
-async fn keep(parent: u32, cmd: &[OsString]) -> u8 {
+/// Creates the keeper's go file, mode 0600.
+fn write_go(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+}
+
+/// `harness lease keep`: once `go` exists, runs `cmd` in this process's group, which it leads,
+/// mirrors its exit, and kills the whole group, itself included, once `parent`, the renewer,
+/// is no longer its parent. TERM, INT and HUP are caught, so the keeper outlives a signal its
+/// command gets, as the group does, and goes on watching.
+async fn keep(parent: u32, go: &Path, cmd: &[OsString]) -> u8 {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut usr1), Ok(mut term), Ok(mut int), Ok(mut hup)) = (
         signal(SignalKind::user_defined1()),
@@ -706,6 +745,16 @@ async fn keep(parent: u32, cmd: &[OsString]) -> u8 {
         kill_own_group();
         return EXIT_FAILED;
     }
+    // The device must know this group before the command can do anything under the lease.
+    let deadline = tokio::time::Instant::now() + KEEP_GO_WAIT;
+    while !go.exists() {
+        if !parent_is() || tokio::time::Instant::now() >= deadline {
+            kill_own_group();
+            return EXIT_FAILED;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_file(go);
     let mut child = match tokio::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .spawn()

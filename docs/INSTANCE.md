@@ -553,7 +553,8 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   names, runs the tick's process and carries the label `tick=landing`, else `work`. Its
   issue is the one the tick's claim (`locks/claim.<N>`) names, and its project the last part of
   `GH_REPO`, else the base name of `TARGET_REPO`. It reads `HARNESS_STATE`, `GH_REPO` and
-  `TARGET_REPO` from harness.env before the environment, so a tick cannot choose them from its own.
+  `TARGET_REPO` from harness.env before the environment, so a tick cannot choose them from its own;
+  harness.env itself it finds through `HARNESS_HOME`, which comes from the environment.
   No option sets any of these. Under no tick it exits 2, as it does for the supervisor, which takes
   no leases. A tick runs as the harness's own user, so it can still write a slot record of its own
   and raise its class: each device's `[leases.max_class]` caps what a client can raise it to
@@ -589,8 +590,11 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   that died of a signal). TERM, INT and HUP sent to `harness lease run` are passed on to the group.
   If `harness lease run` itself dies, killed with the tick's session, by a tool's timeout or by the
   OOM killer, the keeper kills the command's whole group: on Linux the kernel tells it the moment
-  its parent dies, elsewhere it sees within a fifth of a second that its parent has changed. On the
-  device that granted the lease, the slot stays held while any process of that group runs.
+  its parent dies, elsewhere it sees within a fifth of a second that its parent has changed. The
+  keeper starts the command only once the device has been told its group, and the device that
+  granted the lease, when it is this host and has `/proc`, keeps the slot held while that group
+  runs, for at most one TTL past the lease's expiry. If the keeper itself is killed,
+  `harness lease run` stops the group and exits 76 with its `fenced:` line.
 - **Its outcomes are its stderr lines.** A command can exit 75 or 76 itself, as some do for a
   temporary failure, so the codes alone do not say what happened: `harness lease run` writes
   `harness lease: pause: …` when it exits 75 and `harness lease: fenced: …` when it exits 76, and

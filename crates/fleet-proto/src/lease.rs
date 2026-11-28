@@ -192,6 +192,15 @@ pub struct LeaseInfo {
     pub project: Option<ProjectName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,
+    /// Past its expiry, its slot kept while its command's process group runs on the holder's
+    /// own device.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kept: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes the field by reference
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One resource as `leases` lists it.

@@ -36,7 +36,7 @@ fn invalid(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub device: DeviceName,
     pub state_dir: PathBuf,
@@ -58,6 +58,34 @@ pub struct Config {
     pub leases: LeaseConfig,
     /// In name order; empty without `[resources]`, and then no lease is ever granted.
     pub resources: Vec<Resource>,
+}
+
+/// As `fleetd --check` prints it. The lease settings and `max_streams` show only with
+/// `[resources]`, so a device that leases nothing prints what it always did.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Config");
+        d.field("device", &self.device)
+            .field("state_dir", &self.state_dir)
+            .field("session_retention", &self.session_retention)
+            .field("log_max_bytes", &self.log_max_bytes)
+            .field("kill_grace", &self.kill_grace)
+            .field("max_connections", &self.max_connections)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("unix", &self.unix)
+            .field("stdio_max_role", &self.stdio_max_role)
+            .field("metrics", &self.metrics)
+            .field("all_users", &self.all_users)
+            .field("tls", &self.tls)
+            .field("adapters", &self.adapters);
+        if !self.resources.is_empty() {
+            d.field("max_streams", &self.max_streams)
+                .field("leases", &self.leases)
+                .field("resources", &self.resources);
+        }
+        d.finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -847,7 +875,9 @@ fn parse_adapter(name: &str, raw: RawAdapter) -> Result<Adapter, ConfigError> {
 }
 
 fn parse_leases(raw: &RawLeases) -> Result<LeaseConfig, ConfigError> {
-    let ttl = secs("leases.ttl_s", raw.ttl_s, 120, 2, 3600)?;
+    // At 10 s the holder still has a quarter of the TTL, 2.5 s, between its KILL and the
+    // device's expiry.
+    let ttl = secs("leases.ttl_s", raw.ttl_s, 120, 10, 3600)?;
     Ok(LeaseConfig {
         ttl,
         aging: secs("leases.aging_s", raw.aging_s, 600, 0, u64::MAX)?,

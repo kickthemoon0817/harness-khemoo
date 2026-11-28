@@ -467,3 +467,60 @@ async fn a_lease_certificate_leases_as_its_common_name() {
     );
     running.shutdown().await;
 }
+
+// Waits until request `id`'s first frame, skipping others', and says whether it was refused.
+async fn refused<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    conn: &mut Connection<T>,
+    id: u64,
+) -> bool {
+    loop {
+        let resp = next(conn).await;
+        if resp.id == id {
+            return matches!(resp.body, ResponseBody::Error(_));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_clients_take_at_most_half_of_the_streams() {
+    let pki = Pki::new();
+    let root = pki.dir.mkdir("root");
+    let long = pki.dir.script("long", "exec sleep 60\n");
+    let toml = pki
+        .config("")
+        .replace("kill_grace_s = 1\n", "kill_grace_s = 1\nmax_streams = 4\n")
+        + &adapter("long", &long, &[], &root, "");
+    let running = start(&toml).await;
+    let (mut local, _) = connect(&running, Role::Dispatch).await;
+    let resp = request(
+        &mut local,
+        1,
+        json!({"op": "dispatch", "adapter": "long", "workdir": root, "prompt": "p"}),
+    )
+    .await;
+    let ResponseBody::Dispatched { session: id } = resp.body else {
+        panic!("{:?}", resp.body)
+    };
+    let wait = |n: u64| json!({"id": n, "body": {"op": "wait", "session": id}});
+    let addr = running.tls_addr().unwrap();
+    let cert = client_cert(&pki.ca, &["fleet:role:monitor"], 7);
+    let (mut remote, _) = session(addr, client_config(&pki.ca, Some(cert)), Role::Monitor)
+        .await
+        .unwrap();
+    for n in [10, 11] {
+        remote.send(&wait(n)).await.unwrap();
+    }
+    remote.send(&wait(12)).await.unwrap();
+    assert!(refused(&mut remote, 12).await, "a third tls stream of four");
+    for n in [20, 21] {
+        local.send(&wait(n)).await.unwrap();
+    }
+    local
+        .send(&json!({"id": 22, "body": {"op": "status"}}))
+        .await
+        .unwrap();
+    assert!(!refused(&mut local, 22).await);
+    local.send(&wait(23)).await.unwrap();
+    assert!(refused(&mut local, 23).await, "all four are in use");
+    running.shutdown().await;
+}

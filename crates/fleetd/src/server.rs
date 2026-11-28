@@ -88,6 +88,7 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
         .max(1);
     let daemon = Arc::new(Daemon {
         streams: Arc::new(Semaphore::new(streams)),
+        tls_streams: Arc::new(Semaphore::new((streams / 2).max(1))),
         leases: Arc::clone(&leases),
         discovery: Arc::new(Discovery::new(&cfg)),
         discovered: tokio::sync::Mutex::new(None),
@@ -248,6 +249,9 @@ struct Daemon {
     leases: Arc<Leases>,
     /// One permit per open `logs` or `wait` stream, daemon-wide.
     streams: Arc<Semaphore>,
+    /// Half of them, which tls clients take theirs from as well, so peers on the network can
+    /// never leave local and ssh clients without one.
+    tls_streams: Arc<Semaphore>,
     discovery: Arc<Discovery>,
     /// The latest scan and when it began. Held across a scan, so concurrent callers wait
     /// for it rather than start their own.
@@ -475,11 +479,18 @@ impl Daemon {
                     lines,
                     follow,
                 } => {
-                    self.stream(&mut conn, id, session, Start::Tail(lines.get()), follow)
-                        .await
+                    self.stream(
+                        &mut conn,
+                        id,
+                        peer,
+                        session,
+                        Start::Tail(lines.get()),
+                        follow,
+                    )
+                    .await
                 }
                 RequestBody::Wait { session } => {
-                    self.stream(&mut conn, id, session, Start::Beginning, true)
+                    self.stream(&mut conn, id, peer, session, Start::Beginning, true)
                         .await
                 }
                 // A client that names an earlier revision has no such request; only a broken
@@ -564,7 +575,7 @@ impl Daemon {
                         None
                     };
                     let streams = if refused.is_none() && opens_stream(&req.body) {
-                        match self.stream_permits(&conn_streams) {
+                        match self.stream_permits(Some(&conn_streams), &peer) {
                             Ok(permits) => Some(permits),
                             Err(e) => {
                                 if !send(&mut conn, &Response { id, body: ResponseBody::Error(e) }, idle).await {
@@ -877,19 +888,35 @@ impl Daemon {
         }
     }
 
-    /// A stream's permits, its connection's and the daemon's, or why there is none.
+    /// A stream's permits, its connection's, if it has a share of its own, and the daemon's,
+    /// or why there is none.
     fn stream_permits(
         &self,
-        conn: &Arc<Semaphore>,
-    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), WireError> {
+        conn: Option<&Arc<Semaphore>>,
+        peer: &Peer,
+    ) -> Result<Vec<OwnedSemaphorePermit>, WireError> {
         let busy = |what: &str| WireError::new(ErrorCode::Busy, what.to_owned());
-        let mine = Arc::clone(conn)
-            .try_acquire_owned()
-            .map_err(|_| busy("this connection has its most streams open"))?;
-        let daemon = Arc::clone(&self.streams)
-            .try_acquire_owned()
-            .map_err(|_| busy("fleetd has its most streams open"))?;
-        Ok((mine, daemon))
+        let mut permits = Vec::with_capacity(3);
+        if let Some(conn) = conn {
+            permits.push(
+                Arc::clone(conn)
+                    .try_acquire_owned()
+                    .map_err(|_| busy("this connection has its most streams open"))?,
+            );
+        }
+        if matches!(peer, Peer::Tls(_)) {
+            permits.push(
+                Arc::clone(&self.tls_streams)
+                    .try_acquire_owned()
+                    .map_err(|_| busy("tls clients have their share of fleetd's streams open"))?,
+            );
+        }
+        permits.push(
+            Arc::clone(&self.streams)
+                .try_acquire_owned()
+                .map_err(|_| busy("fleetd has its most streams open"))?,
+        );
+        Ok(permits)
     }
 
     /// Runs a `logs` or `wait` stream. A frame from the client while it runs breaks the
@@ -898,17 +925,18 @@ impl Daemon {
         &self,
         conn: &mut Connection<T>,
         id: u64,
+        peer: &Peer,
         session: SessionId,
         start: Start,
         follow: bool,
     ) -> bool {
         let idle = self.cfg.idle_timeout;
-        let Ok(_permit) = Arc::clone(&self.streams).try_acquire_owned() else {
-            let body = ResponseBody::Error(WireError::new(
-                ErrorCode::Busy,
-                "fleetd has its most streams open",
-            ));
-            return send(conn, &Response { id, body }, idle).await;
+        let _permits = match self.stream_permits(None, peer) {
+            Ok(p) => p,
+            Err(e) => {
+                let body = ResponseBody::Error(e);
+                return send(conn, &Response { id, body }, idle).await;
+            }
         };
         if !self.sessions.contains(&session) {
             let body = ResponseBody::Error(self.not_dispatched(&session).await);

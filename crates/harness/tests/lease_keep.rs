@@ -36,7 +36,8 @@ fn a_command_dies_with_the_renewer_that_started_it() {
     // renewer does, then waits.
     let script = r#"
         set -m
-        "$KEEP" lease keep --parent $$ -- sh -c 'echo $$ > cmd.pid; trap "" TERM; exec sleep 60' &
+        touch go
+        "$KEEP" lease keep --parent $$ --go "$PWD/go" -- sh -c 'echo $$ > cmd.pid; trap "" TERM; exec sleep 60' &
         echo $! > keeper.pid
         exec sleep 60
     "#;
@@ -68,11 +69,38 @@ fn a_command_dies_with_the_renewer_that_started_it() {
 
 #[test]
 fn the_keeper_passes_the_command_s_exit_on() {
+    let go = std::env::temp_dir().join(format!("keep-go-{}", std::process::id()));
+    std::fs::write(&go, b"").unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_harness"))
         .args(["lease", "keep", "--parent"])
         .arg(std::process::id().to_string())
+        .arg("--go")
+        .arg(&go)
         .args(["--", "/bin/sh", "-c", "exit 7"])
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(7));
+    assert!(!go.exists(), "the keeper takes its go file");
+}
+
+#[test]
+fn the_command_waits_for_its_go_file() {
+    let dir = std::env::temp_dir().join(format!("keep-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut keeper = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["lease", "keep", "--parent"])
+        .arg(std::process::id().to_string())
+        .arg("--go")
+        .arg(dir.join("go"))
+        .args(["--", "/bin/sh", "-c", "touch ran"])
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!dir.join("ran").exists(), "no command before the go file");
+    std::fs::write(dir.join("go"), b"").unwrap();
+    assert!(keeper.wait().unwrap().success());
+    assert!(dir.join("ran").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

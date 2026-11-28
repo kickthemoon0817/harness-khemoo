@@ -614,7 +614,7 @@ async fn a_dead_device_leaves_status_partial() {
 
 /// One docker slot, a short TTL and keep-alive every second, so fencing shows in seconds. A
 /// docker lease may be held from another host, as the tests' made-up holders are.
-const SLOT: &str = "\n[leases]\nttl_s = 4\nkeepalive_s = 1\n\n[resources.dock0]\nkind = \"docker\"\n\
+const SLOT: &str = "\n[leases]\nttl_s = 10\nkeepalive_s = 1\n\n[resources.dock0]\nkind = \"docker\"\n\
                    grant_env = { DOCKER_HOST = \"unix:///run/d{slot}.sock\" }\n";
 
 fn want(pid: u32, key: &str, wait: Duration) -> fleet::lease::Want {
@@ -664,7 +664,7 @@ async fn a_lease_lives_exactly_as_long_as_its_command() {
     let script = "echo \"$DOCKER_HOST:$FLEET_LEASE_GEN\" > env.txt; \
                   sleep 30 & echo $! > helper.pid; exit 3";
     let child = fleet::lease::spawn(sh(dir.path(), script), &held).unwrap();
-    let ended = held.run(child, reg.timeouts).await;
+    let ended = held.run(child, reg.timeouts, || {}).await;
     assert_eq!(exit_code(&ended), Some(3), "{ended:?}");
     assert_eq!(
         std::fs::read_to_string(dir.join("env.txt")).unwrap(),
@@ -696,12 +696,12 @@ async fn renewals_failing_for_half_the_ttl_stop_the_command_term_then_kill() {
     // A command that ignores TERM, so only the KILL after the grace ends it.
     let script = "trap '' TERM; echo $$ > cmd.pid; while :; do sleep 0.1; done";
     let child = fleet::lease::spawn(sh(dir.path(), script), &held).unwrap();
-    let ended = held.run(child, reg.timeouts).await;
+    let ended = held.run(child, reg.timeouts, || {}).await;
     let took = asked.elapsed();
     assert!(matches!(ended, fleet::lease::Ended::Fenced(_)), "{ended:?}");
     // TTL/2 after the acquire was sent, then at most TTL/4 of grace: well before the TTL.
-    assert!(took >= Duration::from_secs(2), "{took:?}");
-    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
     let pid = std::fs::read_to_string(dir.join("cmd.pid")).unwrap();
     assert!(!alive(&pid), "the fenced command is gone");
 }
@@ -719,7 +719,7 @@ async fn a_lease_its_device_has_ended_stops_the_command_at_the_next_renewal() {
     fleet::lease::release_once(devices[0], &held.grant.lease, &held.grant.token).await;
     let started = Instant::now();
     let child = fleet::lease::spawn(sh(dir.path(), "exec sleep 30"), &held).unwrap();
-    let ended = held.run(child, reg.timeouts).await;
+    let ended = held.run(child, reg.timeouts, || {}).await;
     let fleet::lease::Ended::Fenced(e) = ended else {
         panic!("{ended:?}")
     };
@@ -894,10 +894,10 @@ async fn a_holder_that_checked_for_a_while_refreshes_before_its_command_starts()
         .await
         .unwrap();
     // Past half the TTL since the grant, as slow post-grant checks would leave it.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(5500)).await;
     held.refresh(reg.timeouts).await.unwrap();
     let child = fleet::lease::spawn(sh(dir.path(), "sleep 1"), &held).unwrap();
-    let ended = held.run(child, reg.timeouts).await;
+    let ended = held.run(child, reg.timeouts, || {}).await;
     assert_eq!(exit_code(&ended), Some(0), "{ended:?}");
 }
 
@@ -914,14 +914,15 @@ async fn a_renewal_refused_at_max_hold_s_stops_the_command_at_once() {
         .unwrap();
     let started = Instant::now();
     let child = fleet::lease::spawn(sh(dir.path(), "exec sleep 30"), &held).unwrap();
-    let ended = held.run(child, reg.timeouts).await;
+    let ended = held.run(child, reg.timeouts, || {}).await;
     let fleet::lease::Ended::Fenced(e) = ended else {
         panic!("{ended:?}")
     };
     assert_eq!(e.code, fleet_proto::ErrorCode::Forbidden);
     assert!(e.message.contains("max_hold_s"), "{}", e.message);
+    // At the renewal after the one that named the group, a quarter of the TTL in.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(4),
         "{:?}",
         started.elapsed()
     );
@@ -952,7 +953,7 @@ fn stalling_device(socket: &Path) {
                             serde_json::from_value(serde_json::json!({
                                 "kind": "granted", "lease": "l-1-ab", "token": "0".repeat(32),
                                 "resource": "dock0", "resource_kind": "docker", "slot": 0,
-                                "generation": 1, "expires_at": 0, "ttl_s": 4,
+                                "generation": 1, "expires_at": 0, "ttl_s": 10,
                                 "env": {"FLEET_LEASE_GEN": "1"}}))
                             .unwrap()
                         }
@@ -960,7 +961,7 @@ fn stalling_device(socket: &Path) {
                             ResponseBody::Renewed {
                                 lease,
                                 expires_at: 0,
-                                ttl_s: 4,
+                                ttl_s: 10,
                             }
                         }
                         // Read and never answered, on the connection it was granted on.
@@ -1000,9 +1001,9 @@ async fn a_stalled_connection_is_replaced_before_the_fence() {
     let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
         .await
         .unwrap();
-    // Longer than half the 4 s TTL: it lives only if a renewal gets through on a new connection.
-    let child = fleet::lease::spawn(sh(dir.path(), "sleep 3"), &held).unwrap();
-    let ended = held.run(child, reg.timeouts).await;
+    // Longer than half the 10 s TTL: it lives only if a renewal gets through on a new connection.
+    let child = fleet::lease::spawn(sh(dir.path(), "sleep 6"), &held).unwrap();
+    let ended = held.run(child, reg.timeouts, || {}).await;
     assert_eq!(exit_code(&ended), Some(0), "{ended:?}");
 }
 
@@ -1054,7 +1055,7 @@ async fn a_failing_device_being_waited_on_passes_the_wait_to_the_next() {
 async fn a_waiter_placed_again_stays_on_the_device_it_waits_on() {
     let dir = TempDir::new();
     // The holders here never renew; their leases must outlast the test.
-    let long = SLOT.replace("ttl_s = 4", "ttl_s = 60");
+    let long = SLOT.replace("ttl_s = 10", "ttl_s = 60");
     let a = Daemon::start_with(&dir.join("a"), "dev-a", 1, None, &long, fleetd_bin()).await;
     let b = Daemon::start_with(&dir.join("b"), "dev-b", 1, None, &long, fleetd_bin()).await;
     let config = write_config(dir.path(), &(local("dev-a", &a) + &local("dev-b", &b)));

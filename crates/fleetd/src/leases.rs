@@ -55,6 +55,9 @@ pub struct Leases {
 struct State {
     /// Per resource, in config order: grants so far, which only goes up.
     generations: Vec<u64>,
+    /// The generations of resources the file names and the config no longer does, kept so
+    /// that a resource configured again goes on from where it was.
+    other_generations: BTreeMap<ResourceName, u64>,
     /// Per resource, per slot: the lease holding it.
     slots: Vec<Vec<Option<LeaseId>>>,
     leases: BTreeMap<LeaseId, Lease>,
@@ -113,9 +116,19 @@ struct Lease {
     orphaned: bool,
     /// The TTL its expiry was last set with, which its holder fences on.
     ttl: Duration,
-    /// The process group of its command, as the holder reported it. On the holder's own
-    /// device the slot stays held while the group lives, whatever happened to the lease.
-    group: Option<u32>,
+    /// The process group of its command, once the holder reported one that its command
+    /// leads. On the holder's own device the slot stays held while the group lives, a while
+    /// past the lease's end ([`Leases::keeps_slot`]).
+    group: Option<Group>,
+}
+
+/// A command's process group: its id, and the start time of its leader, so a reused id is
+/// never taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    pgid: u32,
+    leader_start: u64,
 }
 
 struct Waiter {
@@ -210,7 +223,7 @@ struct SavedLease {
     left_ms: u64,
     hold_left_ms: u64,
     ttl_s: u64,
-    group: Option<u32>,
+    group: Option<Group>,
 }
 
 fn err(code: ErrorCode, message: impl Into<String>) -> WireError {
@@ -249,9 +262,30 @@ impl Leases {
                 labels
             })
             .collect();
-        let saved = read_saved(&path)?;
         let now = Instant::now();
         let boot = boot_id();
+        // Without resources there is nothing to lease: the file is neither read nor written,
+        // so a device that leases nothing behaves as one that predates leases.
+        if cfg.resources.is_empty() {
+            return Ok(Arc::new(Self {
+                cfg,
+                path,
+                labels,
+                boot_id: boot,
+                hash_key: std::collections::hash_map::RandomState::new(),
+                state: Mutex::new(State {
+                    generations: Vec::new(),
+                    other_generations: BTreeMap::new(),
+                    slots: Vec::new(),
+                    leases: BTreeMap::new(),
+                    waiters: Vec::new(),
+                    next_waiter: 0,
+                    gone: VecDeque::new(),
+                    first_seen: HashMap::new(),
+                }),
+            }));
+        }
+        let saved = read_saved(&path)?;
         let passed = match (&saved.boot_id, saved.boottime_ms, boottime_ms()) {
             (Some(was), Some(then), Some(at)) if Some(was) == boot.as_ref() => {
                 Duration::from_millis(at.saturating_sub(then))
@@ -260,6 +294,7 @@ impl Leases {
         };
         let mut state = State {
             generations: vec![0; cfg.resources.len()],
+            other_generations: BTreeMap::new(),
             slots: cfg
                 .resources
                 .iter()
@@ -275,6 +310,8 @@ impl Leases {
         for (name, generation) in &saved.generations {
             if let Some(i) = index(name) {
                 state.generations[i] = state.generations[i].max(*generation);
+            } else {
+                state.other_generations.insert(name.clone(), *generation);
             }
         }
         let mut ids = std::collections::HashSet::new();
@@ -290,6 +327,11 @@ impl Leases {
         }
         for l in saved.leases {
             let Some(i) = index(&l.resource) else {
+                let g = state
+                    .other_generations
+                    .entry(l.resource.clone())
+                    .or_default();
+                *g = (*g).max(l.generation);
                 tracing::warn!(lease = %l.lease, resource = %l.resource, "dropping a lease of a resource no longer configured");
                 continue;
             };
@@ -511,12 +553,9 @@ impl Leases {
         let mut st = self.state();
         let lease = held(&st, id, token)?;
         let (expires, hold_until, orphaned) = (lease.expires, lease.hold_until, lease.orphaned);
-        let group = group
-            .filter(|_| self.is_local(&lease.holder))
-            .or(lease.group);
         let lease_ttl = lease.ttl;
         if expires <= now {
-            if !self.keeps_slot(lease) {
+            if !self.keeps_slot(lease, now) {
                 self.end(&mut st, id, now);
             }
             return Err(err(
@@ -536,6 +575,24 @@ impl Leases {
                 "the lease has been held for max_hold_s; it will not be renewed",
             ));
         }
+        // Only a holder on this device can name a group fleetd can watch, and only once: a
+        // group that changed would force a write on every renewal.
+        let group = match (group.filter(|_| self.is_local(&lease.holder)), lease.group) {
+            (None, current) => current,
+            (Some(g), Some(current)) if current.pgid == g => Some(current),
+            (Some(_), Some(_)) => {
+                return Err(err(
+                    ErrorCode::Forbidden,
+                    "the lease's command group is already recorded",
+                ));
+            }
+            (Some(g), None) => Some(verify_group(&lease.holder, g).ok_or_else(|| {
+                err(
+                    ErrorCode::Forbidden,
+                    format!("group {g} is not one the holder's command leads"),
+                )
+            })?),
+        };
         if group == st.leases[id].group
             && expires.saturating_duration_since(now) >= lease_ttl / 8 * 7
         {
@@ -557,11 +614,15 @@ impl Leases {
         Ok((unix_now() + ttl.as_secs(), secs_u32(ttl)))
     }
 
-    /// Whether a lease that has ended must keep its slot: its holder is on this device and
-    /// the process group it reported for its command still runs, so the slot is not given to
-    /// anyone else while that command could still use it.
-    fn keeps_slot(&self, lease: &Lease) -> bool {
-        self.is_local(&lease.holder) && lease.group.is_some_and(group_alive)
+    /// Whether a lease that has ended must keep its slot: its holder is on this device and the
+    /// process group its command leads still runs, so the slot is not given to anyone else
+    /// while that command could still use it. Bounded all the same: never past `max_hold_s`,
+    /// nor longer than one TTL past the lease's expiry.
+    fn keeps_slot(&self, lease: &Lease, now: Instant) -> bool {
+        self.is_local(&lease.holder)
+            && now < lease.hold_until
+            && now < lease.expires + lease.ttl
+            && lease.group.is_some_and(group_runs)
     }
 
     pub fn release(
@@ -597,7 +658,7 @@ impl Leases {
         let doomed: Vec<LeaseId> = st
             .leases
             .iter()
-            .filter(|(_, l)| l.expires <= now && !self.keeps_slot(l))
+            .filter(|(_, l)| l.expires <= now && !self.keeps_slot(l, now))
             .map(|(id, _)| id.clone())
             .collect();
         for id in doomed {
@@ -635,6 +696,7 @@ impl Leases {
                 holder: l.hash.clone(),
                 project: full.then(|| l.holder.project.clone()),
                 issue: if full { l.holder.issue } else { None },
+                kept: l.expires <= now,
             })
             .collect();
         (resources, leases)
@@ -806,17 +868,25 @@ impl Leases {
 
     /// Writes every lease, atomically and durably: a crash leaves the old file or the new one.
     fn save(&self, st: &State, now: Instant) -> io::Result<()> {
+        if self.cfg.resources.is_empty() {
+            return Ok(());
+        }
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let saved = Saved {
             boot_id: self.boot_id.clone(),
             boottime_ms: boottime_ms(),
             written_at: unix_now(),
-            generations: self
-                .cfg
-                .resources
+            generations: st
+                .other_generations
                 .iter()
-                .zip(&st.generations)
-                .map(|(r, g)| (r.name.clone(), *g))
+                .map(|(r, g)| (r.clone(), *g))
+                .chain(
+                    self.cfg
+                        .resources
+                        .iter()
+                        .zip(&st.generations)
+                        .map(|(r, g)| (r.name.clone(), *g)),
+                )
                 .collect(),
             leases: st
                 .leases
@@ -1026,17 +1096,74 @@ fn alive(_holder: &Holder) -> bool {
     true
 }
 
-/// Whether any process of group `pgid` still runs.
-fn group_alive(pgid: u32) -> bool {
-    i32::try_from(pgid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .is_some_and(|p| {
-            !matches!(
-                rustix::process::test_kill_process_group(p),
-                Err(rustix::io::Errno::SRCH)
-            )
-        })
+/// What `/proc/<pid>/stat` says of a process: its parent, its process group and its start
+/// time.
+#[derive(Clone, Copy)]
+struct Stat {
+    ppid: u32,
+    pgrp: u32,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn stat_of(pid: u32) -> Option<Stat> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = text.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    Some(Stat {
+        ppid: fields.get(1)?.parse().ok()?,
+        pgrp: fields.get(2)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stat_of(_pid: u32) -> Option<Stat> {
+    None
+}
+
+/// The group `pgid`, when it is one the holder's command leads: its leader runs, leads it,
+/// and descends from the holder's process, and it is neither init's nor fleetd's own.
+fn verify_group(holder: &Holder, pgid: u32) -> Option<Group> {
+    let own = rustix::process::getpgrp()
+        .as_raw_nonzero()
+        .get()
+        .unsigned_abs();
+    if pgid <= 1 || pgid == own {
+        return None;
+    }
+    let leader = stat_of(pgid)?;
+    if leader.pgrp != pgid {
+        return None;
+    }
+    let mut pid = leader.ppid;
+    for _ in 0..64 {
+        if pid <= 1 {
+            return None;
+        }
+        let up = stat_of(pid)?;
+        if pid == holder.pid {
+            return (up.start == holder.start_ticks).then_some(Group {
+                pgid,
+                leader_start: leader.start,
+            });
+        }
+        pid = up.ppid;
+    }
+    None
+}
+
+/// Whether the recorded group still runs. Its leader, while it lives, must be the one
+/// recorded; once it is gone the group's id cannot be reused while any member lives, so a
+/// group that answers is the command's. One fleetd may not signal is not its holder's.
+fn group_runs(group: Group) -> bool {
+    match stat_of(group.pgid) {
+        Some(leader) => leader.start == group.leader_start && leader.pgrp == group.pgid,
+        None => i32::try_from(group.pgid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|p| rustix::process::test_kill_process_group(p).is_ok()),
+    }
 }
 
 /// The boot clock, which counts time suspended and is never set, in milliseconds.
