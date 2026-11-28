@@ -13,6 +13,8 @@ bytes = "1"
 clap.workspace = true
 # The lint's patterns are Python's, look-around and backtracking included.
 fancy-regex = "0.16.2"
+# The platform record, which fleetd reports too.
+fleet-proto.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.2"
 glob = "0.3"

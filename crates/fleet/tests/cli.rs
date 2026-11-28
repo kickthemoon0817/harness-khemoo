@@ -340,6 +340,134 @@ async fn auto_picks_the_least_loaded_device_with_capacity() {
     );
 }
 
+/// A device of `family` with only `pgrep` and GNU coreutils' `gtimeout`, as a Mac reports.
+fn without_procfs(family: fleet_proto::Family, load: f64) -> MockDevice {
+    let mut mock = adapters(16, load, 2, 0);
+    mock.status.device.platform = Some(fleet_proto::Platform {
+        family,
+        arch: "aarch64".parse().unwrap(),
+        capabilities: fleet_proto::Capabilities {
+            timeout: Some(fleet_proto::TimeoutCommand::Gtimeout),
+            pgrep: true,
+            ..fleet_proto::Capabilities::default()
+        },
+    });
+    mock
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_json_carries_each_device_platform() {
+    let dir = TempDir::new();
+    let (config, _) = registry(
+        &dir,
+        vec![
+            ("mac", without_procfs(fleet_proto::Family::Macos, 0.0)),
+            ("linux", adapters(16, 0.0, 2, 0)),
+        ],
+    );
+    let run = run_fleet(&config, &["status", "--json"], b"", &[]).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let doc: Value = serde_json::from_str(&run.stdout).unwrap();
+    let platform = |i: usize| doc["devices"][i]["status"]["device"]["platform"].clone();
+    assert_eq!(
+        platform(0),
+        json!({"family": "macos", "arch": "aarch64", "capabilities": {"procfs": false,
+            "flock": false, "lslocks": false, "setsid": false, "gnu_stat": false,
+            "gnu_date": false, "timeout": "gtimeout", "pgrep": true}})
+    );
+    assert_eq!(platform(1)["family"], "linux");
+    assert_eq!(platform(1)["capabilities"]["procfs"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn require_keeps_a_dispatch_off_a_device_that_lacks_a_capability() {
+    let dir = TempDir::new();
+    let (config, mocks) = registry(
+        &dir,
+        vec![
+            ("mac", without_procfs(fleet_proto::Family::Macos, 0.0)),
+            ("windows", without_procfs(fleet_proto::Family::Windows, 0.0)),
+            ("linux", adapters(16, 8.0, 2, 0)),
+        ],
+    );
+    let need = ["--json", "--require", "procfs", "--require", "flock"];
+    let run = run_fleet(&config, &dispatch_args("auto", &need), b"go", &[]).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let out: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(out["device"], "linux");
+    let dispatched = |m: &MockDevice| {
+        m.requests()
+            .iter()
+            .any(|r| matches!(r, RequestBody::Dispatch(_)))
+    };
+    assert!(!dispatched(&mocks[0]) && !dispatched(&mocks[1]));
+
+    // Without a requirement the least loaded device is taken, whatever its platform.
+    let run = run_fleet(&config, &dispatch_args("auto", &["--json"]), b"go", &[]).await;
+    let out: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(out["device"], "mac", "{}", run.stderr);
+
+    // A named device is checked too, and nothing is dispatched to it.
+    let before = mocks[1].requests().len();
+    let run = run_fleet(&config, &dispatch_args("windows", &need), b"go", &[]).await;
+    assert_eq!(run.code, 1);
+    assert_eq!(
+        run.stderr.trim(),
+        "fleet: windows: not_found: the device's platform lacks procfs, flock"
+    );
+    assert!(
+        !mocks[1].requests()[before..]
+            .iter()
+            .any(|r| matches!(r, RequestBody::Dispatch(_)))
+    );
+
+    let lone = TempDir::new();
+    let (config, _) = registry(
+        &lone,
+        vec![("mac", without_procfs(fleet_proto::Family::Macos, 0.0))],
+    );
+    let run = run_fleet(&config, &dispatch_args("auto", &need), b"go", &[]).await;
+    assert_eq!(run.code, 1);
+    assert_eq!(
+        run.stderr.trim(),
+        "fleet: not_found: no auto device offers adapter claude on a platform with procfs, flock"
+    );
+
+    let run = run_fleet(
+        &config,
+        &dispatch_args("auto", &["--require", "fuse"]),
+        b"go",
+        &[],
+    )
+    .await;
+    assert_eq!(run.code, 2, "{}", run.stderr);
+
+    // tick.sh names its needs in the environment.
+    let env = [("FLEET_REQUIRE", "procfs,flock")];
+    let (config, _) = registry(
+        &lone,
+        vec![("other", without_procfs(fleet_proto::Family::Windows, 0.0))],
+    );
+    let run = run_fleet(&config, &dispatch_args("auto", &[]), b"go", &env).await;
+    assert_eq!(run.code, 1);
+    assert!(
+        run.stderr.contains("on a platform with procfs, flock"),
+        "{}",
+        run.stderr
+    );
+    let env = [("FLEET_REQUIRE", " procfs , flock,")];
+    let run = run_fleet(&config, &dispatch_args("auto", &[]), b"go", &env).await;
+    assert!(
+        run.stderr.contains("on a platform with procfs, flock"),
+        "{}",
+        run.stderr
+    );
+    // Empty, it requires nothing.
+    let env = [("FLEET_REQUIRE", "")];
+    let run = run_fleet(&config, &dispatch_args("auto", &["--json"]), b"go", &env).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_moves_on_when_a_device_refuses() {
     let dir = TempDir::new();

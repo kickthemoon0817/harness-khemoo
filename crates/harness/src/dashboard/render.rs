@@ -1422,7 +1422,13 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
                 ),
             )
         };
-        let host: Vec<String> = [&device["hostname"], &device["os"]]
+        let platform: Vec<String> = [&device["family"], &device["arch"]]
+            .into_iter()
+            .filter(|part| truthy(part))
+            .map(text_of)
+            .collect();
+        let platform = Value::String(platform.join(" "));
+        let host: Vec<String> = [&device["hostname"], &device["os"], &platform]
             .into_iter()
             .filter(|part| truthy(part))
             .map(e)

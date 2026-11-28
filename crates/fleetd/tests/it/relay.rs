@@ -141,3 +141,27 @@ async fn a_relay_whose_config_does_not_load_still_answers() {
     assert_eq!((resp.id, error_code(&resp.body)), (0, "internal"));
     assert_eq!(child.wait().await.unwrap().code(), Some(2));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_passes_on_the_revision_its_client_reads() {
+    let dir = TempDir::new();
+    let toml = base_config(&dir);
+    let config = dir.join("fleetd.toml");
+    std::fs::write(&config, &toml).unwrap();
+    let running = start(&toml).await;
+    for (revision, has_platform) in [(0, false), (fleet_proto::PROTOCOL_REVISION, true)] {
+        let mut child = relay(&config, None);
+        let mut conn = Connection::new(stdio(&mut child));
+        conn.client_hello_at(Role::Monitor, revision).await.unwrap();
+        conn.send(&json!({"id": 1, "body": {"op": "status"}}))
+            .await
+            .unwrap();
+        let raw: serde_json::Value = conn.recv().await.unwrap().unwrap();
+        assert_eq!(
+            raw["body"]["device"].get("platform").is_some(),
+            has_platform,
+            "revision {revision}: {raw}"
+        );
+    }
+    running.shutdown().await;
+}

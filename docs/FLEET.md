@@ -5,7 +5,7 @@ CLI), and dispatches new agent sessions to them. It is part of the Cargo workspa
 
 | Crate | Kind | Role |
 |---|---|---|
-| `fleet-proto` | library | every wire type, the framing and the handshake; the single source of truth for the protocol |
+| `fleet-proto` | library | every wire type, the framing and the handshake; the single source of truth for the protocol; the platform record and its detection, which the harness shares |
 | `fleetd` | binary and library | the device daemon, one per device |
 | `fleet` | binary and library | the hub: the client that the harness, the dashboard and people use |
 
@@ -56,16 +56,17 @@ followed by that many bytes holding exactly one JSON document (UTF-8). The lengt
 1 MiB (`MAX_FRAME_LEN`, 1048576). A peer that receives a longer length cannot resynchronise; it
 closes the connection, after sending an error frame if it is the server.
 
-Every inbound type rejects unknown fields, except `Hello`. Every string with a format is
-validated while it is decoded, so a frame that decodes holds only valid values. Any change to a
-wire type, an added field included, raises `PROTOCOL_VERSION`.
+Every inbound type rejects unknown fields, except `Hello` and a platform's `capabilities`
+([Revisions](#revisions)). Every string with a format is validated while it is decoded, so a frame
+that decodes holds only valid values. Any change to a wire type raises `PROTOCOL_VERSION`, except
+an optional field added as a [revision](#revisions).
 
 ### Handshake
 
 The first frame each way is a `Hello`:
 
 ```json
-{"protocol_version": 1, "role": "monitor"}
+{"protocol_version": 1, "role": "monitor", "revision": 1}
 ```
 
 1. The client sends its `Hello`, naming the role it asks for, and then waits. It sends nothing
@@ -80,6 +81,29 @@ The first frame each way is a `Hello`:
 `Hello` ignores unknown fields and is read version first, so a peer of a later version, even one
 asking for a role this version does not know, still gets the mismatch reported. The server
 applies `handshake_timeout_s` to the handshake (with the TLS handshake, on the tls transport).
+
+#### Revisions
+
+`revision` is the sender's `PROTOCOL_REVISION`, now 1: the additions to this protocol version it
+reads. A peer that predates revisions sends none, which reads as 0, and a `Hello` at revision 0 is
+written without it. A peer sends a field added in revision n only to a peer whose `Hello` named n
+or later; a relay names its client's revision to the daemon behind it. So a hub and its devices
+can be upgraded one at a time, in either order: an older hub, which rejects any field it does not
+know, is never sent one, and a newer hub reads an older fleetd's report without it.
+
+| Revision | Adds |
+|---|---|
+| 1 | `DeviceInfo.platform` |
+
+A later capability needs no revision: `capabilities` is the one report type that ignores a field
+it does not know, so an older hub reads a newer device's record without it, and could not require
+a capability it does not know anyway. A new family reads as `other` for the same reason. Any other
+field added to the record, or to another report type, is a new revision.
+
+Raising `PROTOCOL_VERSION` instead would make every hub and device of a fleet upgrade together, the
+peers of different versions refusing each other at the handshake. That is still the rule for a
+change an older peer cannot simply go without, such as a field removed, renamed or made
+required, or a new request.
 
 Once a frame has been read from a connection, the server always completes the `Hello` exchange
 before it sends any error, so a client can always decode what it is told. A server refusing a
@@ -179,7 +203,10 @@ as unknown.
 ### Types
 
 ```text
-DeviceInfo  { name, hostname, os, kernel, arch, cpus: u32, fleetd_version }
+DeviceInfo  { name, hostname, os, kernel, arch, cpus: u32, fleetd_version, platform: Platform? }
+Platform    { family: "linux" | "macos" | "freebsd" | "windows" | "other", arch,
+              capabilities: { procfs, flock, lslocks, setsid, gnu_stat, gnu_date: bool,
+                              timeout: "timeout" | "gtimeout" | null, pgrep: bool } }
 Metrics     { sampled_at: unix s, uptime_s, load: [f64; 3], cpu_percent: f32 (0-100),
               memory: Memory, swap: Memory, disks: [Disk], gpus: [Gpu] }
 Memory      { total_bytes, used_bytes }
@@ -198,7 +225,8 @@ SessionState: {"kind": "running"}
             | {"kind": "failed", "message": string}
 ```
 
-`?` marks a field that is `null` when unknown. All byte counts are `u64` bytes; all times are
+`?` marks a field that is `null` when unknown, except `platform`, which is absent: from a fleetd
+before revision 1, and to a client before it. All byte counts are `u64` bytes; all times are
 Unix seconds.
 
 Every string in a report other than `event` data comes from the device. fleetd replaces control
@@ -213,6 +241,14 @@ agent's own output, and with its control characters replaced to a terminal (see
 
 - An `AdapterInfo` with `max_concurrent` 0 is discovery-only: it cannot be dispatched to.
   `models[0]` is the model a dispatch without `model` gets.
+- `platform` is the device's platform record, as `harness platform --json` prints a host's
+  (docs/INSTANCE.md, Platform): the family and the `arch` fleetd was built for, and each
+  capability the harness relies on, found once at fleetd's start on the `PATH` it runs with,
+  which its agents inherit unless an adapter's `env` sets another. `arch` is Rust's name for it,
+  `[a-z0-9][a-z0-9_]{0,31}` (`Arch`). A `family` this version does not name reads as `other`,
+  and `capabilities` ignores a capability it does not know (see [Revisions](#revisions)); every
+  other field is strict. A Windows device's record has every capability false and `timeout`
+  null. Nothing branches on the family; `--require` checks the capabilities.
 - `DeviceInfo.name`, fleetd's `device` key and the hub's registry keys are device names:
   `[a-z0-9][a-z0-9.-]{0,62}` (`DeviceName`).
 - A session id matches `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. fleetd mints `d-<unix start>-<8 hex>`
@@ -406,7 +442,9 @@ A dispatch only selects among what the operator configured. For an adapter:
   `pid starttime bootid`, from field 22 of `/proc/<pid>/stat` and `/proc/sys/kernel/random/boot_id`,
   and removes when the session ends: the harness's
   `libexec/tick-pid.sh` takes the process it records as the tick. Without `/proc` no file is
-  written. Secrets therefore come from the device, never from the request.
+  written, so a harness tick there could claim nothing; the harness dispatches its ticks with
+  `FLEET_REQUIRE=procfs,flock,timeout`. Secrets therefore come from the device, never from the
+  request.
 - At most `max_concurrent` dispatched sessions of the adapter run at once.
 - The effective timeout is the lesser of the request's `timeout_s` and the adapter's.
 - The child runs in its own process group. Its stdout and stderr are pipes that fleetd drains
@@ -684,7 +722,8 @@ match_exe = ["aider"]               # discovery only
 
 ### Running harness ticks on a device
 
-A device that runs the harness's dispatched ticks needs its own harness checkout with its own
+A device that runs the harness's dispatched ticks needs a platform with `procfs`, `flock` and
+`timeout` (Linux, with util-linux and coreutils), and its own harness checkout with its own
 instance. Point the adapter at them with `env`, and give the claude preset a `timeout_s` that
 covers the tick budget:
 
@@ -696,7 +735,7 @@ workdir_roots = ["/srv/work"]
 env_allow = ["ANTHROPIC_API_KEY"]
 timeout_s = 7200                    # at least the tick budget
 
-[adapters.claude.env]
+[adapters.claude.env]               # a PATH set here must keep flock and timeout on it
 HARNESS_HOME = "/srv/harness"
 HARNESS_INSTANCE_DIR = "/srv/harness-instance"
 TARGET_REPO = "/srv/work/repo"
@@ -809,7 +848,8 @@ fleet [--config PATH] <command>
 fleet status   [--json] [--device NAME]...
 fleet sessions [--json] [--device NAME]... [--running]
 fleet dispatch --device NAME|auto --adapter NAME --workdir PATH [--model M] [--timeout S]
-               [--label KEY=VALUE]... [--wait] [--json | --raw]  (prompt on stdin)
+               [--label KEY=VALUE]... [--require CAPABILITY]... [--wait] [--json | --raw]
+               (prompt on stdin)
 fleet logs     <device> <session> [--lines N] [--follow] [--json | --raw]
 fleet cancel   <device> <session> [--json]
 fleet pki init         [--dir DIR] [--days N]
@@ -850,10 +890,19 @@ fleet --version | --help
   --json` report the recorded state afterwards.
 - `--device auto` asks every device with `auto = true` for its status, concurrently, and keeps
   those that answered, have the adapter with `max_concurrent` above 0 and `running` below it,
-  and allow `--model` if one is given. It orders them by `load[0] / cpus`, lowest first, ties in
-  registry order, and dispatches to each in turn until one accepts. With none left it fails with
-  `not_found` when no device offers the adapter and model, `busy` when all that do are full, and
-  `unreachable` when none answered.
+  and allow `--model` if one is given, and whose platform offers each `--require` capability. It
+  orders them by `load[0] / cpus`, lowest first, ties in registry order, and dispatches to each in
+  turn until one accepts. With none left it fails with `not_found` when no device offers the
+  adapter, model and capabilities, `busy` when all that do are full, and `unreachable` when none
+  answered.
+- `--require CAPABILITY` (repeatable; or `FLEET_REQUIRE`, comma-separated, each item trimmed and an
+  empty one skipped, so an empty `FLEET_REQUIRE` requires nothing) names a capability of
+  [`platform`](#types) the device must offer: `procfs`, `flock`, `lslocks`, `setsid`, `gnu_stat`,
+  `gnu_date`, `timeout` or `pgrep`. A named `--device` is asked for its status first, and one that
+  lacks any fails with `not_found: the device's platform lacks <capabilities>` before anything is
+  dispatched. A device whose fleetd reports no platform is taken to offer them all.
+  The record describes fleetd's own `PATH`: an adapter whose `env` sets `PATH` must keep the
+  required tools on it.
 - `logs` prints the last `--lines` lines (default 200) and, with `--follow`, follows until the
   session ends.
 - With `--json`, `logs` and `dispatch --wait` print one JSON object per line instead of raw
@@ -906,7 +955,11 @@ changes meaning. Scripts reading them ignore fields they do not know. The types 
       "error": null,
       "status": {
         "device": {"name": "dev-a", "hostname": "dev-a.example.com", "os": "Ubuntu 24.04",
-                   "kernel": "6.8.0", "arch": "x86_64", "cpus": 16, "fleetd_version": "0.1.0"},
+                   "kernel": "6.8.0", "arch": "x86_64", "cpus": 16, "fleetd_version": "0.1.0",
+                   "platform": {"family": "linux", "arch": "x86_64",
+                                "capabilities": {"procfs": true, "flock": true, "lslocks": true,
+                                                 "setsid": true, "gnu_stat": true, "gnu_date": true,
+                                                 "timeout": "timeout", "pgrep": true}}},
         "metrics": {"sampled_at": 1700000000, "uptime_s": 86400, "load": [0.5, 0.25, 0.12],
                     "cpu_percent": 12.5,
                     "memory": {"total_bytes": 68719476736, "used_bytes": 8589934592},

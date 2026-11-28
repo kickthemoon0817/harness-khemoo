@@ -139,6 +139,19 @@ string_newtype!(
 );
 
 string_newtype!(
+    /// A CPU architecture as Rust names it (`std::env::consts::ARCH`): `[a-z0-9][a-z0-9_]{0,31}`,
+    /// such as `x86_64` or `aarch64`.
+    Arch,
+    |s| {
+        check_name("arch", s, 32, b"_")?;
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(Invalid::BadChar { field: "arch" });
+        }
+        Ok(())
+    }
+);
+
+string_newtype!(
     /// A session id: `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. fleetd mints them: `d-<unix start>-<8 hex>`
     /// for a session it dispatched, `p-<pid>-<unix start>` for one it discovered.
     SessionId,

@@ -5,10 +5,11 @@ use fleet_proto::output::{
     TransportKind,
 };
 use fleet_proto::{
-    AdapterInfo, AdapterName, Connection, DeviceInfo, DeviceName, Disk, DispatchSpec, ErrorCode,
-    Gpu, Hello, Invalid, Labels, LogLines, MAX_FRAME_LEN, Memory, Metrics, ModelName, Op, Origin,
-    PROTOCOL_VERSION, Prompt, ProtoError, Request, RequestBody, RequestId, Response, ResponseBody,
-    Role, Session, SessionId, SessionState, StatusReport, TimeoutSecs, WireError, Workdir,
+    AdapterInfo, AdapterName, Capabilities, Connection, DeviceInfo, DeviceName, Disk, DispatchSpec,
+    ErrorCode, Family, Gpu, Hello, Invalid, Labels, LogLines, MAX_FRAME_LEN, Memory, Metrics,
+    ModelName, Op, Origin, PROTOCOL_REVISION, PROTOCOL_VERSION, Platform, Prompt, ProtoError,
+    Request, RequestBody, RequestId, Response, ResponseBody, Role, Session, SessionId,
+    SessionState, StatusReport, TimeoutCommand, TimeoutSecs, WireError, Workdir,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -58,6 +59,23 @@ fn session() -> Session {
     }
 }
 
+fn linux() -> Platform {
+    Platform {
+        family: Family::Linux,
+        arch: "x86_64".parse().unwrap(),
+        capabilities: Capabilities {
+            procfs: true,
+            flock: true,
+            lslocks: true,
+            setsid: true,
+            gnu_stat: true,
+            gnu_date: true,
+            timeout: Some(TimeoutCommand::Timeout),
+            pgrep: true,
+        },
+    }
+}
+
 fn status_report() -> StatusReport {
     StatusReport {
         device: DeviceInfo {
@@ -68,6 +86,7 @@ fn status_report() -> StatusReport {
             arch: "x86_64".into(),
             cpus: 16,
             fleetd_version: "0.1.0".into(),
+            platform: Some(linux()),
         },
         metrics: Metrics {
             sampled_at: 1_700_000_000,
@@ -680,7 +699,9 @@ async fn handshake_grants_the_lesser_role() {
         let (mut client, mut server) = (Connection::new(a), Connection::new(b));
         let (c, s) = tokio::join!(client.client_hello(asked), server.server_hello(max));
         assert_eq!(c.unwrap(), granted);
-        assert_eq!(s.unwrap(), granted);
+        let s = s.unwrap();
+        assert_eq!(s.role, granted);
+        assert_eq!(s.revision, PROTOCOL_REVISION);
     }
 }
 
@@ -758,7 +779,7 @@ async fn into_parts_keeps_bytes_read_past_the_hello() {
         client
     };
     let (client, s) = tokio::join!(pipelined, server.server_hello(Role::Dispatch));
-    assert_eq!(s.unwrap(), Role::Monitor);
+    assert_eq!(s.unwrap().role, Role::Monitor);
     let (_io, buffered) = server.into_parts();
     let expected = b"\0\0\0\x10{\"next\":\"frame\"}";
     assert!(expected.starts_with(&buffered));
@@ -774,4 +795,131 @@ async fn handshake_with_a_closed_peer_fails() {
         server.server_hello(Role::Monitor).await,
         Err(ProtoError::Closed)
     ));
+}
+
+// ---- revisions: a field added within a protocol version ----
+
+/// `DeviceInfo` as a hub before revision 1 decodes it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct DeviceInfoRevision0 {
+    name: DeviceName,
+    hostname: String,
+    os: String,
+    kernel: String,
+    arch: String,
+    cpus: u32,
+    fleetd_version: String,
+}
+
+#[test]
+fn the_platform_reaches_only_a_client_that_reads_it() {
+    let device = status_report().device;
+    let sent = serde_json::to_value(&device).unwrap();
+    assert_eq!(sent["platform"]["family"], "linux");
+    assert_eq!(sent["platform"]["capabilities"]["timeout"], "timeout");
+    // Why it is left out for an older hub: that hub refuses any field it does not know.
+    assert!(serde_json::from_value::<DeviceInfoRevision0>(sent).is_err());
+
+    let older = serde_json::to_value(device.clone().for_revision(0)).unwrap();
+    assert!(older.get("platform").is_none());
+    serde_json::from_value::<DeviceInfoRevision0>(older.clone()).unwrap();
+    // And a hub of this revision reads an older fleetd's report, without a platform.
+    let back: DeviceInfo = serde_json::from_value(older).unwrap();
+    assert_eq!(back.platform, None);
+    assert_eq!(device.clone().for_revision(PROTOCOL_REVISION), device);
+}
+
+#[test]
+fn a_windows_and_a_macos_device_report_their_records_unchanged() {
+    let windows = Platform {
+        family: Family::Windows,
+        arch: "x86_64".parse().unwrap(),
+        capabilities: Capabilities::default(),
+    };
+    let sent = json!({"family": "windows", "arch": "x86_64", "capabilities": {
+        "procfs": false, "flock": false, "lslocks": false, "setsid": false,
+        "gnu_stat": false, "gnu_date": false, "timeout": null, "pgrep": false}});
+    assert_eq!(serde_json::to_value(&windows).unwrap(), sent);
+    assert_eq!(serde_json::from_value::<Platform>(sent).unwrap(), windows);
+
+    let mut device = status_report().device;
+    device.platform = Some(Platform {
+        family: Family::Macos,
+        arch: "aarch64".parse().unwrap(),
+        capabilities: Capabilities {
+            timeout: Some(TimeoutCommand::Gtimeout),
+            pgrep: true,
+            ..Capabilities::default()
+        },
+    });
+    round_trip(&device);
+}
+
+#[test]
+fn a_later_fleetd_s_capability_or_family_still_reads_and_the_rest_is_strict() {
+    let mut sent = serde_json::to_value(status_report().device).unwrap();
+    sent["platform"]["capabilities"]["fuse"] = json!(true);
+    sent["platform"]["family"] = json!("haiku");
+    let read: DeviceInfo = serde_json::from_value(sent.clone()).unwrap();
+    let platform = read.platform.unwrap();
+    assert_eq!(platform.family, Family::Other);
+    assert!(platform.capabilities.flock);
+
+    let mut missing = sent.clone();
+    missing["platform"]["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .remove("flock");
+    assert!(serde_json::from_value::<DeviceInfo>(missing).is_err());
+    let mut extra = sent;
+    extra["platform"]["kernel_flags"] = json!([]);
+    assert!(serde_json::from_value::<DeviceInfo>(extra).is_err());
+}
+
+#[test]
+fn a_platform_s_arch_is_validated() {
+    let platform = |arch: Value| {
+        serde_json::from_value::<Platform>(json!({"family": "linux", "arch": arch,
+            "capabilities": serde_json::to_value(Capabilities::default()).unwrap()}))
+    };
+    for good in ["x86_64", "aarch64", "riscv64", "x86"] {
+        assert!(platform(json!(good)).is_ok(), "{good}");
+    }
+    for bad in [
+        json!(""),
+        json!("x".repeat(200 * 1024)),
+        json!("x86_64\u{202e}"),
+        json!("X86_64"),
+        json!("aarch64\u{1b}]0;x"),
+        json!("_x86"),
+        json!(64),
+    ] {
+        assert!(platform(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_hello_without_a_revision_reads_as_revision_0_and_is_written_without_one() {
+    let hello: Hello =
+        serde_json::from_value(json!({"protocol_version": PROTOCOL_VERSION, "role": "monitor"}))
+            .unwrap();
+    assert_eq!(hello.revision, 0);
+    assert_eq!(
+        serde_json::to_value(hello).unwrap(),
+        json!({"protocol_version": PROTOCOL_VERSION, "role": "monitor"})
+    );
+}
+
+#[tokio::test]
+async fn the_server_learns_the_revision_its_client_reads() {
+    let (a, b) = tokio::io::duplex(4096);
+    let (mut client, mut server) = (Connection::new(a), Connection::new(b));
+    let (c, s) = tokio::join!(
+        client.client_hello_at(Role::Monitor, 0),
+        server.server_hello(Role::Dispatch)
+    );
+    assert_eq!(c.unwrap(), Role::Monitor);
+    assert_eq!(s.unwrap().revision, 0);
 }

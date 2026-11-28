@@ -13,6 +13,15 @@ use serde::{Deserialize, Serialize};
 pub struct Hello {
     pub protocol_version: u32,
     pub role: Role,
+    /// The sender's [`PROTOCOL_REVISION`](crate::PROTOCOL_REVISION). A peer that predates
+    /// revisions sends none, which reads as 0, and is sent none at 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes the field by reference
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The prefix of the SAN URI that carries a client certificate's role, `fleet:role:<role>`:
