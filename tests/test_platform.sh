@@ -105,6 +105,20 @@ if [ "$(uname -s)" = Linux ]; then
         "rc=$rc $(cat "$H/state/logs/allocator.log" 2>/dev/null)"
     HARNESS_PATH="$noflock" "$H/bin/tick.sh"
     check "a refusal that persists is logged once" '[ "$(grep -c "no tick runs here" "$H/state/logs/allocator.log")" -eq 1 ]' "$(cat "$H/state/logs/allocator.log")"
+    # A relative PATH entry names wherever a script runs, so neither diagnosis counts what it holds.
+    mkdir -p "$H/rel"; printf '#!/bin/sh\nexit 0\n' > "$H/rel/flock"; chmod +x "$H/rel/flock"
+    out=$(cd "$H/rel" && PATH=".:$noflock" "$HARNESS_BIN" platform | grep '^flock ')
+    fallback=$(cd "$H/rel" && PATH=".:$noflock" HARNESS_BIN=/nonexistent bash -c '. "$1/lib/instance.sh"; platform_load; echo "$HARNESS_CAPS"' _ "$H")
+    check "a relative PATH entry's flock is no flock, to harness platform or the shell" \
+        '[ "$out" = "flock no" ] && [[ " $fallback " != *" flock "* ]] && [[ " $fallback " == *" setsid "* ]]' "out=$out fallback=$fallback"
+    # On a device whose only timeout is gtimeout, with the environment fleetd gives an agent.
+    gtonly=$(path_without gtimeout-only timeout gtimeout); ln -s "$(type -P timeout)" "$H/path-without-gtimeout-only/gtimeout"
+    mkdir -p "$H/tp/libexec" "$H/tp/state/locks"; cp "$here/libexec/tick-pid.sh" "$H/tp/libexec/"
+    out=$(env -i PATH="$gtonly" HARNESS_HOME="$H/tp" HARNESS_STATE="$H/tp/state" bash -c '
+        stat=$(cat /proc/$$/stat); read -ra f <<<"${stat##*) }"
+        printf "%s %s %s codex m work\n" $$ "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" > "$HARNESS_STATE/locks/slot1.tick"
+        echo "$("$HARNESS_HOME/libexec/tick-pid.sh" 2>&1) $$"')
+    check "tick-pid.sh reads a tick file under gtimeout where that is the only timeout" '[ "${out% *}" = "${out#* }" ]' "$out"
     mkdir -p "$H/libexec"; cp "$here/libexec/claim.sh" "$here/libexec/merge-lock.sh" "$H/libexec/"
     out=$(PATH="$noflock" HARNESS_STATE="$H/claims" "$H/libexec/claim.sh" acquire 5 2>&1); rc=$?
     check "claim.sh takes no claim when flock cannot take its guard" \

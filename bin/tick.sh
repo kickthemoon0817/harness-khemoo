@@ -494,7 +494,6 @@ instance_missing() {
     fi
 }
 
-
 if [ "${1:-}" != check ]; then
     harness_hook env.sh; rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] \
