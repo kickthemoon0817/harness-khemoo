@@ -21,9 +21,10 @@ use crate::process;
 
 /// A slot file holds one short line.
 const SLOT_FILE_LIMIT: u64 = 1 << 10;
-/// What is read of a tick file for `tick-pid`, as the shell read it before.
+/// What is read of a tick file for `tick-pid`: its first line is all it holds.
 const TICK_FILE_LIMIT: u64 = 512;
-/// How many entries of the locks directory are looked at.
+/// How many tick files of the locks directory are read; claims, which pile up beside them, do not
+/// count toward it.
 const LOCKS_LIMIT: usize = 4096;
 /// How many ancestors are looked at. A process tree is far shallower; a parent pid that was reused
 /// could otherwise lead the walk in a circle.
@@ -187,19 +188,19 @@ fn scan_in(state: &Path) -> io::Result<Vec<Tick>> {
     };
     let mut boot: Option<String> = None;
     let mut found = Vec::new();
-    for entry in entries.take(LOCKS_LIMIT).flatten() {
-        let name = entry.file_name();
-        // The supervisor, which holds no slot, records its tick beside them as slot 0.
-        let Some(slot) = name.to_str().and_then(|name| match name {
+    // The supervisor, which holds no slot, records its tick beside them as slot 0.
+    let slots = entries.flatten().filter_map(|entry| {
+        let slot = entry.file_name().to_str().and_then(|name| match name {
             "supervisor.tick" => Some(0),
             _ => name
                 .strip_prefix("slot")?
                 .strip_suffix(".tick")?
                 .parse::<u32>()
                 .ok(),
-        }) else {
-            continue;
-        };
+        })?;
+        Some((slot, entry))
+    });
+    for (slot, entry) in slots.take(LOCKS_LIMIT) {
         // The runner writes it 0600 in this user's state directory; any other file is not its.
         if !entry
             .metadata()
@@ -221,11 +222,9 @@ fn scan_in(state: &Path) -> io::Result<Vec<Tick>> {
                 io::Error::new(io::ErrorKind::NotFound, "this boot's id cannot be read")
             })?);
         }
-        let live = process::identity(record.pid).is_some_and(|identity| {
-            boot.as_deref() == Some(record.boot_id.as_str())
-                && identity.boot == record.boot_id
-                && identity.start == record.start_ticks
-        });
+        let live = boot.as_deref() == Some(record.boot_id.as_str())
+            && process::identity(record.pid)
+                .is_some_and(|identity| identity.start == record.start_ticks);
         if live {
             found.push((slot, record));
         }
@@ -298,14 +297,14 @@ pub fn tick_of(state: &Path, session_tick: Option<&Path>, from: u32) -> Option<u
         .into_iter()
         .flatten()
         .flatten()
-        .take(LOCKS_LIMIT)
         .filter(|entry| {
-            // The glob `slot*.tick`, as the shell matched it: a name, not an extension.
+            // The glob `slot*.tick`: a name, not an extension.
             entry.file_name().to_str().is_some_and(|name| {
                 name.strip_prefix("slot")
                     .is_some_and(|rest| rest.as_bytes().ends_with(b".tick"))
             })
         })
+        .take(LOCKS_LIMIT)
         .filter_map(|entry| tick_entry(&entry.path(), &boot))
         .collect();
     recorded.extend(session_tick.and_then(|path| tick_entry(path, &boot)));
@@ -332,23 +331,27 @@ pub fn tick_of(state: &Path, session_tick: Option<&Path>, from: u32) -> Option<u
     None
 }
 
-/// The tick this process's caller runs under, from the configured state directory and fleetd's
-/// `FLEET_SESSION_TICK`; else the error line to print.
-pub fn caller_tick(config: &Config) -> Result<u32, String> {
-    let state = config.state();
+/// The state directory a tick's own tools keep their records in: `HARNESS_STATE` from the
+/// environment, else the harness home's. Never harness.env's: tick.sh exports the one it resolved
+/// to its ticks, and a device's adapter sets one or leaves the home's, so a value the file holds
+/// but no tick was given could hide a live tick's claim from a later tick.
+pub fn tick_state() -> Option<PathBuf> {
+    env_nonempty("HARNESS_STATE")
+        .map(PathBuf::from)
+        .or_else(|| crate::home::harness_home().map(|home| home.join("state")))
+}
+
+/// The tick this process's caller runs under, from `state` and fleetd's `FLEET_SESSION_TICK`.
+pub fn caller_tick(state: &Path) -> Option<u32> {
     let session = env_nonempty("FLEET_SESSION_TICK").map(PathBuf::from);
-    tick_of(&state, session.as_deref(), process::parent_of_self()).ok_or_else(|| {
-        format!(
-            "ERROR: no ancestor is a tick that {}/locks/slot*.tick or FLEET_SESSION_TICK records",
-            state.display()
-        )
-    })
+    tick_of(state, session.as_deref(), process::parent_of_self())
 }
 
 #[derive(clap::Args)]
 #[command(after_help = "\
 Prints the pid of the tick the caller runs under: the first of its ancestors (or of PID and its
-ancestors) whose pid and start time a tick file records, a slot file of $HARNESS_STATE/locks or the
+ancestors) whose pid and start time a tick file records, a slot file of $HARNESS_STATE/locks (else
+$HARNESS_HOME/state/locks; never harness.env's, so every tick's tools agree on it) or the
 session file fleetd names in FLEET_SESSION_TICK. A tick file counts only when it is a regular file
 of this user, not a symlink. Exits 1, with an ERROR line, when none is.")]
 pub struct TickPidArgs {
@@ -357,21 +360,19 @@ pub struct TickPidArgs {
 }
 
 pub fn tick_pid(args: &TickPidArgs) -> ExitCode {
-    let config = match Config::load(|key| key == "HARNESS_STATE") {
-        Ok(config) => config,
-        Err(message) => {
-            eprintln!("harness tick-pid: {message}");
-            return ExitCode::from(1);
-        }
+    let Some(state) = tick_state() else {
+        eprintln!("harness tick-pid: no harness home: set HARNESS_HOME");
+        return ExitCode::from(1);
     };
-    let state = config.state();
-    let session = env_nonempty("FLEET_SESSION_TICK").map(PathBuf::from);
-    let from = match args.pid.as_deref().map(str::parse::<u32>) {
-        None => Some(process::parent_of_self()),
-        Some(Ok(pid)) => Some(pid),
+    let found = match args.pid.as_deref().map(str::parse::<u32>) {
+        None => caller_tick(&state),
+        Some(Ok(pid)) => {
+            let session = env_nonempty("FLEET_SESSION_TICK").map(PathBuf::from);
+            tick_of(&state, session.as_deref(), pid)
+        }
         Some(Err(_)) => None,
     };
-    let Some(pid) = from.and_then(|from| tick_of(&state, session.as_deref(), from)) else {
+    let Some(pid) = found else {
         eprintln!(
             "ERROR: no ancestor is a tick that {}/locks/slot*.tick or FLEET_SESSION_TICK records",
             state.display()

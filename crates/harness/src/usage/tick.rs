@@ -51,7 +51,8 @@ pub fn check() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let state = config.state();
+    // Where the tick's claim was taken (`crate::ticks::tick_state`).
+    let state = crate::ticks::tick_state().unwrap_or_else(|| config.state());
     if let Some(claim) = find_claim(&state.join("locks"), process::parent_of_self()) {
         operator_notes(&config, &state, &claim);
         supervisor_notes(&config, &claim);
@@ -164,9 +165,10 @@ fn digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The repository the comments are read from. The tick's environment cannot redirect it: a value
-/// harness.env sets wins, as lib/instance.sh, which derives an empty one from `TARGET_REPO`'s
-/// origin, reads it; the environment's is the last resort, where no bash runs that library.
+/// The repository the comments are read from, as a shell that sourced harness.env reads it: a value
+/// the file sets wins over the environment's, and an empty one is derived from `TARGET_REPO`'s
+/// origin (lib/instance.sh); the environment's alone is the last resort, where no bash runs that
+/// library.
 fn repository(config: &Config) -> Option<String> {
     config
         .file("GH_REPO")
@@ -216,16 +218,17 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     .to_vec();
     // The instance's bin/ first, as the scripts run gh; the token reaches gh alone.
     let instance_bin = crate::config::instance_dir(config.home(), &env_nonempty).join("bin");
-    let path = std::env::var("PATH").unwrap_or_default();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(instance_bin).chain(std::env::split_paths(&path)))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
     let environment = Environment::Inherit(vec![
         (
             "GH_TOKEN".to_owned(),
             config.get("GH_TOKEN").unwrap_or_default(),
         ),
-        (
-            "PATH".to_owned(),
-            format!("{}:{path}", instance_bin.display()),
-        ),
+        ("PATH".to_owned(), path),
     ]);
     let Ok(output) = command::run(&argv, environment, GH_TIMEOUT, MAX_OUTPUT_BYTES) else {
         return;

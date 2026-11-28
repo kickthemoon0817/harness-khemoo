@@ -37,11 +37,14 @@ queue count. `pr-sweep.sh` and
 `worktree-gc.sh` export every key, because cron gives them no environment and `gh` reads `GH_TOKEN`.
 
 The harness binary reads the same file without sourcing it, through one loader, each tool for the
-keys it needs: the dashboard, the supervisor's commands and a tick's own tools (`harness claim`,
-`merge-lock`, `tick-pid` and `usage check`), so none needs its caller to have sourced or exported
-anything. A tool's setting is the environment's value when it is set and not empty, else the
-file's, else its default; the supervisor's rails (below) come from the file only, and `HARNESS_BIN`
-from the file first. `harness usage`'s report, `pick` and `refresh` read only the environment the
+keys it needs: the dashboard, the supervisor's commands and a tick's usage check (`harness usage
+check`), so none needs its caller to have sourced or exported anything. A tool's setting is the
+environment's value when it is set and not empty, else the file's, else its default; the
+supervisor's rails (below) come from the file only, and `HARNESS_BIN` from the file first. A
+tick's records are the exception: `harness claim`, `merge-lock`, `tick-pid` and the usage check's
+claim lookup keep them under `HARNESS_STATE` from the environment, else `<home>/state`, never a
+value only the file holds, since `tick.sh` gives every tick the state directory it resolved and a
+device's adapter sets one or leaves the home's: every tick's tools then look in one place. `harness usage`'s report, `pick` and `refresh` read only the environment the
 launcher builds for them. `harness config [--json]` prints each key the harness reads, its value
 and where it came from (`env`, `harness.env` or `default`), a credential (`GH_TOKEN`, any key named
 for a token, key, secret or password) only as `set` or `unset`. The file needs nothing from whoever
@@ -197,8 +200,8 @@ The runner starts each tick, a local agent or `fleet dispatch`, as its own child
 pipe, and records it in `$HARNESS_STATE/locks/slot<n>.tick` (mode 0600, written by rename) as
 `pid starttime bootid agent model kind` (`harness identity` reads `starttime bootid`). On Linux
 `starttime` is field 22 of `/proc/<pid>/stat` and `bootid` is `/proc/sys/kernel/random/boot_id`
-(a file a crash left behind matches nothing after a reboot), as the runner recorded them before the
-harness read them itself, so a slot file of either kind names the same tick. Elsewhere `starttime`
+(a file a crash left behind matches nothing after a reboot), the fields a shell reading `/proc`
+writes too, so such a slot file names the same tick. Elsewhere `starttime`
 is the process's creation time in seconds since the Unix epoch, which no later boot repeats, and
 `bootid` is `epoch`, so no record of a `/proc` host matches there. `agent` is `agent@account` for a
 tick on an account, and `kind` is `work`, `lane` or `landing`. It removes the file when the tick

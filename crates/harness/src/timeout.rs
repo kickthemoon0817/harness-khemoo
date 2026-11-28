@@ -1,13 +1,15 @@
 //! `harness timeout`: GNU `timeout`'s contract, for a host that has neither `timeout` nor
 //! `gtimeout` (lib/instance.sh's `with_timeout` reaches for it then).
 //!
-//! The command runs in a process group of its own. At the limit the group gets TERM, and with
-//! `-k` KILL that long after; TERM, INT, HUP and QUIT sent to this process are passed on to the
-//! group. The exit status is the command's, 128 plus the signal that ended it, 124 when it ran
-//! out of time, 137 when KILL ended it, 125 when this command failed, 126 when the command could
-//! not run and 127 when it was not found.
+//! As GNU's does, it leads a process group of its own and runs the command in it, so whatever
+//! stops the group stops the command too. At the limit the group gets TERM, and with `-k` KILL that
+//! long after, which ends this command as well; TERM, INT, HUP and QUIT sent to this process are
+//! passed on to the group and arm `-k` the same way. Each signal is passed on once, since this
+//! process is in the group it signals. The exit status is the command's, 128 plus the signal that
+//! ended it, 124 when it ran out of time, 137 when KILL ended it, 125 when this command failed, 126
+//! when the command could not run and 127 when it was not found.
 
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -47,10 +49,49 @@ fn duration(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("'{text}' is not a duration"))
 }
 
+/// The signals passed on to the group, each listened for before the command starts.
+struct Forward {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+    quit: tokio::signal::unix::Signal,
+}
+
+impl Forward {
+    fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+}
+
 pub fn run(args: &Args) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("harness timeout: {error}");
+            return ExitCode::from(125);
+        }
+    };
+    let _entered = runtime.enter();
+    let forward = match Forward::listen() {
+        Ok(forward) => forward,
+        Err(error) => {
+            eprintln!("harness timeout: {error}");
+            return ExitCode::from(125);
+        }
+    };
+    // A session leader, as the supervisor's budget runs, already leads its group.
+    let _ = rustix::process::setpgid(None, None);
+    let group = rustix::process::getpgrp();
     let mut child = match Command::new(&args.command[0])
         .args(&args.command[1..])
-        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
@@ -63,72 +104,80 @@ pub fn run(args: &Args) -> ExitCode {
             });
         }
     };
-    match supervise(&mut child, args.limit, args.kill_after) {
+    let code = runtime.block_on(supervise(
+        &mut child,
+        group,
+        forward,
+        args.limit,
+        args.kill_after,
+    ));
+    match code {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("harness timeout: {error}");
-            group_signal(&child, Signal::KILL);
+            let _ = child.kill();
             let _ = child.wait();
             ExitCode::from(125)
         }
     }
 }
 
-fn group_signal(child: &Child, signal: Signal) {
-    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-        let _ = kill_process_group(group, signal);
-    }
-}
-
-/// Waits for the command, ending it at the limit; its exit status as this command passes it on.
-fn supervise(
+/// Waits for the command, ending `group` at the limit; the command's exit status as this command
+/// passes it on.
+async fn supervise(
     child: &mut Child,
+    group: Pid,
+    mut forward: Forward,
     limit: Duration,
     kill_after: Option<Duration>,
 ) -> std::io::Result<u8> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let mut term = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut hangup = signal(SignalKind::hangup())?;
-        let mut quit = signal(SignalKind::quit())?;
-        let started = Instant::now();
-        let mut timed_out = false;
-        let mut kill_at: Option<Instant> = None;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(match (timed_out, status.code(), status.signal()) {
-                    (true, _, _) => 124,
-                    (false, Some(code), _) => u8::try_from(code).unwrap_or(1),
-                    (false, None, Some(signal)) => u8::try_from(128 + signal).unwrap_or(1),
-                    (false, None, None) => 1,
-                });
-            }
-            let now = Instant::now();
-            if !timed_out && !limit.is_zero() && now.duration_since(started) >= limit {
-                timed_out = true;
-                group_signal(child, Signal::TERM);
-                kill_at = kill_after.and_then(|after| now.checked_add(after));
-            } else if kill_at.is_some_and(|at| now >= at) {
-                group_signal(child, Signal::KILL);
-                child.wait()?;
-                return Ok(137);
-            }
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut kill_at: Option<Instant> = None;
+    let mut sent: Vec<Signal> = Vec::new();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(match (timed_out, status.code(), status.signal()) {
+                (true, _, _) => 124,
+                (false, Some(code), _) => u8::try_from(code).unwrap_or(1),
+                (false, None, Some(signal)) => u8::try_from(128 + signal).unwrap_or(1),
+                (false, None, None) => 1,
+            });
+        }
+        let now = Instant::now();
+        let mut pass_on = None;
+        if !timed_out && !limit.is_zero() && now.duration_since(started) >= limit {
+            timed_out = true;
+            pass_on = Some(Signal::TERM);
+        } else if kill_at.is_some_and(|at| now >= at) {
+            let _ = kill_process_group(group, Signal::KILL);
+            child.wait()?;
+            return Ok(137);
+        } else {
             tokio::select! {
                 () = tokio::time::sleep(POLL) => {}
-                _ = term.recv() => group_signal(child, Signal::TERM),
-                _ = interrupt.recv() => group_signal(child, Signal::INT),
-                _ = hangup.recv() => group_signal(child, Signal::HUP),
-                _ = quit.recv() => group_signal(child, Signal::QUIT),
+                _ = forward.term.recv() => pass_on = Some(Signal::TERM),
+                _ = forward.interrupt.recv() => pass_on = Some(Signal::INT),
+                _ = forward.hangup.recv() => pass_on = Some(Signal::HUP),
+                _ = forward.quit.recv() => pass_on = Some(Signal::QUIT),
             }
         }
-    })
+        if let Some(signal) = pass_on
+            && !sent.contains(&signal)
+        {
+            sent.push(signal);
+            let _ = kill_process_group(group, signal);
+            if kill_at.is_none() {
+                kill_at = kill_after.and_then(|after| now.checked_add(after));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::CommandExt;
+
     use super::*;
 
     #[test]
@@ -144,22 +193,31 @@ mod tests {
         }
     }
 
-    fn sh(script: &str) -> Child {
-        Command::new("sh")
+    /// `script` under `supervise`, in a group of its own so the test process is never signalled.
+    fn supervised(script: &str, limit: Duration, kill_after: Option<Duration>) -> (u8, Pid) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let forward = Forward::listen().unwrap();
+        let mut child = Command::new("sh")
             .args(["-c", script])
             .process_group(0)
             .spawn()
-            .unwrap()
+            .unwrap();
+        let group = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let code = runtime
+            .block_on(supervise(&mut child, group, forward, limit, kill_after))
+            .unwrap();
+        (code, group)
     }
 
     #[test]
     fn a_quick_command_passes_its_status() {
+        assert_eq!(supervised("exit 3", Duration::from_secs(5), None).0, 3);
         assert_eq!(
-            supervise(&mut sh("exit 3"), Duration::from_secs(5), None).unwrap(),
-            3
-        );
-        assert_eq!(
-            supervise(&mut sh("kill -USR1 $$"), Duration::from_secs(5), None).unwrap(),
+            supervised("kill -USR1 $$", Duration::from_secs(5), None).0,
             128 + u8::try_from(Signal::USR1.as_raw()).unwrap()
         );
     }
@@ -167,13 +225,13 @@ mod tests {
     #[test]
     fn a_slow_command_ends_at_the_limit_with_its_group() {
         let started = Instant::now();
-        let mut child = sh("sleep 30 & sleep 30; wait");
-        assert_eq!(
-            supervise(&mut child, Duration::from_millis(200), None).unwrap(),
-            124
+        let (code, group) = supervised(
+            "sleep 30 & sleep 30; wait",
+            Duration::from_millis(200),
+            None,
         );
+        assert_eq!(code, 124);
         assert!(started.elapsed() < Duration::from_secs(10));
-        let group = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
             rustix::process::test_kill_process_group(group).is_err()
@@ -183,15 +241,11 @@ mod tests {
 
     #[test]
     fn a_command_that_ignores_term_is_killed_after_k() {
-        let mut child = sh("trap '' TERM; sleep 30");
-        assert_eq!(
-            supervise(
-                &mut child,
-                Duration::from_millis(100),
-                Some(Duration::from_millis(200))
-            )
-            .unwrap(),
-            137
+        let (code, _) = supervised(
+            "trap '' TERM; sleep 30",
+            Duration::from_millis(100),
+            Some(Duration::from_millis(200)),
         );
+        assert_eq!(code, 137);
     }
 }

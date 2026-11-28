@@ -9,7 +9,8 @@
 //! never the caller itself, so a shell outside any tick takes neither.
 //!
 //! The guard is an exclusive lock on the open file (`File::lock`: `flock` on Unix, `LockFileEx` on
-//! Windows), the lock the shell's `flock` took before, so a tool of either kind waits for the other.
+//! Windows), the lock util-linux's `flock` takes too, so a script holding it with `flock` and this
+//! command wait for each other.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as _};
@@ -17,10 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::Config;
 use crate::process;
 use crate::supervisor::iso_of;
-use crate::ticks::caller_tick;
+use crate::ticks::{caller_tick, tick_state};
 
 /// A record holds one short line.
 const RECORD_LIMIT: u64 = 4096;
@@ -83,7 +83,11 @@ enum MergeLockCommand {
         issue: Option<String>,
     },
     /// Say who holds the merge slot.
-    Status,
+    Status {
+        /// Ignored: an issue given here names no other slot.
+        #[arg(allow_hyphen_values = true, hide = true)]
+        issue: Option<String>,
+    },
 }
 
 /// What one of the two commands does.
@@ -112,25 +116,25 @@ pub fn claim(args: &ClaimArgs) -> ExitCode {
         eprintln!("usage: harness claim acquire|release|status <issue>");
         return ExitCode::from(2);
     }
-    let Some(config) = load("claim") else {
+    let Some(state) = state_of("claim") else {
         return ExitCode::from(2);
     };
-    let locks = config.state().join("locks");
+    let locks = state.join("locks");
     let supervised = std::env::var("HARNESS_SUPERVISOR").is_ok_and(|value| value == "1");
     let hold = Hold {
         tool: "claim",
         record: locks.join(format!("claim.{issue}")),
         guard: locks.join("claim.guard"),
-        log: supervised.then(|| config.state().join("claims.log")),
+        log: supervised.then(|| state.join("claims.log")),
     };
-    run(&config, &hold, &act, issue)
+    run(&state, &hold, &act, issue)
 }
 
 pub fn merge_lock(args: &MergeLockArgs) -> ExitCode {
     let (act, issue) = match &args.command {
         MergeLockCommand::Acquire { issue } => (Act::Acquire, issue.as_str()),
         MergeLockCommand::Release { .. } => (Act::Release, ""),
-        MergeLockCommand::Status => (Act::Status, ""),
+        MergeLockCommand::Status { .. } => (Act::Status, ""),
     };
     // The issue is written into the lock beside the holder's pid, which is read back as its second
     // field: anything but a number could name another pid as the holder, such as 1, which never dies.
@@ -138,34 +142,36 @@ pub fn merge_lock(args: &MergeLockArgs) -> ExitCode {
         eprintln!("usage: harness merge-lock acquire <issue>, with <issue> a number");
         return ExitCode::from(2);
     }
-    let Some(config) = load("merge-lock") else {
+    let Some(state) = state_of("merge-lock") else {
         return ExitCode::from(2);
     };
-    let locks = config.state().join("locks");
+    let locks = state.join("locks");
     let hold = Hold {
         tool: "merge-lock",
         record: locks.join("merge.lock"),
         guard: locks.join("merge.guard"),
         log: None,
     };
-    run(&config, &hold, &act, issue)
+    run(&state, &hold, &act, issue)
 }
 
-fn load(tool: &str) -> Option<Config> {
-    Config::load(|key| key == "HARNESS_STATE")
-        .map_err(|message| eprintln!("harness {tool}: {message}"))
-        .ok()
+fn state_of(tool: &str) -> Option<PathBuf> {
+    let state = tick_state();
+    if state.is_none() {
+        eprintln!("harness {tool}: no harness home: set HARNESS_HOME");
+    }
+    state
 }
 
 fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn run(config: &Config, hold: &Hold, act: &Act, issue: &str) -> ExitCode {
+fn run(state: &Path, hold: &Hold, act: &Act, issue: &str) -> ExitCode {
     let tick = match act {
         Act::Status => None,
         Act::Acquire | Act::Release => {
-            let Ok(pid) = caller_tick(config) else {
+            let Some(pid) = caller_tick(state) else {
                 eprintln!(
                     "ERROR: no tick (an ancestor a tick file records) above this shell; call harness {} from the tick's own shell",
                     hold.tool
@@ -244,15 +250,14 @@ fn take_guard(path: &Path) -> Result<File, String> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(true)
+        .truncate(false)
         .open(path)
         .map_err(fail)?;
     file.lock().map_err(fail)?;
     Ok(file)
 }
 
-/// The record's text without its trailing newlines, as `$(cat file)` gave it, or `None` when it is
-/// missing or empty.
+/// The record's text without its trailing newlines, or `None` when it is missing or empty.
 fn read_record(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     File::open(path)

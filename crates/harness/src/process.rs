@@ -4,8 +4,8 @@
 //!
 //! On Linux each comes from `/proc`: the start time is field 22 of `/proc/<pid>/stat`, in clock
 //! ticks since boot, which stays readable for an agent CLI that marks itself non-dumpable, and the
-//! boot is `/proc/sys/kernel/random/boot_id`. That is exactly what the runner recorded before the
-//! harness read them itself, so a record of either reads the same. Elsewhere the start time is the
+//! boot is `/proc/sys/kernel/random/boot_id`, the fields a shell reading `/proc` writes too, so a
+//! slot file of either names the same tick. Elsewhere the start time is the
 //! process's own creation time in seconds since the Unix epoch, as the kernel keeps it: such a time
 //! never repeats across boots, so the boot field names the clock instead ([`EPOCH`]), and a record
 //! from a `/proc` host never matches one here.
@@ -88,8 +88,8 @@ mod imp {
             .filter(|id| !id.is_empty())
     }
 
-    /// `kill -0`: a process this user may signal. A pid of another user's process reads as none,
-    /// as the shell's test did.
+    /// `kill -0`: a process this user may signal. Another user's process reads as none, as
+    /// `kill -0` in a shell reads it.
     pub fn alive(pid: u32) -> bool {
         i32::try_from(pid)
             .ok()

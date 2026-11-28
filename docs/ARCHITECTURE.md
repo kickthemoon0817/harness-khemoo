@@ -228,8 +228,8 @@ reads that device's record, not the hub's.
   WSL, which is Linux. It needs bash 4 and the `harness` binary: the locks, a tick's identity and
   session and the time limits are the binary's, so nothing else of util-linux's, coreutils' or
   `/proc` is needed. A tick's identity is its pid and start time: on Linux the start time and boot
-  id `/proc` gives, as before, so records an older runner wrote still name their ticks; elsewhere
-  the creation time the OS keeps. The dashboard and the fleet hub run on macOS too.
+  id `/proc` gives, the fields a shell reading `/proc` records too; elsewhere the creation time the
+  OS keeps. The dashboard and the fleet hub run on macOS too.
 - **Devices** (fleetd and the agent CLIs) are meant to run on Linux, macOS and Windows. fleetd runs
   on Linux and macOS today; a Windows port is planned, and the wire protocol already carries a
   Windows device's record. A harness tick is dispatched only to a device whose record offers

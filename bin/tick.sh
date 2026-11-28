@@ -453,8 +453,12 @@ instance_missing() {
         done
     fi
     # A tick runs the lint, its claims and its usage check through it, and the launcher its locks,
-    # its ticks' identities and sessions, and its count of ticks and usage.
-    type -P -- "$HARNESS_BIN" >/dev/null || echo "an executable HARNESS_BIN ($HARNESS_BIN)"
+    # its ticks' identities and sessions, and its count of ticks and usage: a binary without those
+    # subcommands would leave every slot looking held.
+    if ! type -P -- "$HARNESS_BIN" >/dev/null; then echo "an executable HARNESS_BIN ($HARNESS_BIN)"
+    elif ! "$HARNESS_BIN" identity $$ >/dev/null 2>&1; then
+        echo "a HARNESS_BIN that takes \`harness identity\` ($HARNESS_BIN): rebuild it (cargo build --release --bin harness)"
+    fi
     [ -r "$INSTANCE_PROMPT" ] || echo "$INSTANCE_PROMPT"
     [ -r "$CORE_PROMPT" ] || echo "$CORE_PROMPT"
     # An entry naming an account must name a model too: `claude@work` alone reads as a model. A bare

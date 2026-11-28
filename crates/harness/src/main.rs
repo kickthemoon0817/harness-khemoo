@@ -55,7 +55,18 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // GNU timeout's own failures exit 125, which no command's status is mistaken for.
+        Err(error)
+            if error.use_stderr() && std::env::args().nth(1).as_deref() == Some("timeout") =>
+        {
+            let _ = error.print();
+            return ExitCode::from(125);
+        }
+        Err(error) => error.exit(),
+    };
+    match cli.command {
         Command::Lint(args) => harness::lint::run(&args),
         Command::Claimable(args) => harness::claimable::run(&args),
         Command::Dashboard(args) => harness::dashboard::run(&args),
