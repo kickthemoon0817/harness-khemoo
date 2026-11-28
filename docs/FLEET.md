@@ -254,8 +254,11 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   any `lane` one, every `lane` one before any `work` one, a `work` waiter counting as `lane` once
   it has waited `aging_s` (600 by default) and never above `landing`. Within a class, the waiter
   whose project holds fewer leases at that resource goes first, then the one that has waited
-  longest. A waiter that gives its wait up and queues again with the same `key`, as the hub does
-  to place a request again, keeps the time it first queued.
+  longest. A waiter that gives its wait up and, within two minutes, queues the same request again,
+  as the hub does to place it again, keeps the time it first queued: the same client, `key`,
+  holder, `priority`, `kind` and `matches`, so age gathered under one request never carries over
+  to another. fleetd remembers at most 64 such requests per client, and forgets one once it is
+  granted or two minutes after its waiter left.
 - **Renewal.** `lease_renew` with the lease's token extends it to `ttl_s` from fleetd's receipt.
   One that arrives after the expiry is `expired`, as is one for a lease that has already ended;
   one with another token is `not_found`. Past the resource's `max_hold_s` renewal is `forbidden`,

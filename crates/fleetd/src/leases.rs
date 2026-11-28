@@ -29,10 +29,11 @@ use crate::unix_now;
 const FILE: &str = "leases.json";
 /// The leases file holds at most a few hundred leases; anything larger is not one fleetd wrote.
 const MAX_FILE: u64 = 16 << 20;
-/// How long, and for how many requests, a first queueing is remembered: past the longest wait,
-/// and bounded however many keys clients make.
-const FIRST_SEEN_KEPT: Duration = Duration::from_secs(2 * 3600);
-const FIRST_SEEN_MAX: usize = 4096;
+/// How long a first queueing is remembered once its waiter has left: long enough for the hub to
+/// place the request again, too short to bank age for later.
+const REQUEUE_GRACE: Duration = Duration::from_secs(120);
+/// How many first queueings are remembered per client, so no client can crowd out another's.
+const FIRST_SEEN_PER_CLIENT: usize = 64;
 /// How many ended lease ids are remembered, so a renewal that comes late is told `expired`
 /// rather than `not_found`.
 const GONE_KEPT: usize = 1024;
@@ -58,9 +59,38 @@ struct State {
     waiters: Vec<Waiter>,
     next_waiter: u64,
     gone: VecDeque<LeaseId>,
-    /// When each (client, key) first queued: a holder that gives up a wait and queues again,
-    /// as the hub does to place a request again, keeps its age.
-    first_seen: HashMap<(String, IdempotencyKey), Instant>,
+    /// Per client, when each request first queued: a holder that gives up a wait and queues
+    /// the same request again, as the hub does to place it again, keeps its age.
+    first_seen: HashMap<String, HashMap<Request, Seen>>,
+}
+
+/// What makes a queued request the same one again: its key and everything it asks for, so
+/// age gathered under one request never carries over to another holder, class or match.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Request {
+    key: IdempotencyKey,
+    tick: String,
+    priority: Priority,
+    kind: fleet_proto::ResourceKind,
+    matches: Vec<fleet_proto::LabelMatch>,
+}
+
+impl Request {
+    fn of(spec: &AcquireSpec) -> Self {
+        Self {
+            key: spec.key.clone(),
+            tick: spec.holder.tick(),
+            priority: spec.priority,
+            kind: spec.kind,
+            matches: spec.matches.clone(),
+        }
+    }
+}
+
+struct Seen {
+    first: Instant,
+    /// When its waiter left without a grant; `None` while one waits.
+    left: Option<Instant>,
 }
 
 struct Lease {
@@ -371,16 +401,7 @@ impl Leases {
         let (tx, rx) = oneshot::channel();
         st.next_waiter += 1;
         let id = st.next_waiter;
-        st.first_seen
-            .retain(|_, at| now.saturating_duration_since(*at) < FIRST_SEEN_KEPT);
-        let seen = (client.to_owned(), spec.key.clone());
-        let since = match st.first_seen.get(&seen) {
-            Some(at) => *at,
-            None if st.first_seen.len() < FIRST_SEEN_MAX => {
-                *st.first_seen.entry(seen).or_insert(now)
-            }
-            None => now,
-        };
+        let since = remember(&mut st, client, &spec, now);
         st.waiters.push(Waiter {
             id,
             spec,
@@ -397,7 +418,19 @@ impl Leases {
 
     /// Takes waiter `id` out of the queue, if it is still in it.
     fn leave(&self, id: u64) {
-        self.state().waiters.retain(|w| w.id != id);
+        let mut st = self.state();
+        let Some(n) = st.waiters.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let waiter = st.waiters.remove(n);
+        let now = Instant::now();
+        if let Some(seen) = st
+            .first_seen
+            .get_mut(&waiter.client)
+            .and_then(|of| of.get_mut(&Request::of(&waiter.spec)))
+        {
+            seen.left = Some(now);
+        }
     }
 
     /// Extends a lease by the TTL. A lease past its expiry is gone, `expired`, even if the
@@ -632,8 +665,12 @@ impl Leases {
                 .map(|(n, _)| n);
             let Some(n) = best else { return };
             let waiter = st.waiters.remove(n);
-            st.first_seen
-                .remove(&(waiter.client.clone(), waiter.spec.key.clone()));
+            if let Some(of) = st.first_seen.get_mut(&waiter.client) {
+                of.remove(&Request::of(&waiter.spec));
+                if of.is_empty() {
+                    st.first_seen.remove(&waiter.client);
+                }
+            }
             let granted = self.grant(st, i, &waiter.spec, &waiter.client, now);
             let lease = granted.as_ref().ok().map(|g| g.lease.clone());
             if waiter.tx.send(granted).is_err()
@@ -709,6 +746,39 @@ fn held<'a>(st: &'a State, id: &LeaseId, token: &HolderToken) -> Result<&'a Leas
         return Err(err(ErrorCode::Expired, "the lease has ended"));
     }
     Err(err(ErrorCode::NotFound, "no such lease"))
+}
+
+/// When `spec` first queued, for its age: the time the same request from the same client first
+/// queued, while it waits or within [`REQUEUE_GRACE`] of its last wait, else now. Entries whose
+/// waiter left longer ago are forgotten, and a client that already has
+/// [`FIRST_SEEN_PER_CLIENT`] remembered gets no more, which costs only itself.
+fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> Instant {
+    let of = st.first_seen.entry(client.to_owned()).or_default();
+    of.retain(|_, seen| {
+        seen.left
+            .is_none_or(|left| now.saturating_duration_since(left) < REQUEUE_GRACE)
+    });
+    let request = Request::of(spec);
+    let full = of.len() >= FIRST_SEEN_PER_CLIENT;
+    let since = if let Some(seen) = of.get_mut(&request) {
+        seen.left = None;
+        seen.first
+    } else {
+        if !full {
+            of.insert(
+                request,
+                Seen {
+                    first: now,
+                    left: None,
+                },
+            );
+        }
+        now
+    };
+    if of.is_empty() {
+        st.first_seen.remove(client);
+    }
+    since
 }
 
 fn count<T>(it: impl Iterator<Item = T>) -> u32 {

@@ -962,3 +962,130 @@ fn a_grant_that_reaches_a_waiter_already_gone_is_given_back() {
         "no slot is held for a waiter that is gone"
     );
 }
+
+/// The lease table itself, with one gpu slot, for tests that set the clock.
+fn table(dir: &TempDir, leases: &str) -> std::sync::Arc<fleetd::leases::Leases> {
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::set_permissions(dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = Config::parse(&long_config(dir, leases, GPU)).unwrap();
+    fleetd::leases::Leases::open(std::sync::Arc::new(cfg), None).unwrap()
+}
+
+fn spec_of(pid: u32, key: &str, priority: &str, matches: &[&str]) -> fleet_proto::AcquireSpec {
+    let mut body = acquire(pid, "p", key, priority, 60);
+    body.as_object_mut().unwrap().remove("op");
+    body["matches"] = json!(matches);
+    serde_json::from_value(body).unwrap()
+}
+
+fn waiting(
+    leases: &std::sync::Arc<fleetd::leases::Leases>,
+    spec: fleet_proto::AcquireSpec,
+    client: &str,
+    at: std::time::Instant,
+) -> fleetd::leases::Wait {
+    match leases.acquire(spec, client, at).unwrap() {
+        fleetd::leases::Acquired::Waiting(w) => w,
+        fleetd::leases::Acquired::Granted(_) => panic!("the held slot was granted"),
+    }
+}
+
+/// Whether the lease that frees at `at` goes to `a` rather than `b`.
+fn first_served(
+    leases: &fleetd::leases::Leases,
+    held: &Grant,
+    a: fleetd::leases::Wait,
+    b: fleetd::leases::Wait,
+    at: std::time::Instant,
+) -> bool {
+    leases.release(&held.lease, &held.token, at).unwrap();
+    let got_a = a.give_up();
+    let got_b = b.give_up();
+    assert!(
+        got_a.is_some() != got_b.is_some(),
+        "one waiter gets the slot"
+    );
+    got_a.is_some()
+}
+
+#[test]
+fn remembered_age_belongs_to_the_same_request_only() {
+    let t0 = std::time::Instant::now();
+    let later = t0 + Duration::from_secs(11);
+    let matched = ["vram_gb>=1"];
+    // Each case: what queues again under the key that waited since t0, and whether it is aged.
+    for (pid, priority, matches, aged) in [
+        (101, "work", &[][..], true),
+        (105, "work", &[][..], false),
+        (101, "work", &matched[..], false),
+        // As lane it ties the lane waiter on class; only a remembered age would put it first.
+        (101, "lane", &[][..], false),
+    ] {
+        let dir = TempDir::new();
+        let leases = table(&dir, "aging_s = 10\nmax_per_holder = 8");
+        let fleetd::leases::Acquired::Granted(held) = leases
+            .acquire(spec_of(100, "k0", "work", &[]), "unix", t0)
+            .unwrap()
+        else {
+            panic!("the free slot was not granted")
+        };
+        drop(waiting(&leases, spec_of(101, "w", "work", &[]), "unix", t0).give_up());
+        let lane = waiting(&leases, spec_of(102, "l", "lane", &[]), "unix", later);
+        let again = waiting(&leases, spec_of(pid, "w", priority, matches), "unix", later);
+        assert_eq!(
+            first_served(&leases, &held, again, lane, later),
+            aged,
+            "pid {pid} {priority} {matches:?}"
+        );
+    }
+}
+
+#[test]
+fn one_client_filling_its_memory_leaves_another_s_alone() {
+    let t0 = std::time::Instant::now();
+    let later = t0 + Duration::from_secs(11);
+    let dir = TempDir::new();
+    let leases = table(
+        &dir,
+        "aging_s = 10\nmax_per_client = 200\nmax_per_holder = 200\nmax_waiters = 200",
+    );
+    let fleetd::leases::Acquired::Granted(held) = leases
+        .acquire(spec_of(100, "k0", "work", &[]), "unix", t0)
+        .unwrap()
+    else {
+        panic!("the free slot was not granted")
+    };
+    // The local client queues and leaves 64 requests, all it may have remembered, and a 65th.
+    for n in 0..=64 {
+        let key = format!("a{n}");
+        drop(waiting(&leases, spec_of(200 + n, &key, "work", &[]), "unix", t0).give_up());
+    }
+    // Another client's request is still remembered.
+    drop(waiting(&leases, spec_of(101, "b", "work", &[]), "ssh:hub-b", t0).give_up());
+    let lane = waiting(&leases, spec_of(102, "l", "lane", &[]), "unix", later);
+    let b = waiting(&leases, spec_of(101, "b", "work", &[]), "ssh:hub-b", later);
+    assert!(
+        first_served(&leases, &held, b, lane, later),
+        "hub-b's age was kept"
+    );
+
+    // The local client's 65th found its memory full: it queues again as new.
+    let dir = TempDir::new();
+    let leases = table(
+        &dir,
+        "aging_s = 10\nmax_per_client = 200\nmax_per_holder = 200\nmax_waiters = 200",
+    );
+    let fleetd::leases::Acquired::Granted(held) = leases
+        .acquire(spec_of(100, "k0", "work", &[]), "unix", t0)
+        .unwrap()
+    else {
+        panic!("the free slot was not granted")
+    };
+    for n in 0..=64 {
+        let key = format!("a{n}");
+        drop(waiting(&leases, spec_of(200 + n, &key, "work", &[]), "unix", t0).give_up());
+    }
+    let lane = waiting(&leases, spec_of(102, "l", "lane", &[]), "ssh:hub-c", later);
+    let last = waiting(&leases, spec_of(264, "a64", "work", &[]), "unix", later);
+    assert!(!first_served(&leases, &held, last, lane, later));
+}
