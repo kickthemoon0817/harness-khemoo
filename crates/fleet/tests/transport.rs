@@ -118,6 +118,7 @@ async fn a_version_mismatch_is_reported() {
         conn.send(&Hello {
             protocol_version: 99,
             role: Role::Monitor,
+            revision: 0,
         })
         .await
         .unwrap();
@@ -410,7 +411,10 @@ async fn status_isolates_a_dead_device_and_matches_the_schema() {
     assert_eq!(
         value["devices"][0]["status"]["device"],
         json!({"name": "dev-a", "hostname": "dev-a.example.com", "os": "Ubuntu 24.04",
-               "kernel": "6.8.0", "arch": "x86_64", "cpus": 16, "fleetd_version": "0.1.0"})
+               "kernel": "6.8.0", "arch": "x86_64", "cpus": 16, "fleetd_version": "0.1.0",
+               "platform": {"family": "linux", "arch": "x86_64", "capabilities": {
+                   "procfs": true, "flock": true, "lslocks": true, "setsid": true,
+                   "gnu_stat": true, "gnu_date": true, "timeout": "timeout", "pgrep": true}}})
     );
     assert_eq!(
         value["devices"][0]["status"]["adapters"],

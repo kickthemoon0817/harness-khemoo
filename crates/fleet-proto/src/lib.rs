@@ -1,5 +1,6 @@
 //! The fleet wire protocol: every type that crosses a connection between the hub and fleetd,
-//! the length-delimited JSON framing, and the hub's machine-readable output.
+//! the length-delimited JSON framing, and the hub's machine-readable output; and the platform
+//! record a device reports, with its detection, which the harness uses for its own host.
 //!
 //! Decoding is validation. Every inbound string with a format is a newtype whose
 //! deserializer enforces it, so a [`Request`] that decodes is one a daemon may act on, apart
@@ -14,6 +15,7 @@ mod frame;
 mod hello;
 mod model;
 pub mod output;
+mod platform;
 mod request;
 mod response;
 mod valid;
@@ -25,6 +27,7 @@ pub use model::{
     AdapterInfo, DeviceInfo, Disk, Gpu, Memory, Metrics, Origin, Session, SessionState,
     StatusReport,
 };
+pub use platform::{Capabilities, Capability, Family, Platform, TimeoutCommand, UnknownCapability};
 pub use request::{DispatchSpec, Request, RequestBody, RequestId};
 pub use response::{Response, ResponseBody};
 pub use valid::{
@@ -35,6 +38,11 @@ pub use valid::{
 /// The protocol version both peers send in their [`Hello`]. Peers with different versions
 /// do not talk: the connection closes after the hellos are exchanged.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The additions to [`PROTOCOL_VERSION`] this side reads, sent in its [`Hello`]. A peer sends a
+/// field added in revision n only to a peer whose hello names n or later, so a hub and its
+/// devices can be upgraded one at a time. Revision 1 adds [`DeviceInfo::platform`].
+pub const PROTOCOL_REVISION: u32 = 1;
 
 /// The largest frame payload either side sends or accepts, in bytes.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;

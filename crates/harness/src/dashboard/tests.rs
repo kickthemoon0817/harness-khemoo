@@ -2181,10 +2181,40 @@ fn both_fleet_panels_render_from_the_command() {
 }
 
 #[test]
+fn each_device_shows_its_family_and_arch() {
+    let fleet = FleetFixture::new();
+    let mut document = status_document();
+    // dev-a's fleetd predates the platform record: only its arch is known.
+    let rendered = page(&fleet.read(Some(&document.to_string()), 0));
+    assert!(rendered.contains("dev-a.example.com &middot; Ubuntu 24.04 &middot; x86_64</div>"));
+    document["devices"][0]["status"]["device"]["arch"] = json!("aarch64");
+    document["devices"][0]["status"]["device"]["platform"] = json!({
+        "family": "macos", "arch": "aarch64", "capabilities": {"procfs": false, "flock": false,
+        "lslocks": false, "setsid": false, "gnu_stat": false, "gnu_date": false,
+        "timeout": "gtimeout", "pgrep": true}});
+    let snapshot = fleet.read(Some(&document.to_string()), 0);
+    assert_eq!(snapshot["fleet"]["devices"][0]["family"], "macos");
+    assert!(page(&snapshot).contains("Ubuntu 24.04 &middot; macos aarch64</div>"));
+
+    document["devices"][0]["status"]["device"]["platform"] = json!({"family": 7});
+    let error = fleet.read(Some(&document.to_string()), 0)["fleet"]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        error.contains("device.platform.family is not a str"),
+        "{error}"
+    );
+}
+
+#[test]
 fn device_strings_are_redacted_and_escaped() {
     let fleet = FleetFixture::new();
     let mut document = status_document();
     document["devices"][0]["status"]["device"]["hostname"] = json!("<script>alert(1)</script>");
+    document["devices"][0]["status"]["device"]["arch"] = json!(format!("<b>{SECRET_TOKEN}"));
+    document["devices"][0]["status"]["device"]["platform"] =
+        json!({"family": format!("<i>{SECRET_KEY}")});
     document["devices"][0]["sessions"][0]["cwd"] = json!(format!("/srv/work/{SECRET_TOKEN}"));
     document["devices"][0]["sessions"][1]["summary"] =
         json!(format!("aider --api-key={SECRET_KEY}"));
@@ -2196,6 +2226,10 @@ fn device_strings_are_redacted_and_escaped() {
     }
     assert!(!rendered.contains("<script>alert"));
     assert!(rendered.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(
+        rendered.contains("&lt;i&gt;[redacted] &lt;b&gt;[redacted]"),
+        "{rendered}"
+    );
     assert!(rendered.contains("/srv/work/[redacted]"));
 }
 

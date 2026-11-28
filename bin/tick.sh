@@ -49,6 +49,8 @@ fleet=""; [ "${FLEET_DISPATCH:-}" = 1 ] && fleet=1
 [ -n "${FLEET_CONFIG:-}" ] || unset FLEET_CONFIG
 # Cron gives a bare PATH; the instance's bin/ stays first, as harness_load put it.
 export PATH="$HARNESS_INSTANCE_DIR/bin:${HARNESS_PATH:-$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin}"
+# On the PATH every tick runs with.
+platform_load
 
 LOGS="$HARNESS_STATE/logs"
 LOCKS="$HARNESS_STATE/locks"
@@ -171,7 +173,7 @@ lane_entry=""; [ -n "$LANE_MODEL" ] && lane_entry=$(entry_of "$LANE_MODEL")
 lane_on() { [ -n "$LANE_MODEL" ] && [ -n "$LANE_LABEL" ]; }
 entry_cooling() {
     local stamp="$MODEL_COOL/$1"
-    [ -f "$stamp" ] && [ $(( $(date +%s) - $(date -r "$stamp" +%s) )) -lt "$MODEL_COOLDOWN_S" ]
+    [ -f "$stamp" ] && [ $(( $(date +%s) - $(file_mtime "$stamp") )) -lt "$MODEL_COOLDOWN_S" ]
 }
 
 # Each agent, or agent@account, of the model list and the lane, once.
@@ -377,11 +379,11 @@ directive_lane() {
 # printed nothing is asked again, so a slow first probe never refuses the CLI until it changes.
 agy_is_cli() {
     local key kept="$HARNESS_STATE/agy-cli" verdict=no help rc
-    key="$1 $(stat -L -c %Y -- "$1" 2>/dev/null)"
+    key="$1 $(file_mtime "$1" 2>/dev/null)"
     if [ -s "$kept" ] && [ "$(head -c 4096 "$kept" | sed -n 1p)" = "$key" ]; then
         verdict=$(sed -n 2p "$kept")
     else
-        help=$(timeout 20 "$1" --help </dev/null 2>&1); rc=$?
+        help=$(with_timeout 20 "$1" --help </dev/null 2>&1); rc=$?
         grep -q -- --input-format <<<"$help" && verdict=yes
         if [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] && [ -n "$help" ]; then
             printf '%s\n%s\n' "$key" "$verdict" >"$kept.$$" && mv -f "$kept.$$" "$kept"
@@ -493,6 +495,22 @@ instance_missing() {
         fi
     fi
 }
+
+# What every mode needs of the host, and the tools a tick's own shell needs on whichever host it
+# runs: a session and process group per tick (setsid), the slot and claim locks (flock), the
+# supervisor's and the hooks' time limits (timeout), and a tick's identity, its start time in
+# /proc, which `harness ticks` and libexec/tick-pid.sh read. None can be stood in for, so a host
+# without one runs nothing rather than failing partway (docs/INSTANCE.md, Platform).
+platform_lacks=$(platform_missing procfs flock setsid timeout bash4)
+if [ -n "$platform_lacks" ]; then
+    if [ "${1:-}" = check ]; then echo "missing: a host that runs ticks: $platform_lacks"; exit 1; fi
+    log_changed "no tick runs here: $platform_lacks"
+    exit 0
+fi
+# A FLEET_DISPATCH=1 tick's shell runs on the device, where libexec/claim.sh and merge-lock.sh
+# take their locks and libexec/tick-pid.sh reads the tick fleetd records, which fleetd writes from
+# /proc, under a time limit: fleet places such a tick only on a device whose platform offers these.
+FLEET_TICK_NEEDS="procfs flock timeout"
 
 if [ "${1:-}" != check ]; then
     harness_hook env.sh; rc=$?
@@ -735,12 +753,8 @@ compose_supervisor_prompt() {
 # counts from, so a file a crash left behind matches no process after a reboot. Written whole, by
 # rename, and readable by this user only.
 record_tick() {
-    local stat start boot
-    local -a fields
-    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
-    read -ra fields <<<"${stat##*) }"
-    start=${fields[19]:-}
-    boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    local start boot
+    read -r start boot < <(proc_identity "$1") || return 0
     [[ "$start" =~ ^[0-9]+$ ]] && [ -n "$boot" ] || return 0
     (umask 077 && printf '%s %s %s %s %s %s\n' "$1" "$start" "$boot" "$2" "$3" "$4" >"$slot_file.$$" \
         && mv -f "$slot_file.$$" "$slot_file")
@@ -763,18 +777,22 @@ agy_limited() {
         && jq -r '.error // "" | tostring' <<<"$1" | grep -qiE -- "$(agent_limit_re agy)"
 }
 
-# Prints each device `fleet status --json` reports, then `@missing <agent>` for each agent of the
-# model list that no reachable device offers for dispatch (or FLEET_DEVICE, when that names one).
-# fleet exits 1 when any device failed, with the document complete, so only the document decides.
+# Prints each device `fleet status --json` reports, with its platform when its fleetd reports one,
+# then `@missing <agent>` for each agent of the model list that no reachable device offers for
+# dispatch (or FLEET_DEVICE, when that names one). A device whose platform lacks one of
+# FLEET_TICK_NEEDS offers none. fleet exits 1 when any device failed, with the document complete,
+# so only the document decides.
 fleet_check() {
     # The document is read as text, so one that is not JSON is reported like one of the wrong shape.
     # shellcheck disable=SC2016
-    timeout "${FLEET_CHECK_TIMEOUT_S:-60}" "$FLEET_BIN" status --json 2>/dev/null | jq -Rrs \
+    with_timeout "${FLEET_CHECK_TIMEOUT_S:-60}" "$FLEET_BIN" status --json 2>/dev/null | jq -Rrs \
         --argjson agents "$(list_agents | jq -Rsc 'split("\n") | map(select(. != ""))')" \
-        --arg wanted "${FLEET_DEVICE:-auto}" '
+        --arg wanted "${FLEET_DEVICE:-auto}" --arg needs "$FLEET_TICK_NEEDS" '
         def need($k): if type == "object" and has($k) then .[$k] else error("no \($k) in \(type)") end;
         def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
         def str: if type == "string" then . else tojson end;
+        # What the device reports, apart from what fleet validated, may hold terminal escapes.
+        def clean: str | gsub("[[:cntrl:]]"; "\ufffd");
         def device:
             if need("ok") | truthy | not then
                 need("error") as $e
@@ -782,14 +800,19 @@ fleet_check() {
                    usable: []}
             else
                 . as $d
+                | (need("status") | need("device") | .platform) as $p
+                | (if $p == null then [] else [$needs | splits(" ") | select(. as $c | $p | need("capabilities") | .[$c] | truthy | not)] end) as $lacks
                 | [need("status") | need("adapters") | if type == "array" then .[] else error("adapters is not a list") end] as $adapters
                 | [$agents[] as $agent
                    | ([$adapters[] | select(need("name") == $agent)] | first) as $a
                    | {agent: $agent,
                       offer: (if $a then "\($agent) \($a | need("running") | str)/\($a | need("max_concurrent") | str) running" else "no \($agent) adapter" end),
                       usable: ($a != null and ($a.max_concurrent | if type == "number" then . > 0 else error("max_concurrent is not a number") end)
-                               and ($wanted == "auto" or $wanted == $d.name))}] as $offers
-                | {line: "fleet device:  \($d | need("name") | str) (\($d | need("transport") | str)) reachable, \([$offers[].offer] | join(", "))",
+                               and ($wanted == "auto" or $wanted == $d.name) and ($lacks | length) == 0)}] as $offers
+                | {line: ("fleet device:  \($d | need("name") | str) (\($d | need("transport") | str)) reachable, "
+                          + (if $p == null then "" else "\($p | need("family") | clean) \($p | need("arch") | clean), " end)
+                          + (if ($lacks | length) == 0 then "" else "lacks \($lacks | join(", ")) for a tick, " end)
+                          + ([$offers[].offer] | join(", "))),
                    usable: [$offers[] | select(.usable) | .agent]}
             end;
         [try (
@@ -965,11 +988,13 @@ if [ "${1:-}" = "runner" ]; then
             marker="state=$HARNESS_STATE slot=$slot agent=$seat model=$model kind=$kind"
             run_s=$(date +%s)
             # Only this attempt's output may decide its fate: the log also holds earlier attempts.
-            log_from=$(( $(stat -c %s "$log" 2>/dev/null || echo 0) + 1 ))
+            log_from=$(( $(wc -c 2>/dev/null <"$log" || echo 0) + 1 ))
+            tick_env=()
             if [ -n "$fleet" ]; then
                 # fleet exits with the agent's status and writes its output here, so what follows
                 # reads it as a local run's. The timeout allows the longest budget and half an hour
-                # to wrap up.
+                # to wrap up. FLEET_REQUIRE keeps it off a device that cannot run its tick.
+                tick_env=("FLEET_REQUIRE=${FLEET_TICK_NEEDS// /,}")
                 dispatch=("$FLEET_BIN" dispatch --device "${FLEET_DEVICE:-auto}" --adapter "$agent"
                     --workdir "$TARGET_REPO" --model "$model" --wait --timeout $(( (LONG_TICK_BUDGET_MIN + 30) * 60 )))
                 [ "$kind" = landing ] && dispatch+=(--label tick=landing)
@@ -988,7 +1013,8 @@ if [ "${1:-}" = "runner" ]; then
             # SIGQUIT ignored, which every tool would inherit, and the runner, started as one
             # itself, cannot reset them (bash keeps a signal ignored on entry ignored); env can, so
             # `kill -INT` and `timeout -s INT` reach the agent's tools.
-            setsid env --default-signal=INT,QUIT ${account_args[@]+"${account_args[@]}"} HARNESS_TICK="$marker" "${argv[@]}" \
+            setsid env --default-signal=INT,QUIT ${account_args[@]+"${account_args[@]}"} ${tick_env[@]+"${tick_env[@]}"} \
+                HARNESS_TICK="$marker" "${argv[@]}" \
                 < <(agent_prompt "$agent" "$lane") >>"$log" 2>&1 &
             tick_pid=$!
             record_tick "$tick_pid" "$seat" "$model" "$kind"
@@ -1086,7 +1112,7 @@ if [ "${1:-}" = supervisor ]; then
     [ -n "$sup_account" ] && sup_env+=("$(grep -v '^--unset=' <<<"$sup_account")")
     # In a session and process group of its own, as a tick runs; the lock stays this shell's alone.
     ( exec {sfd}>&-; cd "$work" && exec setsid env -i --default-signal=INT,QUIT "${sup_env[@]}" \
-        timeout -k 30 "$(( SUPERVISOR_BUDGET_MIN * 60 ))" "${argv[@]}" ) \
+        "$HARNESS_TIMEOUT" -k 30 "$(( SUPERVISOR_BUDGET_MIN * 60 ))" "${argv[@]}" ) \
         < <(compose_supervisor_prompt) >"$answer" 2>>"$log" &
     tick_pid=$!
     record_tick "$tick_pid" "$seat" "$model" supervisor
@@ -1118,7 +1144,7 @@ missing=$(instance_missing)
 if [ -n "$missing" ]; then
     # Say so at most hourly; `tick.sh check` names everything that is missing.
     stamp="$LOCKS/instance-incomplete.stamp"
-    if [ ! -f "$stamp" ] || [ $(( $(date +%s) - $(date -r "$stamp" +%s) )) -ge 3600 ]; then
+    if [ ! -f "$stamp" ] || [ $(( $(date +%s) - $(file_mtime "$stamp") )) -ge 3600 ]; then
         touch "$stamp"
         echo "$(date -u +%Y%m%dT%H%M%SZ) instance incomplete: $(printf '%s\n' "$missing" | head -1)" >>"$LOGS/allocator.log"
     fi
@@ -1188,12 +1214,12 @@ if [ -n "$supervisor" ] && [ "$pool_cap" -eq 0 ]; then
                   else empty end | select(. > now)] | min // empty
           else empty end' 2>/dev/null)
     [[ "$at" =~ ^[0-9]+$ ]] \
-        && log_changed "every agent is at its usage cap; nothing starts before the earliest reset, $(date -u -d "@$at" +%Y%m%dT%H%M%SZ)"
+        && log_changed "every agent is at its usage cap; nothing starts before the earliest reset, $(utc_date "$at" +%Y%m%dT%H%M%SZ)"
 fi
 if [ -n "$unknown" ]; then
     # Say so at most hourly: the launcher fires every couple of minutes.
     stamp="$LOCKS/usage-unknown.stamp"
-    if [ ! -f "$stamp" ] || [ $(( $(date +%s) - $(date -r "$stamp" +%s) )) -ge 3600 ]; then
+    if [ ! -f "$stamp" ] || [ $(( $(date +%s) - $(file_mtime "$stamp") )) -ge 3600 ]; then
         touch "$stamp"
         echo "$(date -u +%Y%m%dT%H%M%SZ) no fresh usage reading for $unknown; none of its ticks start" >>"$LOGS/allocator.log"
     fi
@@ -1203,7 +1229,7 @@ compute_want
 # launcher itself fires every couple of minutes.
 if [ "$busy" -eq 0 ] && [ "$want" -lt 1 ]; then
     hb="$LOCKS/heartbeat.stamp"
-    hb_age=$(( $(date +%s) - $( [ -f "$hb" ] && date -r "$hb" +%s || echo 0 ) ))
+    hb_age=$(( $(date +%s) - $( [ -f "$hb" ] && file_mtime "$hb" || echo 0 ) ))
     if [ "$hb_age" -ge "$HEARTBEAT_INTERVAL" ]; then want=1; touch "$hb"; fi
 fi
 

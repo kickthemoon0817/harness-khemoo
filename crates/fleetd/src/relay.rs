@@ -13,8 +13,8 @@ use crate::server::send_hello;
 /// has closed, 1 if the relay could not be set up.
 pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(client: T, socket: &Path, cap: Role) -> i32 {
     let mut client = Connection::new(client);
-    let asked = match client.recv_hello().await {
-        Ok(hello) => hello.role,
+    let (asked, revision) = match client.recv_hello().await {
+        Ok(hello) => (hello.role, hello.revision),
         Err(ProtoError::VersionMismatch { theirs, .. }) => {
             let msg = format!("fleetd speaks protocol {PROTOCOL_VERSION}, the client {theirs}");
             refuse(&mut client, ErrorCode::VersionMismatch, &msg).await;
@@ -40,7 +40,7 @@ pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(client: T, socket: &Path, ca
         return 1;
     };
     let mut daemon = Connection::new(stream);
-    let granted = match daemon.client_hello(asked.min(cap)).await {
+    let granted = match daemon.client_hello_at(asked.min(cap), revision).await {
         Ok(role) => role,
         Err(ProtoError::VersionMismatch { theirs, .. }) => {
             let msg = format!("the relay speaks protocol {PROTOCOL_VERSION}, the daemon {theirs}");

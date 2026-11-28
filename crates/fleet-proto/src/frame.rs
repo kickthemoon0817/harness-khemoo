@@ -8,7 +8,7 @@ use tokio_util::bytes::BytesMut;
 use tokio_util::codec::{Framed, LengthDelimitedCodec, LengthDelimitedCodecError};
 
 use crate::hello::{Hello, Role};
-use crate::{MAX_FRAME_LEN, PROTOCOL_VERSION};
+use crate::{MAX_FRAME_LEN, PROTOCOL_REVISION, PROTOCOL_VERSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
@@ -72,26 +72,35 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
     /// Runs the client side of the handshake and returns the role the server granted.
     /// The client must not send a request before this returns.
     pub async fn client_hello(&mut self, role: Role) -> Result<Role, ProtoError> {
+        self.client_hello_at(role, PROTOCOL_REVISION).await
+    }
+
+    /// [`Connection::client_hello`] naming `revision`: a relay names its client's, so the
+    /// daemon behind it sends only what that client reads.
+    pub async fn client_hello_at(&mut self, role: Role, revision: u32) -> Result<Role, ProtoError> {
         self.send(&Hello {
             protocol_version: PROTOCOL_VERSION,
             role,
+            revision,
         })
         .await?;
         let theirs = self.recv_hello().await?;
         Ok(theirs.role)
     }
 
-    /// Runs the server side of the handshake. `max_role` is what the transport
-    /// authenticated; the grant is the lesser of it and the role the client asked for.
+    /// Runs the server side of the handshake and returns the client's hello, its role lowered
+    /// to the grant. `max_role` is what the transport authenticated; the grant is the lesser of
+    /// it and the role the client asked for.
     /// The server's hello is sent even on a version mismatch, granting `monitor`, so the
     /// client learns which version it reached; the caller then sends a `version_mismatch`
     /// error with id 0 and closes the connection.
-    pub async fn server_hello(&mut self, max_role: Role) -> Result<Role, ProtoError> {
+    pub async fn server_hello(&mut self, max_role: Role) -> Result<Hello, ProtoError> {
         let theirs = match self.recv_hello().await {
             Err(e @ ProtoError::VersionMismatch { .. }) => {
                 self.send(&Hello {
                     protocol_version: PROTOCOL_VERSION,
                     role: Role::Monitor,
+                    revision: PROTOCOL_REVISION,
                 })
                 .await?;
                 return Err(e);
@@ -102,9 +111,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
         self.send(&Hello {
             protocol_version: PROTOCOL_VERSION,
             role: granted,
+            revision: PROTOCOL_REVISION,
         })
         .await?;
-        Ok(granted)
+        Ok(Hello {
+            role: granted,
+            ..theirs
+        })
     }
 
     /// Reads a hello, comparing the version before anything else so that a later peer's

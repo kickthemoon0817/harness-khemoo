@@ -1,19 +1,20 @@
 //! Choosing a device for `--device auto`.
 
-use fleet_proto::{AdapterName, ErrorCode, ModelName, StatusReport};
+use fleet_proto::{AdapterName, Capability, DeviceInfo, ErrorCode, ModelName, StatusReport};
 
 /// Ranks the candidates for a dispatch. `probes` holds each `auto` device's status in
 /// registry order, `None` for one that did not answer. The result is the indices of the
-/// devices that have the adapter with free capacity and allow `model`, least loaded per
-/// CPU first, ties in registry order.
+/// devices that have the adapter with free capacity, allow `model` and offer each of
+/// `require` ([`offers`]), least loaded per CPU first, ties in registry order.
 ///
 /// With none eligible, the error says why: `unreachable` when no device answered,
-/// `not_found` when none that answered offers the adapter and model, `busy` when all
-/// that do are full.
+/// `not_found` when none that answered offers the adapter, model and capabilities, `busy`
+/// when all that do are full.
 pub fn rank(
     probes: &[Option<&StatusReport>],
     adapter: &AdapterName,
     model: Option<&ModelName>,
+    require: &[Capability],
 ) -> Result<Vec<usize>, ErrorCode> {
     let mut offered = false;
     let mut eligible: Vec<(f64, usize)> = Vec::new();
@@ -22,7 +23,10 @@ pub fn rank(
         let Some(info) = report.adapters.iter().find(|a| &a.name == adapter) else {
             continue;
         };
-        if info.max_concurrent == 0 || model.is_some_and(|m| !info.models.contains(m)) {
+        if info.max_concurrent == 0
+            || model.is_some_and(|m| !info.models.contains(m))
+            || !lacking(&report.device, require).is_empty()
+        {
             continue;
         }
         offered = true;
@@ -45,9 +49,18 @@ pub fn rank(
     Ok(eligible.into_iter().map(|(_, i)| i).collect())
 }
 
+/// Those of `require` the device's platform lacks. A device whose fleetd reports no platform is
+/// taken to lack none, so a fleet whose devices are upgraded one at a time keeps placing on them.
+pub fn lacking(device: &DeviceInfo, require: &[Capability]) -> Vec<Capability> {
+    device
+        .platform
+        .as_ref()
+        .map_or_else(Vec::new, |p| p.capabilities.lacking(require))
+}
+
 #[cfg(test)]
 mod tests {
-    use fleet_proto::{AdapterInfo, DeviceInfo, Memory, Metrics};
+    use fleet_proto::{AdapterInfo, Capabilities, Family, Memory, Metrics, Platform};
 
     use super::*;
 
@@ -61,6 +74,7 @@ mod tests {
                 arch: "x86_64".into(),
                 cpus,
                 fleetd_version: "0.1.0".into(),
+                platform: None,
             },
             metrics: Metrics {
                 sampled_at: 0,
@@ -100,7 +114,7 @@ mod tests {
         let idle_small = report(4, 0.4, &[("claude", &["sonnet"], 1, 0)]); // 0.1
         let tie = report(8, 0.8, &[("claude", &["sonnet"], 1, 0)]); // 0.1
         let probes = [Some(&busy_big), Some(&idle_small), Some(&tie)];
-        assert_eq!(rank(&probes, &claude(), None), Ok(vec![1, 2, 0]));
+        assert_eq!(rank(&probes, &claude(), None, &[]), Ok(vec![1, 2, 0]));
     }
 
     #[test]
@@ -119,15 +133,18 @@ mod tests {
             Some(&opus),
         ];
         let opus_model: ModelName = "opus".parse().unwrap();
-        assert_eq!(rank(&probes, &claude(), Some(&opus_model)), Ok(vec![5]));
-        assert_eq!(rank(&probes, &claude(), None), Ok(vec![4, 5]));
+        assert_eq!(
+            rank(&probes, &claude(), Some(&opus_model), &[]),
+            Ok(vec![5])
+        );
+        assert_eq!(rank(&probes, &claude(), None, &[]), Ok(vec![4, 5]));
     }
 
     #[test]
     fn zero_cpus_does_not_divide_by_zero() {
         let odd = report(0, 1.0, &[("claude", &[], 1, 0)]);
         let probes = [Some(&odd)];
-        assert_eq!(rank(&probes, &claude(), None), Ok(vec![0]));
+        assert_eq!(rank(&probes, &claude(), None, &[]), Ok(vec![0]));
     }
 
     #[test]
@@ -135,22 +152,57 @@ mod tests {
         let full = report(4, 0.0, &[("claude", &["sonnet"], 1, 1)]);
         let other = report(4, 0.0, &[("codex", &["o3"], 1, 0)]);
         assert_eq!(
-            rank(&[None, None], &claude(), None),
+            rank(&[None, None], &claude(), None, &[]),
             Err(ErrorCode::Unreachable)
         );
-        assert_eq!(rank(&[], &claude(), None), Err(ErrorCode::Unreachable));
+        assert_eq!(rank(&[], &claude(), None, &[]), Err(ErrorCode::Unreachable));
         assert_eq!(
-            rank(&[Some(&other), None], &claude(), None),
+            rank(&[Some(&other), None], &claude(), None, &[]),
             Err(ErrorCode::NotFound)
         );
         assert_eq!(
-            rank(&[Some(&full), Some(&other)], &claude(), None),
+            rank(&[Some(&full), Some(&other)], &claude(), None, &[]),
             Err(ErrorCode::Busy)
         );
         let haiku: ModelName = "haiku".parse().unwrap();
         assert_eq!(
-            rank(&[Some(&full)], &claude(), Some(&haiku)),
+            rank(&[Some(&full)], &claude(), Some(&haiku), &[]),
             Err(ErrorCode::NotFound)
         );
+    }
+
+    #[test]
+    fn a_device_whose_platform_lacks_a_requirement_is_passed_over() {
+        let with = |family, capabilities| {
+            let mut r = report(4, 0.0, &[("claude", &["sonnet"], 1, 0)]);
+            r.device.platform = Some(Platform {
+                family,
+                arch: "aarch64".into(),
+                capabilities,
+            });
+            r
+        };
+        let mac = with(Family::Macos, Capabilities::default());
+        let windows = with(Family::Windows, Capabilities::default());
+        let linux = with(
+            Family::Linux,
+            Capabilities {
+                procfs: true,
+                flock: true,
+                ..Capabilities::default()
+            },
+        );
+        // Busier, but its fleetd predates the record.
+        let older = report(4, 3.0, &[("claude", &["sonnet"], 1, 0)]);
+        let need = [Capability::Procfs, Capability::Flock];
+        let probes = [Some(&mac), Some(&windows), Some(&older), Some(&linux)];
+        assert_eq!(rank(&probes, &claude(), None, &need), Ok(vec![3, 2]));
+        assert_eq!(rank(&probes, &claude(), None, &[]), Ok(vec![0, 1, 3, 2]));
+        assert_eq!(
+            rank(&[Some(&mac), Some(&windows)], &claude(), None, &need),
+            Err(ErrorCode::NotFound)
+        );
+        assert_eq!(lacking(&mac.device, &need), need);
+        assert!(lacking(&older.device, &need).is_empty());
     }
 }

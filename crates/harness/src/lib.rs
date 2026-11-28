@@ -10,6 +10,7 @@ pub mod health;
 mod home;
 pub mod lint;
 pub mod operator;
+pub mod platform;
 mod regular;
 pub mod supervisor;
 pub mod ticks;
