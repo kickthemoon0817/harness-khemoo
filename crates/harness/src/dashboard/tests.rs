@@ -2161,14 +2161,14 @@ fn both_fleet_panels_render_from_the_command() {
     assert_eq!(snapshot["sources"]["fleet"]["interval_s"], 30.0);
     let rendered = page(&snapshot);
     for present in [
-        "<h2>Devices <span class=\"sub\">1 of 2 reachable",
+        "<h2 id=\"devices-h\">Devices <span class=\"sub\">1 of 2 reachable",
         "dev-a.example.com",
         "claude 1/2",
         "aider watch only",
         "Example GPU 50 %",
         "16.0 / 64.0 GB",
         "unreachable: ssh exited 255",
-        "<h2>Agent sessions <span class=\"sub\">2 running",
+        "<h2 id=\"sessions-h\">Agent sessions <span class=\"sub\">2 running",
         "pid 4242",
         "#42",
         "#77",
@@ -2424,7 +2424,7 @@ fn a_partial_result_shows_each_device_error() {
         .collect();
     assert_eq!(sessions, [(json!("codex"), json!(7))]);
     let rendered = page(&snapshot);
-    assert!(!rendered.contains("<h2>Devices"));
+    assert!(!rendered.contains("id=\"devices-h\""));
     assert!(rendered.contains("dev-b: timeout: no answer in 30s"));
     assert!(rendered.contains("dev-a: more sessions than one answer holds"));
 }
@@ -3078,13 +3078,21 @@ fn every_agents_windows_are_weighed_into_the_pool() {
         "claude five_hour",
         "claude weekly",
         "codex primary",
-        "82 % &middot; cap 3",
         "unmetered",
         "pool at most 6 of 6, room for 6",
         "codex gpt-5.5",
     ] {
         assert!(rendered.contains(text), "{text}");
     }
+    let figure = rendered
+        .split("<span class=\"v num\">82 %</span>")
+        .nth(1)
+        .and_then(|rest| rest.split("</div>").next())
+        .unwrap_or_default();
+    assert!(
+        figure.contains(">cap 3 ") || figure.contains(">cap 3<"),
+        "{figure}"
+    );
 }
 
 #[test]
@@ -3307,7 +3315,11 @@ fn the_supervisor_panel_shows_the_directive_its_runs_and_log_and_is_left_out_whi
         .find(|(name, _)| name == "supervisor")
         .map(|(_, body)| body.clone())
         .unwrap_or_default();
-    assert!(panel.contains("<h2>Supervisor <span class=\"sub\">on, next due between"));
+    assert!(
+        panel.contains(
+            "<h2 id=\"supervisor-h\">Supervisor <span class=\"sub\">on, next due between"
+        )
+    );
     assert!(panel.contains("one vendor &lt;b&gt;at a time&lt;/b&gt;"));
     assert!(panel.contains("width=2 models=codex:gpt"));
     assert!(panel.contains("pid 4242</td><td>pending loops on #7"));
@@ -3414,5 +3426,5 @@ fn accounts_off_leave_the_snapshot_and_the_page_as_they_were() {
     assert!(snapshot.get("accounts").is_none());
     let rendered = page(&snapshot);
     assert!(!rendered.contains("data-section=\"accounts\""));
-    assert!(!rendered.contains("<h2>Accounts"));
+    assert!(!rendered.contains("id=\"accounts-h\""));
 }
