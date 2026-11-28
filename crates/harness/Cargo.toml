@@ -13,6 +13,8 @@ bytes = "1"
 clap.workspace = true
 # The lint's patterns are Python's, look-around and backtracking included.
 fancy-regex = "0.16.2"
+# `harness lease` takes and holds its leases through the hub's library.
+fleet.workspace = true
 # The platform record, which fleetd reports too.
 fleet-proto.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
@@ -30,7 +32,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2.6"
 time.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
 
 [lints]
 workspace = true

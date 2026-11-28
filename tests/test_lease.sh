@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# `harness lease run` and `harness lease release` against a real fleetd with one gpu slot: the
+# holder is the tick a slot file records, the command gets the grant's environment and the lease
+# lives as long as it, a wait that runs out notes the claim comment and exits 75, a grant the
+# usage windows or the budget refuse is given back, and the runner's release stops what an ended
+# tick left. Needs cargo and /proc; without them the suite is skipped, except cargo in CI.
+set -u
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+unset HARNESS_TICK FLEET_SESSION FLEET_SESSION_TICK
+if [ ! -r /proc/self/stat ]; then echo "SKIP test_lease.sh: no /proc, so no tick can be recorded"; exit 0; fi
+if ! command -v cargo >/dev/null 2>&1; then
+    if [ -n "${CI:-}" ]; then echo "FAIL cargo is not installed, and CI must run this suite"; exit 1; fi
+    echo "SKIP test_lease.sh: cargo is not installed, so fleet and fleetd cannot be built"
+    exit 0
+fi
+(cd "$here" && cargo build --quiet --locked --bin fleet --bin fleetd --bin harness) || { echo "FAIL cargo build"; exit 1; }
+target=$(cd "$here" && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+FLEET="$target/debug/fleet"; FLEETD="$target/debug/fleetd"; HARNESS_BIN="${HARNESS_BIN:-$target/debug/harness}"
+
+H=$(mktemp -d)
+daemon=""
+cleanup() { [ -n "$daemon" ] && kill "$daemon" 2>/dev/null; pkill -f "$H/" 2>/dev/null; rm -rf "$H"; }
+trap cleanup EXIT
+mkdir -p "$H/instance" "$H/state/locks" "$H/libexec" "$H/fakebin"
+cat > "$H/fleetd.toml" <<EOF
+device = "dev-a"
+state_dir = "$H/fleetd"
+
+[leases]
+ttl_s = 4
+keepalive_s = 1
+
+[resources.gpu0]
+kind = "gpu"
+labels = { vram_gb = 24 }
+grant_env = { CUDA_VISIBLE_DEVICES = "{slot}" }
+EOF
+cat > "$H/instance/fleet.toml" <<EOF
+[devices.dev-a]
+transport = "local"
+socket = "$H/fleetd/fleetd.sock"
+EOF
+cat > "$H/instance/harness.env" <<EOF
+GH_REPO=example-org/example-repo
+TICK_BUDGET_MIN=10
+EOF
+# The usage check a grant is followed by; it fails while $H/usage-over exists.
+printf '#!/bin/sh\n[ ! -e "%s/usage-over" ]\n' "$H" > "$H/libexec/usage-ok.sh"
+# gh: lists one claim comment by the tick that holds claim.42, and records what is patched.
+cat > "$H/fakebin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"--paginate repos/example-org/example-repo/issues/42/comments"*)
+    pid=\$(awk '{print \$2}' "$H/state/locks/claim.42")
+    jq -nc --arg b "Claimed.
+
+<details><summary>Harness trace</summary>
+
+harness tick 2026-01-01T00:00:00Z pid \$pid claiming, budget 10 min
+</details>" '{id: 555, body: \$b}' ;;
+  *"-X PATCH repos/example-org/example-repo/issues/comments/555"*)
+    printf '%s\n' "\$@" > "$H/patched" ;;
+  *) exit 1 ;;
+esac
+EOF
+# A tick: records itself in slot \$1's file as a tick of kind \$2, claims issue 42 when CLAIM is set,
+# then runs the rest as its child, as the runner and an agent's tool shell would; with LINGER set it
+# stays on after that, as an agent whose tool died does.
+cat > "$H/tick" <<'EOF'
+#!/usr/bin/env bash
+slot=$1 kind=$2; shift 2
+stat=$(cat /proc/$$/stat); read -ra f <<<"${stat##*) }"
+printf '%s %s %s fake model-a %s\n' $$ "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" "$kind" \
+    > "$HARNESS_STATE/locks/slot$slot.tick"
+[ -n "${CLAIM:-}" ] && echo "42 $$ 2026-01-01T00:00:00Z" > "$HARNESS_STATE/locks/claim.42"
+"$@"; rc=$?
+[ -n "${LINGER:-}" ] && sleep 30
+exit "$rc"
+EOF
+chmod +x "$H/libexec/usage-ok.sh" "$H/fakebin/gh" "$H/tick"
+
+"$FLEETD" --config "$H/fleetd.toml" 2>"$H/fleetd.log" & daemon=$!
+for _ in $(seq 100); do [ -S "$H/fleetd/fleetd.sock" ] && break; sleep 0.1; done
+export HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$H/instance" HARNESS_STATE="$H/state" HARNESS_BIN
+export PATH="$H/fakebin:$PATH"
+unset FLEET_CONFIG HARNESS_ENV GH_REPO TICK_BUDGET_MIN LEASE_WAIT_S
+
+pass=0; fail=0
+check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
+held() { "$FLEET" --config "$H/instance/fleet.toml" leases --json | jq -r '.devices[0].resources[0].held'; }
+
+check "fleetd is up" '[ -S "$H/fleetd/fleetd.sock" ]' "$(cat "$H/fleetd.log")"
+
+out=$(CLAIM=1 "$H/tick" 1 work "$HARNESS_BIN" lease run --kind gpu --match 'vram_gb>=16' -- sh -c \
+    'echo "$CUDA_VISIBLE_DEVICES $FLEET_LEASE_GEN $FLEET_LEASE_RESOURCE"; '"'$FLEET'"' --config '"'$H/instance/fleet.toml'"' leases --json --detail > '"'$H/detail.json'"'; exit 7' 2>"$H/err1")
+rc=$?
+check "the command runs with the grant's environment and its exit status is passed on" \
+    '[ "$out" = "0 1 gpu0" ] && [ "$rc" -eq 7 ]' "rc=$rc out=$out $(cat "$H/err1")"
+check "the holder is the tick's project and claimed issue, taken from its records" \
+    '[ "$(jq -r ".devices[0].leases[0] | \"\(.project) \(.issue)\"" "$H/detail.json")" = "example-repo 42" ]' \
+    "$(cat "$H/detail.json")"
+check "the lease ends with the command, and host state keeps no record of it" \
+    '[ "$(held)" = 0 ] && [ -z "$(ls -A "$H/state/leases" 2>/dev/null)" ]' "held=$(held) $(ls -R "$H/state/leases" 2>/dev/null)"
+
+rm -f "$H/state/locks/slot1.tick"
+"$HARNESS_BIN" lease run -- true 2>"$H/err2"; rc=$?
+check "outside a tick no lease is taken" \
+    '[ "$rc" -eq 2 ] && grep -q "no tick above this shell" "$H/err2"' "rc=$rc $(cat "$H/err2")"
+
+# Slot 1 holds the card; slot 2's tick waits a second for it, then notes the wait and pauses.
+LINGER=1 "$H/tick" 1 work "$HARNESS_BIN" lease run -- sleep 60 2>/dev/null & first=$!
+for _ in $(seq 50); do [ "$(held)" = 1 ] && break; sleep 0.1; done
+CLAIM=1 "$H/tick" 2 work "$HARNESS_BIN" lease run --wait 1 -- true 2>"$H/err3"; rc=$?
+check "a wait that runs out exits 75 and says to pause" \
+    '[ "$rc" -eq 75 ] && grep -q "waiting on gpu: no slot within 1s, noted on the claim comment" "$H/err3"' \
+    "rc=$rc $(cat "$H/err3")"
+check "the wait is noted in the claim comment's trace block" \
+    'grep -q "^body=.*" "$H/patched" && grep -qx "waiting on gpu" "$H/patched" && [ "$(tail -1 "$H/patched")" = "</details>" ]' \
+    "$(cat "$H/patched" 2>/dev/null)"
+
+# The renewer dies without releasing, as a SIGKILL would leave it; the runner's release stops
+# the command and gives the lease back.
+pkill -KILL -P "$first" -f "lease run"
+sleep 0.3
+sleeper=$(jq -r .pid "$H"/state/leases/slot1/*.json 2>/dev/null)
+check "a command outlives a killed renewer until the runner's release" '[ -n "$sleeper" ] && [ "$(held)" = 1 ]' "sleeper=$sleeper held=$(held)"
+"$HARNESS_BIN" lease release --slot 1 2>"$H/err4"
+check "release --slot stops what the tick left and gives the lease back" \
+    '! kill -0 "$sleeper" 2>/dev/null && [ "$(held)" = 0 ] && [ ! -d "$H/state/leases/slot1" ]' \
+    "held=$(held) $(cat "$H/err4")"
+kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
+
+touch "$H/usage-over"
+"$H/tick" 1 work "$HARNESS_BIN" lease run -- touch "$H/ran" 2>"$H/err5"; rc=$?
+rm -f "$H/usage-over"
+check "a grant the usage windows refuse is given back and the command never runs" \
+    '[ "$rc" -eq 75 ] && [ ! -e "$H/ran" ] && [ "$(held)" = 0 ] && grep -q "usage-ok.sh exited 1" "$H/err5"' \
+    "rc=$rc held=$(held) $(cat "$H/err5")"
+
+"$H/tick" 1 work "$HARNESS_BIN" lease run --expect 600 -- touch "$H/ran" 2>"$H/err6"; rc=$?
+check "a command expected to outlast the tick's budget is refused" \
+    '[ "$rc" -eq 75 ] && [ ! -e "$H/ran" ] && [ "$(held)" = 0 ] && grep -q "expected to take 600s" "$H/err6"' \
+    "rc=$rc $(cat "$H/err6")"
+
+"$H/tick" 3 supervisor "$HARNESS_BIN" lease run -- true 2>"$H/err7"; rc=$?
+check "a tick's kind is its class, and a record that is no work, lane or landing tick takes no lease" \
+    '[ "$rc" -eq 2 ]' "rc=$rc $(cat "$H/err7")"
+
+echo "pass=$pass fail=$fail"
+[ "$fail" -eq 0 ]
