@@ -16,7 +16,6 @@ pub struct Client {
     conn: Connection<Stream>,
     last_id: u64,
     timeouts: Timeouts,
-    revision: u32,
 }
 
 /// One item of a `logs` or `wait` stream. Empty keep-alive events are never returned.
@@ -61,18 +60,12 @@ impl Client {
         timeouts: Timeouts,
         role: Role,
     ) -> Result<Self, WireError> {
-        let (conn, hello) = transport::connect(device, &timeouts, role).await?;
+        let (conn, _) = transport::connect(device, &timeouts, role).await?;
         Ok(Self {
             conn,
             last_id: 0,
             timeouts,
-            revision: hello.revision,
         })
-    }
-
-    /// The protocol revision the device reads, from its hello.
-    pub fn revision(&self) -> u32 {
-        self.revision
     }
 
     pub async fn status(&mut self) -> Result<StatusReport, WireError> {

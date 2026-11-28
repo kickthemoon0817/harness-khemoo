@@ -150,8 +150,11 @@ to that request carries it. A response is
 Response `id` 0 marks a connection-level error, one that belongs to no request (a frame that did
 not decode, an oversize frame, a refused peer). The server closes the connection after sending it.
 Before revision 2 the server also treats a frame that arrives while a stream is in progress as such
-an error. From revision 2 a connection has at most 64 requests in progress; one more is answered
-`busy` under its own id. A client keeps the ids of the requests it has in progress distinct.
+an error. From revision 2 a connection has at most 64 requests in progress, of which at most 4 are
+streams (`logs`, `wait`, `job_wait`); one more of either is answered `busy` under its own id. The
+whole daemon has at most `max_streams` streams open, and never more than a quarter of its
+open-file limit, which it raises to the hard limit at its start, so streams, each holding a file
+open, cannot take the descriptors a renewal or a lease write needs. A client keeps the ids of the requests it has in progress distinct.
 Closing a connection ends every request in progress on it, and with them its acquires' waits.
 
 | `op` | Fields | Role | Answer |
@@ -164,7 +167,7 @@ Closing a connection ends every request in progress on it, and with them its acq
 | `cancel` | `session` | dispatch | one `cancelled` frame once SIGTERM has been sent; for a session that has already ended, `cancelled` at once and no signal |
 | `leases` | none | monitor | one `leases` frame; revision 2 |
 | `lease_acquire` | `kind`, `holder`, `priority`, `key`; `matches` (default none), `wait_s` (0 to 3600, default 0) | lease | one `granted` frame; while it waits, `waiting` frames first; revision 2 |
-| `lease_renew` | `lease`, `token` | lease | one `renewed` frame; revision 2 |
+| `lease_renew` | `lease`, `token`; `group` | lease | one `renewed` frame; revision 2 |
 | `lease_release` | `lease`, `token` | lease | one `released` frame; revision 2 |
 | `jobs` | none | monitor | one `jobs` frame; revision 2 |
 | `job_submit` | `runner`, `commit`, `deadline`, `holder`, `priority`, `key`; `params` | lease | one `submitted` frame; revision 2 |
@@ -187,7 +190,7 @@ Closing a connection ends every request in progress on it, and with them its acq
 | `leases` | `resources` (`ResourceInfo` list, in name order), `leases` (`LeaseInfo` list) |
 | `waiting` | none: an acquire still waits for a slot |
 | `granted` | a `Grant` |
-| `renewed` | `lease`, `expires_at` (Unix s) |
+| `renewed` | `lease`, `expires_at` (Unix s), `ttl_s` |
 | `released` | `lease` |
 | `submitted` | `job`, `token` |
 | `job` | a `JobInfo` |
@@ -236,9 +239,15 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   answer is `not_found`; with only resources whose `allow_clients` leave the client out,
   `forbidden`.
 - **Idempotency.** `key` is the tick's identity and a random value. An acquire whose `key` names a
-  lease the same client still holds gets that lease back, token, generation and expiry included,
-  so a retry after a lost answer never takes a second slot; one from another client is
-  `forbidden`.
+  lease the same client still holds, for the same holder and kind, gets that lease back, token,
+  generation and expiry included, so a retry after a lost answer never takes a second slot; any
+  other with that key is `forbidden`, so a key cannot stand in for the token. A retry's own
+  answer is never a reason to give the lease back.
+- **Local-only kinds.** fleetd grants a `gpu` or `cpu` lease only to a holder on its own device:
+  its `boot_id` is the device's and a process with its `pid` and `start_ticks` runs there. It
+  checks that by `/proc`, so a device without one grants none.
+- **Class caps.** `[leases.max_class]` caps the class a client's acquires are served in: one that
+  asks above its cap is served at it.
 - **The grant.** `granted` carries the lease id, the holder `token` (32 hex digits from the OS's
   random source), the resource and its kind, the slot, a `generation`, `expires_at` and `ttl_s`,
   and `env`. The generation counts the resource's grants and only goes up, across restarts too: a
@@ -259,34 +268,48 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   holder, `priority`, `kind` and `matches`, so age gathered under one request never carries over
   to another. fleetd remembers at most 64 such requests per client, and forgets one once it is
   granted or two minutes after its waiter left.
-- **Renewal.** `lease_renew` with the lease's token extends it to `ttl_s` from fleetd's receipt.
-  One that arrives after the expiry is `expired`, as is one for a lease that has already ended;
-  one with another token is `not_found`. Past the resource's `max_hold_s` renewal is `forbidden`,
-  and the lease runs out at its expiry.
+- **Renewal.** `lease_renew` with the lease's token extends it to the device's `ttl_s` from
+  fleetd's receipt, and `renewed` says which `ttl_s` that was: the holder fences on it from then
+  on, so a TTL lowered across a restart reaches the holder before it matters. A renewal that
+  comes while the lease has more than seven eighths of its TTL left changes nothing, writes
+  nothing and answers the expiry it has; its holder still fences in time. `group` names the
+  process group of the holder's command once it runs ([Fencing and
+  durability](#fencing-and-durability)). One that arrives after the expiry is `expired`, as is one
+  for a lease that has already ended; one with another token is `not_found`. Past the resource's
+  `max_hold_s` renewal is `forbidden`, with a message naming `max_hold_s`, and the holder stops
+  its command at once.
 - **Release.** `lease_release` with the token ends it; its slot goes to the next waiter.
 - **The holder on its own device.** When the holder's `boot_id` is the device's own, fleetd
   checks every second that a process with its `pid` and `start_ticks` still runs. Once none does,
   it renews the lease no more: a renewal is `expired`, so the command, which can outlive its tick,
-  fences itself, and the slot frees when the lease is released or runs out, never before. An
-  acquire for such a holder that is not running is `forbidden`.
+  fences itself, and the slot frees when the lease is released or runs out, never before. Past
+  either, a lease whose holder named its command's `group` keeps its slot while any process of
+  that group runs. An acquire for a holder on the device that is not running is `forbidden`.
 - **Limits.** fleetd refuses an acquire, `forbidden`, when the client already holds or waits for
   `max_per_client` leases, or the holder (its boot, pid and start time) `max_per_holder`, and
   answers `busy` when `max_waiters` acquires already wait. It counts by the authenticated client
   ([Authentication and roles](#authentication-and-roles)) and by the holder, never by the project
   the request names.
-- **Durability.** Every grant, renewal and release is written to `<state_dir>/leases.json`
-  (written whole, synced, renamed over the old file, the directory synced) before its answer is
-  sent. After a restart each saved lease has the lesser of what it had left and `ttl_s`, counted
-  on the monotonic clock from the start, so a wall clock set forward cannot stretch it; one that
-  had run out is gone. The waiting queue is not saved: its waiters' connections closed with
-  fleetd, and they ask again. A leases file that does not read stops fleetd from starting, since
-  starting without it could hand a slot to a second holder.
+- **Durability.** Every grant, every renewal that moves an expiry, and every release is written
+  to `<state_dir>/leases.json` (a new file created exclusively, mode 0600, never through a
+  symlink, synced, renamed over the old file, the directory synced) before its answer is sent.
+  The file keeps what each lease had left and the TTL it was renewed for, with the boot id and the
+  boot clock at the write. After a restart on the same boot, the boot clock, which counts suspend
+  and is never set, measures the time since; after a reboot the wall clock does. Each lease has
+  the lesser of what is left and its own TTL, on the monotonic clock from the start; one that had
+  run out is gone. The waiting queue is not saved: its waiters' connections closed with fleetd,
+  and they ask again. A leases file that does not read, that is not a regular file of fleetd's
+  user with mode 0600, or that names a lease or a client's key twice, stops fleetd from starting:
+  starting without it could hand a slot to a second holder, and moving it aside would restart
+  every resource's generation. Restore it from a backup, or, with every command that holds a lease
+  of the device stopped, write one with no leases and each resource's generation above any its
+  holders saw.
 
-The holder fences itself ([Fencing and durability](#fencing-and-durability)): it renews every quarter of
-`ttl_s`, and once renewals have failed for half of it, counted on the monotonic clock from the
-send of the last one that succeeded, it sends TERM to its command's process group, and KILL after
-a grace of at most a quarter of `ttl_s`. A lost lease (`expired`, `not_found`) stops the command
-at once. So the command is gone before fleetd could give its slot to anyone else.
+The holder fences itself ([Fencing and durability](#fencing-and-durability)): it renews every
+quarter of `ttl_s`, and once renewals have failed for half of it it sends TERM to its command's
+process group, and KILL after a grace of at most a quarter of `ttl_s`. A lost or refused lease
+(`expired`, `not_found`, `forbidden`) stops the command at once. So the command is gone before
+fleetd could give its slot to anyone else.
 
 `leases` lists each resource (`ResourceInfo`) and each lease (`LeaseInfo`). A client of the
 `monitor` role sees a lease's resource, slot, expiry and an opaque holder hash only; the `lease`
@@ -652,18 +675,35 @@ A lease must never have two holders, nor outlive its holder.
   clock, whichever reaches it first (the monotonic one stands still while a host is suspended), it
   sends TERM to
   the command's process group, and KILL after at most a quarter of `ttl_s`. A renewal answered
-  `expired` or `not_found` stops the command at once. The command is therefore gone at three
-  quarters of `ttl_s` after the last renewal fleetd could have received, before it can hand the
-  slot on.
+  `expired`, `not_found` or `forbidden` (`max_hold_s`) stops the command at once. Each attempt
+  has a sixteenth of `ttl_s`, at most 2 seconds; one that takes longer drops its connection, and
+  the next, as soon after, opens a new one, so a stalled connection is replaced long before the
+  fence. The command is therefore gone at three quarters of `ttl_s` after the last renewal fleetd
+  could have received, before it can hand the slot on.
+- **The command dies with its renewer.** `harness lease run` starts the command under a keeper
+  that leads the command's process group and kills the whole group once the renewer is gone,
+  whatever killed it: a session's cancel or timeout, a tool's timeout, the OOM killer. On Linux
+  the keeper asks for a parent-death signal and checks its parent once it has, so a parent that
+  died before is noticed too; on macOS and elsewhere, which have none, it checks its parent five
+  times a second. The keeper catches TERM, INT and HUP, so a signal to the group does not end its
+  watch.
+- **The slot is held while the command's group runs.** The holder names its command's process
+  group in its renewals; on the holder's own device fleetd keeps the slot held, past the lease's
+  expiry or its holder's end, while any process of that group runs. So even a command whose
+  keeper and renewer were both killed gets no second holder beside it.
 - **fleetd checks the holder on its own device.** A holder whose boot id is the device's is
   checked every second by its pid and start time; once no such process runs, its leases are
   renewed no more, and their slots free when they are released or run out.
-- **A grant never waits on a client that is gone.** A grant whose connection closes before it is
-  sent, or that reaches a waiter whose connection has closed, is given back at once.
+- **A grant never waits on a client that is gone.** A new grant whose request ends before the
+  grant is queued on its connection, or that reaches a waiter whose connection has closed, is
+  given back at once. One queued but lost in the connection's last write is not: its holder gets
+  it back by retrying with the same key, or it runs out at its TTL. A retry's grant is never given
+  back, since its holder may hold it already.
 - **The generation** goes into the holder's environment as `FLEET_LEASE_GEN`, so whatever the
   holder drives and can compare generations can refuse a holder that was fenced.
 - **Durable before the answer.** A grant, renewal or release is synced to disk before it is
-  answered; a restart keeps each lease for the lesser of what it had left and `ttl_s`.
+  answered; a restart keeps each lease for the lesser of what it had left and its own TTL, by the
+  boot clock on the same boot. Generations only go up; one that would overflow refuses the grant.
 - **`grant_env` is checked twice.** fleetd checks it when it loads its config; the hub checks
   every grant again before any of it reaches the holder, since a device is less trusted than the
   hub: at most 16 names, each `FLEET_LEASE_*` or on its kind's list (`CUDA_VISIBLE_DEVICES` for
@@ -673,7 +713,8 @@ A lease must never have two holders, nor outlive its holder.
   as `protocol`. `{slot}` is the only placeholder.
 - **Limits are on authenticated identity**: per client (`unix`, `ssh:<name>`, `tls:<common
   name>`) and per holder, never per asserted project; a resource's `allow_clients` admits only the
-  clients it names.
+  clients it names, and `[leases.max_class]` caps each client's class. fleetd remembers waiting
+  ages for at most 256 client names, the oldest forgotten first.
 
 ### Files
 
@@ -696,8 +737,19 @@ A lease must never have two holders, nor outlive its holder.
   `workdir_roots` to directories only trusted users can write.
 - A device that lies in its reports, or a lease-role client that lies about the project or issue
   of its holder: those only order waiters, and limits never count them.
-- A holder whose command keeps running after the holder itself is killed with SIGKILL, on a
-  device that is not the holder's own; the runner's `harness lease release` at the tick's end stops
+- Ticks that raise their own lease priority. Ticks run as the harness's own user, so on one host
+  a tick can write a slot record of its own, or talk to the socket directly, and so pick its
+  class, project and issue. The class caps contain it: a client capped at `work` reorders only its
+  own work and cannot starve other hosts, and `max_per_client`, `max_per_holder` and `max_hold_s`
+  bound the rest. Running ticks under a uid of their own is the stronger answer.
+- `allow_clients` and the limits against local processes. A peer of fleetd's own uid may name
+  itself any `ssh:<name>` client in its `Hello`, since it already controls fleetd: the names tell
+  ssh keys apart, they do not bind local processes.
+- A command that leaves its process group: a `setsid` child, or a container `docker run -d`
+  starts, is not stopped by the group kill, nor kept in the slot's count. fleetd puts no command
+  in a cgroup.
+- A holder whose command, on a device that is not the holder's own, keeps running after both its
+  keeper and its renewer were killed; the runner's `harness lease release` at the tick's end stops
   it (docs/INSTANCE.md, Leases).
 - Certificate revocation beyond `revoked_serials`, which fleetd checks against the client's leaf
   certificate only; to revoke an intermediate or at scale, reissue the CA.
@@ -796,6 +848,7 @@ be absolute unless the table says otherwise.
 | `log_max_bytes` | integer ≥ 4096 | 67108864 | per-session log cap |
 | `kill_grace_s` | integer 1 to 300 | 10 | the wait between SIGTERM and SIGKILL |
 | `max_connections` | integer 1 to 4096 | 32 | open unix socket connections, the ssh relays' included; tls has its own budget |
+| `max_streams` | integer 1 to 4096 | 128 | `logs`, `wait` and `job_wait` streams open at once, daemon-wide, and at most a quarter of the open-file limit |
 | `handshake_timeout_s` | integer 1 to 300 | 10 | TLS handshake plus `Hello` |
 | `idle_timeout_s` | integer ≥ 1 | 300 | a connection with no request in progress that sends nothing this long is closed |
 
@@ -938,6 +991,7 @@ match_exe = ["aider"]               # discovery only
 | `max_per_client` | integer 1 to 4096 | 16 | leases one authenticated client holds or waits for |
 | `max_per_holder` | integer 1 to 4096 | 4 | leases one tick holds or waits for |
 | `max_waiters` | integer 1 to 4096 | 64 | acquires waiting at once |
+| `max_class` | table of client to `"landing"`, `"lane"` or `"work"` | `{}` | the highest class each client is served in; `"*"` names every client not listed, such as `max_class = { "*" = "work", "tls:hub" = "landing" }` |
 
 ### `[resources.<name>]`
 
@@ -946,7 +1000,7 @@ everything else behaves as before.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `kind` | `"gpu"`, `"cpu"`, `"docker"`, `"build"` or `"quiet"` | required | what it is, which decides what `grant_env` may set; a `gpu` or `cpu` lease is only for a holder on this device, since a card index or CPU set means nothing elsewhere |
+| `kind` | `"gpu"`, `"cpu"`, `"docker"`, `"build"` or `"quiet"` | required | what it is, which decides what `grant_env` may set; a `gpu` or `cpu` lease is only for a holder on this device, since a card index or CPU set means nothing elsewhere, and fleetd checks that by `/proc` |
 | `slots` | integer 1 to 64 | 1 | leases held at once, one slot each |
 | `labels` | table of strings or numbers | `{}` | `key=value` pairs that acquires match on; keys follow the label rule; `family` and `arch` are set from the device's platform and may not be set here |
 | `max_hold_s` | integer 1 to 2592000 | 86400 | past it, a lease is not renewed |

@@ -41,6 +41,10 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// The most requests one multiplexed connection has in progress at once.
 const MAX_IN_FLIGHT: usize = 64;
+/// The most `logs` and `wait` streams one multiplexed connection has open at once. Each holds a
+/// file open for as long as it runs, so they get a small share of their own, apart from the
+/// short requests (renewals among them) that must always find room.
+const MAX_STREAMS_PER_CONN: usize = 4;
 
 /// The running daemon: its listeners and background tasks.
 pub struct Running {
@@ -75,7 +79,15 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     let inventory = Arc::new(Inventory::new(cfg.device.clone(), cfg.metrics.clone()));
     let leases =
         Leases::open(Arc::clone(&cfg), inventory.device().platform.as_ref()).context("leases")?;
+    let nofile = raise_nofile();
+    // At most a quarter of the open-file limit, so streams can never take the descriptors a
+    // lease write or a renewal's connection needs.
+    let streams = cfg
+        .max_streams
+        .min(usize::try_from(nofile / 4).unwrap_or(usize::MAX))
+        .max(1);
     let daemon = Arc::new(Daemon {
+        streams: Arc::new(Semaphore::new(streams)),
         leases: Arc::clone(&leases),
         discovery: Arc::new(Discovery::new(&cfg)),
         discovered: tokio::sync::Mutex::new(None),
@@ -234,6 +246,8 @@ struct Daemon {
     sessions: Arc<Sessions>,
     inventory: Arc<Inventory>,
     leases: Arc<Leases>,
+    /// One permit per open `logs` or `wait` stream, daemon-wide.
+    streams: Arc<Semaphore>,
     discovery: Arc<Discovery>,
     /// The latest scan and when it began. Held across a scan, so concurrent callers wait
     /// for it rather than start their own.
@@ -505,6 +519,7 @@ impl Daemon {
         let peer = Arc::new(peer);
         let (tx, mut rx) = mpsc::channel::<Response>(MAX_IN_FLIGHT);
         let mut tasks = JoinSet::new();
+        let conn_streams = Arc::new(Semaphore::new(MAX_STREAMS_PER_CONN));
         loop {
             let quiet = tasks.is_empty();
             let next = async {
@@ -548,6 +563,19 @@ impl Daemon {
                     } else {
                         None
                     };
+                    let streams = if refused.is_none() && opens_stream(&req.body) {
+                        match self.stream_permits(&conn_streams) {
+                            Ok(permits) => Some(permits),
+                            Err(e) => {
+                                if !send(&mut conn, &Response { id, body: ResponseBody::Error(e) }, idle).await {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(refused) = refused {
                         if !send(&mut conn, &refused, idle).await {
                             return;
@@ -558,6 +586,7 @@ impl Daemon {
                     let reply = Reply { id, tx: tx.clone() };
                     let peer = Arc::clone(&peer);
                     tasks.spawn(async move {
+                        let _streams = streams;
                         this.answer(req.body, role, revision, &peer, reply).await;
                     });
                 }
@@ -606,15 +635,24 @@ impl Daemon {
                 }
             }
             RequestBody::LeaseAcquire(spec) => return self.acquire(spec, peer, reply).await,
-            RequestBody::LeaseRenew { lease, token } => {
+            RequestBody::LeaseRenew {
+                lease,
+                token,
+                group,
+            } => {
                 let leases = Arc::clone(&self.leases);
                 let id = lease.clone();
-                let renewed =
-                    tokio::task::spawn_blocking(move || leases.renew(&id, &token, Instant::now()))
-                        .await
-                        .unwrap_or_else(|_| Err(lost()));
+                let renewed = tokio::task::spawn_blocking(move || {
+                    leases.renew(&id, &token, group, Instant::now())
+                })
+                .await
+                .unwrap_or_else(|_| Err(lost()));
                 match renewed {
-                    Ok(expires_at) => ResponseBody::Renewed { lease, expires_at },
+                    Ok((expires_at, ttl_s)) => ResponseBody::Renewed {
+                        lease,
+                        expires_at,
+                        ttl_s,
+                    },
                     Err(e) => ResponseBody::Error(e),
                 }
             }
@@ -693,18 +731,23 @@ impl Daemon {
         let got = tokio::task::spawn_blocking(move || {
             let made = leases.acquire(spec, &client, Instant::now());
             made.map(|a| match a {
-                Acquired::Granted(grant) => Ok(Unsent {
+                Acquired::Granted(grant) => Got::Fresh(Unsent {
                     leases,
                     grant: Some(grant),
                 }),
-                Acquired::Waiting(wait) => Err(wait),
+                Acquired::Again(grant) => Got::Again(grant),
+                Acquired::Waiting(wait) => Got::Later(wait),
             })
         })
         .await
         .unwrap_or_else(|_| Err(lost()));
         let mut wait = match got {
-            Ok(Ok(unsent)) => return hand_over(&reply, unsent).await,
-            Ok(Err(wait)) => wait,
+            Ok(Got::Fresh(unsent)) => return hand_over(&reply, unsent).await,
+            Ok(Got::Again(grant)) => {
+                reply.send(ResponseBody::Granted(grant)).await;
+                return;
+            }
+            Ok(Got::Later(wait)) => wait,
             Err(e) => {
                 reply.send(ResponseBody::Error(e)).await;
                 return;
@@ -834,6 +877,21 @@ impl Daemon {
         }
     }
 
+    /// A stream's permits, its connection's and the daemon's, or why there is none.
+    fn stream_permits(
+        &self,
+        conn: &Arc<Semaphore>,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), WireError> {
+        let busy = |what: &str| WireError::new(ErrorCode::Busy, what.to_owned());
+        let mine = Arc::clone(conn)
+            .try_acquire_owned()
+            .map_err(|_| busy("this connection has its most streams open"))?;
+        let daemon = Arc::clone(&self.streams)
+            .try_acquire_owned()
+            .map_err(|_| busy("fleetd has its most streams open"))?;
+        Ok((mine, daemon))
+    }
+
     /// Runs a `logs` or `wait` stream. A frame from the client while it runs breaks the
     /// protocol; the client closing ends the stream only. `false` if the connection is done.
     async fn stream<T: AsyncRead + AsyncWrite + Unpin>(
@@ -845,6 +903,13 @@ impl Daemon {
         follow: bool,
     ) -> bool {
         let idle = self.cfg.idle_timeout;
+        let Ok(_permit) = Arc::clone(&self.streams).try_acquire_owned() else {
+            let body = ResponseBody::Error(WireError::new(
+                ErrorCode::Busy,
+                "fleetd has its most streams open",
+            ));
+            return send(conn, &Response { id, body }, idle).await;
+        };
         if !self.sessions.contains(&session) {
             let body = ResponseBody::Error(self.not_dispatched(&session).await);
             return send(conn, &Response { id, body }, idle).await;
@@ -884,6 +949,42 @@ impl Daemon {
             }
         }
     }
+}
+
+/// What an acquire's blocking half hands back.
+enum Got {
+    Fresh(Unsent),
+    Again(fleet_proto::Grant),
+    Later(crate::leases::Wait),
+}
+
+fn opens_stream(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::Logs { .. } | RequestBody::Wait { .. } | RequestBody::JobWait { .. }
+    )
+}
+
+/// Raises the open-file limit to the hard limit, where the system allows it, and returns the
+/// limit in force.
+fn raise_nofile() -> u64 {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let now = getrlimit(Resource::Nofile);
+    let current = now.current.unwrap_or(u64::MAX);
+    // macOS refuses a limit above OPEN_MAX even when the hard limit is unlimited.
+    for want in [now.maximum.unwrap_or(1 << 20), 10_240] {
+        if want <= current {
+            break;
+        }
+        let raised = Rlimit {
+            current: Some(want),
+            maximum: now.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            return want;
+        }
+    }
+    current
 }
 
 /// A grant on its way to its client. Dropped before it is handed over, as when the
@@ -1025,6 +1126,15 @@ pub(crate) async fn refuse<T: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_file_limit_is_raised_toward_the_hard_limit() {
+        let before = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let now = raise_nofile();
+        let after = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        assert_eq!(after.current.unwrap_or(u64::MAX), now);
+        assert!(after.current.is_none() || after.current >= before.current);
+    }
 
     #[test]
     fn only_our_own_uid_may_connect() {

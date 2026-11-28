@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -32,8 +32,10 @@ const MAX_FILE: u64 = 16 << 20;
 /// How long a first queueing is remembered once its waiter has left: long enough for the hub to
 /// place the request again, too short to bank age for later.
 const REQUEUE_GRACE: Duration = Duration::from_secs(120);
-/// How many first queueings are remembered per client, so no client can crowd out another's.
+/// How many first queueings are remembered per client, so no client can crowd out another's,
+/// and for how many clients: a local peer can name itself anything, so the names are bounded.
 const FIRST_SEEN_PER_CLIENT: usize = 64;
+const FIRST_SEEN_CLIENTS: usize = 256;
 /// How many ended lease ids are remembered, so a renewal that comes late is told `expired`
 /// rather than `not_found`.
 const GONE_KEPT: usize = 1024;
@@ -109,6 +111,11 @@ struct Lease {
     /// out or is released, since its command may outlive the holder until it is fenced, but
     /// no renewal is granted.
     orphaned: bool,
+    /// The TTL its expiry was last set with, which its holder fences on.
+    ttl: Duration,
+    /// The process group of its command, as the holder reported it. On the holder's own
+    /// device the slot stays held while the group lives, whatever happened to the lease.
+    group: Option<u32>,
 }
 
 struct Waiter {
@@ -122,6 +129,9 @@ struct Waiter {
 /// What an acquire got.
 pub enum Acquired {
     Granted(Grant),
+    /// The lease the request's key already names, for a retry: its holder may be using it, so
+    /// it is never given back on the retry's account.
+    Again(Grant),
     /// No slot was free: the grant arrives through the [`Wait`].
     Waiting(Wait),
 }
@@ -171,12 +181,18 @@ impl Drop for Wait {
     }
 }
 
-/// The file's form of the leases.
+/// The file's form of the leases. Time left is kept as a duration, with the clocks it was
+/// taken on: on the same boot the boot clock, which counts suspend and is never set, measures
+/// what has passed since; after a reboot the wall clock does.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     generations: BTreeMap<ResourceName, u64>,
     leases: Vec<SavedLease>,
+    boot_id: Option<String>,
+    boottime_ms: Option<u64>,
+    /// Unix seconds.
+    written_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,9 +207,10 @@ struct SavedLease {
     client: String,
     key: IdempotencyKey,
     holder_hash: HolderHash,
-    /// Unix seconds.
-    expires_at: u64,
-    hold_until: u64,
+    left_ms: u64,
+    hold_left_ms: u64,
+    ttl_s: u64,
+    group: Option<u32>,
 }
 
 fn err(code: ErrorCode, message: impl Into<String>) -> WireError {
@@ -234,7 +251,13 @@ impl Leases {
             .collect();
         let saved = read_saved(&path)?;
         let now = Instant::now();
-        let now_unix = unix_now();
+        let boot = boot_id();
+        let passed = match (&saved.boot_id, saved.boottime_ms, boottime_ms()) {
+            (Some(was), Some(then), Some(at)) if Some(was) == boot.as_ref() => {
+                Duration::from_millis(at.saturating_sub(then))
+            }
+            _ => Duration::from_secs(unix_now().saturating_sub(saved.written_at)),
+        };
         let mut state = State {
             generations: vec![0; cfg.resources.len()],
             slots: cfg
@@ -254,7 +277,17 @@ impl Leases {
                 state.generations[i] = state.generations[i].max(*generation);
             }
         }
-        let ttl = cfg.leases.ttl;
+        let mut ids = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        for l in &saved.leases {
+            if !ids.insert(l.lease.clone()) || !keys.insert((l.client.clone(), l.key.clone())) {
+                return Err(io::Error::other(format!(
+                    "{}: lease {} is in it twice{RECOVER}",
+                    path.display(),
+                    l.lease
+                )));
+            }
+        }
         for l in saved.leases {
             let Some(i) = index(&l.resource) else {
                 tracing::warn!(lease = %l.lease, resource = %l.resource, "dropping a lease of a resource no longer configured");
@@ -268,8 +301,12 @@ impl Leases {
             if cell.is_some() {
                 continue;
             }
-            let left = Duration::from_secs(l.expires_at.saturating_sub(now_unix)).min(ttl);
-            let hold_left = Duration::from_secs(l.hold_until.saturating_sub(now_unix))
+            let ttl = Duration::from_secs(l.ttl_s);
+            let left = Duration::from_millis(l.left_ms)
+                .saturating_sub(passed)
+                .min(ttl);
+            let hold_left = Duration::from_millis(l.hold_left_ms)
+                .saturating_sub(passed)
                 .min(cfg.resources[i].max_hold);
             *cell = Some(l.lease.clone());
             state.leases.insert(
@@ -286,6 +323,8 @@ impl Leases {
                     expires: now + left,
                     hold_until: now + hold_left,
                     orphaned: false,
+                    ttl,
+                    group: l.group,
                 },
             );
         }
@@ -293,7 +332,7 @@ impl Leases {
             cfg,
             path,
             labels,
-            boot_id: boot_id(),
+            boot_id: boot,
             hash_key: std::collections::hash_map::RandomState::new(),
             state: Mutex::new(state),
         });
@@ -314,19 +353,32 @@ impl Leases {
     /// authenticated it.
     pub fn acquire(
         self: &Arc<Self>,
-        spec: AcquireSpec,
+        mut spec: AcquireSpec,
         client: &str,
         now: Instant,
     ) -> Result<Acquired, WireError> {
         let mut st = self.state();
         if let Some((id, lease)) = st.leases.iter().find(|(_, l)| l.key == spec.key) {
-            if lease.client != client {
+            // A key alone must not hand out another request's token.
+            if lease.client != client
+                || lease.holder.tick() != spec.holder.tick()
+                || self.resource(lease.resource).kind != spec.kind
+            {
                 return Err(err(
                     ErrorCode::Forbidden,
-                    "the key names another client's lease",
+                    "the key names a lease of another request",
                 ));
             }
-            return Ok(Acquired::Granted(self.grant_of(id, lease, now)));
+            return Ok(Acquired::Again(self.grant_of(id, lease, now)));
+        }
+        if let Some(cap) = self
+            .cfg
+            .leases
+            .max_class
+            .get(client)
+            .or_else(|| self.cfg.leases.max_class.get("*"))
+        {
+            spec.priority = spec.priority.max(*cap);
         }
         let matching: Vec<usize> = (0..self.cfg.resources.len())
             .filter(|&i| self.matches(i, &spec))
@@ -347,10 +399,20 @@ impl Leases {
                 "allow_clients of every matching resource leaves this client out",
             ));
         }
-        if self.is_local(&spec.holder) && !alive(&spec.holder) {
+        let local = self.is_local(&spec.holder);
+        if local && !alive(&spec.holder) {
             return Err(err(
                 ErrorCode::Forbidden,
                 "the holder is no live process on this device",
+            ));
+        }
+        if spec.kind.local_only() && !local {
+            return Err(err(
+                ErrorCode::Forbidden,
+                format!(
+                    "a {} lease is only for a holder on this device, which it checks by /proc",
+                    spec.kind
+                ),
             ));
         }
         let limits = &self.cfg.leases;
@@ -433,14 +495,30 @@ impl Leases {
         }
     }
 
-    /// Extends a lease by the TTL. A lease past its expiry is gone, `expired`, even if the
-    /// sweep has not yet taken it; one past `max_hold_s` keeps its expiry and is refused.
-    pub fn renew(&self, id: &LeaseId, token: &HolderToken, now: Instant) -> Result<u64, WireError> {
+    /// Extends a lease by the TTL, and records its command's process `group` when the holder
+    /// names one, returning its expiry and the TTL that set it. A lease past its expiry is
+    /// gone, `expired`, even if the sweep has not yet taken it; one past `max_hold_s` keeps its
+    /// expiry and is refused. A renewal that comes while the lease still has more than seven
+    /// eighths of its TTL left changes nothing and writes nothing: its holder still fences
+    /// in time, and a flood of renewals cannot hold the lock across syncs.
+    pub fn renew(
+        &self,
+        id: &LeaseId,
+        token: &HolderToken,
+        group: Option<u32>,
+        now: Instant,
+    ) -> Result<(u64, u32), WireError> {
         let mut st = self.state();
         let lease = held(&st, id, token)?;
         let (expires, hold_until, orphaned) = (lease.expires, lease.hold_until, lease.orphaned);
+        let group = group
+            .filter(|_| self.is_local(&lease.holder))
+            .or(lease.group);
+        let lease_ttl = lease.ttl;
         if expires <= now {
-            self.end(&mut st, id, now);
+            if !self.keeps_slot(lease) {
+                self.end(&mut st, id, now);
+            }
             return Err(err(
                 ErrorCode::Expired,
                 "the lease ran out before the renewal",
@@ -458,18 +536,32 @@ impl Leases {
                 "the lease has been held for max_hold_s; it will not be renewed",
             ));
         }
+        if group == st.leases[id].group
+            && expires.saturating_duration_since(now) >= lease_ttl / 8 * 7
+        {
+            return Ok((unix_at(expires, now), secs_u32(lease_ttl)));
+        }
         let ttl = self.cfg.leases.ttl;
-        let before = expires;
+        let before = (expires, lease_ttl, st.leases[id].group);
         if let Some(l) = st.leases.get_mut(id) {
             l.expires = now + ttl;
+            l.ttl = ttl;
+            l.group = group;
         }
         if let Err(e) = self.save(&st, now) {
             if let Some(l) = st.leases.get_mut(id) {
-                l.expires = before;
+                (l.expires, l.ttl, l.group) = before;
             }
             return Err(internal(&e));
         }
-        Ok(unix_now() + ttl.as_secs())
+        Ok((unix_now() + ttl.as_secs(), secs_u32(ttl)))
+    }
+
+    /// Whether a lease that has ended must keep its slot: its holder is on this device and
+    /// the process group it reported for its command still runs, so the slot is not given to
+    /// anyone else while that command could still use it.
+    fn keeps_slot(&self, lease: &Lease) -> bool {
+        self.is_local(&lease.holder) && lease.group.is_some_and(group_alive)
     }
 
     pub fn release(
@@ -505,7 +597,7 @@ impl Leases {
         let doomed: Vec<LeaseId> = st
             .leases
             .iter()
-            .filter(|(_, l)| l.expires <= now)
+            .filter(|(_, l)| l.expires <= now && !self.keeps_slot(l))
             .map(|(id, _)| id.clone())
             .collect();
         for id in doomed {
@@ -574,34 +666,46 @@ impl Leases {
         now: Instant,
     ) -> Result<Grant, WireError> {
         let slot = free_slot(st, i).ok_or_else(|| err(ErrorCode::Busy, "every slot is held"))?;
-        let id: LeaseId = format!("l-{}-{}", unix_now(), random_hex(8))
-            .parse()
-            .map_err(|_| err(ErrorCode::Internal, "could not mint a lease id"))?;
+        let minted = |what: &str| err(ErrorCode::Internal, format!("could not mint a {what}"));
+        let id: LeaseId = random_hex(8)
+            .and_then(|r| format!("l-{}-{r}", unix_now()).parse().ok())
+            .ok_or_else(|| minted("lease id"))?;
         let token: HolderToken = random_hex(16)
-            .parse()
-            .map_err(|_| err(ErrorCode::Internal, "could not mint a token"))?;
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| minted("token"))?;
+        let generation = st.generations[i].checked_add(1).ok_or_else(|| {
+            err(
+                ErrorCode::Internal,
+                "the resource's generation is exhausted",
+            )
+        })?;
         let mut h = self.hash_key.build_hasher();
         h.write(spec.holder.tick().as_bytes());
         let hash: HolderHash = format!("{:016x}", h.finish())
             .parse()
             .map_err(|_| err(ErrorCode::Internal, "could not hash the holder"))?;
-        st.generations[i] += 1;
+        let ttl = self.cfg.leases.ttl;
         let lease = Lease {
             resource: i,
             slot,
-            generation: st.generations[i],
+            generation,
             token,
             holder: spec.holder.clone(),
             client: client.to_owned(),
             key: spec.key.clone(),
             hash,
-            expires: now + self.cfg.leases.ttl,
+            expires: now + ttl,
             hold_until: now + self.resource(i).max_hold,
             orphaned: false,
+            ttl,
+            group: None,
         };
+        let before = st.generations[i];
+        st.generations[i] = generation;
         st.slots[i][slot as usize] = Some(id.clone());
         st.leases.insert(id.clone(), lease);
         if let Err(e) = self.save(st, now) {
+            st.generations[i] = before;
             st.slots[i][slot as usize] = None;
             st.leases.remove(&id);
             return Err(internal(&e));
@@ -632,7 +736,7 @@ impl Leases {
             slot: lease.slot,
             generation: lease.generation,
             expires_at: unix_at(lease.expires, now),
-            ttl_s: u32::try_from(self.cfg.leases.ttl.as_secs()).unwrap_or(u32::MAX),
+            ttl_s: secs_u32(lease.ttl),
             env,
         }
     }
@@ -702,8 +806,11 @@ impl Leases {
 
     /// Writes every lease, atomically and durably: a crash leaves the old file or the new one.
     fn save(&self, st: &State, now: Instant) -> io::Result<()> {
-        let now_unix = unix_now();
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let saved = Saved {
+            boot_id: self.boot_id.clone(),
+            boottime_ms: boottime_ms(),
+            written_at: unix_now(),
             generations: self
                 .cfg
                 .resources
@@ -724,8 +831,10 @@ impl Leases {
                     client: l.client.clone(),
                     key: l.key.clone(),
                     holder_hash: l.hash.clone(),
-                    expires_at: now_unix + l.expires.saturating_duration_since(now).as_secs(),
-                    hold_until: now_unix + l.hold_until.saturating_duration_since(now).as_secs(),
+                    left_ms: millis(l.expires.saturating_duration_since(now)),
+                    hold_left_ms: millis(l.hold_until.saturating_duration_since(now)),
+                    ttl_s: l.ttl.as_secs(),
+                    group: l.group,
                 })
                 .collect(),
         };
@@ -753,6 +862,16 @@ fn held<'a>(st: &'a State, id: &LeaseId, token: &HolderToken) -> Result<&'a Leas
 /// waiter left longer ago are forgotten, and a client that already has
 /// [`FIRST_SEEN_PER_CLIENT`] remembered gets no more, which costs only itself.
 fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> Instant {
+    if !st.first_seen.contains_key(client) && st.first_seen.len() >= FIRST_SEEN_CLIENTS {
+        let oldest = st
+            .first_seen
+            .iter()
+            .min_by_key(|(_, of)| of.values().map(|s| s.first).min())
+            .map(|(c, _)| c.clone());
+        if let Some(c) = oldest {
+            st.first_seen.remove(&c);
+        }
+    }
     let of = st.first_seen.entry(client.to_owned()).or_default();
     of.retain(|_, seen| {
         seen.left
@@ -806,44 +925,79 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-/// `n` bytes from the OS's random source, as lowercase hex.
-fn random_hex(n: usize) -> String {
-    let mut bytes = vec![0u8; n];
-    // A machine whose random source fails cannot run TLS either; there is no weaker fallback.
-    getrandom::getrandom(&mut bytes).expect("the OS random source failed");
-    bytes
-        .iter()
-        .fold(String::with_capacity(2 * n), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+fn secs_u32(d: Duration) -> u32 {
+    u32::try_from(d.as_secs()).unwrap_or(u32::MAX)
 }
 
+/// `n` bytes from the OS's random source, as lowercase hex; `None` when it fails, which fails
+/// the grant rather than mint a guessable token.
+fn random_hex(n: usize) -> Option<String> {
+    let mut bytes = vec![0u8; n];
+    getrandom::getrandom(&mut bytes).ok()?;
+    Some(
+        bytes
+            .iter()
+            .fold(String::with_capacity(2 * n), |mut out, b| {
+                let _ = write!(out, "{b:02x}");
+                out
+            }),
+    )
+}
+
+/// How to recover from a leases file that will not load. Moving it aside would restart every
+/// resource's generation, so whatever checks `FLEET_LEASE_GEN` could take an old holder for a
+/// new one.
+const RECOVER: &str = "; fleetd will not start without it. Restore it from a backup, or, \
+     after stopping every command that holds a lease of this device, replace it with \
+     {\"generations\": {...}, \"leases\": [], \"written_at\": 0} listing each resource with a \
+     generation above any its holders saw";
+
 fn read_saved(path: &Path) -> io::Result<Saved> {
-    let file = match std::fs::File::open(path) {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow())
+        .open(path);
+    let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
-        Err(e) => return Err(e),
+        Err(e) => {
+            return Err(io::Error::other(format!(
+                "{}: {e}{RECOVER}",
+                path.display()
+            )));
+        }
     };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != crate::own_uid() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{}: must be a regular file of fleetd's user with mode 0600{RECOVER}",
+            path.display()
+        )));
+    }
     let mut buf = Vec::new();
     file.take(MAX_FILE + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_FILE {
         return Err(io::Error::other(format!("{}: too large", path.display())));
     }
-    serde_json::from_slice(&buf).map_err(|e| {
-        io::Error::other(format!(
-            "{}: {e}; move it aside to start without its leases",
-            path.display()
-        ))
-    })
+    serde_json::from_slice(&buf)
+        .map_err(|e| io::Error::other(format!("{}: {e}{RECOVER}", path.display())))
+}
+
+fn nofollow() -> i32 {
+    rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
 }
 
 fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
+    // A leftover of a crash, never followed: the new file is created afresh.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(nofollow())
         .mode(0o600)
         .open(&tmp)?;
     file.write_all(bytes)?;
@@ -870,6 +1024,32 @@ fn alive(holder: &Holder) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn alive(_holder: &Holder) -> bool {
     true
+}
+
+/// Whether any process of group `pgid` still runs.
+fn group_alive(pgid: u32) -> bool {
+    i32::try_from(pgid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|p| {
+            !matches!(
+                rustix::process::test_kill_process_group(p),
+                Err(rustix::io::Errno::SRCH)
+            )
+        })
+}
+
+/// The boot clock, which counts time suspended and is never set, in milliseconds.
+#[cfg(target_os = "linux")]
+fn boottime_ms() -> Option<u64> {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let ms = u64::try_from(t.tv_sec).ok()?.checked_mul(1000)?;
+    ms.checked_add(u64::try_from(t.tv_nsec).ok()? / 1_000_000)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boottime_ms() -> Option<u64> {
+    None
 }
 
 fn boot_id() -> Option<String> {

@@ -6,6 +6,11 @@
 //! the priority class, its claim as the issue, and the configured repository as the project.
 //! Each lease is recorded under its holder in `$HARNESS_STATE/leases/`, so the runner can
 //! release what a tick still holds when the tick ends.
+//!
+//! The command runs under a keeper, `harness lease keep`, which leads the command's process
+//! group and kills the whole group once the renewer that started it is gone, however it died:
+//! on Linux the parent-death signal tells it at once, elsewhere it sees its parent change
+//! within a fifth of a second. So a command never outlives the renewals that fence it.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -37,8 +42,15 @@ const EXIT_USAGE: u8 = 2;
 const WRAP_UP_S: u64 = 300;
 /// How long the runner gives a command it stops at a tick's end before it kills it.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How often the keeper looks at its parent where no parent-death signal exists.
+const KEEP_POLL: Duration = Duration::from_millis(200);
 
-/// The keys read from the environment, else harness.env.
+/// What the holder's identity comes from: harness.env first, so a tick cannot pick its state
+/// directory or repository, and with it its slot record and project, from its environment.
+const IDENTITY_KEYS: [&str; 3] = ["HARNESS_STATE", "GH_REPO", "TARGET_REPO"];
+
+/// The keys read, the identity keys from harness.env first, the rest from the environment
+/// first.
 const KEYS: [&str; 8] = [
     "HARNESS_STATE",
     "GH_REPO",
@@ -52,12 +64,14 @@ const KEYS: [&str; 8] = [
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Reads HARNESS_STATE, GH_REPO, TARGET_REPO, TICK_BUDGET_MIN, LONG_TICK_BUDGET_MIN, LONG_LABEL,
-FLEET_CONFIG and LEASE_WAIT_S from the environment, else harness.env, and the devices from
-fleet.toml ($FLEET_CONFIG, else $HARNESS_INSTANCE_DIR/fleet.toml), else this host's fleetd.
-`run` exits with the command's status, 75 when no lease could be had or the tick should not use
-the one it got (it then pauses), 76 when the lease was lost and the command stopped, 1 on another
-failure and 2 when this runs under no tick.")]
+Reads HARNESS_STATE, GH_REPO and TARGET_REPO from harness.env, else the environment;
+TICK_BUDGET_MIN, LONG_TICK_BUDGET_MIN, LONG_LABEL, FLEET_CONFIG and LEASE_WAIT_S from the
+environment, else harness.env; and the devices from fleet.toml ($FLEET_CONFIG, else
+$HARNESS_INSTANCE_DIR/fleet.toml), else this host's fleetd. `run` exits with the command's
+status. When no lease could be had, or the tick should not use the one it got, it writes a line
+starting `harness lease: pause:` to stderr and exits 75; when the lease was lost and the command
+stopped, `harness lease: fenced:` and 76. Those lines, not the codes, tell its own outcomes from
+a command's. It exits 1 on another failure and 2 when it runs under no tick.")]
 pub struct Args {
     #[command(subcommand)]
     command: Sub,
@@ -84,11 +98,22 @@ enum Sub {
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<OsString>,
     },
-    /// Stop what runs under the leases slot N's tick still holds and release them: the runner
-    /// does this when the tick ends.
+    /// Stop what runs under leases and release them: those slot N's tick still holds, which the
+    /// runner does when the tick ends, or with `--gone` those whose renewer is gone, which
+    /// `run` does first, on a fleet device included.
     Release {
+        #[arg(long, required_unless_present = "gone", conflicts_with = "gone")]
+        slot: Option<u32>,
         #[arg(long)]
-        slot: u32,
+        gone: bool,
+    },
+    /// Internal: lead the command's process group and kill it once process PARENT is gone.
+    #[command(hide = true)]
+    Keep {
+        #[arg(long)]
+        parent: u32,
+        #[arg(last = true, required = true, value_name = "CMD")]
+        cmd: Vec<OsString>,
     },
 }
 
@@ -123,14 +148,16 @@ pub fn run(args: &Args) -> ExitCode {
             };
             runtime.block_on(run_leased(&lookup, &ask, cmd))
         }
-        Sub::Release { slot } => runtime.block_on(release_slot(&lookup, *slot)),
+        Sub::Release { slot, gone } => runtime.block_on(release(&lookup, *slot, *gone)),
+        Sub::Keep { parent, cmd } => runtime.block_on(keep(*parent, cmd)),
     };
     ExitCode::from(code)
 }
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// A key from the environment, else harness.env; empty counts as unset.
+/// A key from harness.env for the identity keys, else the environment, and the other way
+/// round for the rest; empty counts as unset.
 fn config_lookup() -> impl Fn(&str) -> Option<String> {
     let file = harness_home()
         .map(|home| {
@@ -141,10 +168,13 @@ fn config_lookup() -> impl Fn(&str) -> Option<String> {
         })
         .unwrap_or_default();
     move |key: &str| {
-        std::env::var(key)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| file.get(key).cloned().filter(|v| !v.is_empty()))
+        let from_env = || std::env::var(key).ok().filter(|v| !v.is_empty());
+        let from_file = || file.get(key).cloned().filter(|v| !v.is_empty());
+        if IDENTITY_KEYS.contains(&key) {
+            from_file().or_else(from_env)
+        } else {
+            from_env().or_else(from_file)
+        }
     }
 }
 
@@ -186,6 +216,8 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
     let Some(state) = state_dir(lookup) else {
         return fail(EXIT_USAGE, "no state directory: set HARNESS_STATE");
     };
+    // What earlier commands left under leases whose renewer died goes first.
+    release_gone(&state, registry(lookup).ok().as_ref()).await;
     let session_tick = os_env("FLEET_SESSION_TICK").map(PathBuf::from);
     let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get().unsigned_abs());
     let tick = match ticks::enclosing(&state, session_tick.as_deref(), parent) {
@@ -226,7 +258,10 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         project,
         issue,
     };
-    let key = match format!("{}:{}", holder.tick(), random_hex()).parse() {
+    let Some(random) = random_hex() else {
+        return fail(EXIT_FAILED, "the OS random source failed");
+    };
+    let key = match format!("{}:{random}", holder.tick()).parse() {
         Ok(k) => k,
         Err(e) => return fail(EXIT_FAILED, format!("the request key: {e}")),
     };
@@ -249,7 +284,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
             return fail(
                 EXIT_NO_LEASE,
                 format!(
-                    "waiting on {}: no slot within {}s{}; post the pause with the resume recipe and end the tick",
+                    "pause: waiting on {}: no slot within {}s{}; post the pause with the resume recipe and end the tick",
                     ask.kind,
                     ask.wait.as_secs(),
                     if noted {
@@ -263,12 +298,15 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         Err(e) => return fail(EXIT_FAILED, format!("{}: {}", e.code, e.message)),
     };
     let holder_dir = holder_dir(&state, &tick);
+    let me = std::process::id();
     let record = Record {
         device: held.device.name.to_string(),
         lease: held.grant.lease.clone(),
         token: held.grant.token.clone(),
         pid: None,
         start_ticks: None,
+        renewer: me,
+        renewer_start: ticks::start_of(me),
     };
     if let Err(e) = write_record(&holder_dir, &record) {
         let mut held = held;
@@ -285,7 +323,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         remove_record(&holder_dir, &record.lease);
         return fail(
             EXIT_NO_LEASE,
-            format!("{why}; post the pause with the resume recipe and end the tick"),
+            format!("pause: {why}; post the pause with the resume recipe and end the tick"),
         );
     }
     // The checks above can take a while; the command starts with the whole TTL ahead.
@@ -296,7 +334,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         return fail(
             EXIT_NO_LEASE,
             format!(
-                "the lease ended before the command started ({}: {}); post the pause with the resume recipe and end the tick",
+                "pause: the lease ended before the command started ({}: {}); post the pause with the resume recipe and end the tick",
                 e.code, e.message
             ),
         );
@@ -311,8 +349,26 @@ async fn run_held(
     holder_dir: &Path,
     mut record: Record,
 ) -> u8 {
-    let mut command = tokio::process::Command::new(&cmd[0]);
-    command.args(&cmd[1..]);
+    // The keeper is this binary, and leads the group the command runs in.
+    let me = match std::env::current_exe() {
+        Ok(me) => me,
+        Err(e) => {
+            let mut held = held;
+            held.release().await;
+            remove_record(holder_dir, &record.lease);
+            return fail(EXIT_FAILED, format!("finding this binary: {e}"));
+        }
+    };
+    let mut command = tokio::process::Command::new(me);
+    command
+        .args([
+            "lease",
+            "keep",
+            "--parent",
+            &std::process::id().to_string(),
+            "--",
+        ])
+        .args(cmd);
     let child = match fleet::lease::spawn(command, &held) {
         Ok(c) => c,
         Err(e) => {
@@ -344,7 +400,7 @@ async fn run_held(
         Ended::Fenced(e) => fail(
             EXIT_FENCED,
             format!(
-                "the lease was lost ({}: {}); the command was stopped",
+                "fenced: the lease was lost ({}: {}); the command was stopped",
                 e.code, e.message
             ),
         ),
@@ -472,9 +528,12 @@ struct Record {
     device: String,
     lease: LeaseId,
     token: HolderToken,
-    /// The command, once started.
+    /// The keeper that leads the command's group, once started.
     pid: Option<u32>,
     start_ticks: Option<u64>,
+    /// The `harness lease run` that renews it: once it is gone, so is the lease.
+    renewer: u32,
+    renewer_start: Option<u64>,
 }
 
 fn holder_dir(state: &Path, tick: &Enclosing) -> PathBuf {
@@ -507,16 +566,45 @@ fn remove_record(dir: &Path, lease: &LeaseId) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// `harness lease release --slot N`: everything a slot's ended tick left under a lease.
-async fn release_slot(lookup: Lookup<'_>, slot: u32) -> u8 {
+/// `harness lease release`: with `slot`, everything a slot's ended tick left under a lease;
+/// with `gone`, what every holder left whose renewer is gone.
+async fn release(lookup: Lookup<'_>, slot: Option<u32>, gone: bool) -> u8 {
     let Some(state) = state_dir(lookup) else {
         return fail(EXIT_USAGE, "no state directory: set HARNESS_STATE");
     };
+    let registry = registry(lookup).ok();
+    if gone {
+        return release_gone(&state, registry.as_ref()).await;
+    }
+    let Some(slot) = slot else { return EXIT_USAGE };
     let dir = state.join("leases").join(format!("slot{slot}"));
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    release_in(&dir, registry.as_ref(), |_| true).await
+}
+
+/// Releases the records of every holder directory whose renewer is gone.
+async fn release_gone(state: &Path, registry: Option<&Registry>) -> u8 {
+    let Ok(holders) = std::fs::read_dir(state.join("leases")) else {
         return 0;
     };
-    let registry = registry(lookup).ok();
+    let mut code = 0;
+    for holder in holders.take(256).flatten() {
+        let gone = |r: &Record| {
+            r.renewer_start
+                .is_none_or(|s| ticks::start_of(r.renewer) != Some(s))
+        };
+        code = code.max(release_in(&holder.path(), registry, gone).await);
+    }
+    code
+}
+
+/// Stops the command of each record in `dir` that `pick` takes, and releases its lease once
+/// the command's whole group is gone. A group that will not go keeps its record, and on its
+/// own device fleetd keeps its slot held while it runs, so it is never another's meanwhile.
+async fn release_in(dir: &Path, registry: Option<&Registry>, pick: impl Fn(&Record) -> bool) -> u8 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut code = 0;
     for entry in entries.take(256).flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "json") {
@@ -530,12 +618,21 @@ async fn release_slot(lookup: Lookup<'_>, slot: u32) -> u8 {
             let _ = std::fs::remove_file(&path);
             continue;
         };
-        if let (Some(pid), Some(start)) = (record.pid, record.start_ticks) {
-            stop(pid, start).await;
+        if !pick(&record) {
+            continue;
         }
-        if let Some(device) = registry
-            .as_ref()
-            .and_then(|r| r.devices.iter().find(|d| d.name.as_str() == record.device))
+        if let (Some(pid), Some(start)) = (record.pid, record.start_ticks)
+            && !stop(pid, start).await
+        {
+            eprintln!(
+                "harness lease: the command of {} still runs after KILL; its lease is kept",
+                record.lease
+            );
+            code = EXIT_FAILED;
+            continue;
+        }
+        if let Some(device) =
+            registry.and_then(|r| r.devices.iter().find(|d| d.name.as_str() == record.device))
         {
             fleet::lease::release_once(device, &record.lease, &record.token).await;
         }
@@ -545,30 +642,109 @@ async fn release_slot(lookup: Lookup<'_>, slot: u32) -> u8 {
         );
         let _ = std::fs::remove_file(&path);
     }
-    let _ = std::fs::remove_dir(&dir);
-    0
+    let _ = std::fs::remove_dir(dir);
+    code
 }
 
-/// TERM, then KILL after a grace, to the process group a command led, if it is still the
-/// process recorded.
-async fn stop(pid: u32, start: u64) {
+/// Stops the process group the keeper `pid` led: TERM, a grace, then KILL, and waits for every
+/// member to go. `true` once none is left. While any member lives the group's id cannot be
+/// reused, so a group still there is the command's; a leader running with another start time
+/// is a reused pid, and the command's group is gone.
+async fn stop(pid: u32, start: u64) -> bool {
     let Some(pgid) = i32::try_from(pid)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
     else {
-        return;
+        return true;
     };
-    if ticks::start_of(pid) != Some(start) {
-        return;
+    if ticks::start_of(pid).is_some_and(|s| s != start) {
+        return true;
     }
-    let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM);
-    let deadline = tokio::time::Instant::now() + STOP_GRACE;
-    while tokio::time::Instant::now() < deadline && ticks::start_of(pid) == Some(start) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let alive = || {
+        !matches!(
+            rustix::process::test_kill_process_group(pgid),
+            Err(rustix::io::Errno::SRCH)
+        )
+    };
+    for signal in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
+        if !alive() {
+            return true;
+        }
+        let _ = rustix::process::kill_process_group(pgid, signal);
+        let deadline = tokio::time::Instant::now() + STOP_GRACE;
+        while tokio::time::Instant::now() < deadline && alive() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
-    if ticks::start_of(pid) == Some(start) {
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    !alive()
+}
+
+/// `harness lease keep`: runs `cmd` in this process's group, which it leads, mirrors its exit,
+/// and kills the whole group, itself included, once `parent`, the renewer, is no longer its
+/// parent. TERM, INT and HUP are caught, so the keeper outlives a signal its command gets, as
+/// the group does, and goes on watching.
+async fn keep(parent: u32, cmd: &[OsString]) -> u8 {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut usr1), Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+        signal(SignalKind::user_defined1()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::hangup()),
+    ) else {
+        kill_own_group();
+        return EXIT_FAILED;
+    };
+    // The kernel's word on the parent's death, at once, where there is one. It is caught above,
+    // and the parent is checked after it is set, so a parent that died before is noticed too.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::USR1));
+    let parent_is = || {
+        rustix::process::getppid()
+            .is_some_and(|p| p.as_raw_nonzero().get().unsigned_abs() == parent)
+    };
+    if !parent_is() {
+        kill_own_group();
+        return EXIT_FAILED;
     }
+    let mut child = match tokio::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("harness lease: starting {}: {e}", cmd[0].to_string_lossy());
+            return 127;
+        }
+    };
+    let mut poll = tokio::time::interval(KEEP_POLL);
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                use std::os::unix::process::ExitStatusExt;
+                return match status.map(|s| (s.code(), s.signal())) {
+                    Ok((Some(code), _)) => u8::try_from(code).unwrap_or(EXIT_FAILED),
+                    Ok((None, Some(sig))) => u8::try_from(128 + sig).unwrap_or(EXIT_FAILED),
+                    _ => EXIT_FAILED,
+                };
+            }
+            _ = usr1.recv() => kill_own_group(),
+            _ = poll.tick() => {
+                if !parent_is() {
+                    kill_own_group();
+                }
+            }
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+}
+
+fn kill_own_group() {
+    let _ = rustix::process::kill_process_group(
+        rustix::process::getpgrp(),
+        rustix::process::Signal::KILL,
+    );
 }
 
 static CLAIMING: LazyLock<Regex> = LazyLock::new(|| {
@@ -653,12 +829,13 @@ fn has_label(repo: &str, issue: u64, label: &str) -> bool {
     })
 }
 
-fn random_hex() -> String {
+/// Eight bytes from the OS's random source, as hex; `None` when it fails, since a key of
+/// zeros would name every other failed request's lease too.
+fn random_hex() -> Option<String> {
     let mut bytes = [0u8; 8];
-    // Uniqueness, not secrecy: the key is the tick's identity and a value no retry repeats.
-    let _ = getrandom::getrandom(&mut bytes);
-    bytes.iter().fold(String::new(), |mut out, b| {
+    getrandom::getrandom(&mut bytes).ok()?;
+    Some(bytes.iter().fold(String::new(), |mut out, b| {
         let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
         out
-    })
+    }))
 }

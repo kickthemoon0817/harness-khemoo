@@ -157,13 +157,4 @@ impl Op {
             Op::Dispatch | Op::Cancel => Role::Dispatch,
         }
     }
-
-    /// The protocol revision that added this request. A hub sends it only to a device whose
-    /// hello names that revision or later, and fleetd answers it only for such a client.
-    pub fn revision(self) -> u32 {
-        match self {
-            Op::Status | Op::Sessions | Op::Logs | Op::Wait | Op::Dispatch | Op::Cancel => 0,
-            _ => crate::LEASE_REVISION,
-        }
-    }
 }

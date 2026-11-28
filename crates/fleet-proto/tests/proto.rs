@@ -591,27 +591,26 @@ fn invalid_values_fail_decoding() {
 fn role_permissions() {
     // monitor ⊂ lease ⊂ dispatch.
     let table = [
-        (Op::Status, Role::Monitor, 0),
-        (Op::Sessions, Role::Monitor, 0),
-        (Op::Logs, Role::Monitor, 0),
-        (Op::Wait, Role::Monitor, 0),
-        (Op::Dispatch, Role::Dispatch, 0),
-        (Op::Cancel, Role::Dispatch, 0),
-        (Op::Leases, Role::Monitor, 2),
-        (Op::LeaseAcquire, Role::Lease, 2),
-        (Op::LeaseRenew, Role::Lease, 2),
-        (Op::LeaseRelease, Role::Lease, 2),
-        (Op::Jobs, Role::Monitor, 2),
-        (Op::JobSubmit, Role::Lease, 2),
-        (Op::JobStatus, Role::Monitor, 2),
-        (Op::JobWait, Role::Monitor, 2),
-        (Op::JobCancel, Role::Lease, 2),
-        (Op::Records, Role::Monitor, 2),
+        (Op::Status, Role::Monitor),
+        (Op::Sessions, Role::Monitor),
+        (Op::Logs, Role::Monitor),
+        (Op::Wait, Role::Monitor),
+        (Op::Dispatch, Role::Dispatch),
+        (Op::Cancel, Role::Dispatch),
+        (Op::Leases, Role::Monitor),
+        (Op::LeaseAcquire, Role::Lease),
+        (Op::LeaseRenew, Role::Lease),
+        (Op::LeaseRelease, Role::Lease),
+        (Op::Jobs, Role::Monitor),
+        (Op::JobSubmit, Role::Lease),
+        (Op::JobStatus, Role::Monitor),
+        (Op::JobWait, Role::Monitor),
+        (Op::JobCancel, Role::Lease),
+        (Op::Records, Role::Monitor),
     ];
     assert_eq!(table.len(), Op::ALL.len());
-    for (op, least, revision) in table {
+    for (op, least) in table {
         assert_eq!(op.required_role(), least, "{op:?}");
-        assert_eq!(op.revision(), revision, "{op:?}");
         for role in [Role::Monitor, Role::Lease, Role::Dispatch] {
             assert_eq!(role.permits(op), role >= least, "{role} {op:?}");
         }
@@ -959,6 +958,7 @@ fn lease_requests_have_the_documented_wire_form() {
     let token = "0123456789abcdef0123456789abcdef";
     for body in [
         json!({"op": "lease_renew", "lease": "l-1-ab", "token": token}),
+        json!({"op": "lease_renew", "lease": "l-1-ab", "token": token, "group": 4242}),
         json!({"op": "lease_release", "lease": "l-1-ab", "token": token}),
         json!({"op": "leases"}),
         json!({"op": "jobs"}),
@@ -974,7 +974,6 @@ fn lease_requests_have_the_documented_wire_form() {
         let frame = json!({"id": 1, "body": body});
         let req: Request =
             serde_json::from_value(frame.clone()).unwrap_or_else(|e| panic!("{frame}: {e}"));
-        assert_eq!(req.body.op().revision(), 2);
         round_trip(&req);
     }
     // The wait and the token are bounded; a holder names no more than its fields.
@@ -1016,7 +1015,7 @@ fn lease_responses_round_trip_and_a_grant_names_its_resource_kind_apart_from_its
     assert_eq!(serde_json::to_value(&resp).unwrap(), grant);
     for body in [
         json!({"kind": "waiting"}),
-        json!({"kind": "renewed", "lease": "l-1", "expires_at": 5}),
+        json!({"kind": "renewed", "lease": "l-1", "expires_at": 5, "ttl_s": 120}),
         json!({"kind": "released", "lease": "l-1"}),
         json!({"kind": "leases", "resources": [{"name": "gpu0", "kind": "gpu", "slots": 2,
             "held": 1, "waiting": 0, "labels": {"vram_gb": "24"}, "max_hold_s": 86400}],

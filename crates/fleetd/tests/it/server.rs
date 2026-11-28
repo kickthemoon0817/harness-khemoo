@@ -499,3 +499,70 @@ async fn from_revision_2_requests_run_side_by_side_on_one_connection() {
     }
     running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_are_capped_per_connection_and_daemon_wide_and_leave_room_for_requests() {
+    let dir = TempDir::new();
+    let root = dir.mkdir("root");
+    let agent = dir.script("agent", "exec sleep 60\n");
+    let toml = base_config(&dir)
+        .replace("kill_grace_s = 1\n", "kill_grace_s = 1\nmax_streams = 5\n")
+        + &adapter("a", &agent, &[], &root, "");
+    let running = start(&toml).await;
+    let (mut a, _) = connect(&running, Role::Dispatch).await;
+    let id = dispatch(
+        &mut a,
+        json!({"adapter": "a", "workdir": root, "prompt": "p"}),
+    )
+    .await
+    .unwrap();
+    let wait = |n: u64| json!({"id": n, "body": {"op": "wait", "session": id}});
+    for n in 10..14 {
+        a.send(&wait(n)).await.unwrap();
+    }
+    a.send(&wait(14)).await.unwrap();
+    let mut refused = None;
+    while refused.is_none() {
+        let resp = next(&mut a).await;
+        if resp.id == 14 {
+            refused = Some(resp);
+        }
+    }
+    assert_eq!(
+        error_code(&refused.unwrap().body),
+        "busy",
+        "a fifth stream on one connection"
+    );
+    // Another connection gets the daemon's last stream, and no more.
+    let (mut b, _) = connect(&running, Role::Dispatch).await;
+    b.send(&wait(20)).await.unwrap();
+    b.send(&wait(21)).await.unwrap();
+    let mut code = None;
+    while code.is_none() {
+        let resp = next(&mut b).await;
+        if resp.id == 21 {
+            code = Some(error_code(&resp.body));
+        }
+    }
+    assert_eq!(code, Some("busy"), "past max_streams daemon-wide");
+    // Short requests are still answered.
+    b.send(&json!({"id": 22, "body": {"op": "status"}}))
+        .await
+        .unwrap();
+    loop {
+        let resp = next(&mut b).await;
+        if resp.id == 22 {
+            assert!(matches!(resp.body, ResponseBody::Status(_)));
+            break;
+        }
+    }
+    b.send(&json!({"id": 23, "body": {"op": "cancel", "session": id}}))
+        .await
+        .unwrap();
+    loop {
+        if next(&mut b).await.id == 23 {
+            break;
+        }
+    }
+    running.shutdown().await;
+}

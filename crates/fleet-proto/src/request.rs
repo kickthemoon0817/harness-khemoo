@@ -54,7 +54,14 @@ pub enum RequestBody {
     /// and then `granted`; `busy` when no slot freed within `wait_s`.
     LeaseAcquire(AcquireSpec),
     /// Revision 2. Answered by one `renewed` frame; `expired` once the lease has run out.
-    LeaseRenew { lease: LeaseId, token: HolderToken },
+    /// `group` is the process group of the command the lease is for, once it runs: fleetd on
+    /// the holder's own device keeps the slot held while that group lives.
+    LeaseRenew {
+        lease: LeaseId,
+        token: HolderToken,
+        #[serde(default)]
+        group: Option<u32>,
+    },
     /// Revision 2. Answered by one `released` frame.
     LeaseRelease { lease: LeaseId, token: HolderToken },
     /// Revision 2. Answered by one `jobs` frame.

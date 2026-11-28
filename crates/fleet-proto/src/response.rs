@@ -101,10 +101,12 @@ pub enum ResponseBody {
     Waiting {},
     /// Revision 2: the lease an acquire got.
     Granted(Grant),
-    /// Revision 2: the lease's new expiry, in Unix seconds.
+    /// Revision 2: the lease's expiry, in Unix seconds, and the TTL the holder fences on from
+    /// now: the device's, which may differ from the grant's after it was reconfigured.
     Renewed {
         lease: LeaseId,
         expires_at: u64,
+        ttl_s: u32,
     },
     Released {
         lease: LeaseId,

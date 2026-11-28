@@ -410,7 +410,7 @@ async fn connections_past_max_handshakes_are_dropped_at_once() {
 async fn a_lease_certificate_leases_as_its_common_name() {
     let pki = Pki::new();
     let toml =
-        pki.config("") + "\n[resources.gpu0]\nkind = \"gpu\"\nallow_clients = [\"tls:hub-b\"]\n";
+        pki.config("") + "\n[resources.gpu0]\nkind = \"docker\"\nallow_clients = [\"tls:hub-b\"]\n";
     let running = start(&toml).await;
     let addr = running.tls_addr().unwrap();
     let named = |cn: &str| {
@@ -426,7 +426,7 @@ async fn a_lease_certificate_leases_as_its_common_name() {
         (cert.pem(), key.serialize_pem())
     };
     let acquire = |key: &str| {
-        json!({"op": "lease_acquire", "kind": "gpu", "priority": "work", "key": key,
+        json!({"op": "lease_acquire", "kind": "docker", "priority": "work", "key": key,
             "holder": {"boot_id": "b", "pid": 100, "start_ticks": 1, "project": "p"}})
     };
 

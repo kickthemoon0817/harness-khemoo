@@ -13,9 +13,9 @@ use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
 use fleet_proto::{
-    AcquireSpec, ErrorCode, Grant, Holder, IdempotencyKey, LabelMatch, LeaseId, LeaseInfo,
-    Priority, RequestBody, ResourceInfo, ResourceKind, ResponseBody, Role, WaitSecs, WireError,
-    check_grant_env,
+    AcquireSpec, DeviceName, ErrorCode, Grant, Holder, IdempotencyKey, LabelMatch, LeaseId,
+    LeaseInfo, Priority, RequestBody, ResourceInfo, ResourceKind, ResponseBody, Role, WaitSecs,
+    WireError, check_grant_env,
 };
 use rustix::process::{Pid, Signal};
 use tokio::process::{Child, Command};
@@ -26,7 +26,8 @@ use crate::client::unexpected;
 use crate::mux::Mux;
 use crate::registry::{Device, Timeouts, Transport};
 
-/// The longest one device is waited on before the request is placed again.
+/// The longest one device is waited on before the request is placed again; a quarter of the
+/// whole wait when that is shorter, so a request is placed again a few times.
 const WAIT_SLICE: Duration = Duration::from_secs(60);
 /// The pause between renewals that failed without an answer.
 const RETRY: Duration = Duration::from_secs(2);
@@ -61,7 +62,6 @@ pub struct Probe<'a> {
     pub device: &'a Device,
     pub local: bool,
     pub resources: Vec<ResourceInfo>,
-    pub leases: Vec<LeaseInfo>,
 }
 
 /// `fleet leases`: each device's resources and leases, asked at `role`, which decides how
@@ -131,15 +131,17 @@ pub async fn acquire<'a>(
         ErrorCode::NotFound,
         format!("no device offers a {} resource that matches", want.kind),
     );
+    // The device waited on, kept across placements while it answers, so the waiter keeps the
+    // age fleetd remembers there.
+    let mut waited_on: Option<&DeviceName> = None;
     loop {
         let mut probes = Vec::new();
         for &device in &candidates {
             match list(device, timeouts, Role::Monitor).await {
-                Ok((resources, leases)) => probes.push(Probe {
+                Ok((resources, _)) => probes.push(Probe {
                     device,
                     local: is_local(device),
                     resources,
-                    leases,
                 }),
                 Err(e) => why = e,
             }
@@ -152,16 +154,36 @@ pub async fn acquire<'a>(
             }
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        let Some(&best) = order.first() else {
-            return Err(why);
-        };
         if left.is_zero() {
             return Err(why);
         }
-        match ask(probes[best].device, timeouts, want, left.min(WAIT_SLICE)).await {
+        let target = waited_on
+            .and_then(|name| {
+                order
+                    .iter()
+                    .copied()
+                    .find(|&i| &probes[i].device.name == name)
+            })
+            .or_else(|| order.first().copied());
+        let Some(target) = target else {
+            return Err(why);
+        };
+        let device = probes[target].device;
+        waited_on = Some(&device.name);
+        let started = Instant::now();
+        let slice = (want.wait / 4).clamp(Duration::from_secs(1), WAIT_SLICE);
+        match ask(device, timeouts, want, left.min(slice)).await {
             Ok(held) => return Ok(held),
             Err(e) if e.code == ErrorCode::Busy => why = e,
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Another device may serve it; a device that fails at once is not retried in
+                // a tight loop.
+                why = e;
+                waited_on = None;
+                let pause = RETRY.saturating_sub(started.elapsed());
+                tokio::time::sleep(pause.min(deadline.saturating_duration_since(Instant::now())))
+                    .await;
+            }
         }
     }
 }
@@ -262,10 +284,9 @@ impl Held<'_> {
                 Ended::Exited,
             );
         };
-        let ttl = Duration::from_secs(self.grant.ttl_s.into());
-        let every = ttl / 4;
-        let fence_after = ttl / 2;
-        let grace = (ttl / 4).min(MAX_GRACE);
+        let group = u32::try_from(pgid.as_raw_nonzero().get()).ok();
+        let mut ttl = Duration::from_secs(self.grant.ttl_s.into());
+        let (mut every, mut fence_after, mut grace) = timings(ttl);
         let mut last_ok = self.renewed;
         let mut last_ok_wall = self.renewed_wall;
         let mut next = self.renewed + every;
@@ -311,15 +332,27 @@ impl Held<'_> {
                     }
                     let attempt = Instant::now();
                     let attempt_wall = SystemTime::now();
-                    let limit = (last_ok + fence_after).saturating_duration_since(attempt);
-                    match timeout(limit, self.renew(timeouts)).await {
-                        Ok(Ok(())) => {
+                    // A sixteenth of the TTL, so a stalled connection is dropped and several
+                    // attempts on new ones fit before the fence.
+                    let try_for = retry_after(ttl);
+                    let per_try = try_for
+                        .min(timeouts.request)
+                        .min((last_ok + fence_after).saturating_duration_since(attempt));
+                    match timeout(per_try, self.renew(timeouts, group, per_try)).await {
+                        Ok(Ok(adopted)) => {
+                            // The device's TTL from now on, which may differ from the grant's.
+                            ttl = adopted;
+                            (every, fence_after, grace) = timings(ttl);
                             last_ok = attempt;
                             last_ok_wall = attempt_wall;
                             next = attempt + every;
                         }
-                        Ok(Err(e)) if matches!(e.code, ErrorCode::Expired | ErrorCode::NotFound) => break e,
-                        Ok(Err(_)) | Err(_) => next = Instant::now() + RETRY,
+                        Ok(Err(e)) if matches!(e.code, ErrorCode::Expired | ErrorCode::NotFound | ErrorCode::Forbidden) => break e,
+                        Ok(Err(_)) => next = Instant::now() + try_for,
+                        Err(_) => {
+                            self.mux = None;
+                            next = Instant::now() + try_for;
+                        }
                     }
                 }
                 _ = term.recv() => pass_on(pgid),
@@ -336,15 +369,27 @@ impl Held<'_> {
     /// so its command starts with the whole TTL ahead.
     pub async fn refresh(&mut self, timeouts: Timeouts) -> Result<(), WireError> {
         let (attempt, attempt_wall) = (Instant::now(), SystemTime::now());
-        self.renew(timeouts).await?;
+        let ttl = self.renew(timeouts, None, timeouts.request).await?;
+        self.grant.ttl_s = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
         self.renewed = attempt;
         self.renewed_wall = attempt_wall;
         Ok(())
     }
 
-    async fn renew(&mut self, timeouts: Timeouts) -> Result<(), WireError> {
+    /// One renewal within `wait`, naming the command's process `group` once it runs, returning
+    /// the TTL the device renewed for.
+    async fn renew(
+        &mut self,
+        timeouts: Timeouts,
+        group: Option<u32>,
+        wait: Duration,
+    ) -> Result<Duration, WireError> {
         if self.mux.is_none() {
-            self.mux = Some(Mux::connect(self.device, timeouts, Role::Lease).await?);
+            let connect = Timeouts {
+                connect: timeouts.connect.min(wait),
+                ..timeouts
+            };
+            self.mux = Some(Mux::connect(self.device, connect, Role::Lease).await?);
         }
         let mux = self
             .mux
@@ -353,9 +398,12 @@ impl Held<'_> {
         let body = RequestBody::LeaseRenew {
             lease: self.grant.lease.clone(),
             token: self.grant.token.clone(),
+            group,
         };
-        match mux.call(body, timeouts.request).await {
-            Ok(ResponseBody::Renewed { lease, .. }) if lease == self.grant.lease => Ok(()),
+        match mux.call(body, wait).await {
+            Ok(ResponseBody::Renewed { lease, ttl_s, .. }) if lease == self.grant.lease => {
+                Ok(Duration::from_secs(ttl_s.max(2).into()))
+            }
             Ok(other) => Err(unexpected(&other)),
             Err(e) => {
                 if matches!(
@@ -402,6 +450,17 @@ pub async fn release_once(device: &Device, id: &LeaseId, token: &fleet_proto::Ho
         };
         let _ = mux.call(body, timeouts.request).await;
     }
+}
+
+/// How long one renewal may take, and the pause before the next after one failed.
+fn retry_after(ttl: Duration) -> Duration {
+    (ttl / 16).clamp(Duration::from_millis(100), RETRY)
+}
+
+/// When to renew, when to fence and how long a fenced command has between TERM and KILL, for a
+/// lease of `ttl`: done fencing three quarters of the way to the device's expiry.
+fn timings(ttl: Duration) -> (Duration, Duration, Duration) {
+    (ttl / 4, ttl / 2, (ttl / 4).min(MAX_GRACE))
 }
 
 fn overdue(fence_after: Duration) -> WireError {
@@ -509,7 +568,6 @@ mod tests {
             device: d,
             local: is_local(d),
             resources,
-            leases: Vec::new(),
         }
     }
 

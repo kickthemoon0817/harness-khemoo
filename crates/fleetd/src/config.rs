@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fleet_proto::{
-    AdapterName, DeviceName, ErrorCode, LabelKey, Labels, ModelName, ResourceKind, ResourceName,
-    Role, WireError, check_grant_env,
+    AdapterName, DeviceName, ErrorCode, LabelKey, Labels, ModelName, Priority, ResourceKind,
+    ResourceName, Role, WireError, check_grant_env,
 };
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -44,6 +44,8 @@ pub struct Config {
     pub log_max_bytes: u64,
     pub kill_grace: Duration,
     pub max_connections: usize,
+    /// `logs`, `wait` and `job_wait` streams open at once, daemon-wide.
+    pub max_streams: usize,
     pub handshake_timeout: Duration,
     pub idle_timeout: Duration,
     pub unix: UnixConfig,
@@ -70,6 +72,9 @@ pub struct LeaseConfig {
     pub max_per_client: usize,
     pub max_per_holder: usize,
     pub max_waiters: usize,
+    /// The highest class each client's acquires are served in, by client id, `*` for any
+    /// other: a client that asks above it is served at it.
+    pub max_class: BTreeMap<String, Priority>,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +322,7 @@ struct Raw {
     log_max_bytes: Option<u64>,
     kill_grace_s: Option<u64>,
     max_connections: Option<u64>,
+    max_streams: Option<u64>,
     handshake_timeout_s: Option<u64>,
     idle_timeout_s: Option<u64>,
     #[serde(default)]
@@ -345,6 +351,8 @@ struct RawLeases {
     max_per_client: Option<u64>,
     max_per_holder: Option<u64>,
     max_waiters: Option<u64>,
+    #[serde(default)]
+    max_class: BTreeMap<String, Priority>,
 }
 
 #[derive(Deserialize)]
@@ -582,6 +590,7 @@ impl Config {
                 1,
                 MAX_CONNECTIONS_LIMIT,
             )?),
+            max_streams: usize_of(ranged("max_streams", raw.max_streams, 128, 1, 4096)?),
             handshake_timeout: secs("handshake_timeout_s", raw.handshake_timeout_s, 10, 1, 300)?,
             idle_timeout: secs("idle_timeout_s", raw.idle_timeout_s, 300, 1, u64::MAX)?,
             unix,
@@ -593,10 +602,6 @@ impl Config {
             leases,
             resources,
         })
-    }
-
-    pub fn resource(&self, name: &ResourceName) -> Option<&Resource> {
-        self.resources.iter().find(|r| &r.name == name)
     }
 
     pub fn adapter(&self, name: &AdapterName) -> Option<&Adapter> {
@@ -862,6 +867,15 @@ fn parse_leases(raw: &RawLeases) -> Result<LeaseConfig, ConfigError> {
             4096,
         )?),
         max_waiters: usize_of(ranged("leases.max_waiters", raw.max_waiters, 64, 1, 4096)?),
+        max_class: {
+            if let Some(bad) = raw.max_class.keys().find(|c| *c != "*" && !is_client_id(c)) {
+                return Err(invalid(
+                    "leases.max_class",
+                    format!("{bad:?} is not *, unix, ssh:<name> or tls:<common name>"),
+                ));
+            }
+            raw.max_class.clone()
+        },
     })
 }
 

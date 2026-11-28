@@ -91,12 +91,13 @@ held() { "$FLEET" --config "$H/instance/fleet.toml" leases --json | jq -r '.devi
 
 check "fleetd is up" '[ -S "$H/fleetd/fleetd.sock" ]' "$(cat "$H/fleetd.log")"
 
-out=$(CLAIM=1 "$H/tick" 1 work "$HARNESS_BIN" lease run --kind gpu --match 'vram_gb>=16' -- sh -c \
+# The tick's environment names another repository; the holder's project comes from harness.env.
+out=$(GH_REPO=forged-org/forged-repo CLAIM=1 "$H/tick" 1 work "$HARNESS_BIN" lease run --kind gpu --match 'vram_gb>=16' -- sh -c \
     'echo "$CUDA_VISIBLE_DEVICES $FLEET_LEASE_GEN $FLEET_LEASE_RESOURCE"; '"'$FLEET'"' --config '"'$H/instance/fleet.toml'"' leases --json --detail > '"'$H/detail.json'"'; exit 7' 2>"$H/err1")
 rc=$?
 check "the command runs with the grant's environment and its exit status is passed on" \
     '[ "$out" = "0 1 gpu0" ] && [ "$rc" -eq 7 ]' "rc=$rc out=$out $(cat "$H/err1")"
-check "the holder is the tick's project and claimed issue, taken from its records" \
+check "the holder is the tick's project and claimed issue, from harness.env and its records, not its environment" \
     '[ "$(jq -r ".devices[0].leases[0] | \"\(.project) \(.issue)\"" "$H/detail.json")" = "example-repo 42" ]' \
     "$(cat "$H/detail.json")"
 check "the lease ends with the command, and host state keeps no record of it" \
@@ -110,25 +111,58 @@ check "outside a tick no lease is taken" \
 # Slot 1 holds the card; slot 2's tick waits a second for it, then notes the wait and pauses.
 LINGER=1 "$H/tick" 1 work "$HARNESS_BIN" lease run -- sleep 60 2>/dev/null & first=$!
 for _ in $(seq 50); do [ "$(held)" = 1 ] && break; sleep 0.1; done
+for _ in $(seq 50); do keeper=$(jq -r .pid "$H"/state/leases/slot1/*.json 2>/dev/null); [ -n "$keeper" ] && [ "$keeper" != null ] && break; sleep 0.1; done
 CLAIM=1 "$H/tick" 2 work "$HARNESS_BIN" lease run --wait 1 -- true 2>"$H/err3"; rc=$?
 check "a wait that runs out exits 75 and says to pause" \
-    '[ "$rc" -eq 75 ] && grep -q "waiting on gpu: no slot within 1s, noted on the claim comment" "$H/err3"' \
+    '[ "$rc" -eq 75 ] && grep -q "^harness lease: pause: waiting on gpu: no slot within 1s, noted on the claim comment" "$H/err3"' \
     "rc=$rc $(cat "$H/err3")"
 check "the wait is noted in the claim comment's trace block" \
     'grep -q "^body=.*" "$H/patched" && grep -qx "waiting on gpu" "$H/patched" && [ "$(tail -1 "$H/patched")" = "</details>" ]' \
     "$(cat "$H/patched" 2>/dev/null)"
 
-# The renewer dies without releasing, as a SIGKILL would leave it; the runner's release stops
-# the command and gives the lease back.
-pkill -KILL -P "$first" -f "lease run"
-sleep 0.3
-sleeper=$(jq -r .pid "$H"/state/leases/slot1/*.json 2>/dev/null)
-check "a command outlives a killed renewer until the runner's release" '[ -n "$sleeper" ] && [ "$(held)" = 1 ]' "sleeper=$sleeper held=$(held)"
+# The renewer dies without releasing, as a SIGKILL or the OOM killer would leave it: the keeper
+# kills the command's group with it.
+group_of() { jq -r .pid "$H"/state/leases/slot1/*.json 2>/dev/null; }
+kill -KILL "$(jq -r .renewer "$H"/state/leases/slot1/*.json)"
+gone=""
+for _ in $(seq 30); do kill -0 -- "-$keeper" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
+check "a command dies with its renewer" '[ -n "$gone" ]' "group $keeper still runs"
+"$HARNESS_BIN" lease release --slot 1 2>/dev/null
+kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
+
+# Keeper and renewer both die, and the command lives on in its group: the device keeps the slot
+# past the lease's expiry, so no second holder gets it while the command runs.
+LINGER=1 "$H/tick" 1 work "$HARNESS_BIN" lease run -- sleep 60 2>/dev/null & first=$!
+for _ in $(seq 50); do [ -n "$(group_of)" ] && [ "$(group_of)" != null ] && break; sleep 0.1; done
+keeper=$(group_of)
+# Past the first renewal, which tells the device the command's group.
+sleep 1.5
+kill -KILL "$keeper" "$(jq -r .renewer "$H"/state/leases/slot1/*.json)"
+sleep 5.5
+check "the command outlives its keeper and renewer, which the test killed" 'kill -0 -- "-$keeper" 2>/dev/null' "no group $keeper"
+# Another instance's tick on this host, with a state directory of its own, so only the device
+# stands between it and the slot.
+mkdir -p "$H/state2/locks"
+HARNESS_STATE="$H/state2" "$H/tick" 1 work "$HARNESS_BIN" lease run --wait 0 -- true 2>"$H/err4"; rc=$?
+check "past the lease's expiry the slot is no one else's while the command runs" \
+    '[ "$rc" -eq 75 ] && [ "$(held)" = 1 ]' "rc=$rc held=$(held) $(cat "$H/err4")"
 "$HARNESS_BIN" lease release --slot 1 2>"$H/err4"
-check "release --slot stops what the tick left and gives the lease back" \
-    '! kill -0 "$sleeper" 2>/dev/null && [ "$(held)" = 0 ] && [ ! -d "$H/state/leases/slot1" ]' \
+check "release --slot stops the whole group before it gives the lease back" \
+    '! kill -0 -- "-$keeper" 2>/dev/null && [ "$(held)" = 0 ] && [ ! -d "$H/state/leases/slot1" ]' \
     "held=$(held) $(cat "$H/err4")"
 kill "$first" 2>/dev/null; wait "$first" 2>/dev/null
+
+# A holder that left no runner to clean up, as a tick fleetd started does: the next `lease run`, or
+# `release --gone`, stops what it left once its renewer is gone.
+setsid sleep 60 & orphan=$!
+for _ in $(seq 20); do [ -r "/proc/$orphan/stat" ] && break; sleep 0.05; done
+ostat=$(cat "/proc/$orphan/stat"); read -ra of <<<"${ostat##*) }"
+mkdir -p "$H/state/leases/tick-1-2"
+printf '{"device":"dev-a","lease":"l-1-00","token":"%s","pid":%s,"start_ticks":%s,"renewer":999999,"renewer_start":1}' \
+    "$(printf '0%.0s' $(seq 32))" "$orphan" "${of[19]}" > "$H/state/leases/tick-1-2/l-1-00.json"
+"$HARNESS_BIN" lease release --gone 2>"$H/err8"
+check "release --gone stops a command whose renewer is gone, on a device's record too" \
+    '! kill -0 "$orphan" 2>/dev/null && [ ! -d "$H/state/leases/tick-1-2" ]' "$(cat "$H/err8")"
 
 touch "$H/usage-over"
 "$H/tick" 1 work "$HARNESS_BIN" lease run -- touch "$H/ran" 2>"$H/err5"; rc=$?

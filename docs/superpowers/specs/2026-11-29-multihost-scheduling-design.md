@@ -235,6 +235,9 @@ Each step is its own PR, with separate correctness and security reviews.
 3. **Runner resilience:** outage retry (#61) and WIP-commit pausing (#62).
 4. **Fleet v2:** version negotiation, the full wire format, roles, and leases with fencing and durability; `harness lease run`.
 5. **Jobs, host roles and records** (#59, #60, #64).
+   - Open from step 4: landing ticks lease before they take the merge lock (Scheduling). Fleet v2
+     serves landing first, but no tick-side rule yet makes a landing tick take its lease before
+     `merge-lock.sh acquire`.
 6. **The host launcher:** multi-project, seats across projects and hosts, and issue release (#58).
 7. **Placement refinements and dashboard panels** (leases, jobs, seats, projects).
 8. **fleetd on Windows,** with the shell suites on macOS in CI.

@@ -171,12 +171,12 @@ async fn the_relay_passes_on_the_revision_its_client_reads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pinned_lease_relay_names_its_key_to_the_daemon() {
     let dir = TempDir::new();
-    let toml =
-        base_config(&dir) + "\n[resources.gpu0]\nkind = \"gpu\"\nallow_clients = [\"ssh:hub-b\"]\n";
+    let toml = base_config(&dir)
+        + "\n[resources.gpu0]\nkind = \"docker\"\nallow_clients = [\"ssh:hub-b\"]\n";
     let config = dir.join("fleetd.toml");
     std::fs::write(&config, &toml).unwrap();
     let running = start(&toml).await;
-    let acquire = json!({"op": "lease_acquire", "kind": "gpu", "priority": "work", "key": "k1",
+    let acquire = json!({"op": "lease_acquire", "kind": "docker", "priority": "work", "key": "k1",
         "holder": {"boot_id": "b", "pid": 100, "start_ticks": 1, "project": "p"}});
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_fleetd"))
