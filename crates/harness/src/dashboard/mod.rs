@@ -456,6 +456,7 @@ impl App {
         }
         config.usage_settings = usage_settings;
         config.repo = repo;
+        config.net_command = vec![bin.clone(), "net".to_owned()];
         config.harness_bin = bin;
         config.title = if value("DASHBOARD_TITLE").is_empty() {
             "Harness status".to_owned()
