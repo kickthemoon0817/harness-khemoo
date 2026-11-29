@@ -37,6 +37,10 @@ enum Command {
     Job(harness::job::Args),
     /// Print this host's OS family, architecture and the capabilities the harness relies on.
     Platform(harness::platform::Args),
+    /// Check this host's default route and DNS: is the local network up?
+    Net(harness::net::Args),
+    /// Commit a paused issue's edits as a WIP commit on its own branch, never to the stash.
+    PauseEdits(harness::pause::Args),
 }
 
 fn main() -> ExitCode {
@@ -54,5 +58,7 @@ fn main() -> ExitCode {
         Command::Lease(args) => harness::lease::run(&args),
         Command::Job(args) => harness::job::run(&args),
         Command::Platform(args) => harness::platform::run(&args),
+        Command::Net(args) => harness::net::run(&args),
+        Command::PauseEdits(args) => harness::pause::run(&args),
     }
 }

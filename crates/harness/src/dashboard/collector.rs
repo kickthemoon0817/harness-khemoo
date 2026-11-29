@@ -140,7 +140,9 @@ fn secret_variable(name: &str, value: &str) -> bool {
 /// the host's `BUILD_LOCK_NAMES` name) are lock file names under `build_lock_dir`.
 /// `fleet_status_command` is an argv printing `fleet status --json` or `fleet sessions --json`
 /// (docs/FLEET.md); `fleet_environment` is set for it, as a tick's fleet gets it, so fleet finds
-/// the instance's fleet.toml; a variable whose name looks secret is left out.
+/// the instance's fleet.toml; a variable whose name looks secret is left out. `net_command` is
+/// `harness net`, run when a device could not be asked with `net_environment` set (harness.env's
+/// `NET_CHECK`); empty, it is never run.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub harness_home: PathBuf,
@@ -197,6 +199,8 @@ pub struct Config {
     pub fleet_interval_s: f64,
     pub records_interval_s: f64,
     pub fleet_timeout_s: f64,
+    pub net_command: Vec<String>,
+    pub net_environment: Vec<(String, String)>,
     pub flow_animate_s: f64,
     pub activity_ttl_s: f64,
 }
@@ -259,6 +263,8 @@ impl Config {
             fleet_interval_s: 30.0,
             records_interval_s: 300.0,
             fleet_timeout_s: 45.0,
+            net_command: Vec::new(),
+            net_environment: Vec::new(),
             flow_animate_s: 20.0,
             activity_ttl_s: 10.0,
         }
@@ -1213,7 +1219,8 @@ impl Collector {
                 })
             });
         match outcome {
-            Ok(report) => {
+            Ok(mut report) => {
+                report.local_network_down = self.local_network_down(&report);
                 let duration = self.now() - started;
                 lock(&self.results).fleet = Some(Slot::fresh(report, started, Some(duration)));
             }
@@ -1257,6 +1264,26 @@ impl Collector {
             }
             Err(error) => self.store_failure(Source::Records, self.describe(&error), started),
         }
+    }
+
+    /// Whether a device the report could not ask was cut off by this host's own network: only
+    /// `harness net`'s exit 1 says so, and a check that fails or hangs blames nothing on it.
+    fn local_network_down(&self, report: &FleetReport) -> bool {
+        let unasked = report
+            .devices
+            .iter()
+            .flatten()
+            .any(|device| device.error.is_some());
+        unasked
+            && !self.config.net_command.is_empty()
+            && self
+                .run(
+                    &self.config.net_command,
+                    Environment::Inherit(self.config.net_environment.clone()),
+                    seconds(10.0),
+                    4096,
+                )
+                .is_ok_and(|output| output.status == 1)
     }
 
     /// Searches GitHub claim comments for live ticks old enough to have claimed but with no

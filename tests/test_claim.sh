@@ -29,6 +29,35 @@ out=$(HARNESS_STATE="$H/st" "$CLAIM" acquire 12); check "the claim lives under H
 "$CLAIM" acquire abc >/dev/null 2>&1; rc=$?; check "a non-numeric issue is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
 "$CLAIM" take 7 >/dev/null 2>&1; rc=$?; check "an unknown command is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
 
+# A dead holder that a slot file still records is held while that slot's runner lives: the runner is
+# deciding whether to retry the tick. A leftover child holding the slot lock is no runner.
+start_of() { local stat; local -a f; stat=$(cat "/proc/$1/stat"); read -ra f <<<"${stat##*) }"; echo "${f[19]}"; }
+echo "16 $D 2026-09-28T00:00:00Z" > "$L/claim.16"
+echo "$D 1 x claude m work" > "$L/slot2.tick"
+sleep 30 & R=$!
+echo "$R $(start_of "$R") $(cat /proc/sys/kernel/random/boot_id)" > "$L/slot2.runner"
+out=$("$CLAIM" acquire 16); rc=$?; st=$("$CLAIM" status 16)
+check "a dead holder whose runner still lives keeps the issue" '[ "$rc" -eq 1 ] && [[ "$out" == "BUSY 16 $D "* ]] && [[ "$st" == "HELD 16 $D "* ]]' "rc=$rc $out $st"
+echo "$R 1 $(cat /proc/sys/kernel/random/boot_id)" > "$L/slot2.runner"
+st=$("$CLAIM" status 16)
+check "a runner pid whose start time differs is no runner" '[[ "$st" == "ORPHAN 16 $D "* ]]' "$st"
+echo "$R $(start_of "$R") $(cat /proc/sys/kernel/random/boot_id)" > "$L/slot2.runner"
+kill "$R"; wait "$R" 2>/dev/null
+flock -o "$L/slot2.lock" sleep 30 & K=$!
+until ! flock -n "$L/slot2.lock" true 2>/dev/null; do sleep 0.05; done
+st=$("$CLAIM" status 16)
+check "with the runner gone, a leftover holding the slot lock keeps nothing" '[[ "$st" == "ORPHAN 16 $D "* ]]' "$st"
+out=$("$CLAIM" acquire 16); check "and the issue is free" '[[ "$out" == ACQUIRED ]]' "$out"
+kill "$K"; wait "$K" 2>/dev/null
+rm -f "$L/slot2.tick" "$L/slot2.runner"
+
+# With the supervisor on every new claim is logged for its loop signal, a holder's own again none.
+out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17; HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17)
+echo "18 $D 2026-09-28T00:00:00Z" > "$L/claim.18"
+HARNESS_SUPERVISOR=1 "$CLAIM" acquire 18 >/dev/null
+check "a holder taking its own claim again logs no new claim" \
+    '[ "$(grep -c "^17 " "$H/state/claims.log")" = 1 ] && [ "$(grep -c "^18 " "$H/state/claims.log")" = 1 ]' "$(cat "$H/state/claims.log" 2>/dev/null)"
+
 # With libexec/tick-pid.sh beside it, the claim belongs to the tick the runner recorded in its slot
 # file, whatever agent runs it, a non-dumpable one included, and a shell outside any tick takes none.
 cp "$here/libexec/tick-pid.sh" "$H/libexec/"

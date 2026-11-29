@@ -517,6 +517,7 @@ impl Collector {
             "sessions": sessions,
             "errors": report.as_ref().map(|report| report.errors.iter().map(|error| redact(error)).collect::<Vec<_>>()).unwrap_or_default(),
             "truncated": report.as_ref().map(|report| report.truncated.iter().map(|name| redact(name)).collect::<Vec<_>>()).unwrap_or_default(),
+            "local_network_down": report.as_ref().is_some_and(|report| report.local_network_down),
         })
     }
 

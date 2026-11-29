@@ -1364,7 +1364,12 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
     for device in devices {
         let (state, reading) = if truthy(&device["error"]) {
             (
-                pill("critical", "unreachable"),
+                // An outage on this side says nothing about the device.
+                if truthy(&fleet["local_network_down"]) {
+                    pill("idle", "unreachable (local network)")
+                } else {
+                    pill("critical", "unreachable")
+                },
                 format!(
                     r#"<td colspan="4" class="err" title="{0}">{0}</td>"#,
                     e(&device["error"])

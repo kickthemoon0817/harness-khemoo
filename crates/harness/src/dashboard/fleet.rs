@@ -73,12 +73,15 @@ pub struct FleetSession {
 
 /// A parsed document. `devices` is none for a sessions document, which reports no device
 /// readings; `errors` are `<device>: <code>: <message>` for each device that could not be asked.
+/// `local_network_down` is set when a device could not be asked and `harness net` found this
+/// host's own network down, so the device is not to blame.
 #[derive(Clone, Debug)]
 pub struct FleetReport {
     pub devices: Option<Vec<FleetDevice>>,
     pub sessions: Vec<FleetSession>,
     pub errors: Vec<String>,
     pub truncated: Vec<String>,
+    pub local_network_down: bool,
 }
 
 type Object = Map<String, Value>;
@@ -225,6 +228,7 @@ pub fn parse(text: &str) -> Result<FleetReport, String> {
             sessions,
             errors,
             truncated,
+            local_network_down: false,
         });
     }
     let mut sessions = Vec::new();
@@ -260,6 +264,7 @@ pub fn parse(text: &str) -> Result<FleetReport, String> {
         sessions,
         errors,
         truncated,
+        local_network_down: false,
     })
 }
 

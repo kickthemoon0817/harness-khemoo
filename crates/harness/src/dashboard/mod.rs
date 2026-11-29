@@ -63,7 +63,7 @@ const LABEL_KEYS: [(&str, &str); 8] = [
 ];
 
 /// The keys read from harness.env besides [`USAGE_KEYS`] and [`USAGE_PREFIXES`].
-pub const ENV_KEYS: [&str; 30] = [
+pub const ENV_KEYS: [&str; 31] = [
     "GH_TOKEN",
     "GH_REPO",
     "LANE_MODEL",
@@ -94,6 +94,7 @@ pub const ENV_KEYS: [&str; 30] = [
     "LANE_LABEL",
     "FIRST_LABEL",
     "LOW_LABEL",
+    "NET_CHECK",
 ];
 
 /// The model list and pool keys the usage windows are weighed with, as `harness usage` reads them.
@@ -460,6 +461,10 @@ impl App {
         }
         config.usage_settings = usage_settings;
         config.repo = repo;
+        config.net_command = vec![bin.clone(), "net".to_owned()];
+        if !value("NET_CHECK").is_empty() {
+            config.net_environment = vec![("NET_CHECK".to_owned(), value("NET_CHECK").to_owned())];
+        }
         config.harness_bin = bin;
         config.title = if value("DASHBOARD_TITLE").is_empty() {
             "Harness status".to_owned()
