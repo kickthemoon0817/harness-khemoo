@@ -37,13 +37,15 @@ font-weight:600;line-height:20px;text-align:center;font-variant-numeric:tabular-
 main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
 /* With a pointer that can hover, the content takes the whole width and the full-height sidebar waits off
    screen, a clear 12px of it left at the window's edge; reaching that slides it in, and the content
-   makes room beside it on the same curve, so their edges keep one gap as they move. The curve slows
+   slides aside on the same curve, so their edges keep one gap as they move. The content moves whole
+   rather than narrowing, so nothing re-wraps and every block keeps its height on the page; its right
+   side passes the window's edge until the panel closes, clipped so no scrollbar shows. The curve slows
    into place without passing it. The panel must stretch: WebKit applies the grid item's
    align-self:start to a fixed box too, shrinking it to its content's height and leaving most of the
    edge dead. Touch screens keep the sidebar in place. */
 @media (min-width:900px) and (hover:hover) and (pointer:fine){
-.shell{grid-template-columns:minmax(0,1fr);max-width:none}
-main{padding-left:var(--gut);transition:padding-left 260ms cubic-bezier(.5,0,.75,0) 180ms}
+.shell{grid-template-columns:minmax(0,1fr);max-width:none;overflow-x:clip}
+main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
 .side{position:fixed;z-index:4;top:0;bottom:0;left:0;width:232px;max-height:none;overflow:visible;
 align-self:stretch;padding:24px 12px;background-color:transparent;box-shadow:none;
 transform:translateX(-220px);
@@ -51,8 +53,8 @@ transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,background-color 0s li
 .side ul{max-height:100%;overflow:auto}
 .side:hover,.side:focus-within{transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);
 transition:transform 420ms cubic-bezier(.22,1,.36,1)}
-.side:hover~main,.side:focus-within~main{padding-left:calc(232px + 32px);
-transition:padding-left 420ms cubic-bezier(.22,1,.36,1)}}
+.side:hover~main,.side:focus-within~main{transform:translateX(calc(232px + 32px - var(--gut)));
+transition:transform 420ms cubic-bezier(.22,1,.36,1)}}
 @media (min-width:900px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:reduce){
 .side,.side:hover,.side:focus-within,main,.side:hover~main,.side:focus-within~main{transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
