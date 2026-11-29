@@ -263,6 +263,20 @@ pub fn parse(text: &str) -> Result<FleetReport, String> {
     })
 }
 
+/// Parses the stdout of `fleet records --json`. Every name in it is one fleet validated; the
+/// version must be [`OUTPUT_VERSION`].
+pub fn parse_records(text: &str) -> Result<fleet_proto::output::RecordsOutput, String> {
+    let document: fleet_proto::output::RecordsOutput = serde_json::from_str(text)
+        .map_err(|error| format!("fleet records output does not read: {error}"))?;
+    if i64::from(document.version) != OUTPUT_VERSION {
+        return Err(format!(
+            "fleet records output version {}, expected {OUTPUT_VERSION}",
+            document.version
+        ));
+    }
+    Ok(document)
+}
+
 fn parse_device(entry: &Object, path: &str) -> Result<(FleetDevice, Vec<FleetSession>), String> {
     let name = string(entry, "name", path)?;
     let transport = string(entry, "transport", path)?;

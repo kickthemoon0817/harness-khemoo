@@ -1841,6 +1841,7 @@ fn labels_come_from_the_env_file_and_the_flag_overrides_the_queue_label() {
         "BUILD_LOCK_REMOTE",
         "BUILD_LOCK_NAMES",
         "FLEET_STATUS_CMD",
+        "FLEET_RECORDS_CMD",
         "FLEET_CONFIG",
     ];
     expected.sort_unstable();

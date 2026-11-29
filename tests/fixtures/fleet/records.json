@@ -1,0 +1,7 @@
+{"version": 1, "generated_at": 1700021600, "window_s": 21600, "devices": [
+ {"name": "dev-a", "ok": true, "error": null, "resources": [
+  {"resource": "gpu0", "samples": 4320, "sampled_s": 21600, "held_s": 12960, "used_s": 9720, "runners": {"arm": 7200}},
+  {"resource": "gpu1", "samples": 4320, "sampled_s": 21600, "held_s": 2160, "used_s": 1080, "runners": {}},
+  {"resource": "build0", "samples": 4320, "sampled_s": 21600, "held_s": 10800, "used_s": null, "runners": {}}]},
+ {"name": "dev-b", "ok": false, "error": {"code": "not_supported", "message": "this fleetd keeps no records"}, "resources": []}
+]}
