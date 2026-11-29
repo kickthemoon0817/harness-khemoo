@@ -2363,6 +2363,23 @@ fn allocator_panel(snapshot: &Value) -> String {
     )
 }
 
+/// A line from a device's anchor down to `track`, across to `gutter`, down to `middle` and into a
+/// card's side at `end`, its corners rounded.
+fn elbow_path(x: f64, y: f64, track: f64, gutter: f64, middle: f64, end: f64) -> String {
+    let across = if gutter < x { -1.0 } else { 1.0 };
+    let turn = 6.0_f64.min((gutter - x).abs() / 2.0);
+    let drop = 6.0_f64.min((middle - track) / 2.0).max(0.0);
+    format!(
+        "M{x:.1},{y:.1} V{:.1} Q{x:.1},{track:.1} {:.1},{track:.1} H{:.1} Q{gutter:.1},{track:.1} {gutter:.1},{:.1} V{:.1} Q{gutter:.1},{middle:.1} {:.1},{middle:.1} H{end:.1}",
+        track - turn,
+        x + across * turn,
+        gutter - across * turn,
+        track + turn,
+        middle - drop,
+        gutter + drop,
+    )
+}
+
 /// The flow diagram: devices on top, issue cards in state columns under them, a line from each
 /// card to each device lane it holds (solid) or waits for (dashed), and the newest transitions
 /// under it. A card that moved since the last diagram starts where it was and slides to its
@@ -2383,8 +2400,15 @@ fn flow_section(snapshot: &Value) -> String {
         .filter(|card| truthy(&card["moved"]))
         .map(|card| &card["issue"])
         .collect();
+    // Each edge runs at right angles: down from its device to a track of its own in the band above
+    // the column titles, along it to the gutter left of its card's column, down that gutter and into
+    // the card's side, so no line crosses a card, a title or another line's track.
+    let titles_y = list(&flow["columns"])
+        .first()
+        .and_then(|column| column["y"].as_f64())
+        .unwrap_or(0.0);
     let mut paths = String::new();
-    for edge in list(&flow["edges"]) {
+    for (index, edge) in list(&flow["edges"]).iter().enumerate() {
         let coordinate = |key: &str| edge[key].as_f64().unwrap_or(0.0);
         let (x1, y1, x2, y2) = (
             coordinate("x1"),
@@ -2392,7 +2416,17 @@ fn flow_section(snapshot: &Value) -> String {
             coordinate("x2"),
             coordinate("y2"),
         );
-        let bend = ((y1 - y2) / 2.0).max(40.0);
+        let card = list(&flow["cards"])
+            .iter()
+            .find(|card| card["issue"] == edge["issue"]);
+        let (card_x, card_middle) = card.map_or((x1, y1), |card| {
+            let number = |key: &str| card[key].as_f64().unwrap_or(0.0);
+            (number("x"), number("y") + number("h") / 2.0)
+        });
+        let tracks = ((titles_y - y2 - 20.0) / 8.0).floor().max(1.0);
+        #[allow(clippy::cast_precision_loss)]
+        let track = y2 + 10.0 + (index as f64 % tracks) * 8.0;
+        let path = elbow_path(x2, y2, track, card_x - 4.0, card_middle, card_x);
         let state = if moved.contains(&&edge["issue"]) {
             "late"
         } else if truthy(&edge["fresh"]) {
@@ -2406,9 +2440,7 @@ fn flow_section(snapshot: &Value) -> String {
             .collect();
         write!(
             paths,
-            r#"<path class="fedge {lane} {kind} {state}" data-key="edge-{key}" d="M{x1:.0},{y1:.0} C{x1:.0},{:.0} {x2:.0},{:.0} {x2:.0},{y2:.0}"><title>#{issue} {kind} the {lane} lane of {device}</title></path>"#,
-            y1 - bend,
-            y2 + bend,
+            r#"<path class="fedge {lane} {kind} {state}" data-key="edge-{key}" d="{path}"><title>#{issue} {kind} the {lane} lane of {device}</title></path>"#,
             lane = e(&edge["lane"]),
             kind = e(&edge["kind"]),
             key = escape(&edge_key.join("|")),
