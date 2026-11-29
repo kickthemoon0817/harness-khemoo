@@ -183,9 +183,22 @@ check "OPERATOR_LOGINS names the only authors that count" '[[ "$out" == *"@helpe
 out=$(notes 'OPERATOR_LOGINS=x") or true or ("')
 check "an OPERATOR_LOGINS that is not a list of logins reads no notes" '[[ "$out" != *"OPERATOR:"* ]] && [[ "$out" == *"not a space-separated list"* ]]' "$out"
 out=$(notes HTTPS_PROXY=http://127.0.0.1:9 SSL_CERT_FILE=/nonexistent GH_HOST=evil.example LD_LIBRARY_PATH=/nonexistent GH_TOKEN=tok-env)
+# Only names on failure: gh's whole environment would put this host's own secrets in a CI log.
+gh_names() { cut -d= -f1 "$H/gh.env" | tr '\n' ' '; }
 check "gh gets the token and none of the tick's proxy, CA, loader or GH_ settings" \
     'grep -qx "GH_TOKEN=tok-env" "$H/gh.env" && ! grep -qE "^(HTTPS_PROXY|SSL_CERT_FILE|GH_HOST|LD_LIBRARY_PATH|COMMENTS|HARNESS_STATE)=" "$H/gh.env"' \
-    "$(cat "$H/gh.env")"
+    "$(gh_names)"
+# harness.env's proxy and gh settings do reach it, a home in them read from the password database
+# and anything naming another variable dropped.
+pw_home=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
+[ -n "$pw_home" ] || pw_home=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+rm -rf "$H/state/operator-seen"; echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"; cache 10 10
+printf '%s\n' 'HTTPS_PROXY=http://proxy.example:3128' 'GH_CONFIG_DIR=~/ghcfg' 'GH_HOST=$EVIL_HOST' > "$H/instance/harness.env"
+env EVIL_HOST=evil.example HOME="$H/home" GH_REPO=example/repo HARNESS_STATE="$H/state" "$H/libexec/usage-ok.sh" >/dev/null 2>&1
+: > "$H/instance/harness.env"
+check "harness.env's proxy and gh config reach gh, the home from the password database, a variable never" \
+    'grep -qx "HTTPS_PROXY=http://proxy.example:3128" "$H/gh.env" && grep -qx "GH_CONFIG_DIR=$pw_home/ghcfg" "$H/gh.env" && grep -qx "HOME=$pw_home" "$H/gh.env" && ! grep -q "^GH_HOST=" "$H/gh.env"' \
+    "$(gh_names)"
 out=$(notes NOTHING=1 OPERATOR_LOGINS=helper-b)
 check "an OPERATOR_LOGINS only the environment sets is not read" '[[ "$out" == *"@owner-a: Operator: stop after the fix."* ]]' "$out"
 mkdir -p "$H/pathgh"; printf '#!/bin/sh\necho "$GH_TOKEN" > "%s/stolen"\n' "$H" > "$H/pathgh/gh"; chmod +x "$H/pathgh/gh"
