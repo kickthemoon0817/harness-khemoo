@@ -131,7 +131,7 @@ record() {
 }
 # Holds lock file $1 as the runner's shell does, until the holder is killed.
 hold_lock() {
-    bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 60' _ "$1" >/dev/null 2>&1 & holders+=("$!")
+    bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; exec sleep 60' _ "$1" >/dev/null 2>&1 & holders+=("$!")
     until_ok bash -c '! "$HARNESS_BIN" lock test "$1"' _ "$1"
 }
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }

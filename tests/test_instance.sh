@@ -580,7 +580,7 @@ kill "$orphan" 2>/dev/null; rm -f "$FAKE_AGENTS/codex.orphan"
 holders=()
 trap 'for p in "${holders[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$H"' EXIT
 live() {  # $1 slot, $2 agent, $3 kind: holds the slot, as a tick holds its runner's, and records the holder as its tick
-    bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 60' _ "$H/state/locks/slot$1.lock" >/dev/null 2>&1 & holders+=($!)
+    bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; exec sleep 60' _ "$H/state/locks/slot$1.lock" >/dev/null 2>&1 & holders+=($!)
     until ! "$HARNESS_BIN" lock test "$H/state/locks/slot$1.lock"; do sleep 0.05; done
     printf '%s %s %s m %s\n' "$!" "$("$HARNESS_BIN" identity "$!")" "$2" "$3" > "$H/state/locks/slot$1.tick"
 }

@@ -50,7 +50,7 @@ st=$("$CLAIM" status 16)
 check "a runner pid whose start time differs is no runner" '[[ "$st" == "ORPHAN 16 $D "* ]]' "$st"
 echo "$R $runner_id" > "$L/slot2.runner"
 kill "$R"; wait "$R" 2>/dev/null
-bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 30' _ "$L/slot2.lock" & K=$!
+bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; exec sleep 30' _ "$L/slot2.lock" & K=$!
 until ! "$HARNESS_BIN" lock test "$L/slot2.lock"; do sleep 0.05; done
 st=$("$CLAIM" status 16)
 check "with the runner gone, a leftover holding the slot lock keeps nothing" '[[ "$st" == "ORPHAN 16 $D "* ]]' "$st"
@@ -104,7 +104,7 @@ if type -P flock >/dev/null; then
     # A slot an old runner holds through flock(1) is held to the launcher's harness, and the reverse.
     flock -o "$L/slot3.lock" sleep 1 & g=$!
     sleep 0.3; "$HARNESS_BIN" lock test "$L/slot3.lock"; by_flock=$?; wait "$g"
-    bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && sleep 1' _ "$L/slot3.lock" & g=$!
+    bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; sleep 1' _ "$L/slot3.lock" & g=$!
     sleep 0.3; flock -n "$L/slot3.lock" true; by_harness=$?; wait "$g"
     "$HARNESS_BIN" lock test "$L/slot3.lock"; after=$?
     check "a slot lock is one lock to flock(1) and to harness lock" \

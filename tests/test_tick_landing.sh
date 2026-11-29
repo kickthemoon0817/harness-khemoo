@@ -58,7 +58,7 @@ record() {
 # A claude tick holding slot $1, as a tick holds its runner's lock: the sleep keeps the descriptor,
 # so killing it frees the slot. Returns once the slot is held.
 hold() {
-    bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 60' _ "$L/slot$1.lock" >/dev/null 2>&1 & holders+=($!)
+    bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; exec sleep 60' _ "$L/slot$1.lock" >/dev/null 2>&1 & holders+=($!)
     until_ok held "$1"
     record "$!" "$1" work
 }
