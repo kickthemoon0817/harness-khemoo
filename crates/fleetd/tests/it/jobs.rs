@@ -696,6 +696,21 @@ async fn after_restart(toml: &str, job: &str) -> (u32, Option<SessionState>) {
     (resources[0].held, info.state)
 }
 
+/// Starts `toml` and waits for the start to free the only resource's slot and remove `checkout`,
+/// once what held them is gone.
+async fn freed_after_restart(toml: &str, checkout: &Path) {
+    let running = start(toml).await;
+    let mut conn = lease_conn(&running).await;
+    crate::support::eventually("the checkout is removed", || !checkout.exists()).await;
+    let ResponseBody::Leases { resources, .. } = ask(&mut conn, 2, json!({"op": "leases"})).await
+    else {
+        panic!()
+    };
+    assert_eq!(resources[0].held, 0, "freed once it is gone");
+    drop(conn);
+    running.shutdown().await;
+}
+
 fn kill(pid: i32) {
     let _ = rustix::process::kill_process(
         rustix::process::Pid::from_raw(pid).unwrap(),
@@ -717,16 +732,35 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     );
     let (checkout, pid) = left_running(&toml, &dir, &root, &commit, "k1").await;
     let job = checkout.file_name().unwrap().to_str().unwrap().to_owned();
-    let (held, state) = after_restart(&toml, &job).await;
-    assert!(
-        matches!(&state, Some(SessionState::Failed { message }) if message.contains("restarted")),
-        "{state:?}"
-    );
     if cfg!(target_os = "linux") {
-        assert!(!crate::support::alive(pid), "the job's runner was stopped");
-        assert_eq!(held, 0, "and its slot freed");
-        assert!(!checkout.exists(), "and its checkout removed");
+        // Once fleetd serves, it stops what the last run left.
+        let running = start(&toml).await;
+        let mut conn = lease_conn(&running).await;
+        let info = status(&mut conn, 1, &job).await;
+        assert!(
+            matches!(&info.state, Some(SessionState::Failed { message }) if message.contains("restarted")),
+            "{:?}",
+            info.state
+        );
+        crate::support::eventually("the job's runner is stopped", || {
+            !crate::support::alive(pid)
+        })
+        .await;
+        crate::support::eventually("its checkout is removed", || !checkout.exists()).await;
+        let ResponseBody::Leases { resources, .. } =
+            ask(&mut conn, 2, json!({"op": "leases"})).await
+        else {
+            panic!()
+        };
+        assert_eq!(resources[0].held, 0, "and its slot freed");
+        drop(conn);
+        running.shutdown().await;
     } else {
+        let (held, state) = after_restart(&toml, &job).await;
+        assert!(
+            matches!(&state, Some(SessionState::Failed { message }) if message.contains("restarted")),
+            "{state:?}"
+        );
         // Without /proc nothing confirms the group is the runner's: it is not signalled, and
         // keeps its slot and its checkout until a later start finds it gone.
         assert!(
@@ -737,8 +771,7 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
         assert!(checkout.exists());
         kill(pid);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(after_restart(&toml, &job).await.0, 0);
-        assert!(!checkout.exists());
+        freed_after_restart(&toml, &checkout).await;
     }
 
     // A record from another boot names a group that may no longer be the runner's.
@@ -757,12 +790,7 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     assert!(checkout.exists(), "and its checkout");
     kill(pid);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        after_restart(&toml, &job).await.0,
-        0,
-        "freed once it is gone"
-    );
-    assert!(!checkout.exists());
+    freed_after_restart(&toml, &checkout).await;
 
     // What a fetch cut short by a restart left behind goes once fleetd serves.
     let stray = root
