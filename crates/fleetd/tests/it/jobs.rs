@@ -583,3 +583,113 @@ async fn a_quiet_waiter_is_turned_away_at_quiet_wait_s_and_the_build_it_held_bac
     assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
     running.shutdown().await;
 }
+
+// ---- records ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_sample_each_resource_with_its_card_and_the_runner_holding_it() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "sleep 3\n");
+    let root = dir.mkdir("jobs");
+    let probe = dir.script("probe.sh", "echo '0, Card, 75, 1000, 500, 60'\n");
+    let toml = format!(
+        "[metrics]\nsample_interval_s = 1\ngpu_probe = [\"/bin/sh\", \"{}\"]\n{}\ngpu = 0\n{}",
+        probe.display(),
+        GPU,
+        runner("arm", "gpu", &src, &root, "")
+    );
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    let since = now();
+    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", "k1")).await;
+    let (_, _, end) = wait_job(&mut conn, 2, &job).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (mut monitor, _) = connect(&running, Role::Monitor).await;
+    let ResponseBody::Records { samples } =
+        ask(&mut monitor, 1, json!({"op": "records", "since": since})).await
+    else {
+        panic!()
+    };
+    assert!(samples.len() >= 3, "{samples:?}");
+    assert!(samples.windows(2).all(|w| w[0].at <= w[1].at));
+    assert!(
+        samples
+            .iter()
+            .all(|s| s.resource.as_str() == "gpu0" && s.at >= since)
+    );
+    assert!(
+        samples.iter().any(|s| s.util_percent == Some(75.0)),
+        "{samples:?}"
+    );
+    let busy: Vec<_> = samples.iter().filter(|s| s.busy_slots == 1).collect();
+    assert!(!busy.is_empty(), "{samples:?}");
+    assert!(busy.iter().all(|s| s.holders.len() == 1));
+    assert!(
+        busy.iter()
+            .any(|s| s.runners.iter().any(|r| r.as_str() == "arm"))
+    );
+    assert!(samples.last().unwrap().busy_slots == 0);
+    let ResponseBody::Records { samples: none } = ask(
+        &mut monitor,
+        2,
+        json!({"op": "records", "since": now() + 100}),
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert!(none.is_empty());
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(
+        &dir,
+        "echo $$ > \"$FLEET_JOB_ARTIFACTS/pid\"\nexec sleep 60\n",
+    );
+    let root = dir.mkdir("jobs");
+    let toml = config(
+        &dir,
+        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, "")),
+    );
+    let first = start(&toml).await;
+    let mut conn = lease_conn(&first).await;
+    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", "k1")).await;
+    let pid_file = dir.join(&format!("state/jobs/{job}/artifacts/pid"));
+    crate::support::eventually("the job runs", || pid_file.exists()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(conn);
+    first.shutdown().await;
+
+    let second = start(&toml).await;
+    // Without /proc there is no start time to tell the runner's group from a reused id.
+    if cfg!(target_os = "linux") {
+        assert!(!crate::support::alive(pid), "the job's runner was stopped");
+    } else {
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::Signal::KILL,
+        );
+    }
+    let mut conn = lease_conn(&second).await;
+    let info = status(&mut conn, 1, &job).await;
+    assert!(
+        matches!(&info.state, Some(SessionState::Failed { message }) if message.contains("restarted")),
+        "{:?}",
+        info.state
+    );
+    let ResponseBody::Leases { resources, .. } = ask(&mut conn, 2, json!({"op": "leases"})).await
+    else {
+        panic!()
+    };
+    assert_eq!(resources[0].held, 0);
+    second.shutdown().await;
+}

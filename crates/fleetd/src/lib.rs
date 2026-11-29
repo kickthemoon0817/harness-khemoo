@@ -9,6 +9,7 @@ pub mod inventory;
 pub mod jobs;
 pub mod leases;
 mod logs;
+pub mod records;
 pub mod relay;
 pub mod server;
 pub mod tls;

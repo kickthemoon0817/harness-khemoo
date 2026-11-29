@@ -28,6 +28,7 @@ use crate::inventory::Inventory;
 use crate::jobs::Jobs;
 use crate::leases::{Acquired, Leases};
 use crate::logs::{self, Start};
+use crate::records::Records;
 use crate::tls::{self, PerIp};
 use crate::{ensure_private_dir, own_uid, stopped, unix_now};
 
@@ -93,6 +94,7 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
         tls_streams: Arc::new(Semaphore::new((streams / 2).max(1))),
         leases: Arc::clone(&leases),
         jobs: Arc::clone(&jobs),
+        records: Records::new(Arc::clone(&cfg)),
         discovery: Arc::new(Discovery::new(&cfg)),
         discovered: tokio::sync::Mutex::new(None),
         conns: Arc::new(Semaphore::new(cfg.max_connections)),
@@ -126,6 +128,12 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     }
     tasks.spawn(Arc::clone(&inventory).run(rx.clone()));
     tasks.spawn(prune_loop(Arc::clone(&daemon.sessions), rx.clone()));
+    tasks.spawn(Arc::clone(&daemon.records).run(
+        Arc::clone(&inventory),
+        Arc::clone(&leases),
+        Arc::clone(&jobs),
+        rx.clone(),
+    ));
     tasks.spawn(sweep_loop(leases, rx));
     tracing::info!(
         device = %cfg.device,
@@ -251,6 +259,7 @@ struct Daemon {
     inventory: Arc<Inventory>,
     leases: Arc<Leases>,
     jobs: Arc<Jobs>,
+    records: Arc<Records>,
     /// One permit per open `logs`, `wait` or `job_wait` stream, daemon-wide.
     streams: Arc<Semaphore>,
     /// Half of them, which tls clients take theirs from as well, so peers on the network can
@@ -745,10 +754,16 @@ impl Daemon {
                 }
                 Err(e) => ResponseBody::Error(e),
             },
-            RequestBody::Records { .. } => ResponseBody::Error(WireError::new(
-                ErrorCode::NotSupported,
-                "this fleetd keeps no records",
-            )),
+            RequestBody::Records { .. } if !self.records.enabled() => ResponseBody::Error(
+                WireError::new(ErrorCode::NotSupported, "this fleetd keeps no records"),
+            ),
+            RequestBody::Records { since } => {
+                let records = Arc::clone(&self.records);
+                match tokio::task::spawn_blocking(move || records.read(since)).await {
+                    Ok(samples) => ResponseBody::Records { samples },
+                    Err(_) => ResponseBody::Error(lost()),
+                }
+            }
         };
         reply.send(single).await;
     }
