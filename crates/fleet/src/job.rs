@@ -1,11 +1,11 @@
 //! Jobs somewhere in the fleet: placing one on a device with a runner for it, and following
 //! it to its end.
 //!
-//! A job is placed by the leases' rules ([`crate::lease::rank`]): this host first, then the
-//! least load per slot of the resources of its kind, so a free slot takes it. Once queued it
-//! stays on its device, where it waits in that device's lease order. What a device sends back
-//! is checked before it reaches the caller: a log tail and artifacts within bounds, artifacts
-//! named as files, never paths.
+//! A job is placed by the leases' rules ([`crate::lease::rank`]): this host first unless its
+//! agents load it past the margin, then the least load per slot of the resources of its kind, so
+//! a free slot takes it. Once queued it stays on its device, where it waits in that device's
+//! lease order. What a device sends back is checked before it reaches the caller: a log tail and
+//! artifacts within bounds, artifacts named as files, never paths.
 
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use fleet_proto::{
 use tokio::time::timeout;
 
 use crate::client::unexpected;
-use crate::lease::{self, Probe, Want, is_local};
+use crate::lease::{self, Locality, Probe, Want, is_local};
 use crate::mux::Mux;
 use crate::registry::{Device, Timeouts};
 
@@ -43,6 +43,7 @@ pub struct JobWant {
     pub matches: Vec<LabelMatch>,
     /// For a quiet runner's job, the fleet's `QUIET_HOSTS_MAX`, as for a quiet lease.
     pub quiet_hosts_max: Option<usize>,
+    pub local: Locality,
 }
 
 impl JobWant {
@@ -56,6 +57,7 @@ impl JobWant {
             key: self.key.clone(),
             wait: Duration::ZERO,
             quiet_hosts_max: self.quiet_hosts_max,
+            local: self.local,
         }
     }
 

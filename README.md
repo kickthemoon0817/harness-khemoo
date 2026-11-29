@@ -97,8 +97,10 @@ line for all of them. [`docs/INSTANCE.md`](docs/INSTANCE.md) gives each contract
 ## Dashboard
 
 `bin/dashboard.sh` starts a read-only status page on 127.0.0.1 and prints its URL, which carries
-an access token. It shows running ticks, the queue, landings, usage and the allocator log, plus
-the instance's devices, run queues and build locks when `harness.env` configures them.
+an access token. It opens on an overview of the headline figures and what needs the operator now,
+with views for running ticks, the queue, projects, seats, devices, leases, jobs, records, accounts,
+the supervisor, the flow board and the logs; the instance's devices, run queues and build locks
+show when `harness.env` configures them.
 `bin/dashboard.sh status` prints the URL again, `bin/dashboard.sh stop` stops it, and
 `harness dashboard --help` lists the options.
 

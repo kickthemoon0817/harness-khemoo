@@ -797,7 +797,9 @@ cron_active() { crontab -l 2>/dev/null | grep -qE '^[[:space:]]*[^#[:space:]].*b
 # installation holds while something every tick needs is down, so no tick spends its claim
 # finding that out. The launcher starts nothing and a runner chains nothing while paused or held;
 # a tick already running finishes its own claim. A hook that fails or hangs past HOLD_TIMEOUT_S
-# holds nothing, so a broken hook cannot stop the harness. Sets held while the hook holds.
+# holds nothing, so a broken hook cannot stop the harness. Sets held while the hook holds, and
+# keeps its reason in $HARNESS_STATE/held for the dashboard, which cannot tell from the log when
+# a hold ended.
 harness_paused() {
     local out
     held=""
@@ -806,9 +808,11 @@ harness_paused() {
     if out=$(HOOK_TIMEOUT_S="$HOLD_TIMEOUT_S" harness_hook hold 2>/dev/null); then
         out=$(printf '%s\n' "$out" | head -1)
         log_changed "held: ${out:-hooks/hold}"
+        printf '%s\n' "${out:-hooks/hold}" >"$HARNESS_STATE/held"
         held=1
         return 0
     fi
+    rm -f "$HARNESS_STATE/held"
     [ -s "$HOLD_RELEASED" ] && hold_ended
     cron_active || return 0
     return 1
@@ -1305,8 +1309,9 @@ if [ "${1:-}" = "runner" ]; then
         # the same tick on the same entry (net_retry).
         tried=""; entry=""; rc=0
         net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""; net_budget=""
+        seat_gave_up=""
         while :; do
-            seat_lock || break
+            seat_lock || { seat_gave_up=1; break; }
             if [ -n "$net_again" ]; then
                 net_again=""
                 lane=$tick_lane
@@ -1437,6 +1442,9 @@ if [ "${1:-}" = "runner" ]; then
         done
         # No entry could run the retry.
         [ -n "$net_standin" ] && net_release
+        # A runner that gave up on the host's seat lock starts nothing: chaining would retry the
+        # lock and start a tick once it frees, after the runner logged that it starts nothing.
+        [ -n "$seat_gave_up" ] && break
 
         # Only tick logs: the allocator's, the directive's and the supervisor's own logs live beside them.
         ls -1t "$LOGS"/tick-* 2>/dev/null | tail -n +$(( LOG_RETENTION + 1 )) | while read -r old; do rm -f "$old"; done

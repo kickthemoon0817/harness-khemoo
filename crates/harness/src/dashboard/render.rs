@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::collector::{entry_label, wall_clock};
+use super::panels;
 use super::snapshot::SOURCE_ORDER;
 use super::text::{clip, float_g, float_repr, optional_int, parse_iso, sha256_hex, utc};
 
@@ -26,7 +27,7 @@ const QUEUE_TITLES: [(&str, &str); 5] = [
     ("other", "Everything else"),
 ];
 
-fn status_level(status: &str) -> Option<&'static str> {
+pub(super) fn status_level(status: &str) -> Option<&'static str> {
     Some(match status {
         "ok" | "alive" | "running" => "good",
         "held" => "info",
@@ -39,7 +40,7 @@ fn status_level(status: &str) -> Option<&'static str> {
 }
 
 /// A value as text: `None`, `True` and `False`, a whole float with `.0`.
-fn text_of(value: &Value) -> String {
+pub(super) fn text_of(value: &Value) -> String {
     match value {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
@@ -55,7 +56,7 @@ fn text_of(value: &Value) -> String {
     }
 }
 
-fn truthy(value: &Value) -> bool {
+pub(super) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -88,12 +89,12 @@ pub fn escape(text: &str) -> String {
 }
 
 /// A value as text, escaped for the page.
-fn t(value: &Value) -> String {
+pub(super) fn t(value: &Value) -> String {
     escape(&text_of(value))
 }
 
 /// A snapshot value, escaped; none reads as an empty string.
-fn e(value: &Value) -> String {
+pub(super) fn e(value: &Value) -> String {
     if value.is_null() {
         String::new()
     } else {
@@ -101,15 +102,15 @@ fn e(value: &Value) -> String {
     }
 }
 
-fn s(value: &Value) -> &str {
+pub(super) fn s(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
-fn list(value: &Value) -> &[Value] {
+pub(super) fn list(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn pill(level: &str, text: &str) -> String {
+pub(super) fn pill(level: &str, text: &str) -> String {
     format!(
         r#"<span class="pill {}"><i></i>{}</span>"#,
         escape(status_level(level).unwrap_or(level)),
@@ -117,7 +118,7 @@ fn pill(level: &str, text: &str) -> String {
     )
 }
 
-fn issue_link(number: &Value, url: &Value) -> String {
+pub(super) fn issue_link(number: &Value, url: &Value) -> String {
     if number.is_null() {
         return String::new();
     }
@@ -141,7 +142,7 @@ fn issue_ref(issue: &Value, holder: &Value) -> String {
 }
 
 /// `45s`, `12m`, `3h05m` or `2d04h`; `-` when unknown.
-fn duration(seconds: &Value) -> String {
+pub(super) fn duration(seconds: &Value) -> String {
     let Some(seconds) = seconds
         .as_f64()
         .or_else(|| seconds.as_str().and_then(|text| text.parse().ok()))
@@ -187,7 +188,7 @@ fn clock_epoch(epoch: f64, seconds: bool) -> String {
 }
 
 /// The clock of an ISO time, or `-`.
-fn clock(iso_text: &Value, seconds: bool) -> String {
+pub(super) fn clock(iso_text: &Value, seconds: bool) -> String {
     let epoch = iso_text
         .as_str()
         .filter(|text| !text.is_empty())
@@ -200,7 +201,7 @@ fn clock(iso_text: &Value, seconds: bool) -> String {
     }
 }
 
-fn number(value: &Value, decimals: usize) -> String {
+pub(super) fn number(value: &Value, decimals: usize) -> String {
     value
         .as_f64()
         .map_or_else(|| "-".to_owned(), |value| format!("{value:.decimals$}"))
@@ -210,7 +211,7 @@ fn number_of(value: f64, decimals: usize) -> String {
     format!("{value:.decimals$}")
 }
 
-fn percent(value: &Value) -> String {
+pub(super) fn percent(value: &Value) -> String {
     value
         .as_f64()
         .map_or_else(|| "-".to_owned(), |value| format!("{value:.0} %"))
@@ -229,12 +230,12 @@ fn bytes_gb(count: &Value) -> String {
     )
 }
 
-fn short_host(host: &str) -> &str {
+pub(super) fn short_host(host: &str) -> &str {
     host.split_once('@').map_or(host, |(_, name)| name)
 }
 
 /// A timestamp the client can display as an age.
-fn sample_time(stamp: &Value) -> String {
+pub(super) fn sample_time(stamp: &Value) -> String {
     if !truthy(stamp) {
         return "-".to_owned();
     }
@@ -260,11 +261,36 @@ fn query_of(access_token: &str) -> String {
     query
 }
 
+/// The page's views, in the navigation's order: each one's anchor, its name and the sections it
+/// shows. A view is listed while any of its sections has content.
+const VIEWS: [(&str, &str, &[&str]); 13] = [
+    ("overview", "Overview", &["header", "attention"]),
+    ("ticks", "Ticks", &["ticks"]),
+    ("queue", "Queue", &["queue", "landings"]),
+    ("projects", "Projects", &["projects"]),
+    ("seats", "Seats", &["seats"]),
+    (
+        "devices",
+        "Devices",
+        &["machines", "fleet_devices", "fleet_sessions"],
+    ),
+    ("leases", "Leases", &["leases", "fleet_leases"]),
+    ("jobs", "Jobs", &["jobs"]),
+    ("records", "Records", &["records"]),
+    ("accounts", "Accounts", &["accounts"]),
+    ("supervisor", "Supervisor", &["supervisor"]),
+    ("flow", "Flow", &["flow"]),
+    ("logs", "Logs", &["stalls", "allocator", "sources"]),
+];
+
 /// The units a browser can update independently: section names and escaped HTML in display
 /// order.
 pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
     let query = query_of(access_token);
-    let mut sections = vec![("header".to_owned(), header(snapshot))];
+    let mut sections = vec![
+        ("header".to_owned(), header(snapshot)),
+        ("attention".to_owned(), panels::attention_panel(snapshot)),
+    ];
     for machine in list(&snapshot["machines"]) {
         let key = sha256_hex(s(&machine["key"]).as_bytes());
         sections.push((format!("machine-{key}"), machine_card(machine, snapshot)));
@@ -280,16 +306,52 @@ pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
         ("allocator".to_owned(), allocator_panel(snapshot)),
         ("supervisor".to_owned(), supervisor_panel(snapshot)),
         ("flow".to_owned(), flow_section(snapshot)),
+        ("seats".to_owned(), panels::seats_panel(snapshot)),
         ("sources".to_owned(), sources_footer(snapshot, &query)),
     ]);
-    // Accounts off, the page and its section list are what they were without them.
-    if !snapshot["accounts"].is_null() {
-        sections.push(("accounts".to_owned(), accounts_panel(snapshot)));
+    // A panel whose source is off leaves the page and its section list as they were without it.
+    for (key, render) in [
+        ("accounts", accounts_panel as fn(&Value) -> String),
+        ("records", records_panel),
+        ("projects", panels::projects_panel),
+        ("fleet_leases", panels::fleet_leases_panel),
+        ("jobs", panels::jobs_panel),
+    ] {
+        if !snapshot[key].is_null() {
+            sections.push((key.to_owned(), render(snapshot)));
+        }
     }
-    if !snapshot["records"].is_null() {
-        sections.push(("records".to_owned(), records_panel(snapshot)));
-    }
+    let nav = navigation(&sections, panels::attention_count(snapshot));
+    sections.insert(0, ("nav".to_owned(), nav));
     sections
+}
+
+/// The views' links, each a plain anchor: without the page's script every view shows, stacked,
+/// and a link scrolls to its view.
+fn navigation(sections: &[(String, String)], attention: usize) -> String {
+    let shown = |names: &[&str]| {
+        sections.iter().any(|(name, body)| {
+            !body.is_empty()
+                && names.iter().any(|wanted| {
+                    name == wanted || (*wanted == "machines" && name.starts_with("machine-"))
+                })
+        })
+    };
+    let links: String = VIEWS
+        .iter()
+        .filter(|(_, _, names)| shown(names))
+        .map(|(id, label, _)| {
+            let count = if *id == "overview" && attention > 0 {
+                format!(
+                    r#"<span class="count" aria-label="{attention} to look at">{attention}</span>"#
+                )
+            } else {
+                String::new()
+            };
+            format!(r##"<li><a href="#{id}">{label}{count}</a></li>"##)
+        })
+        .collect();
+    format!("<ul>{links}</ul>")
 }
 
 /// The whole page.
@@ -304,9 +366,8 @@ pub fn render(snapshot: &Value, refresh_s: u64, access_token: &str) -> String {
     )
 }
 
-/// Wraps the prepared sections in the initial document. The ticks take the whole row when the
-/// instance has no resource panel; the fleet panels are left out with their key, and the
-/// accounts and records with their section.
+/// Wraps the prepared sections in the initial document: the navigation beside the views, each
+/// view its sections in order. A section left out of the list leaves its slot off the page.
 pub fn document(
     sections: &[(String, String)],
     versions: &[(String, String)],
@@ -316,31 +377,41 @@ pub fn document(
 ) -> String {
     let query = query_of(access_token);
     let slot = |name: &str| -> String {
-        let body = sections
-            .iter()
-            .find(|(section, _)| section == name)
-            .map_or("", |(_, body)| body.as_str());
+        let Some((_, body)) = sections.iter().find(|(section, _)| section == name) else {
+            return String::new();
+        };
         let version = versions
             .iter()
             .find(|(section, _)| section == name)
             .map_or("", |(_, version)| version.as_str());
         format!(r#"<div data-section="{name}" data-version="{version}">{body}</div>"#)
     };
-    let machines: String = sections
+    let views: String = VIEWS
         .iter()
-        .filter(|(name, _)| name.starts_with("machine-"))
-        .map(|(name, _)| slot(name))
+        .map(|(id, label, names)| {
+            let body = names
+                .iter()
+                .map(|name| {
+                    if *name == "machines" {
+                        let machines: String = sections
+                            .iter()
+                            .filter(|(section, _)| section.starts_with("machine-"))
+                            .map(|(section, _)| slot(section))
+                            .collect();
+                        format!(r#"<div class="grid machines">{machines}</div>"#)
+                    } else {
+                        slot(name)
+                    }
+                })
+                .collect::<String>();
+            if body.is_empty() {
+                return String::new();
+            }
+            format!(
+                r#"<section class="view" id="{id}" aria-label="{label}" tabindex="-1">{body}</section>"#
+            )
+        })
         .collect();
-    let leases_present = sections
-        .iter()
-        .any(|(name, body)| name == "leases" && !body.is_empty());
-    let optional = |name: &str| {
-        if sections.iter().any(|(section, _)| section == name) {
-            slot(name)
-        } else {
-            String::new()
-        }
-    };
     format!(
         concat!(
             r#"<!doctype html><html lang="en"><head><meta charset="utf-8">"#,
@@ -349,12 +420,9 @@ pub fn document(
             r#"<meta name="referrer" content="no-referrer"><link rel="icon" href="data:,">"#,
             "<title>{title}</title>",
             r#"<style>{style}</style><script defer src="/dashboard.js{query}"></script></head>"#,
-            r#"<body data-refresh="{refresh}">{header}<main>"#,
-            r#"<section class="grid machines">{machines}</section>"#,
-            r#"<section class="grid{split}">{ticks}{leases}"#,
-            "</section>{fleet_devices}{fleet_sessions}{records}{queue}",
-            r#"<section class="grid thirds">{landings}{stalls}{allocator}</section>"#,
-            "{supervisor}{accounts}{flow}{sources}</main></body></html>"
+            r##"<body data-refresh="{refresh}"><a class="skip" href="#main">Skip to content</a>"##,
+            r#"<div class="shell"><nav class="side" aria-label="Views">{nav}</nav>"#,
+            r#"<main id="main" tabindex="-1">{views}</main></div></body></html>"#
         ),
         refresh = refresh_s,
         query = query,
@@ -364,22 +432,8 @@ pub fn document(
             title
         }),
         style = STYLE,
-        header = slot("header"),
-        machines = machines,
-        split = if leases_present { " split" } else { "" },
-        ticks = slot("ticks"),
-        leases = slot("leases"),
-        fleet_devices = slot("fleet_devices"),
-        fleet_sessions = slot("fleet_sessions"),
-        records = optional("records"),
-        queue = slot("queue"),
-        landings = slot("landings"),
-        stalls = slot("stalls"),
-        allocator = slot("allocator"),
-        supervisor = slot("supervisor"),
-        accounts = optional("accounts"),
-        flow = slot("flow"),
-        sources = slot("sources"),
+        nav = slot("nav"),
+        views = views,
     )
 }
 
@@ -491,7 +545,7 @@ fn header(snapshot: &Value) -> String {
 }
 
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.
-fn reset_text(resets: &Value) -> String {
+pub(super) fn reset_text(resets: &Value) -> String {
     match resets {
         #[allow(clippy::cast_precision_loss)]
         Value::Number(seconds) => seconds.as_u64().map_or_else(
@@ -504,7 +558,7 @@ fn reset_text(resets: &Value) -> String {
 }
 
 /// How fresh an agent's reading is, as a pill.
-fn freshness_pill(agent: &Value) -> String {
+pub(super) fn freshness_pill(agent: &Value) -> String {
     let reading = &agent["reading"];
     let age = duration(&agent["age_s"]);
     match s(&reading["state"]) {
@@ -621,7 +675,7 @@ fn usage_block(usage: &Value) -> String {
     format!(r#"{rows}<div class="figure"><span class="k">Pool</span>{pool}</div>"#)
 }
 
-fn meter_row(
+pub(super) fn meter_row(
     label: &str,
     value: &Value,
     total: &Value,
@@ -2634,8 +2688,9 @@ mod tests {
         assert!(!panel.contains("sampled"), "a whole window is not short");
         let page = render(&snapshot, 30, "");
         let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("{text}"));
-        assert!(at(r#"data-section="fleet_sessions""#) < at(r#"data-section="records""#));
-        assert!(at(r#"data-section="records""#) < at(r#"data-section="queue""#));
+        assert!(at(r#"<section class="view" id="records""#) < at(r#"data-section="records""#));
+        assert!(at(r#"data-section="records""#) < at(r#"<section class="view" id="flow""#));
+        assert!(page.contains(r##"<li><a href="#records">Records</a></li>"##));
     }
 
     #[test]
@@ -2664,8 +2719,8 @@ mod tests {
         let page = render(&snapshot, 30, "");
         assert!(!page.contains("data-section=\"records\""));
         assert!(!page.contains("<h2>Records"));
-        assert!(page.contains("</section><div data-section=\"fleet_devices\""));
-        assert!(page.contains("<div data-section=\"fleet_sessions\" data-version=\"\"></div><div data-section=\"queue\""));
+        assert!(!page.contains("id=\"records\""));
+        assert!(!page.contains("href=\"#records\""));
     }
 
     #[test]

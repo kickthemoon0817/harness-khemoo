@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use fleet::lease::{Ended, Held, Want};
+use fleet::lease::{Ended, Held, LOCAL_MARGIN, Locality, Want};
 use fleet::registry::{Registry, config_path};
 use fleet_proto::{
     ErrorCode, Holder, HolderToken, LabelMatch, LeaseId, Priority, ProjectName, ResourceKind,
@@ -55,7 +55,7 @@ pub(crate) const IDENTITY_KEYS: [&str; 4] =
 
 /// The keys read, the identity keys from harness.env first, the rest from the environment
 /// first.
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     "HARNESS_STATE",
     "GH_REPO",
     "TARGET_REPO",
@@ -65,18 +65,19 @@ const KEYS: [&str; 9] = [
     "FLEET_CONFIG",
     "LEASE_WAIT_S",
     "QUIET_HOSTS_MAX",
+    "PLACE_LOCAL_MARGIN",
 ];
 
 #[derive(clap::Args)]
 #[command(after_help = "\
 Reads HARNESS_STATE, GH_REPO and TARGET_REPO from harness.env, else the environment;
-TICK_BUDGET_MIN, LONG_TICK_BUDGET_MIN, LONG_LABEL, FLEET_CONFIG and LEASE_WAIT_S from the
-environment, else harness.env; and the devices from fleet.toml ($FLEET_CONFIG, else
-$HARNESS_INSTANCE_DIR/fleet.toml), else this host's fleetd. `run` exits with the command's
-status. When no lease could be had, or the tick should not use the one it got, it writes a line
-starting `harness lease: pause:` to stderr and exits 75; when the lease was lost and the command
-stopped, `harness lease: fenced:` and 76. Those lines, not the codes, tell its own outcomes from
-a command's. It exits 1 on another failure and 2 when it runs under no tick.")]
+TICK_BUDGET_MIN, LONG_TICK_BUDGET_MIN, LONG_LABEL, FLEET_CONFIG, LEASE_WAIT_S and
+PLACE_LOCAL_MARGIN from the environment, else harness.env; and the devices from fleet.toml
+($FLEET_CONFIG, else $HARNESS_INSTANCE_DIR/fleet.toml), else this host's fleetd. `run` exits with
+the command's status. When no lease could be had, or the tick should not use the one it got, it
+writes a line starting `harness lease: pause:` to stderr and exits 75; when the lease was lost and
+the command stopped, `harness lease: fenced:` and 76. Those lines, not the codes, tell its own
+outcomes from a command's. It exits 1 on another failure and 2 when it runs under no tick.")]
 pub struct Args {
     #[command(subcommand)]
     command: Sub,
@@ -217,6 +218,27 @@ pub(crate) fn registry(lookup: Lookup<'_>) -> Result<Registry, String> {
     }
 }
 
+/// How this host's devices weigh in placement: the live ticks of every project's slot files on
+/// this host ([`crate::host::states`]) but the one asking, and `PLACE_LOCAL_MARGIN`, else
+/// [`LOCAL_MARGIN`].
+pub(crate) fn locality(lookup: Lookup<'_>, state: &Path, asking: u32) -> Locality {
+    let env = |k: &str| crate::config::env_nonempty(k);
+    let states = crate::host::states(&env, state).unwrap_or_else(|_| vec![state.to_path_buf()]);
+    let others = states
+        .iter()
+        .flat_map(|s| ticks::scan(&s.to_string_lossy()).unwrap_or_default())
+        .filter(|t| t.pid != asking)
+        .count();
+    let margin = lookup("PLACE_LOCAL_MARGIN")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .unwrap_or(LOCAL_MARGIN);
+    Locality {
+        ticks: u32::try_from(others).unwrap_or(u32::MAX),
+        margin,
+    }
+}
+
 /// The tick a lease or job is for, from its own record: never what the tick says.
 pub(crate) struct Identity {
     pub state: PathBuf,
@@ -312,6 +334,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         key,
         wait: ask.wait,
         quiet_hosts_max: lookup("QUIET_HOSTS_MAX").and_then(|v| v.trim().parse().ok()),
+        local: locality(lookup, &state, tick.pid),
     };
     let devices: Vec<&fleet::registry::Device> = registry.devices.iter().collect();
     let asked = std::time::Instant::now();
@@ -941,4 +964,29 @@ pub(crate) fn random_hex() -> Option<String> {
         let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
         out
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_local_margin_is_read_and_a_bad_one_ignored() {
+        let state = Path::new("/nonexistent/state");
+        let margin = |v: &str| {
+            let v = v.to_owned();
+            locality(
+                &move |k| (k == "PLACE_LOCAL_MARGIN").then(|| v.clone()),
+                state,
+                1,
+            )
+            .margin
+        };
+        assert!((margin(" 2.5 ") - 2.5).abs() < f64::EPSILON);
+        assert!(margin("0").abs() < f64::EPSILON);
+        for bad in ["-1", "NaN", "inf", "many"] {
+            assert!((margin(bad) - LOCAL_MARGIN).abs() < f64::EPSILON, "{bad}");
+        }
+        assert_eq!(locality(&|_| None, state, 1), Locality::default());
+    }
 }

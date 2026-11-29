@@ -1,11 +1,12 @@
 //! The documents `fleet status --json`, `fleet sessions --json`, `fleet leases --json` and
-//! `fleet records --json` print. They are the hub's
+//! `fleet records --json` print, and the jobs document. They are the hub's
 //! contract with scripts and the dashboard, versioned by [`OUTPUT_VERSION`] apart from the
 //! wire protocol.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::WireError;
+use crate::job::JobInfo;
 use crate::lease::{LeaseInfo, ResourceInfo};
 use crate::model::{Session, StatusReport};
 use crate::valid::{DeviceName, ResourceName, RunnerName};
@@ -93,6 +94,27 @@ pub struct DeviceLeases {
     pub error: Option<WireError>,
     pub resources: Vec<ResourceInfo>,
     pub leases: Vec<LeaseInfo>,
+}
+
+/// The jobs document the dashboard's `FLEET_JOBS_CMD` prints: every device's jobs, queued,
+/// running and kept since they ended, as each device's `jobs` request answers them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobsOutput {
+    pub version: u32,
+    /// Unix seconds.
+    pub generated_at: u64,
+    /// In registry order.
+    pub devices: Vec<DeviceJobs>,
+}
+
+/// One device in the jobs document. `error` is set when the device could not be asked; `jobs` is then
+/// empty. A job's project and issue show only to the lease role, as for leases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceJobs {
+    pub name: DeviceName,
+    pub ok: bool,
+    pub error: Option<WireError>,
+    pub jobs: Vec<JobInfo>,
 }
 
 /// `fleet records --json`: how busy each resource was over the last `window_s`.

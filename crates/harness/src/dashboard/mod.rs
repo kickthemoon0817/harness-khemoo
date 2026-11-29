@@ -21,6 +21,7 @@ mod flow;
 mod flowtrack;
 mod github;
 mod models;
+mod panels;
 mod parsers;
 mod procs;
 mod queue;
@@ -36,6 +37,7 @@ pub(crate) mod testkit;
 #[cfg(all(test, unix))]
 mod tests;
 pub(crate) mod text;
+mod views;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,7 +64,7 @@ const LABEL_KEYS: [(&str, &str); 8] = [
 ];
 
 /// The keys read from harness.env besides [`USAGE_KEYS`] and [`USAGE_PREFIXES`].
-pub const ENV_KEYS: [&str; 31] = [
+pub const ENV_KEYS: [&str; 33] = [
     "GH_TOKEN",
     "GH_REPO",
     "LANE_MODEL",
@@ -84,6 +86,8 @@ pub const ENV_KEYS: [&str; 31] = [
     "BUILD_LOCK_NAMES",
     "FLEET_STATUS_CMD",
     "FLEET_RECORDS_CMD",
+    "FLEET_LEASES_CMD",
+    "FLEET_JOBS_CMD",
     "FLEET_CONFIG",
     "ISSUE_LABEL",
     "WIP_LABEL",
@@ -104,8 +108,8 @@ pub const USAGE_KEYS: [&str; 5] = [
     "TICK_WIDTH",
     "MODEL_COOLDOWN_S",
 ];
-/// Every key with one of these prefixes is a usage, agent or supervisor setting.
-pub const USAGE_PREFIXES: [&str; 3] = ["USAGE_", "AGENT_", "SUPERVISOR"];
+/// Every key with one of these prefixes is a usage, agent, seat or supervisor setting.
+pub const USAGE_PREFIXES: [&str; 4] = ["USAGE_", "AGENT_", "SEAT_", "SUPERVISOR"];
 
 /// True for a key the dashboard reads from harness.env.
 pub fn wanted_key(key: &str) -> bool {
@@ -382,6 +386,8 @@ impl App {
         config.queue_depth_command = command_setting("QUEUE_DEPTH_CMD")?;
         config.fleet_status_command = command_setting("FLEET_STATUS_CMD")?;
         config.fleet_records_command = command_setting("FLEET_RECORDS_CMD")?;
+        config.fleet_leases_command = command_setting("FLEET_LEASES_CMD")?;
+        config.fleet_jobs_command = command_setting("FLEET_JOBS_CMD")?;
         config.fleet_environment = fleet_environment;
         config.worktree_root = path_setting("WORKTREE_ROOT");
         value("RUN_QUEUE_GLOB").clone_into(&mut config.run_queue_glob);
@@ -456,6 +462,12 @@ fn run_app(args: &Args) -> Result<(), String> {
         }
         if !collector.config.fleet_records_command.is_empty() {
             collector.refresh_records_in_place();
+        }
+        if !collector.config.fleet_leases_command.is_empty() {
+            collector.refresh_fleet_leases_in_place();
+        }
+        if !collector.config.fleet_jobs_command.is_empty() {
+            collector.refresh_fleet_jobs_in_place();
         }
         let mut body = pretty(&collector.snapshot());
         for secret in app.secret_values() {

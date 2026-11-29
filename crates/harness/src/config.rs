@@ -639,6 +639,9 @@ const KNOWN: &[(&str, &str)] = &[
     ("BUILD_LOCK_REMOTE", ""),
     ("BUILD_LOCK_NAMES", ""),
     ("FLEET_STATUS_CMD", ""),
+    ("FLEET_RECORDS_CMD", ""),
+    ("FLEET_LEASES_CMD", ""),
+    ("FLEET_JOBS_CMD", ""),
 ];
 
 /// Per-agent and per-window keys: each one set is listed.
