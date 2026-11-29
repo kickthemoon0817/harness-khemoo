@@ -56,13 +56,9 @@ background-color 0s linear 440ms}
 box-shadow:1px 0 0 var(--hair),8px 0 32px rgba(0,0,0,.08);
 transition:transform 520ms cubic-bezier(.3,1.45,.5,1),box-shadow 300ms var(--ease)}
 .side:hover~main,.side:focus-within~main{transform:translateX(40px);
-transition:transform 560ms cubic-bezier(.3,1.35,.5,1)}
-.side li{opacity:0;transform:translateX(-12px);transition:opacity 120ms var(--ease),transform 120ms var(--ease)}
-.side:hover li,.side:focus-within li{opacity:1;transform:none;
-transition:opacity 240ms var(--ease) calc(60ms + var(--i,0) * 22ms),
-transform 480ms cubic-bezier(.3,1.6,.5,1) calc(60ms + var(--i,0) * 22ms)}}
+transition:transform 560ms cubic-bezier(.3,1.35,.5,1)}}
 @media (min-width:900px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:reduce){
-.side,.side:hover,.side:focus-within,.side li,.side:hover li,.side:focus-within li{transition:opacity 150ms var(--ease)}
+.side,.side:hover,.side:focus-within{transition:none}
 main,.side:hover~main,.side:focus-within~main{transform:none;transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
 .view+.view{margin-top:72px}

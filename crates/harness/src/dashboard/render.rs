@@ -340,8 +340,7 @@ fn navigation(sections: &[(String, String)], attention: usize) -> String {
     let links: String = VIEWS
         .iter()
         .filter(|(_, _, names)| shown(names))
-        .enumerate()
-        .map(|(index, (id, label, _))| {
+        .map(|(id, label, _)| {
             let count = if *id == "overview" && attention > 0 {
                 format!(
                     r#"<span class="count" aria-label="{attention} to look at">{attention}</span>"#
@@ -349,8 +348,7 @@ fn navigation(sections: &[(String, String)], attention: usize) -> String {
             } else {
                 String::new()
             };
-            // The index staggers each link's entrance when the sidebar slides in.
-            format!(r##"<li style="--i:{index}"><a href="#{id}">{label}{count}</a></li>"##)
+            format!(r##"<li><a href="#{id}">{label}{count}</a></li>"##)
         })
         .collect();
     format!("<ul>{links}</ul>")
@@ -2701,7 +2699,7 @@ mod tests {
         let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("{text}"));
         assert!(at(r#"<section class="view" id="records""#) < at(r#"data-section="records""#));
         assert!(at(r#"data-section="records""#) < at(r#"<section class="view" id="flow""#));
-        assert!(page.contains(r##"<a href="#records">Records</a></li>"##));
+        assert!(page.contains(r##"<li><a href="#records">Records</a></li>"##));
     }
 
     #[test]
