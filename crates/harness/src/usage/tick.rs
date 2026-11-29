@@ -28,10 +28,20 @@ struct Claim {
     since: String,
 }
 
+/// What gh may need from harness.env besides the token: an Enterprise host, its own config, a proxy.
+const GH_PASSED: [&str; 5] = [
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+];
+
 /// The keys this reads from harness.env (`crate::config`).
 fn wanted(key: &str) -> bool {
     key.starts_with("USAGE_")
         || key.starts_with("SEAT_")
+        || GH_PASSED.contains(&key)
         || [
             "AGENT_ACCOUNTS_DIR",
             "HARNESS_STATE",
@@ -219,10 +229,7 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     };
     let mut argv = argv;
     argv[0] = gh.display().to_string();
-    let environment = Environment::Inherit(vec![(
-        "GH_TOKEN".to_owned(),
-        config.get("GH_TOKEN").unwrap_or_default(),
-    )]);
+    let environment = Environment::Exactly(gh_environment(config));
     let Ok(output) = command::run(&argv, environment, GH_TIMEOUT, MAX_OUTPUT_BYTES) else {
         return;
     };
@@ -263,6 +270,43 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     }
 }
 
+/// The whole environment the gh that holds the token runs with. Nothing comes from the tick's:
+/// a proxy, a CA file, a loader variable or a `GH_*` setting there would let the tick read or
+/// redirect the token. What gh may need besides is taken from harness.env alone.
+fn gh_environment(config: &Config) -> Vec<(String, String)> {
+    let mut environment = vec![
+        (
+            "GH_TOKEN".to_owned(),
+            config.get("GH_TOKEN").unwrap_or_default(),
+        ),
+        ("PATH".to_owned(), SYSTEM_PATH.to_owned()),
+    ];
+    let home = password_home();
+    if let Some(home) = &home {
+        environment.push(("HOME".to_owned(), home.clone()));
+    }
+    // Read as written: expanding them would take HOME or the instance's path from the tick, which
+    // could then point gh at a config or proxy of its own.
+    for key in GH_PASSED {
+        if let Some(value) = config
+            .file_raw(key)
+            .filter(|value| !value.is_empty())
+            .and_then(|value| home_only(value, home.as_deref()))
+        {
+            environment.push((key.to_owned(), value));
+        }
+    }
+    // Windows programs cannot start their network stack without these, and they name only the
+    // system's own directories.
+    #[cfg(windows)]
+    for key in ["SystemRoot", "windir"] {
+        if let Ok(value) = std::env::var(key) {
+            environment.push((key.to_owned(), value));
+        }
+    }
+    environment
+}
+
 /// Where none is set, the directories a system's own gh is installed in.
 const SYSTEM_PATH: &str =
     "/usr/local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/snap/bin:/usr/bin:/bin";
@@ -293,20 +337,26 @@ fn trusted_gh(config: &Config) -> Result<PathBuf, String> {
 /// that names any other variable, or `$HOME` with no home known, is passed over.
 fn path_dirs(path: &str, home: Option<&str>) -> Vec<PathBuf> {
     path.split(':')
-        .filter_map(|entry| {
-            let entry = home
-                .and_then(|home| {
-                    ["${HOME}", "$HOME", "~"].iter().find_map(|name| {
-                        entry
-                            .strip_prefix(name)
-                            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-                            .map(|rest| format!("{home}{rest}"))
-                    })
-                })
-                .unwrap_or_else(|| entry.to_owned());
-            (entry.starts_with('/') && !entry.contains('$')).then(|| PathBuf::from(entry))
-        })
+        .filter_map(|entry| home_only(entry, home))
+        .filter(|entry| entry.starts_with('/'))
+        .map(PathBuf::from)
         .collect()
+}
+
+/// `value` with a leading `$HOME`, `${HOME}` or `~` read as `home`, or `None` when it names any
+/// other variable, or `$HOME` with no home known: the tick's environment decides nothing here.
+fn home_only(value: &str, home: Option<&str>) -> Option<String> {
+    let value = home
+        .and_then(|home| {
+            ["${HOME}", "$HOME", "~"].iter().find_map(|name| {
+                value
+                    .strip_prefix(name)
+                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .map(|rest| format!("{home}{rest}"))
+            })
+        })
+        .unwrap_or_else(|| value.to_owned());
+    (!value.contains('$') && !value.starts_with('~')).then_some(value)
 }
 
 /// This user's home directory from the password database.
@@ -365,6 +415,19 @@ mod tests {
             path_dirs("$HOME/.local/bin:/bin", None),
             [PathBuf::from("/bin")]
         );
+    }
+
+    #[test]
+    fn a_value_passed_to_gh_names_this_users_home_and_no_other_variable() {
+        let home = Some("/home/u");
+        assert_eq!(home_only("~/ghcfg", home).as_deref(), Some("/home/u/ghcfg"));
+        assert_eq!(
+            home_only("http://proxy.example:3128", home).as_deref(),
+            Some("http://proxy.example:3128")
+        );
+        assert_eq!(home_only("$EVIL_HOST", home), None);
+        assert_eq!(home_only("$HARNESS_INSTANCE_DIR/gh", home), None);
+        assert_eq!(home_only("~/ghcfg", None), None);
     }
 
     #[test]
