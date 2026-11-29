@@ -613,9 +613,75 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   own host fleetd also stops renewing a lease once its tick is gone, so a command left behind
   fences itself even without either.
 
+- **Quiet hosts.** A `quiet` lease keeps builds off its host while a timing read runs there
+  ([`docs/FLEET.md`](FLEET.md), Leases): the device waits, at most its `quiet_wait_s`, for the
+  builds it already runs to end, and refuses new ones, which the hub then places on another host.
+  `QUIET_HOSTS_MAX` caps how many hosts may hold or wait for a quiet lease at once, among the
+  devices the hub places on, this host's own quiet lease counted with the rest; a quiet lease past
+  it gets no slot and pauses as above. It is read from harness.env before the environment, as the
+  holder's identity is, so a tick cannot lift it.
+- **Records.** Every lease `harness lease run` held, and every acquire that got no slot, is
+  appended to `$HARNESS_STATE/records/<UTC date>.jsonl` (see [Records](#records)).
+
 | Key | Default | Meaning |
 |---|---|---|
 | `LEASE_WAIT_S` | 300 | how long `harness lease run` waits for a slot when `--wait` is not given |
+| `QUIET_HOSTS_MAX` | none | the most hosts that hold or wait for a quiet lease at once; unset, no cap. From harness.env first |
+
+## Jobs
+
+A job is fixed work a fleet device's runner does on a commit the tick has pushed: the device's
+operator defines each runner (`[runners.<name>]`, [`docs/FLEET.md`](FLEET.md)), and a job only
+fills in its named parameters. It runs under a lease on the device's own resource, so a card that
+frees takes the next job, whichever issue or project queued it, and the tick does its own host
+work meanwhile.
+
+```text
+harness job submit --runner R [--param KEY=VALUE]... --ref COMMIT --deadline S [--kind K] [--match COND]...
+harness job status JOB [--artifacts DIR]
+harness job wait   JOB [--artifacts DIR]
+harness job cancel JOB
+```
+
+- **The holder is the tick, from its records,** exactly as for `harness lease run`: its slot file
+  or fleetd's tick file, its kind as the class, its claim as the issue, harness.env's repository as
+  the project. Outside a tick `submit` exits 2.
+- **The commit** is the full 40- or 64-digit id of a commit on a branch the device's runner can
+  fetch: push the issue branch first, then pass `git rev-parse HEAD`. A name such as `HEAD` or a
+  branch is refused before anything is asked.
+- **Placement.** `--kind` (default `gpu`) and `--match` describe the resources the runner takes,
+  for placement only: the hub asks the devices in the leases' order, this host first and then the
+  least load per slot of such resources, then any other device that answered, until one has the
+  runner and queues it. Build and docker jobs skip a host that is quiet. Once queued, a job stays
+  on its device; `--deadline S` drops it if it has not started within `S` seconds.
+- **Host state.** Each job is recorded in `$HARNESS_STATE/jobs/<job>.json`, mode 0600: its device,
+  id and the token that cancels it, its runner, project and issue. `status`, `wait` and `cancel`
+  name only jobs recorded there, and exit 2 for any other. A job outlives the tick that queued it:
+  a later tick of the same state can collect its result, which its device keeps for its
+  `session_retention_s`.
+- **Results.** Each subcommand prints one JSON object: `device`, `job`, `runner`, `phase`
+  (`queued`, `running`, `ended`), `state`, `exit_code`, `record` (`wait_s`, `run_s`, `resource`,
+  `slot`), and, once the job has ended, `log_tail` (its last 64 KiB of output, `log_cut` true when
+  more came before), and `artifacts` (each `name` and `size_bytes`). `--artifacts DIR` writes each
+  artifact into the existing `DIR` under its own name, which is never a path; a file already there
+  is an error. `wait` exits with the job's own code, 128 + a signal, 124 when it timed out, 130 when
+  cancelled and 125 when it failed or fleet did; the other subcommands exit 0, or 1 on a failure.
+- **Records.** The first `status` or `wait` that sees a job ended appends it, once, to the day's
+  records.
+
+## Records
+
+`$HARNESS_STATE/records/<UTC date>.jsonl` holds one JSON line for each lease `harness lease run`
+held, each acquire that got no slot, and each job once it ended: `at`, `of` (`lease`, `unserved`,
+`job`), `kind`, `device`, `resource`, `runner`, `project`, `issue`, `wait_s` and `busy_s`. Each
+line is one append, so ticks writing at once never interleave. Fourteen days are kept, each file
+capped at 8 MiB.
+
+The dashboard reads the last seven days into daily summaries: busy time per resource and per
+issue, jobs per runner with their wait and run times, and the quiet leases asked for, their wait
+and how many got none. These are this host's own ticks' records. Each device keeps its own time
+series of its resources as well, every holder's included, which `fleet records` reads (see
+`FLEET_RECORDS_CMD` under [Dashboard sources](#dashboard-sources)).
 
 ## Queue count
 
@@ -752,6 +818,7 @@ Every source below is optional. While its keys are empty, its panel stays off th
 | `RUN_QUEUE_GLOB`, `RUN_QUEUE_HOLDER`, `RUN_QUEUE_STOP_WORDS`, `RUN_QUEUE_LOG` | run queues on the flow board |
 | `BUILD_LOCK_DIR`, `BUILD_LOCK_LOCAL`, `BUILD_LOCK_REMOTE`, `BUILD_LOCK_NAMES` | build lanes on the flow board |
 | `FLEET_STATUS_CMD` | Devices and Agent sessions, from `fleet status --json` (or `fleet sessions --json`, which gives the sessions only) every 30 s (`--fleet-interval`). Split shell-style and run without a shell, with `HARNESS_HOME`, `HARNESS_INSTANCE_DIR` and any `FLEET_CONFIG` in its environment as a tick's fleet has them, so a plain `fleet status --json` reads the instance's fleet.toml |
+| `FLEET_RECORDS_CMD` | Records: each resource's busy time from `fleet records --json`, such as `fleet records --json --hours 6`, every 300 s (`--records-interval`) and on `--once`, run as `FLEET_STATUS_CMD` is. The panel also shows when only [Records](#records) of this host exist |
 
 The live ticks are those `harness ticks` lists, with the agent, model and kind each slot file names.
 The usage panel weighs each agent's windows as `harness usage` does, from the model list
@@ -781,6 +848,16 @@ workdir lies in. Every string from fleet goes through the dashboard's redaction.
 without any variable whose name holds `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`,
 `PRIVATE_KEY` or `CREDENTIAL`, in any case, and its stdout is capped at 8 MiB: past that it is
 killed and the read fails.
+
+### `FLEET_RECORDS_CMD` output
+
+The document is `fleet records --json`'s ([`docs/FLEET.md`](FLEET.md)), version 1, decoded as fleet
+writes it: every name in it is one fleet validated. The snapshot's `records` holds each resource
+of each device with `held_s` (a slot was held), `used_s` (its card was in use at 50 % or more,
+`null` for a resource without a card) and `sampled_s` over `window_s`, each device that could not
+be asked in `errors`, and the daily summaries in `days`. `harness dashboard --once` prints it, so
+it reports each card's busy time over the last 6 h, this host's included when its own fleetd is in
+the registry. Without `FLEET_RECORDS_CMD` and without records the snapshot has no `records` key.
 
 ### `RESOURCE_STATUS_CMD` output
 
