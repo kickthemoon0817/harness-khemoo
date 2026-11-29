@@ -36,8 +36,7 @@ color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 border-radius:8px;color:var(--ink2);font-size:14px;text-decoration:none;transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .side a:hover{background:var(--fill);color:var(--ink)}
 .side a[aria-current]{background:var(--fill);color:var(--ink);font-weight:600}
-.side .count{min-width:20px;padding:0 6px;border-radius:10px;background:var(--accent);color:var(--bg);font-size:12px;
-font-weight:600;line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
+.side .count{color:var(--ink2);font-size:13px;font-variant-numeric:tabular-nums}
 main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
 .pin{display:none}
 /* With a pointer that can hover, the content takes the whole width and the full-height sidebar waits off
@@ -174,8 +173,7 @@ border:1px solid var(--hair);box-shadow:0 0 0 8px var(--under,var(--bg));cursor:
 .pills .fold-list{left:auto;right:0}
 /* A clipped row paints in a layer of its own, which a later row covers; one with a list open rises. */
 :is(.figures,.panel):has(.fold:hover,.fold.open,.fold:focus-visible){position:relative;z-index:2}
-.chip{display:inline-block;max-width:100%;padding:1px 7px;border-radius:6px;background:var(--fill);font-size:12px;
-line-height:1.4;color:var(--ink2);margin-right:4px}
+.chip{display:inline-block;max-width:100%;font-size:12px;line-height:1.4;color:var(--ink2);margin-right:8px}
 .chip.strong{color:var(--ink);font-weight:500}
 .card-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-bottom:4px}
 .card-head b{font-size:17px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -257,7 +255,7 @@ border-bottom:1px solid var(--hair);white-space:nowrap;overflow:hidden;text-over
 padding:4px 8px 4px 11px;line-height:1.25}
 .fcard .l1{display:flex;gap:4px;align-items:center;white-space:nowrap}
 .fcard .l1 a{font-weight:600;padding:15px 4px;margin:-15px -4px}
-.fcard .chip{font-size:11px;padding:0 5px;margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fcard .chip{font-size:11px;margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fcard .l2,.fcard .l3{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fcard .l3{color:var(--ink2)}
 .fcard.claimed,.fcard.landing{box-shadow:inset 3px 0 0 var(--accent)}.fcard.compiling{box-shadow:inset 3px 0 0 var(--ink2)}
