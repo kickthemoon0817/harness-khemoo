@@ -527,6 +527,12 @@ comment that opens with `Operator` would read as that operator's ruling to a lat
 blocks such a body (`operator-voice`), but a tick that skips the lint is not stopped: only ticks
 posting as an account of their own, left out of `OPERATOR_LOGINS`, rule it out.
 
+The `gh` that reads operator comments runs with the token and nothing of the tick's environment. A
+host that reaches GitHub only through a proxy, or an Enterprise host, sets `HTTPS_PROXY`,
+`HTTP_PROXY`, `NO_PROXY`, `GH_HOST` or `GH_CONFIG_DIR` in harness.env, written out in full, with a
+leading `~` or `$HOME` at most. Set only in the shell, they never reach it, and the tick gets no
+operator notes.
+
 `harness directive`, `harness supervisor` and `harness health` read these keys, the model list and
 widths (`TICK_MODELS`, `TICK_AGENT`, `MAX_SLOTS`, `TICK_WIDTH`), the budgets and the label keys
 from `harness.env` only: a process of this user that sets one in its environment cannot loosen a
