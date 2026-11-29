@@ -1448,14 +1448,16 @@ fn stop_stale_group(
     }
     let boot = dispatch::boot_id();
     let leader = dispatch::start_ticks(pid);
+    let same_boot = boot.is_some() && recorded_boot == boot.as_deref();
+    // The leader's environment, where `/proc` shows it, must name the job too: a pid reused on
+    // this boot by another process of fleetd's user can have the start time of none of them.
     let named = started_for(pgid, job);
     let confirmed =
-        named == Some(true) || still_the_runners(start, recorded_boot, boot.as_deref(), leader);
+        named != Some(false) && still_the_runners(start, recorded_boot, boot.as_deref(), leader);
     if !confirmed {
-        // A leader started for no such job, or with another start time on the same boot, is
-        // a reused id, and the runner's group is gone.
-        let reused = named == Some(false)
-            || start.is_some() && leader.is_some() && recorded_boot == boot.as_deref();
+        // On this boot, a leader started for no such job or at another start time is a reused id,
+        // and the runner's group is gone.
+        let reused = same_boot && leader.is_some() && (named == Some(false) || start != leader);
         if !reused {
             tracing::warn!(
                 pgid,

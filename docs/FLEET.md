@@ -406,9 +406,8 @@ without `[resources]` answers `records` so, as a fleetd before them does.
   restarted while the job ran`. Its runner started through fleetd's gate, which ran it only once
   its process group was recorded and synced, with its leader's start time and the boot it counts
   from; a gate whose fleetd died first never runs it. Once fleetd serves, it stops every such
-  group at once, each where `/proc` confirms it is still the runner's: `FLEET_JOB` naming the job
-  in its leader's environment, or the same boot with its leader running at that start time or
-  gone. Once the group is gone, or confirmed another's, the job's lease is given back and its
+  group at once, each where `/proc` confirms it is still the runner's: the same boot, and its
+  leader running at that start time with `FLEET_JOB` naming the job in its environment, or gone. Once the group is gone, or confirmed another's, the job's lease is given back and its
   checkout removed. A live group that cannot be confirmed, as on a device without `/proc`, is not
   signalled, and keeps the job's lease and its checkout. That lease is restored for at most one
   TTL, and its recorded group keeps the slot one TTL past that, so the slot is held about two
