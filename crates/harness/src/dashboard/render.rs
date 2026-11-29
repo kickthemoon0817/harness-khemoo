@@ -120,6 +120,17 @@ const AGENT_MARKS: &str = concat!(
     "</svg>"
 );
 
+// GitHub's mark and its issue, pull request and merged marks, from Primer Octicons (MIT, Copyright
+// (c) GitHub, Inc.), drawn once and referenced by `issue_link` and the GitHub panels' headings.
+const GITHUB_MARKS: &str = concat!(
+    r#"<svg class="sprite" aria-hidden="true">"#,
+    r#"<symbol id="gh-github" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></symbol>"#,
+    r#"<symbol id="gh-issue" viewBox="0 0 16 16"><path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"/></symbol>"#,
+    r#"<symbol id="gh-pull" viewBox="0 0 16 16"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></symbol>"#,
+    r#"<symbol id="gh-merged" viewBox="0 0 16 16"><path d="M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z"/></symbol>"#,
+    "</svg>"
+);
+
 /// The mark of a known agent, to put before its name; nothing for any other.
 pub(super) fn agent_mark(agent: &str) -> &'static str {
     match agent {
@@ -138,26 +149,46 @@ pub(super) fn pill(level: &str, text: &str) -> String {
     )
 }
 
+/// An issue's or PR's number, linked, after GitHub's mark for it: a PR's URL holds `/pull/`.
 pub(super) fn issue_link(number: &Value, url: &Value) -> String {
+    let kind = if url.as_str().is_some_and(|url| url.contains("/pull/")) {
+        "gh-pull"
+    } else {
+        "gh-issue"
+    };
+    reference(number, url, kind)
+}
+
+/// A merged PR's number, linked, after GitHub's merged mark.
+fn merged_link(number: &Value, url: &Value) -> String {
+    reference(number, url, "gh-merged")
+}
+
+fn reference(number: &Value, url: &Value, kind: &str) -> String {
     if number.is_null() {
         return String::new();
     }
+    let mark = github_mark(kind);
     // Only an https URL becomes a link: a `javascript:` or `data:` one must not run on a click.
     if url.as_str().is_some_and(|url| url.starts_with("https://")) {
         return format!(
-            r#"<a href="{}" target="_blank" rel="noopener noreferrer">#{}</a>"#,
+            r#"{mark}<a href="{}" target="_blank" rel="noopener noreferrer">#{}</a>"#,
             e(url),
             e(number)
         );
     }
-    format!("#{}", e(number))
+    format!("{mark}#{}", e(number))
+}
+
+pub(super) fn github_mark(kind: &str) -> String {
+    format!(r##"<svg class="mark" aria-hidden="true"><use href="#{kind}"/></svg>"##)
 }
 
 fn issue_ref(issue: &Value, holder: &Value) -> String {
     if issue.is_null() {
         e(or(holder, &Value::String(String::new()))).clone()
     } else {
-        format!("#{}", e(issue))
+        format!("{}#{}", github_mark("gh-issue"), e(issue))
     }
 }
 
@@ -441,7 +472,7 @@ pub fn document(
             r#"<meta name="referrer" content="no-referrer"><link rel="icon" href="data:,">"#,
             "<title>{title}</title>",
             r#"<style>{style}</style><script defer src="/dashboard.js{query}"></script></head>"#,
-            r##"<body data-refresh="{refresh}">{marks}<a class="skip" href="#main">Skip to content</a>"##,
+            r##"<body data-refresh="{refresh}">{marks}{github_marks}<a class="skip" href="#main">Skip to content</a>"##,
             r#"<div class="shell"><nav class="side" aria-label="Views">"#,
             // Shown by the page script, which keeps the choice; without it the sidebar opens on hover.
             r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
@@ -458,6 +489,7 @@ pub fn document(
         }),
         style = STYLE,
         marks = AGENT_MARKS,
+        github_marks = GITHUB_MARKS,
         nav = slot("nav"),
         views = views,
     )
@@ -1931,8 +1963,9 @@ fn queue_section(snapshot: &Value) -> String {
     } else {
         "issues not read yet".to_owned()
     };
+    let github = github_mark("gh-github");
     format!(
-        r#"<section><div class="note lede">Issue queue &middot; {age}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        r#"<section><div class="note lede">{github}Issue queue &middot; {age}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
         panel("running"),
         panel("claimable"),
         panel("signoff"),
@@ -2037,7 +2070,7 @@ fn landings_panel(snapshot: &Value) -> String {
             format!(
                 r#"<tr><td title="{0}">{1} {0}</td><td><span class="chip">{2}</span></td><td class="sub">{3}</td></tr>"#,
                 e(&pull["title"]),
-                issue_link(&pull["number"], &pull["url"]),
+                merged_link(&pull["number"], &pull["url"]),
                 e(&pull["baseRefName"]),
                 sample_time(&pull["mergedAt"])
             )
@@ -2047,7 +2080,8 @@ fn landings_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">none in the last 24 h</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="landings-h">Landings <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        github_mark("gh-github"),
         landings.len()
     )
 }
@@ -2093,10 +2127,11 @@ fn pulls_panel(snapshot: &Value) -> String {
     }
     format!(
         concat!(
-            r#"<article class="panel"><h2 id="pulls-h">Pull requests <span class="sub">{} open</span></h2>"#,
+            r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{} open</span></h2>"#,
             r#"<div class="scroll" role="region" aria-labelledby="pulls-h"><table>"#,
             r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
         ),
+        github_mark("gh-github"),
         pulls.len(),
         rows = rows
     )
@@ -2737,13 +2772,24 @@ mod tests {
         }
         assert!(!page.contains("javascript:"));
         assert!(page.contains("#7 "));
+        let issue = github_mark("gh-issue");
         assert_eq!(
             issue_link(&json!(1), &json!("https://example.com/i/1")),
-            r#"<a href="https://example.com/i/1" target="_blank" rel="noopener noreferrer">#1</a>"#
+            format!(
+                r#"{issue}<a href="https://example.com/i/1" target="_blank" rel="noopener noreferrer">#1</a>"#
+            )
         );
         assert_eq!(
             issue_link(&json!(1), &json!("http://example.com/i/1")),
-            "#1"
+            format!("{issue}#1")
+        );
+        assert!(
+            issue_link(&json!(2), &json!("https://example.com/o/r/pull/2"))
+                .starts_with(&github_mark("gh-pull"))
+        );
+        assert!(
+            merged_link(&json!(3), &json!("https://example.com/o/r/pull/3"))
+                .starts_with(&github_mark("gh-merged"))
         );
     }
 

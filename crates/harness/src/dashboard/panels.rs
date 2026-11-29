@@ -783,7 +783,7 @@ mod tests {
             "unreachable</span><span class=\"what\">dev-b: unreachable: connection refused",
             "down</span><span class=\"what\">builder",
             "release holds</span><span class=\"what\">#44 #43&#x27;s code cannot be read",
-            "parked</span><span class=\"what\"><a href=\"https://example.com/i/39\"",
+            "parked</span><span class=\"what\"><svg class=\"mark\" aria-hidden=\"true\"><use href=\"#gh-issue\"/></svg><a href=\"https://example.com/i/39\"",
             r##"<a href="#accounts">Accounts</a>"##,
             "10 to look at",
         ] {
