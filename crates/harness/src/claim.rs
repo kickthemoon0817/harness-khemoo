@@ -404,7 +404,15 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        assert!(other.try_lock().is_ok());
+        // A child another test thread forked and has not yet exec'd holds a copy of the guard's
+        // descriptor for that moment, and flock counts it as held.
+        let freed = (0..200).any(|_| {
+            other.try_lock().is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(freed, "the guard is free once its holder drops it");
         drop(other);
         std::fs::remove_dir_all(&dir).unwrap();
     }
