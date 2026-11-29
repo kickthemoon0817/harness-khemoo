@@ -88,10 +88,13 @@ background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' wid
 .figure .k{font-size:13px;color:var(--ink2)}
 .figure .v{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
 .figure .meter{width:168px;max-width:100%;margin-top:4px}
-.figure .uses{display:flex;flex-wrap:wrap;gap:16px 32px}
-.figure .uses>div{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;align-content:start;min-width:0}
+/* One row per window; the rows share columns, so an account's bars line up under each other. */
+.figure .uses{display:grid;grid-template-columns:auto 140px auto auto;gap:10px 12px;align-items:center;margin-top:4px}
+.figure .uses>div{display:contents}
 .figure .uses .w{font-size:12px;color:var(--ink2)}
-.figure .uses .meter{width:140px}
+.figure .uses .meter{width:100%;margin:0}
+.figure .uses .v{font-size:17px;line-height:1.2;letter-spacing:-.01em;text-align:right}
+.figure .uses .note{font-size:12px;white-space:nowrap}
 .figure .note{font-size:13px}
 header>.flag{gap:4px 12px;font-size:13px}
 .grid{display:grid;gap:56px 48px}

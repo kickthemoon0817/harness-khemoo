@@ -644,9 +644,9 @@ fn usage_block(usage: &Value) -> String {
             write!(
                 uses,
                 concat!(
-                    r#"<div><span class="w">{label}</span><span class="v num">{percent}</span>"#,
+                    r#"<div><span class="w">{label}</span>"#,
                     r#"<span class="meter" title="steps {steps} %"><b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
-                    r#"<span class="note num">cap {cap}{resets}</span></div>"#
+                    r#"<span class="v num">{percent}</span><span class="note num">cap {cap}{resets}</span></div>"#
                 ),
                 label = escape(&label),
                 steps = step_text.join(", "),
