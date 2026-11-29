@@ -394,14 +394,16 @@ fn figure(label: &str, value: &str, detail: &str) -> String {
 /// The top bar: harness state, tick width, work waiting, usage windows and models.
 fn header(snapshot: &Value) -> String {
     let harness = &snapshot["harness"];
-    let state_pill = if truthy(&harness["paused"]) {
-        pill(
-            "paused",
-            &format!("paused: {}", s(&harness["paused_reason"])),
-        )
+    // The page shows only the state; why it is paused stays in the JSON and the logs.
+    let (level, label) = if truthy(&harness["paused"]) {
+        ("paused", "Paused")
     } else {
-        pill("running", "running")
+        ("running", "Running")
     };
+    let state_pill = format!(
+        r#"<span class="pill {} state" tabindex="0" role="img" aria-label="{label}" data-label="{label}"><i></i></span>"#,
+        status_level(level).unwrap_or(level)
+    );
     let allowed = if harness["last_allowed"].is_null() {
         String::new()
     } else {

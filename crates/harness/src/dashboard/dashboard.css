@@ -21,14 +21,22 @@ summary{cursor:pointer}
 .sub,.note{color:var(--ink2)}.num{font-variant-numeric:tabular-nums}
 .mono{font-family:var(--mono);font-size:.93em}
 header,main{max-width:1600px;margin:0 auto;padding-left:var(--gut);padding-right:var(--gut)}
-header{display:grid;grid-template-columns:minmax(0,1fr);gap:32px;padding-top:40px}
-.masthead{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+header{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;padding-top:16px}
+.masthead{display:flex;justify-content:flex-end;align-items:center;gap:12px;min-height:24px;font-size:13px}
 .masthead>*{min-width:0}
-.tz{appearance:none;-webkit-appearance:none;font:inherit;font-size:13px;color:var(--ink2);
-background:var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 8px center;
-border:0;border-radius:6px;padding:3px 24px 3px 8px;field-sizing:content;max-width:200px;cursor:pointer;
-transition:background-color 150ms var(--ease)}
-.tz:hover{background-color:var(--track)}
+.state{position:relative;padding:6px;margin:-6px}
+.state i{margin:0;align-self:center}
+.state::after{content:attr(data-label);position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);
+padding:3px 8px;border-radius:6px;background:var(--raised);color:var(--ink);font-size:12px;white-space:nowrap;
+box-shadow:0 0 0 1px var(--hair),0 4px 12px rgba(0,0,0,.08);opacity:0;pointer-events:none;
+transition:opacity 150ms var(--ease)}
+.state:hover::after,.state:focus-visible::after{opacity:1}
+/* Only the chevron shows; the zone's name is in the open list and the tooltip. */
+.tz{appearance:none;-webkit-appearance:none;width:20px;height:20px;padding:0;border:0;border-radius:4px;
+color:transparent;cursor:pointer;opacity:.7;transition:opacity 150ms var(--ease);
+background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center}
+.tz:hover{opacity:1}
+.tz option,.tz optgroup{color:var(--ink);background:var(--raised)}
 .figures{display:flex;flex-wrap:wrap;gap:32px 56px;align-items:flex-start}
 .figure{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;align-content:start;min-width:0}
 .figure .k{font-size:13px;color:var(--ink2)}
@@ -46,7 +54,7 @@ main{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;padding-top:48px;
 @media (max-width:1300px){.queue{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){.queue{grid-template-columns:minmax(0,1fr)}}
-@media (max-width:639px){:root{--gut:16px}header{gap:24px;padding-top:24px}main{gap:48px;padding-top:40px}
+@media (max-width:639px){:root{--gut:16px}header{gap:16px;padding-top:12px}main{gap:48px;padding-top:40px}
 .figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px}.figure .v{font-size:26px}}
 .panel{min-width:0;border-top:1px solid var(--hair);padding-top:16px}
 .machines .panel{border:0;border-radius:18px;background:var(--surface);padding:20px 24px}

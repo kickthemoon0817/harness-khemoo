@@ -147,11 +147,14 @@
         others.label = "All zones";
         others.append(...Intl.supportedValuesOf("timeZone").map(name => option(name, name.replaceAll("_", " "))));
         picker.append(option(localZone, `Local · ${localZone.replaceAll("_", " ")}`), option("UTC", "UTC"), others);
+        const name = () => { picker.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`; };
         picker.value = zone();
+        name();
         picker.hidden = false;
         picker.addEventListener("change", () => {
             if (picker.value === localZone) localStorage.removeItem(zoneKey);
             else localStorage.setItem(zoneKey, picker.value);
+            name();
             convertClocks();
         });
     }
