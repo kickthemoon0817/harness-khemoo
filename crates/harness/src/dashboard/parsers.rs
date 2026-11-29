@@ -543,10 +543,76 @@ fn slot_host(slot: i64, remote_cards: &[RemoteCard]) -> String {
         .map_or_else(|| "local".to_owned(), |card| card.host.clone())
 }
 
+/// The one-minute load from `sysctl -n vm.loadavg` (`{ 3.04 3.44 3.69 }`).
+#[cfg(any(target_os = "macos", test))]
+pub fn sysctl_load(output: &str) -> Option<String> {
+    let load = output
+        .trim()
+        .trim_start_matches('{')
+        .split_whitespace()
+        .next()?;
+    load.parse::<f64>()
+        .ok()
+        .filter(|load| load.is_finite() && *load >= 0.0)?;
+    Some(load.to_owned())
+}
+
+/// Total and available memory in kB from `sysctl -n hw.memsize` and `vm_stat`. Free, inactive and
+/// speculative pages count as available: the kernel hands those out without swapping, the nearest
+/// match to Linux's `MemAvailable`.
+#[cfg(any(target_os = "macos", test))]
+pub fn mach_memory(memsize: &str, vm_stat: &str) -> Option<(u64, u64)> {
+    let total_bytes: u64 = memsize.trim().parse().ok()?;
+    let page_size: u64 = vm_stat
+        .lines()
+        .next()?
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |name: &str| -> Option<u64> {
+        let line = vm_stat.lines().find(|line| line.starts_with(name))?;
+        line.split(':')
+            .nth(1)?
+            .trim()
+            .trim_end_matches('.')
+            .parse()
+            .ok()
+    };
+    let available_pages =
+        pages("Pages free")? + pages("Pages inactive")? + pages("Pages speculative").unwrap_or(0);
+    let available_bytes = available_pages.checked_mul(page_size)?.min(total_bytes);
+    Some((total_bytes / 1024, available_bytes / 1024))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dashboard::testkit::fixture_text;
+
+    #[test]
+    fn macos_load_and_memory_read_like_proc() {
+        assert_eq!(sysctl_load("{ 3.04 3.44 3.69 }\n").as_deref(), Some("3.04"));
+        assert_eq!(sysctl_load(""), None);
+        assert_eq!(sysctl_load("{ nan 1 1 }"), None);
+        let vm_stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+            Pages free:                                   229802.\n\
+            Pages active:                                 687159.\n\
+            Pages inactive:                               691559.\n\
+            Pages speculative:                              4926.\n";
+        let (total, available) = mach_memory("34359738368\n", vm_stat).expect("memory");
+        assert_eq!(total, 33_554_432);
+        assert_eq!(available, (229_802 + 691_559 + 4_926) * 16);
+        assert_eq!(mach_memory("", vm_stat), None);
+        assert_eq!(mach_memory("34359738368", "no header"), None);
+        let probe = parse_machine_probe(&format!(
+            "load 3.04 10\nMemTotal: {total} kB\nMemAvailable: {available} kB\n--- docker\n"
+        ));
+        assert_eq!(probe.load1, Some(3.04));
+        assert_eq!(probe.mem_total_mb, Some(32768.0));
+    }
 
     #[test]
     fn host_health_rows() {

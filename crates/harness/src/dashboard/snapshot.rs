@@ -608,6 +608,10 @@ impl Collector {
                     let (load, cores) = (row[1]?, row[2].filter(|cores| *cores != 0.0)?);
                     Some(json!([row[0], load / cores]))
                 }).collect::<Vec<_>>(),
+                "mem_pct": local_rows.iter().filter_map(|row| {
+                    let (used, total) = (row[3]?, row[4].filter(|total| *total != 0.0)?);
+                    Some(json!([row[0], used / total * 100.0]))
+                }).collect::<Vec<_>>(),
             },
             "sampled_at": iso_or_null(local_meta.as_ref().and_then(|meta| meta.fetched_at)),
             "age_s": age(local_meta.as_ref().and_then(|meta| meta.fetched_at), now),

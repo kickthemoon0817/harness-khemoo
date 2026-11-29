@@ -1632,6 +1632,8 @@ fn the_collector_reads_no_optional_source_and_the_page_leaves_their_panels_out()
     let commands: Vec<String> = lock(&collector.recorded)
         .iter()
         .map(|argv| argv[0].clone())
+        // macOS reads load and memory through these, having no /proc; they are not sources.
+        .filter(|program| !["/usr/sbin/sysctl", "/usr/bin/vm_stat"].contains(&program.as_str()))
         .collect();
     assert!(snapshot["leases"].is_null());
     assert!(snapshot["health"]["stalls"].is_null());
@@ -2645,7 +2647,10 @@ fn serves_page_json_and_health_on_loopback_without_the_github_token() {
     );
     let page = page.body;
     assert!(page.contains("<title>Fixture &lt;b&gt;harness&lt;/b&gt;</title>"));
-    assert!(page.contains("<h1>Fixture &lt;b&gt;harness&lt;/b&gt;</h1>"));
+    assert!(!page.contains("<h1>"));
+    assert!(
+        page.contains(r#"<select class="tz" data-keep aria-label="Time zone" hidden></select>"#)
+    );
     assert!(page.contains("lane: Sonnet 5.2 for ai:lane"));
     assert!(page.contains(&format!("content=\"30;url=/?t={ACCESS_TOKEN}\"")));
     assert!(page.contains(&format!("href=\"/api/state?t={ACCESS_TOKEN}\"")));
@@ -2922,7 +2927,8 @@ fn sections_track_content_and_require_the_token() {
     let mut snapshot: Value =
         serde_json::from_str(&request(port, &format!("/api/state{query}"), Some(&host), &[]).body)
             .expect("state JSON");
-    snapshot["repo"] = json!(format!("different/repo {FAKE_TOKEN}"));
+    snapshot["harness"]["paused"] = json!(true);
+    snapshot["harness"]["paused_reason"] = json!(format!("different reason {FAKE_TOKEN}"));
     served.server.publish_snapshot(snapshot);
     let changed = request(
         port,
@@ -2948,7 +2954,7 @@ fn sections_track_content_and_require_the_token() {
         &[],
     )
     .body;
-    assert!(header.contains("different/repo [redacted]"));
+    assert!(header.contains("different reason [redacted]"));
     assert!(!header.contains(FAKE_TOKEN));
 }
 

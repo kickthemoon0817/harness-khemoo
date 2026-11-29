@@ -462,8 +462,6 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
-    let title = s(&snapshot["title"]);
-    let repo = s(&snapshot["repo"]);
     let models_text = if models.is_empty() {
         "default".to_owned()
     } else {
@@ -471,19 +469,14 @@ fn header(snapshot: &Value) -> String {
     };
     format!(
         concat!(
-            r#"<header><div class="masthead"><h1>{title}</h1>{state}"#,
-            r#"<span class="sub">{repo} &middot; <span class="mono">{home}</span></span>"#,
-            r#"<span class="sub num updated">updated {updated}</span></div>"#,
+            r#"<header><div class="masthead">{state}"#,
+            r#"<span class="sub num updated">updated {updated}</span>"#,
+            // Filled and shown by the page script, which converts every UTC clock on the page into
+            // the zone picked here; without the script the page stays in UTC.
+            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
             r#"<div class="figures">{ticks}{waiting}{usage}</div>"#,
             r#"<div class="flag sub">models: {models}{cooling}{lane}</div></header>"#
         ),
-        title = escape(if title.is_empty() {
-            "Harness status"
-        } else {
-            title
-        }),
-        repo = escape(if repo.is_empty() { "no repo" } else { repo }),
-        home = e(&snapshot["harness_home"]),
         state = state_pill,
         ticks = ticks,
         waiting = waiting,
@@ -699,31 +692,13 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     if truthy(&machine["slot_count"]) {
         facts.push(format!("{} slots", t(&machine["slot_count"])));
     }
-    let load1 = &machine["load1"];
     let nproc = &machine["nproc"];
     let cores = if truthy(nproc) {
         t(nproc)
     } else {
         "?".to_owned()
     };
-    let mut meters = meter_row(
-        "CPU",
-        load1,
-        nproc,
-        &format!("{} / {cores} cores", number(load1, 1)),
-        (0.85, 1.0, 1.5),
-    );
-    meters.push_str(&meter_row(
-        "Mem",
-        &machine["mem_used_mb"],
-        &machine["mem_total_mb"],
-        &format!(
-            "{} / {} GB",
-            gb(&machine["mem_used_mb"]),
-            gb(&machine["mem_total_mb"])
-        ),
-        (0.85, 0.92, 0.97),
-    ));
+    let mut meters = String::new();
     if has_device {
         meters.push_str(&meter_row(
             "Device",
@@ -744,6 +719,11 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
             (0.85, 0.93, 0.98),
         ));
     }
+    let meters = if meters.is_empty() {
+        meters
+    } else {
+        format!(r#"<div class="meters">{meters}</div>"#)
+    };
     let link = if machine["kind"] == "remote" {
         let upload = if truthy(&machine["upload_timed_out"]) {
             "timeout".to_owned()
@@ -763,7 +743,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     // Time passing by less than one chart pixel need not shift every SVG coordinate.
     let pixel_s = (hours * 3600.0 / SPARK_WIDTH).max(1.0);
     let mut right_edge = now - now.rem_euclid(pixel_s);
-    for series in ["gpu_util", "load_per_core"] {
+    for series in ["gpu_util", "load_per_core", "mem_pct"] {
         if let Some(last) = list(&history[series]).last() {
             right_edge = right_edge.max(last[0].as_f64().unwrap_or(0.0));
         }
@@ -791,14 +771,25 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         ));
     }
     sparks.push_str(&spark_row(
-        "Load / core",
-        &window_text,
+        "CPU",
+        &format!("{cores} cores &middot; {window_text}"),
         &points(&history["load_per_core"]),
         right_edge,
         hours,
         None,
         Some(1.0),
         "",
+        &down,
+    ));
+    sparks.push_str(&spark_row(
+        "Memory",
+        &format!("{} GB &middot; {window_text}", gb(&machine["mem_total_mb"])),
+        &points(&history["mem_pct"]),
+        right_edge,
+        hours,
+        Some(100.0),
+        None,
+        "%",
         &down,
     ));
     let mut slot_chips: String = list(&machine["slots"])
@@ -902,7 +893,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><div class="card-head"><b title="{name}">{name}</b><span class="pills">{pills}</span></div>"#,
-            r#"<div class="note">{facts}</div><div class="meters">{meters}</div>{link}{sparks}{slots}"#,
+            r#"<div class="note">{facts}</div>{meters}{link}{sparks}{slots}"#,
             r#"<ul class="list">{details}</ul>{error}{sampled}</article>"#
         ),
         name = e(&machine["name"]),
@@ -2526,6 +2517,21 @@ fn window_hours(snapshot: &Value) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cpu_and_memory_are_graphs_without_bars() {
+        let snapshot = json!({"generated_epoch": 7200, "machines": [{
+            "key": "local", "name": "box", "kind": "local", "status": "ok", "slots": [],
+            "nproc": 8, "mem_total_mb": 32768,
+            "history": {"load_per_core": [[3600, 0.5], [7200, 0.25]], "mem_pct": [[3600, 40.0], [7200, 62.5]]},
+        }]});
+        let page = render(&snapshot, 30, "");
+        assert!(page.contains(r#"<span class="k">CPU<br>8 cores &middot; "#));
+        assert!(page.contains(r#"<span class="k">Memory<br>32.0 GB &middot; "#));
+        assert!(page.contains("<b>0.25</b><br>peak 0.50"));
+        assert!(page.contains("<b>62%</b><br>peak 62%"));
+        assert!(!page.contains(r#"<div class="meters">"#));
+    }
 
     #[test]
     fn containers_fold_into_a_details_list() {

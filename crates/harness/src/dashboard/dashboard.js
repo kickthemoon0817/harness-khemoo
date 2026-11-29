@@ -40,7 +40,8 @@
             }
             if (!positioned && current !== cursor) parent.insertBefore(current, cursor);
             cursor = current.nextSibling;
-            if (current.isEqualNode(fresh)) continue;
+            // The script owns these (the zone picker); the server's copy is only their empty start.
+            if (current.isEqualNode(fresh) || current.dataset?.keep !== undefined) continue;
             if (current.nodeType === Node.TEXT_NODE) {
                 current.data = fresh.data;
                 continue;
@@ -89,6 +90,70 @@
                 hours < 24 ? hours + "h" + pad(minutes % 60) + "m" : Math.floor(hours / 24) + "d" + pad(hours % 24) + "h";
             if (stamp.textContent !== age + " ago") stamp.textContent = age + " ago";
         }
+    }
+
+    // The server writes every clock in UTC (HH:MM, HH:MM:SS, MM-DD HH:MM, all ending in Z) in text,
+    // pills and chart tooltips alike, and leaves the date out on the current UTC day; the page
+    // rewrites those in the picked zone. Each text node keeps its UTC source, so the zone can change
+    // again, and a node the refresh rewrote is converted from its new text.
+    const picker = document.querySelector(".tz");
+    const zoneKey = "harness.dashboard.zone";
+    const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const sources = new WeakMap();
+    const utcClock = /(?<![\w:-])(?:(\d\d)-(\d\d) )?(\d\d):(\d\d)(?::(\d\d))?Z(?!\w)/g;
+
+    function zone() {
+        const saved = localStorage.getItem(zoneKey);
+        return saved && (saved === "UTC" || Intl.supportedValuesOf("timeZone").includes(saved)) ? saved : localZone;
+    }
+
+    function inZone(date, timeZone, seconds) {
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {timeZone, hourCycle: "h23",
+            month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+            second: seconds ? "2-digit" : undefined}).formatToParts(date).map(part => [part.type, part.value]));
+        const today = new Intl.DateTimeFormat("en-CA", {timeZone, month: "2-digit", day: "2-digit"})
+            .format(new Date()) === `${parts.month}-${parts.day}`;
+        const clock = `${parts.hour}:${parts.minute}` + (seconds ? `:${parts.second}` : "") +
+            (timeZone === "UTC" ? "Z" : "");
+        return today ? clock : `${parts.month}-${parts.day} ${clock}`;
+    }
+
+    function convertClocks() {
+        const timeZone = zone();
+        const now = new Date();
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (node.parentElement?.closest("time[datetime],script,style,select")) continue;
+            const known = sources.get(node);
+            const source = known && known.shown === node.data ? known.source : node.data;
+            if (!known && !utcClock.test(source)) continue;
+            utcClock.lastIndex = 0;
+            const shown = source.replace(utcClock, (_, month, day, hour, minute, second) => {
+                const date = new Date(Date.UTC(now.getUTCFullYear(), month ? month - 1 : now.getUTCMonth(),
+                    day ? Number(day) : now.getUTCDate(), Number(hour), Number(minute), Number(second || 0)));
+                // A month-day ahead of today is last year's: the server prints no year.
+                if (date - now > 2 * 86400000) date.setUTCFullYear(date.getUTCFullYear() - 1);
+                return inZone(date, timeZone, second !== undefined);
+            });
+            sources.set(node, {source, shown});
+            if (node.data !== shown) node.data = shown;
+        }
+    }
+
+    function fillPicker() {
+        if (!picker) return;
+        const option = (value, label) => new Option(label, value);
+        const others = document.createElement("optgroup");
+        others.label = "All zones";
+        others.append(...Intl.supportedValuesOf("timeZone").map(name => option(name, name.replaceAll("_", " "))));
+        picker.append(option(localZone, `Local · ${localZone.replaceAll("_", " ")}`), option("UTC", "UTC"), others);
+        picker.value = zone();
+        picker.hidden = false;
+        picker.addEventListener("change", () => {
+            if (picker.value === localZone) localStorage.removeItem(zoneKey);
+            else localStorage.setItem(zoneKey, picker.value);
+            convertClocks();
+        });
     }
 
     // A scroll area takes the keyboard only while it overflows; a tab stop on one that cannot
@@ -148,6 +213,7 @@
         } finally {
             polling = false;
             markScrollers();
+            convertClocks();
             if (!document.hidden) {
                 updateAges();
                 timer = setTimeout(poll, interval);
@@ -162,5 +228,7 @@
     addEventListener("resize", markScrollers);
     markScrollers();
     updateAges();
+    fillPicker();
+    convertClocks();
     if (!document.hidden) timer = setTimeout(poll, interval);
 })();

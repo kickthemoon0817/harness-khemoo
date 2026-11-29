@@ -856,16 +856,31 @@ impl Collector {
         let mut text = String::new();
         let load = read_text_limited(Path::new("/proc/loadavg"), SMALL_FILE_BYTES)
             .ok()
-            .and_then(|loadavg| loadavg.split(' ').next().map(str::to_owned))
-            .unwrap_or_default();
+            .and_then(|loadavg| loadavg.split(' ').next().map(str::to_owned));
+        #[cfg(target_os = "macos")]
+        let load = load.or_else(|| {
+            parsers::sysctl_load(&self.system_output(&["/usr/sbin/sysctl", "-n", "vm.loadavg"]))
+        });
         let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        writeln!(text, "load {load} {cores}").ok();
+        writeln!(text, "load {} {cores}", load.unwrap_or_default()).ok();
         if let Ok(meminfo) = read_text_limited(Path::new("/proc/meminfo"), SMALL_FILE_BYTES) {
             for line in meminfo
                 .lines()
                 .filter(|line| line.starts_with("MemTotal:") || line.starts_with("MemAvailable:"))
             {
                 writeln!(text, "{line}").ok();
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            if let Some((total_kb, available_kb)) = parsers::mach_memory(
+                &self.system_output(&["/usr/sbin/sysctl", "-n", "hw.memsize"]),
+                &self.system_output(&["/usr/bin/vm_stat"]),
+            ) {
+                writeln!(
+                    text,
+                    "MemTotal: {total_kb} kB\nMemAvailable: {available_kb} kB"
+                )
+                .ok();
             }
         }
         if !self.config.device_probe_command.is_empty() {
@@ -905,6 +920,21 @@ impl Collector {
             text.push_str(&output.stdout);
         }
         text
+    }
+
+    /// A system tool's stdout, or an empty string when it fails: macOS has no /proc, and these
+    /// stand in for its load and memory files.
+    #[cfg(target_os = "macos")]
+    fn system_output(&self, argv: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        self.run(
+            &argv,
+            Environment::Inherit(Vec::new()),
+            Duration::from_secs(5),
+            MAX_OUTPUT_BYTES,
+        )
+        .map(|output| output.stdout)
+        .unwrap_or_default()
     }
 
     /// The device probe's stdout on this host, or an empty string when there is no probe or it
