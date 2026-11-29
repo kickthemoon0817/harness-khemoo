@@ -32,9 +32,29 @@ enum Command {
     /// Pick an operator's comments out of an issue's.
     Operator(harness::operator::Args),
     /// Run a command under a lease on a fleet resource, for the tick this runs under.
+    #[cfg(unix)]
     Lease(harness::lease::Args),
     /// Print this host's OS family, architecture and the capabilities the harness relies on.
     Platform(harness::platform::Args),
+    /// Claim an issue for the caller's tick, give it up, or say who holds it.
+    Claim(harness::claim::ClaimArgs),
+    /// Take the merge slot for the caller's tick, give it up, or say who holds it.
+    MergeLock(harness::claim::MergeLockArgs),
+    /// Print the pid of the tick the caller runs under.
+    TickPid(harness::ticks::TickPidArgs),
+    /// Print each setting's effective value and where it came from.
+    Config(harness::config::Args),
+    /// Print a process's start time and boot, as a slot file records them (the runner's).
+    Identity(harness::process::Args),
+    /// Take or test a slot lock on behalf of the launcher's shell.
+    #[cfg(unix)]
+    Lock(harness::lock::Args),
+    /// Run a command in a session and process group of its own (the runner's).
+    #[cfg(unix)]
+    Session(harness::session::Args),
+    /// Run a command under a time limit, as GNU timeout does.
+    #[cfg(unix)]
+    Timeout(harness::timeout::Args),
     /// Check this host's default route and DNS: is the local network up?
     Net(harness::net::Args),
     /// Commit a paused issue's edits as a WIP commit on its own branch, never to the stash.
@@ -42,7 +62,18 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // GNU timeout's own failures exit 125, which no command's status is mistaken for.
+        Err(error)
+            if error.use_stderr() && std::env::args().nth(1).as_deref() == Some("timeout") =>
+        {
+            let _ = error.print();
+            return ExitCode::from(125);
+        }
+        Err(error) => error.exit(),
+    };
+    match cli.command {
         Command::Lint(args) => harness::lint::run(&args),
         Command::Claimable(args) => harness::claimable::run(&args),
         Command::Dashboard(args) => harness::dashboard::run(&args),
@@ -53,8 +84,20 @@ fn main() -> ExitCode {
         Command::Directive(args) => harness::directive::run(&args),
         Command::Supervisor(args) => harness::supervisor::run(&args),
         Command::Operator(args) => harness::operator::run(&args),
+        #[cfg(unix)]
         Command::Lease(args) => harness::lease::run(&args),
         Command::Platform(args) => harness::platform::run(&args),
+        Command::Claim(args) => harness::claim::claim(&args),
+        Command::MergeLock(args) => harness::claim::merge_lock(&args),
+        Command::TickPid(args) => harness::ticks::tick_pid(&args),
+        Command::Config(args) => harness::config::run(&args),
+        Command::Identity(args) => harness::process::run(&args),
+        #[cfg(unix)]
+        Command::Lock(args) => harness::lock::run(&args),
+        #[cfg(unix)]
+        Command::Session(args) => harness::session::run(&args),
+        #[cfg(unix)]
+        Command::Timeout(args) => harness::timeout::run(&args),
         Command::Net(args) => harness::net::run(&args),
         Command::PauseEdits(args) => harness::pause::run(&args),
     }

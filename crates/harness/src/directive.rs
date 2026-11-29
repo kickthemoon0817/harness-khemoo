@@ -577,7 +577,7 @@ impl Lock {
             .write(true)
             .open(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        file.lock()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(Self { _held: file })
     }
@@ -634,7 +634,7 @@ pub fn live_ticks(paths: &Paths) -> Vec<LiveTick> {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|tick| {
-            let (start, _) = stat(tick.pid)?;
+            let start = crate::process::stat(tick.pid)?.start;
             Some(LiveTick {
                 pid: tick.pid,
                 start,
@@ -648,23 +648,32 @@ pub fn live_ticks(paths: &Paths) -> Vec<LiveTick> {
         .collect()
 }
 
-/// A process's start time in clock ticks and its process group, from `/proc/<pid>/stat`. The
-/// command name may hold spaces and parentheses, so the fields are read after the last `)`.
-fn stat(pid: u32) -> Option<(u64, u32)> {
-    let mut bytes = Vec::new();
-    File::open(format!("/proc/{pid}/stat"))
-        .ok()?
-        .take(STAT_LIMIT)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    parse_stat(&String::from_utf8_lossy(&bytes))
+/// A process's process group.
+#[cfg(unix)]
+fn group_of(pid: u32) -> Option<u32> {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
+    let group = rustix::process::getpgid(Some(pid)).ok()?;
+    u32::try_from(group.as_raw_nonzero().get()).ok()
 }
 
-fn parse_stat(text: &str) -> Option<(u64, u32)> {
-    let (_, rest) = text.rsplit_once(')')?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After the name: state, ppid, pgrp, ..., starttime as the 20th.
-    Some((fields.get(19)?.parse().ok()?, fields.get(2)?.parse().ok()?))
+/// Windows has no process group a stop could be sent to.
+#[cfg(not(unix))]
+fn group_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn term_group(group: u32) -> Option<rustix::io::Result<()>> {
+    let group = rustix::process::Pid::from_raw(i32::try_from(group).ok()?)?;
+    Some(rustix::process::kill_process_group(
+        group,
+        rustix::process::Signal::TERM,
+    ))
+}
+
+#[cfg(not(unix))]
+fn term_group(_group: u32) -> Option<std::io::Result<()>> {
+    None
 }
 
 fn read_input(file: &str) -> Result<Vec<u8>, String> {
@@ -1018,6 +1027,13 @@ pub fn pending_notes(directive: &Directive, issue: u64, tick: u32) -> Vec<String
     lines
 }
 
+/// Prints each note and stop notice for the tick `tick` working `issue` it has not seen; quiet on
+/// any failure, which must never stop the tick's own check.
+pub fn tick_notes(issue: u64, tick: u32) {
+    let env = supervisor::config_lookup();
+    let _ = Paths::from_env(&env).and_then(|paths| notes(&env, &paths, issue, tick));
+}
+
 fn notes(env: Lookup, paths: &Paths, issue: u64, tick: u32) -> Result<ExitCode, String> {
     let context = Context::from_env(env, paths, now_s())?;
     let Status::Active(directive) = status(paths, &context) else {
@@ -1096,30 +1112,17 @@ fn enforce(env: Lookup, paths: &Paths) -> Result<ExitCode, String> {
     let dir = paths.dir().join("stopped");
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let live = live_ticks(paths);
-    let own_group = u32::try_from(rustix::process::getpgrp().as_raw_nonzero().get()).unwrap_or(0);
+    let own_group = group_of(std::process::id()).unwrap_or(0);
     for stop in due {
-        let line = match verify(
-            stop,
-            &live,
-            stat(stop.pid).map(|(_, group)| group),
-            own_group,
-        ) {
-            Verdict::Signal(group) => {
-                let sent = i32::try_from(group)
-                    .ok()
-                    .and_then(rustix::process::Pid::from_raw)
-                    .map(|group| {
-                        rustix::process::kill_process_group(group, rustix::process::Signal::TERM)
-                    });
-                match sent {
-                    Some(Ok(())) => format!(
-                        "stop: the supervisor stopped pid {}, TERM to its own process group {group} after its grace: {}",
-                        stop.pid, stop.reason
-                    ),
-                    Some(Err(error)) => format!("stop: pid {} not signalled: {error}", stop.pid),
-                    None => format!("stop: pid {} not signalled: no such group", stop.pid),
-                }
-            }
+        let line = match verify(stop, &live, group_of(stop.pid), own_group) {
+            Verdict::Signal(group) => match term_group(group) {
+                Some(Ok(())) => format!(
+                    "stop: the supervisor stopped pid {}, TERM to its own process group {group} after its grace: {}",
+                    stop.pid, stop.reason
+                ),
+                Some(Err(error)) => format!("stop: pid {} not signalled: {error}", stop.pid),
+                None => format!("stop: pid {} not signalled: no such group", stop.pid),
+            },
             Verdict::Skip(why) => format!("stop: pid {} skipped: {why}", stop.pid),
         };
         let mark = dir.join(format!("{}.{}", stop.pid, stop.start));
@@ -1567,19 +1570,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stat_fields_are_read_after_the_last_parenthesis() {
-        let stat = "42 (a) b (c) S 7 40 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 123456 0 0";
-        assert_eq!(parse_stat(stat), Some((123_456, 40)));
-        assert_eq!(parse_stat("42 (short) S 7"), None);
-    }
-
     fn paths(dir: &TempDir) -> Paths {
         Paths {
             state: dir.path().to_path_buf(),
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_writes_atomically_owner_only_and_logs_the_diff() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1704,6 +1701,8 @@ mod tests {
         );
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn an_invalid_or_expired_directive_is_logged_once() {
         let dir = TempDir::new();
@@ -1764,6 +1763,8 @@ mod tests {
         );
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn only_a_person_ends_a_pause_and_a_reset_ends_only_wake_at() {
         let dir = TempDir::new();
@@ -1812,6 +1813,8 @@ mod tests {
         assert_eq!(quiet(&unpaused, &[EventKind::Unpaused]), None);
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn a_wake_is_remembered_for_its_directive_after_its_sign_goes() {
         let dir = TempDir::new();

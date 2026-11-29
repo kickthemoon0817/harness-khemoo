@@ -894,8 +894,11 @@ fn machine_signals(
 }
 
 fn hostname() -> String {
-    rustix::system::uname()
+    #[cfg(unix)]
+    return rustix::system::uname()
         .nodename()
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    #[cfg(not(unix))]
+    std::env::var("COMPUTERNAME").unwrap_or_default()
 }

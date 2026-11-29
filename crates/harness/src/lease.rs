@@ -168,17 +168,10 @@ type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// A key from harness.env for the identity keys, else the environment, and the other way
 /// round for the rest; empty counts as unset.
 fn config_lookup() -> impl Fn(&str) -> Option<String> {
-    let file = harness_home()
-        .map(|home| {
-            crate::dashboard::env::read_keys(
-                &crate::dashboard::env_path(&home, &crate::dashboard::env_nonempty),
-                |key| KEYS.contains(&key),
-            )
-        })
-        .unwrap_or_default();
+    let config = crate::config::Config::load(|key| KEYS.contains(&key)).ok();
     move |key: &str| {
-        let from_env = || std::env::var(key).ok().filter(|v| !v.is_empty());
-        let from_file = || file.get(key).cloned().filter(|v| !v.is_empty());
+        let from_env = || crate::config::env_nonempty(key);
+        let from_file = || config.as_ref().and_then(|config| config.file(key));
         if IDENTITY_KEYS.contains(&key) {
             from_file().or_else(from_env)
         } else {
@@ -315,7 +308,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         pid: None,
         start_ticks: None,
         renewer: me,
-        renewer_start: ticks::start_of(me),
+        renewer_start: crate::process::start_of(me),
     };
     if let Err(e) = write_record(&holder_dir, &record) {
         let mut held = held;
@@ -397,7 +390,7 @@ async fn run_held(
         }
     };
     record.pid = child.id();
-    record.start_ticks = record.pid.and_then(ticks::start_of);
+    record.start_ticks = record.pid.and_then(crate::process::start_of);
     if let Err(e) = write_record(holder_dir, &record) {
         eprintln!("harness lease: recording the command: {e}");
     }
@@ -619,7 +612,7 @@ async fn release_gone(state: &Path, registry: Option<&Registry>) -> u8 {
     for holder in holders.take(256).flatten() {
         let gone = |r: &Record| {
             r.renewer_start
-                .is_none_or(|s| ticks::start_of(r.renewer) != Some(s))
+                .is_none_or(|s| crate::process::start_of(r.renewer) != Some(s))
         };
         code = code.max(release_in(&holder.path(), registry, gone).await);
     }
@@ -686,7 +679,7 @@ async fn stop(pid: u32, start: u64) -> bool {
     else {
         return true;
     };
-    if ticks::start_of(pid).is_some_and(|s| s != start) {
+    if crate::process::start_of(pid).is_some_and(|s| s != start) {
         return true;
     }
     let alive = || {

@@ -97,7 +97,7 @@ fn count() -> Result<usize, String> {
         .ok_or("GH_REPO is not set: name the repository as owner/name")?
         .to_string_lossy()
         .into_owned();
-    // A tick takes a local claim (libexec/claim.sh) before its claim comment reaches GitHub.
+    // A tick takes a local claim (`harness claim`) before its claim comment reaches GitHub.
     let claim_locks = env_nonempty("HARNESS_STATE")
         .map(PathBuf::from)
         .or_else(|| harness_home().map(|home| home.join("state")))
@@ -301,6 +301,15 @@ fn alive(pid: &str) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
+    #[cfg(not(unix))]
+    return pid.parse().is_ok_and(crate::process::alive);
+    #[cfg(unix)]
+    alive_unix(pid)
+}
+
+/// A process of another user counts as alive here: its pid is taken.
+#[cfg(unix)]
+fn alive_unix(pid: &str) -> bool {
     let Some(pid) = pid
         .parse::<i32>()
         .ok()

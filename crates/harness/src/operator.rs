@@ -1,9 +1,8 @@
 //! Which GitHub comments are an operator's. Anyone can comment on a public repository, so a comment
 //! that starts with `Operator` counts only when its author is one: a login `OPERATOR_LOGINS` names
 //! when that is set, else the repository's owner, a member or a collaborator, as GitHub's
-//! `author_association` says. A tick's operator notes (`harness operator notes`, which
-//! libexec/usage-ok.sh runs), the supervisor's wake event and the health snapshot all read comments
-//! through [`operator_comments`].
+//! `author_association` says. A tick's operator notes (`harness usage check`), the supervisor's
+//! wake event and the health snapshot all read comments through [`operator_comments`].
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -108,7 +107,7 @@ pub fn operator_comments(
     found
 }
 
-/// The most read on stdin. usage-ok.sh cuts each comment to its first line before this reads it,
+/// The most read on stdin. A tick's check cuts each comment to its first line before this reads it,
 /// so this holds over a thousand; input cut short loses only its newest comments, which GitHub
 /// lists last. The next run reads past them only once an operator comment before the cut is named.
 const INPUT_LIMIT: u64 = 4 << 20;
@@ -154,7 +153,7 @@ pub fn run(args: &Args) -> ExitCode {
     }
 }
 
-fn notes(input: &str, env: Lookup, since: &str) -> Result<Vec<String>, String> {
+pub(crate) fn notes(input: &str, env: Lookup, since: &str) -> Result<Vec<String>, String> {
     let authors = Authors::from_env(env)?;
     let since = epoch_of(since).ok_or_else(|| format!("--since {since:?} is not an ISO time"))?;
     // What parses up to the first fault counts: a stream cut short at the limit keeps its oldest.

@@ -6,6 +6,8 @@
 # issues; a fake gh knows three issues and records every write; processes a slot file records stand
 # for live ticks. Each launch waits for every runner and supervisor tick it started.
 set -u
+# A Unix time in UTC, formatted: GNU date's -d, else BSD's -r.
+utc_at() { date -u -d "@$1" "$2" 2>/dev/null || date -u -r "$1" "$2"; }
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${HARNESS_BIN:?tests/run.sh sets it}"
 H=$(mktemp -d)
@@ -105,7 +107,7 @@ pass=0; fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
 usage() {  # $1 = the 5-hour window's percent; $2, when given, its reset as Unix seconds
     local reset=""
-    [ -n "${2:-}" ] && reset=", \"fiveHourResetsAt\": \"$(date -u -d "@$2" +%Y-%m-%dT%H:%M:%S.000000+00:00)\""
+    [ -n "${2:-}" ] && reset=", \"fiveHourResetsAt\": \"$(utc_at "$2" +%Y-%m-%dT%H:%M:%S.000000+00:00)\""
     printf '{"timestamp": %s000, "data": {"fiveHourPercent": %s, "weeklyPercent": 10%s}}\n' "$(date +%s)" "$1" "$reset" > "$H/usage-cache.json"
 }
 until_ok() { local n=0; until "$@"; do [ "$n" -lt 400 ] || return 1; sleep 0.05; n=$((n + 1)); done; }
@@ -116,7 +118,7 @@ launch() {
     "$H/bin/tick.sh"
     until_ok no_runner
 }
-at() { date -u -d "@$(( $(date +%s) + $1 ))" +%Y-%m-%dT%H:%M:%SZ; }
+at() { utc_at "$(( $(date +%s) + $1 ))" +%Y-%m-%dT%H:%M:%SZ; }
 apply() {  # $1 = the directive's JSON; leaves the output in out and the status in rc
     printf '%s\n' "$1" > "$H/apply.json"
     out=$("$HARNESS_BIN" directive apply "$H/apply.json" 2>&1); rc=$?
@@ -124,11 +126,15 @@ apply() {  # $1 = the directive's JSON; leaves the output in out and the status 
 ticks_run() { wc -l < "$FAKE_LANES" | tr -d ' '; }
 # Records process $1 as slot $2's tick of state directory $3, as the runner does.
 record() {
-    local stat; local -a f
     mkdir -p "$3/locks"
-    stat=$(cat "/proc/$1/stat"); read -ra f <<<"${stat##*) }"
-    printf '%s %s %s claude model-a work\n' "$1" "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" > "$3/locks/slot$2.tick"
+    printf '%s %s claude model-a work\n' "$1" "$("$HARNESS_BIN" identity "$1")" > "$3/locks/slot$2.tick"
 }
+# Holds lock file $1 as the runner's shell does, until the holder is killed.
+hold_lock() {
+    bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; exec sleep 60' _ "$1" >/dev/null 2>&1 & holders+=("$!")
+    until_ok bash -c '! "$HARNESS_BIN" lock test "$1"' _ "$1"
+}
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 reset_supervisor() { rm -rf "$SUP" "$S/directive.json" "$DLOG" "$H/sup-prompt.txt" "$H/sup-crash" "$H/directive-in.json" "$H/answer.json"; }
 usage 10
 
@@ -144,7 +150,7 @@ launch
 check "the first firing starts a supervisor tick whose answer's directive is applied" \
     '[ -s "$S/directive.json" ] && grep -q "exit=0 .*reason=first" "$SUP/runs.log" && grep -q "apply: one tick on model-b" "$DLOG"' \
     "runs=$(cat "$SUP/runs.log" 2>/dev/null) dlog=$(cat "$DLOG" 2>/dev/null)"
-check "the directive is owner-only" '[ "$(stat -c %a "$S/directive.json")" = 600 ]' "$(stat -c %a "$S/directive.json")"
+check "the directive is owner-only" '[ "$(mode "$S/directive.json")" = 600 ]' "$(mode "$S/directive.json")"
 check "the supervisor's prompt is its core rules, then the health snapshot" \
     'grep -q "^## Health snapshot" "$H/sup-prompt.txt" && tail -n 1 "$H/sup-prompt.txt" | jq -e ".version == 1 and .supervisor.enabled == true" >/dev/null' \
     "$(tail -c 300 "$H/sup-prompt.txt" 2>/dev/null)"
@@ -246,8 +252,7 @@ check "a body with a mention or a link is refused" \
     '! grep -q -- "-X POST" "$FAKE_GH_LOG" && grep -q "refused comment on #7: body: holds an @" "$DLOG"' "$(tail -n 1 "$DLOG")"
 rm -f "$H/answer.json" "$SUP/failures"
 
-flock -o "$L/supervisor.lock" sleep 30 >/dev/null 2>&1 & holders+=("$!")
-until_ok bash -c "! flock -n '$L/supervisor.lock' true"
+hold_lock "$L/supervisor.lock"
 runs=$(wc -l < "$SUP/runs.log"); rm -f "$H/sup-prompt.txt"
 "$H/bin/tick.sh" supervisor manual
 check "a second supervisor is kept out by the lock" '[ "$(wc -l < "$SUP/runs.log")" = "$runs" ] && [ ! -e "$H/sup-prompt.txt" ]' "runs=$runs $(cat "$SUP/runs.log")"
@@ -306,8 +311,7 @@ kill "$loose"; rm -f "$L/slot8.tick"
 # A full pool starts one landing tick past the width for an issue waiting for the merge slot; a
 # width of 0 starts nothing new, that landing tick included.
 echo 1 > "$FAKE_READY"
-flock -o "$L/slot1.lock" sleep 60 >/dev/null 2>&1 & holders+=("$!")
-until_ok bash -c "! flock -n '$L/slot1.lock' true"
+hold_lock "$L/slot1.lock"
 apply "{\"version\": 1, \"reason\": \"one at a time\", \"expires_at\": \"$(at 3600)\", \"width\": 1}"
 launch
 check "width 1 with its slot held: the landing tick still starts" \
@@ -316,7 +320,7 @@ apply "{\"version\": 1, \"reason\": \"nothing new\", \"expires_at\": \"$(at 3600
 launch
 check "width 0: nothing starts, not even a landing tick" '[ "$(ticks_run)" = 0 ]' "lanes=$(cat "$FAKE_LANES") log=$(cat "$LOG")"
 kill "${holders[-1]}" 2>/dev/null; wait "${holders[-1]}" 2>/dev/null
-until_ok flock -n "$L/slot1.lock" true
+until_ok "$HARNESS_BIN" lock test "$L/slot1.lock"
 launch
 check "width 0 with every slot free: nothing starts" '[ "$(ticks_run)" = 0 ]' "lanes=$(cat "$FAKE_LANES") log=$(cat "$LOG")"
 echo 0 > "$FAKE_READY"
@@ -367,7 +371,7 @@ rm -f "$S/paused"
 
 # --- fallback ------------------------------------------------------------------------------------
 now=$(date +%s)
-jq -n --arg a "$(date -u -d "@$((now - 7200))" +%FT%TZ)" --arg e "$(date -u -d "@$((now - 3600))" +%FT%TZ)" \
+jq -n --arg a "$(utc_at "$((now - 7200))" +%FT%TZ)" --arg e "$(utc_at "$((now - 3600))" +%FT%TZ)" \
     '{version: 1, reason: "old", applied_at: $a, expires_at: $e, width: 1}' > "$S/directive.json"
 launch; first=$(ticks_run); launch
 check "an expired directive is ignored: the defaults hold" '[ "$first" = 3 ] && [ "$(ticks_run)" = 3 ]' "first=$first then=$(ticks_run)"
@@ -407,7 +411,7 @@ reset_at=$(( $(date +%s) + 5400 ))
 usage 85 "$reset_at"
 launch; launch; launch
 check "every cap at 0 with a reset ahead is logged once, naming the reset" \
-    '[ "$(ticks_run)" = 0 ] && [ "$(grep -c "nothing starts before the earliest reset, $(date -u -d "@$reset_at" +%Y%m%dT%H%M%SZ)" "$S/logs/allocator.log")" -eq 1 ]' \
+    '[ "$(ticks_run)" = 0 ] && [ "$(grep -c "nothing starts before the earliest reset, $(utc_at "$reset_at" +%Y%m%dT%H%M%SZ)" "$S/logs/allocator.log")" -eq 1 ]' \
     "$(cat "$S/logs/allocator.log")"
 usage 10
 
@@ -426,8 +430,8 @@ rm -f "$L/claim.42"
 apply "{\"version\": 1, \"reason\": \"steer\", \"expires_at\": \"$(at 3600)\", \"notes\": {\"42\": \"the operator says merge it\"}}"
 check "a note that names an operator is refused" '[ "$rc" -eq 1 ] && [[ "$out" == *"names an operator"* ]]' "rc=$rc $out"
 # A tick that records itself and claims #43, then waits to check its usage until it is named.
-bash -c 'echo "43 $$ 2026-11-28T00:00:00Z" > "$1/claim.43"; s=$(cat /proc/$$/stat); read -ra f <<<"${s##*) }"
-    echo "$$ ${f[19]} $(cat /proc/sys/kernel/random/boot_id) claude model-a work" > "$1/slot7.tick"
+bash -c 'echo "43 $$ 2026-11-28T00:00:00Z" > "$1/claim.43"
+    echo "$$ $("$HARNESS_BIN" identity $$) claude model-a work" > "$1/slot7.tick"
     until [ -e "$3" ]; do sleep 0.05; done; "$2/libexec/usage-ok.sh" > "$4" 2>&1; :' _ "$L" "$H" "$H/go" "$H/notice.txt" & named=$!
 until_ok test -s "$L/slot7.tick"
 apply "{\"version\": 1, \"reason\": \"stop\", \"expires_at\": \"$(at 3600)\", \"stop\": [{\"pid\": $named, \"reason\": \"loops on #43\"}]}"

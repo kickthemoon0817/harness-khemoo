@@ -173,11 +173,11 @@ impl FixtureHarness {
         config.queue_depth_command = vec![path("bin/claimable")];
         config.worktree_root = path("trees");
         config.run_queue_glob = format!("{}/evidence/*/runs*", home.display());
-        config.run_queue_holder = "run_queue.sh".to_owned();
+        "run_queue.sh".clone_into(&mut config.run_queue_holder);
         config.run_queue_stop_words = strings(&["STOP", "YIELD", "NO-LEASE"]);
         config.build_lock_dir = home.join("buildlocks");
-        config.build_lock_local = "dev-build.lock".to_owned();
-        config.build_lock_remote = "dev-build-remote-{name}.lock".to_owned();
+        "dev-build.lock".clone_into(&mut config.build_lock_local);
+        "dev-build-remote-{name}.lock".clone_into(&mut config.build_lock_remote);
         config.build_lock_names = vec![
             ("ci@worker-a.local".to_owned(), "wa".to_owned()),
             ("ci@192.0.2.6".to_owned(), "laptop".to_owned()),
@@ -2093,7 +2093,7 @@ impl FleetFixture {
         config.remote_interval_s = 0.0;
         config.usage_cache = home.join("usage-cache.json");
         config.crontab_command = strings(&["true"]);
-        config.worktree_root = worktree_root.to_owned();
+        worktree_root.clone_into(&mut config.worktree_root);
         config.fleet_status_command = command;
         config.fleet_timeout_s = timeout_s;
         Collector::new(config, None, pinned())

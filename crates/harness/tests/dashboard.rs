@@ -1,5 +1,7 @@
 //! `harness dashboard` run as the built binary: `--once`, `--print-data-dir`, the server's
-//! request log, bin/dashboard.sh, and the queue count's parity with `harness claimable`.
+//! request log, bin/dashboard.sh, and the queue count's parity with `harness claimable`. Its
+//! fixtures are shell scripts.
+#![cfg(unix)]
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -44,10 +46,28 @@ impl Drop for TempDir {
     }
 }
 
+/// Writes an executable script through a child process: a file this process held open for writing
+/// would be inherited by any test thread's fork until its exec, and running the script meanwhile
+/// fails with ETXTBSY.
 fn write_script(path: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, text).expect("script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).ok();
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(text.as_bytes())
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert!(
+        child.wait().is_ok_and(|status| status.success()),
+        "writing {}",
+        path.display()
+    );
 }
 
 /// `harness dashboard` with none of the harness's variables from this test's environment.

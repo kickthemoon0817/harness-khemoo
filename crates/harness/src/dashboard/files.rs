@@ -6,19 +6,15 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use rustix::fs::OFlags;
+use crate::os;
 
 /// The most any whole-file read takes; a state file past it is refused.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn open_regular(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
-        .open(path)?;
+    let file = os::nonblocking(OpenOptions::new().read(true)).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -82,9 +78,8 @@ pub fn read_tail(path: &Path, bytes: u64) -> String {
 /// A small file owned by this user: a lock file under a shared directory such as `/tmp` is
 /// read only when no other user could have planted it.
 pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
-    use std::os::unix::fs::MetadataExt as _;
     let file = open_regular(path)?;
-    if file.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+    if !os::owned_by_me(&file.metadata()?) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is another user's", path.display()),
@@ -98,7 +93,6 @@ pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
 /// Creates the dashboard's own directory, owner-only, and refuses one another user owns or
 /// others could write to: everything the dashboard writes lives there.
 pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
     std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     // The directory itself, not where a symlink planted in its place points.
     let metadata =
@@ -109,15 +103,14 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    if metadata.uid() != rustix::process::geteuid().as_raw() {
+    if !os::owned_by_me(&metadata) {
         return Err(format!("{} is not owned by this user", path.display()));
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    os::set_owner_only(path)
         .map_err(|error| format!("{}: cannot make it owner-only: {error}", path.display()))?;
-    let mode = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?
-        .mode();
-    if mode & 0o022 != 0 {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if os::others_may_write(&metadata) {
         return Err(format!("{} is writable by other users", path.display()));
     }
     Ok(())
@@ -125,14 +118,14 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
 
 /// Writes a file only its owner can read, never through a symlink planted at its path.
 pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut file =
+        os::private(OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
+    // An existing file keeps its mode through the open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(text.as_bytes())
 }
 
@@ -147,12 +140,7 @@ pub fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
-        .open(temporary)?;
+    let mut file = os::private(OpenOptions::new().write(true).create_new(true)).open(temporary)?;
     file.write_all(text.as_bytes())?;
     drop(file);
     std::fs::rename(temporary, path)
@@ -160,17 +148,21 @@ pub fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
 
 /// Appends text to a file of the dashboard's own, created owner-only.
 pub fn append(path: &Path, text: &str) -> io::Result<()> {
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
-        .open(path)?
-        .write_all(text.as_bytes())
+    let mut file =
+        os::private_nonblocking(OpenOptions::new().append(true).create(true)).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    file.write_all(text.as_bytes())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::dashboard::testkit::TempDir;
 

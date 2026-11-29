@@ -1,9 +1,10 @@
 # Not read by the harness: the policy of each device's fleetd, at ~/.config/fleetd/fleetd.toml there.
 # docs/FLEET.md (fleetd.toml) gives every key. A device that takes harness ticks needs:
 #
-# - a harness checkout and its own instance, whose harness.env names this device's TARGET_REPO
-#   and WORKTREE_ROOT, and each agent's usage source; the adapter's `env` table points a tick at
-#   them, because fleetd gives a dispatched agent none of the hub's environment;
+# - a harness checkout with its harness binary built, and its own instance, whose harness.env names
+#   this device's TARGET_REPO and WORKTREE_ROOT, and each agent's usage source; the adapter's `env`
+#   table points a tick at them, HARNESS_BIN among them, because fleetd gives a dispatched agent
+#   none of the hub's environment;
 # - an adapter named as each agent of TICK_MODELS and LANE_MODEL, whose `models` include every model
 #   that agent's entries name (a tick asks for one by name, and one not listed is refused);
 # - `workdir_roots` holding TARGET_REPO, the directory a tick starts in;
@@ -29,6 +30,7 @@ timeout_s = 9000
 
 [adapters.claude.env]
 HARNESS_HOME = "/srv/harness"
+HARNESS_BIN = "/srv/harness/target/release/harness"
 HARNESS_INSTANCE_DIR = "/srv/harness/instance"
 TARGET_REPO = "/srv/checkout"
 
@@ -43,6 +45,7 @@ timeout_s = 9000
 
 [adapters.codex.env]
 HARNESS_HOME = "/srv/harness"
+HARNESS_BIN = "/srv/harness/target/release/harness"
 HARNESS_INSTANCE_DIR = "/srv/harness/instance"
 TARGET_REPO = "/srv/checkout"
 
@@ -61,5 +64,6 @@ timeout_s = 9000
 
 [adapters.agy.env]
 HARNESS_HOME = "/srv/harness"
+HARNESS_BIN = "/srv/harness/target/release/harness"
 HARNESS_INSTANCE_DIR = "/srv/harness/instance"
 TARGET_REPO = "/srv/checkout"

@@ -69,8 +69,8 @@ mkdir -p "$DATA" || exit 1
 [ ! -L "$DATA" ] && [ -d "$DATA" ] && [ -O "$DATA" ] || { echo "dashboard.sh: $DATA is not a directory of this user's" >&2; exit 1; }
 chmod 700 "$DATA" || exit 1
 rm -f "$URLFILE"
-# A session of its own, where the host has setsid, keeps the server out of the terminal's signals;
-# nohup keeps it past the shell's hangup either way.
+# A session of its own keeps the server out of the terminal's signals; nohup keeps it past the
+# shell's hangup.
 start_detached nohup "$HARNESS_BIN" dashboard --harness-home "$H" --data-dir "$DATA" --port "$PORT" "$@" \
   >> "$LOG" 2>&1 < /dev/null &
 pid=$!

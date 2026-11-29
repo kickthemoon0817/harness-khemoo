@@ -184,12 +184,14 @@ utc_date() {
     if platform_has gnu_date; then date -u -d "@$1" "$2"; else date -u -r "$1" "$2"; fi
 }
 
-# with_timeout SECONDS COMMAND...: COMMAND under the host's timeout command, with its options and
-# exit codes (124 on expiry). Fails as a missing command does where the host has none.
+# with_timeout SECONDS COMMAND...: COMMAND under the host's timeout command, else under `harness
+# timeout`, with GNU timeout's options (-k) and exit codes (124 on expiry). Fails as a missing
+# command does where the host has neither.
 with_timeout() {
     platform_ready
     if [ -n "$HARNESS_TIMEOUT" ]; then "$HARNESS_TIMEOUT" "$@"
-    else echo "with_timeout: this host has no timeout or gtimeout on PATH" >&2; return 127; fi
+    elif type -P -- "${HARNESS_BIN:-harness}" >/dev/null; then "${HARNESS_BIN:-harness}" timeout "$@"
+    else echo "with_timeout: this host has no timeout, gtimeout or harness binary on PATH" >&2; return 127; fi
 }
 
 # proc_args PID: the process's arguments, one a line. procfs keeps them apart; elsewhere ps joins
@@ -199,21 +201,15 @@ proc_args() {
     else ps -o args= -p "$1" | tr ' ' '\n'; fi
 }
 
-# proc_identity PID: the process's start time in clock ticks since boot, field 22 of
-# /proc/<pid>/stat, which stays readable for a non-dumpable process and which a reused pid does not
-# share, then the id of the boot it counts from. The process name in parentheses may hold spaces and
-# parentheses, so the fields are counted after the last `)`. procfs only, which tick.sh requires.
+# proc_identity PID: the process's start time, which a reused pid does not share, then the boot it
+# counts from, as `harness identity` reads them on every host (docs/INSTANCE.md, Tick identity).
 proc_identity() {
-    local stat boot
-    local -a fields
-    stat=$(cat "/proc/$1/stat" 2>/dev/null) && boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
-    read -ra fields <<<"${stat##*) }"
-    printf '%s %s\n' "${fields[19]:-}" "$boot"
+    "${HARNESS_BIN:-harness}" identity "$1" 2>/dev/null
 }
 
-# start_detached COMMAND...: execs COMMAND in a session of its own where the host has setsid, else
-# in the caller's. It replaces the shell it runs in, so run it as a background job: `$!` is then
+# start_detached COMMAND...: execs COMMAND in a session and process group of its own (`harness
+# session`). It replaces the shell it runs in, so run it as a background job: `$!` is then
 # COMMAND's pid.
 start_detached() {
-    if platform_has setsid; then exec setsid "$@"; else exec "$@"; fi
+    exec "${HARNESS_BIN:-harness}" session "$@"
 }

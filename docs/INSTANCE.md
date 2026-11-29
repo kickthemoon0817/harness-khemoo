@@ -36,11 +36,33 @@ the environment, `TICK_EXPORTS` or `hooks/env.sh` exported them, and passes `GH_
 queue count. `pr-sweep.sh` and
 `worktree-gc.sh` export every key, because cron gives them no environment and `gh` reads `GH_TOKEN`.
 
-The dashboard reads the same file without sourcing it. It matches plain `KEY=value` lines and keeps
-only the keys it uses. It expands no `$` text except these names, as `$NAME` or `${NAME}`: in a
-command key (`RESOURCE_STATUS_CMD`, `DEVICE_PROBE_CMD`, `QUEUE_DEPTH_CMD`, `FLEET_STATUS_CMD`), split shell-style first,
+The harness binary reads the same file without sourcing it, through one loader, each tool for the
+keys it needs: the dashboard, the supervisor's commands and a tick's usage check (`harness usage
+check`), so none needs its caller to have sourced or exported anything. A setting is read as the
+scripts that source the file read it: the file's value when the file assigns the key, even empty,
+else the environment's, else the default. The supervisor's rails (below) come from the file only.
+The dashboard alone reads its path keys (`HARNESS_STATE`, `USAGE_CACHE`, `WORKTREE_ROOT`,
+`FLEET_CONFIG`) from the environment first; `harness config` shows tick.sh's value and notes the
+dashboard's. A
+tick's records are the exception: `harness claim`, `merge-lock`, `tick-pid` and the usage check's
+claim lookup keep them under `HARNESS_STATE` from the environment, else `<home>/state`, never a
+value only the file holds, since `tick.sh` gives every tick the state directory it resolved and a
+device's adapter sets one or leaves the home's: every tick's tools then look in one place.
+`harness usage`'s report, `pick` and `refresh` read only the environment the launcher builds for
+them. `harness config [--json]` prints each key the harness reads, its value and where it came
+from (`env`, `harness.env` or `default`), and an environment value it overrides as
+`(env … ignored)`; a credential (`GH_TOKEN`, any key named for a token, key, secret or password)
+and a command key (`*_CMD`, unless `--show-commands`) only as `set` or `unset`. An empty `GH_REPO`
+is derived from `TARGET_REPO`'s origin with `git remote get-url`, as `lib/instance.sh` derives it,
+without sourcing the file. The file needs nothing from whoever
+sources it either: `templates/instance/harness.env.example` derives `HARNESS_HOME` from its own
+path and `HARNESS_BIN` from that when the caller sets neither, so it sources under `set -u` with
+nothing exported.
+
+The loader matches plain `KEY=value` lines and keeps only the keys asked for. It expands no `$`
+text except these names, as `$NAME` or `${NAME}`, and a leading `~/`: in the dashboard's command key (`RESOURCE_STATUS_CMD`, `DEVICE_PROBE_CMD`, `QUEUE_DEPTH_CMD`, `FLEET_STATUS_CMD`), split shell-style first,
 `$HARNESS_HOME`, `$HARNESS_INSTANCE_DIR` and `$HARNESS_BIN`; in a path key (`HARNESS_STATE`, `USAGE_CACHE`,
-`WORKTREE_ROOT`, `FLEET_CONFIG`), those three and `$HOME`. `$HARNESS_BIN` resolves as `lib/instance.sh`
+`WORKTREE_ROOT`, `FLEET_CONFIG`) and any key a tick's tools read, those three and `$HOME`. `$HARNESS_BIN` resolves as `lib/instance.sh`
 resolves it: the file's `HARNESS_BIN`, else the environment's, else `<home>/target/release/harness` when
 it is executable, else `harness` from `PATH`. A path key from the environment wins over the file's. An
 empty `GH_REPO` is derived through `lib/instance.sh`, as the scripts derive it. The dashboard runs `QUEUE_DEPTH_CMD`, else `$HARNESS_BIN claimable`, for its queue count,
@@ -92,13 +114,13 @@ harness relies on, found on the PATH it runs with:
 
 | Capability | Is | Used by |
 |---|---|---|
-| `procfs` | Linux's `/proc`: `/proc/<pid>/stat` and `/proc/sys/kernel/random/boot_id` | [tick identity](#tick-identity): the runner, `harness ticks`, `libexec/tick-pid.sh`; `worktree-gc.sh`'s busy check; the dashboard's process panels |
-| `flock` | util-linux's `flock` | the slot, supervisor, claim and merge locks |
+| `procfs` | Linux's `/proc`: `/proc/<pid>/stat` and `/proc/sys/kernel/random/boot_id` | a fleet device's record of the tick it starts; `worktree-gc.sh`'s busy check; the dashboard's process panels |
+| `flock` | util-linux's `flock` | nothing of the harness's: it takes the same lock as `harness lock` and the claims' guards, so an instance's scripts may use it |
 | `lslocks` | util-linux's `lslocks`, which reads `/proc/locks` | the dashboard's build-lock waiters |
-| `setsid` | util-linux's `setsid` | a session and process group per runner and tick; the dashboard's server, where present |
+| `setsid` | util-linux's `setsid` | nothing of the harness's: `harness session` starts each runner, tick and the dashboard's server in a session of its own |
 | `gnu_stat` | a `stat` that takes `-c` | file times; BSD's `stat -f` otherwise |
 | `gnu_date` | a `date` that takes `-d @SECONDS` | log times; BSD's `date -r` otherwise |
-| `timeout` | `timeout`, or GNU coreutils' `gtimeout` beside a system's own tools (the value names it, or `no`) | the hooks, the supervisor's budget, the agy probe, the fleet check, the usage check's comment read, `libexec/tick-pid.sh`'s read of a tick file |
+| `timeout` | `timeout`, or GNU coreutils' `gtimeout` beside a system's own tools (the value names it, or `no`) | the hooks, the supervisor's budget, the agy probe and the fleet check; `harness timeout`, which keeps GNU timeout's options and exit codes, stands in where neither is |
 | `pgrep` | procps' `pgrep` | the test suites |
 
 Each script that needs it reads the record once (`platform_load` in `lib/instance.sh`), on the PATH
@@ -106,27 +128,30 @@ it then runs with: `HARNESS_PATH` for the cron scripts, and for `tick.sh` that P
 `hooks/env.sh` leaves it (`check` sources no hook). It exports `HARNESS_OS`, `HARNESS_ARCH`,
 `HARNESS_CAPS` (the capabilities present) and `HARNESS_TIMEOUT`. Before the first build, `uname`
 names the family and the same checks run in the shell. A helper stands in where only the form
-differs (`file_mtime`, `utc_date`, `with_timeout`, `proc_args`, `start_detached`), branching on the
-capability, never on the family, and reads the record itself in a script that has not. The probes
+differs (`file_mtime`, `utc_date`, `with_timeout`, `proc_args`), branching on the capability, never
+on the family, and reads the record itself in a script that has not; `proc_identity` and
+`start_detached` go through the binary (`harness identity`, `harness session`) on every host. The probes
 `harness platform` runs (`stat`, `date`) get only `PATH` and the C locale, and 10 seconds each,
 in a process group that ends with them. Only absolute `PATH` entries count.
 What no helper can stand in for is refused up front:
 
-- `tick.sh`, in every mode, needs `procfs`, `flock`, `setsid`, `timeout` and bash 4. `check` prints
-  `missing: a host that runs ticks: <what it lacks and how to get it>` and exits 1; the launcher
-  logs `no tick runs here: …` once and starts nothing. A Linux host with util-linux, coreutils
-  and procps has them all. On macOS, `brew install util-linux coreutils bash`, with
-  `$(brew --prefix)/opt/util-linux/bin` and `$(brew --prefix)/opt/coreutils/libexec/gnubin` first on
-  `HARNESS_PATH`, gives every tool, but no install gives it `/proc`, so ticks do not run there yet
-  ([`docs/ARCHITECTURE.md`](ARCHITECTURE.md#platforms)).
+- `tick.sh`, in every mode, needs bash 4 and the `harness` binary (`HARNESS_BIN`), nothing else of
+  the host's: the binary takes the slot and supervisor locks (`harness lock`), reads each tick's
+  identity (`harness identity`), starts runners and ticks in sessions of their own with SIGINT and
+  SIGQUIT at their defaults (`harness session`), and runs the time limits where the host has no
+  `timeout` (`harness timeout`). Without bash 4, `check` prints `missing: a host that runs ticks:
+  <what it lacks and how to get it>` and exits 1, and the launcher logs `no tick runs here: …`
+  once and starts nothing. On macOS, `brew install bash` is all it takes.
+- A tick's own tools are `harness` subcommands (`claim`, `merge-lock`, `tick-pid`, `usage check`),
+  which run in any agent's shell on Linux, macOS and Windows; `libexec/claim.sh`, `merge-lock.sh`,
+  `tick-pid.sh` and `usage-ok.sh` exec them for callers that name the scripts. `claim` and
+  `merge-lock` exit 2 with an `ERROR:` line, claiming nothing, when their guard cannot be locked.
 - `worktree-gc.sh` needs `procfs` and `timeout`, and removes nothing without them.
-- `libexec/claim.sh` and `merge-lock.sh` exit 2 with an `ERROR:` line, claiming nothing, when
-  `flock` cannot take their guard.
 - `dashboard.sh` runs anywhere: without `procfs` it reads a process's arguments from `ps`, which
   splits them at spaces.
 
-A `FLEET_DISPATCH=1` tick's own shell runs on the device, so the device needs `procfs`, `flock` and
-`timeout` ([Fleet](#fleet)).
+A `FLEET_DISPATCH=1` tick's own shell runs on the device, where fleetd records the tick it starts
+from `/proc`, so the device needs `procfs` ([Fleet](#fleet)).
 
 ## Agents
 
@@ -194,13 +219,13 @@ Another agent, through fleet, takes claude's and codex's joined.
 | `agy` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|connection (reset\|refused)\|service unavailable\|\b5(00\|02\|03\|04)\b` |
 
 The attempt's claims never look free. Until the runner has decided on a retry, its slot file still
-records the dead attempt, and `claim.sh` counts a dead holder's claim held while a slot file records
-it and that slot's runner lives: the runner writes its pid, start time and boot to
+records the dead attempt, and `harness claim` counts a dead holder's claim held while a slot file
+records it and that slot's runner lives: the runner writes its pid, start time and boot to
 `$HARNESS_STATE/locks/slot<n>.runner` when it takes the slot and removes it when it exits, so a
 leftover child that inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
 pid, which stands for the tick in the slot file while it waits, and to the next attempt as soon as
-its process starts, before it can reach `claim.sh`; that attempt's lane line names them, and its
-`claim.sh acquire` of a claim it already holds is logged as no new claim (the supervisor's loop
+its process starts, before it can reach `harness claim`; that attempt's lane line names them, and its
+`harness claim acquire` of a claim it already holds is logged as no new claim (the supervisor's loop
 signal, `claims.log`). Before waiting, the runner stops what the dead attempt left running in its
 process group: TERM, then KILL after 10 s.
 
@@ -247,20 +272,23 @@ any other `NET_CHECK`.
 
 The runner starts each tick, a local agent or `fleet dispatch`, as its own child, its prompt on a
 pipe, and records it in `$HARNESS_STATE/locks/slot<n>.tick` (mode 0600, written by rename) as
-`pid starttime bootid agent model kind`, where `starttime` is field 22 of `/proc/<pid>/stat`,
-`bootid` is `/proc/sys/kernel/random/boot_id` (a file a crash left behind matches nothing after a
-reboot), `agent` is `agent@account` for a tick on an account, and `kind` is `work`, `lane` or
-`landing`. It removes the file when the tick ends, so a slot records one tick at
-most. A tick is live while `/proc/<pid>/stat` gives the same start time, which a reused pid does
-not. Only `stat` is read, never a process's environment or descriptors, which an agent CLI that
-marks itself non-dumpable (the release Codex CLI does) keeps private. `harness ticks [--json]` lists
+`pid starttime bootid agent model kind` (`harness identity` reads `starttime bootid`). On Linux
+`starttime` is field 22 of `/proc/<pid>/stat` and `bootid` is `/proc/sys/kernel/random/boot_id`
+(a file a crash left behind matches nothing after a reboot), the fields a shell reading `/proc`
+writes too, so such a slot file names the same tick. Elsewhere `starttime`
+is the process's creation time in seconds since the Unix epoch, which no later boot repeats, and
+`bootid` is `epoch`, so no record of a `/proc` host matches there. `agent` is `agent@account` for a
+tick on an account, and `kind` is `work`, `lane` or `landing`. It removes the file when the tick
+ends, so a slot records one tick at most. A tick is live while its pid has the same start time,
+which a reused pid does not. Only that is read, never a process's environment or descriptors, which
+an agent CLI that marks itself non-dumpable (the release Codex CLI does) keeps private. `harness ticks [--json]` lists
 the live ticks of `$HARNESS_STATE` as pid, age in seconds, slot, agent, model and kind; the launcher
 counts young, lane and landing ticks and each agent's running ticks with it. A tool child that
 outlives its tick, `nohup`'d or backgrounded, is no tick: no slot file records it.
 The supervisor's tick is recorded the same way in `$HARNESS_STATE/locks/supervisor.tick`, with
 `kind` `supervisor`, and listed as slot 0.
 
-`libexec/tick-pid.sh` gives a claim and the merge lock to the first ancestor of the calling shell
+`harness tick-pid` gives a claim and the merge lock to the first ancestor of the calling shell
 whose pid and start time a tick file records: a slot file of this state directory, or, on a fleet
 device, the session's `tick` file that fleetd writes for the agent it starts and names in
 `FLEET_SESSION_TICK`. A tick file counts only when it is a regular file of this user, not a
@@ -268,12 +296,12 @@ symlink. An operator's own agent CLI is recorded nowhere, so it never
 takes a claim or the merge lock. Neither does the supervisor: no slot file records it. The tick
 also carries `HARNESS_TICK="state=<HARNESS_STATE>
 slot=<n> agent=<agent> model=<model> kind=<kind>"`, `agent@account` again on an account, which tells its own tool shells, and
-`libexec/usage-ok.sh` among them, which agent they run under; nothing counts or identifies ticks by it.
-The runner starts the agent, or `fleet dispatch`, in a session and process group of its own, so
-`kill -TERM -<pid>` stops the tick and its tools but never the runner, which writes the exit
-trailer as usual. It starts it with SIGINT and SIGQUIT at their defaults (`env --default-signal`,
-GNU coreutils 8.31 or later; `check` names an `env` without it as missing), which a background job of a non-interactive shell would otherwise
-ignore, so `kill -INT` and `timeout -s INT` reach every tool it runs.
+`harness usage check` among them, which agent they run under; nothing counts or identifies ticks by
+it. The runner starts the agent, or `fleet dispatch`, in a session and process group of its own
+(`harness session`), so `kill -TERM -<pid>` stops the tick and its tools but never the runner,
+which writes the exit trailer as usual. It starts it with SIGINT and SIGQUIT at their defaults,
+which a background job of a non-interactive shell would otherwise ignore, so `kill -INT` and
+`timeout -s INT` reach every tool it runs.
 
 ## Usage windows
 
@@ -281,11 +309,14 @@ ignore, so `kill -INT` and `timeout -s INT` reach every tool it runs.
 its windows, cap and live ticks, and the pool's cap and room; `harness usage pick` names the entry the next tick runs on;
 `harness usage refresh` runs the fetch command (below) of each agent whose reading is old, which the
 launcher does once per firing and a runner once per tick it starts, and nothing else does but
-`check`; `harness usage check --agent <agent>[@<account>]` is the stand-down test
-`libexec/usage-ok.sh` runs for the agent its tick's `HARNESS_TICK` names (else `FLEET_ADAPTER`, set
-by fleetd, else `TICK_AGENT`): exit 0 while every window is under its stand-down point, 1 at or
-past one, 2 without a fresh reading. Both read the keys below from the environment, which
-`tick.sh` and `usage-ok.sh` export from `harness.env`.
+`check`; `harness usage check [--agent <agent>[@<account>]]` is the stand-down test: exit 0 while
+every window is under its stand-down point, 1 at or past one, 2 without a fresh reading. A tick
+runs it without `--agent`, for the agent its `HARNESS_TICK` names (else `FLEET_ADAPTER`, set by
+fleetd, else `TICK_AGENT`), and first prints each operator's and the supervisor's new note on the
+issue it claimed. The report, `pick` and `refresh` read the keys below from the environment, which
+`tick.sh` exports from `harness.env`; `check` reads them from `harness.env` itself, the file's
+winning as when the script sourced it, and its fetch command runs with them exported. A value is
+read, not sourced: only the loader's placeholders expand in it.
 
 `USAGE_SOURCE_<agent>` says where an agent's windows come from:
 
@@ -391,7 +422,7 @@ text before `@` is `claude`, `codex` or `agy` and whose text after it is an acco
 `claude@work`, names no model, and `check` refuses it. Any other bare model may hold `@`, as a
 Vertex model id does (`claude-opus-4@20250514`), and runs on `TICK_AGENT` as before. The runner sets the agent's
 variable to the account's folder for that tick only (`harness accounts env`), and records
-`agent@account` in the slot file, `HARNESS_TICK` and the log's trailer, so `libexec/usage-ok.sh`
+`agent@account` in the slot file, `HARNESS_TICK` and the log's trailer, so `harness usage check`
 checks that account's windows. A folder refused when its tick is about to start is logged and the
 entry passed over. `check` names each account whose folder is missing or refused, and until it is
 fixed the launcher starts nothing. With `FLEET_DISPATCH=1` an entry that names an account is refused:
@@ -474,7 +505,7 @@ variable of the table above, then `VARIABLE=folder`), or names each account refu
 
 ## Supervisor
 
-Off unless `SUPERVISOR=1`. While it is off, the launcher, the runners, `claim.sh`, `usage-ok.sh`
+Off unless `SUPERVISOR=1`. While it is off, the launcher, the runners, `harness claim`, `harness usage check`
 and the dashboard behave as if none of it existed, and a `state/directive.json` is not read.
 `docs/ARCHITECTURE.md` says when it runs, how it is confined and what a directive may do.
 
@@ -488,8 +519,8 @@ and the dashboard behave as if none of it existed, and a `state/directive.json` 
 | `SUPERVISOR_INTERVAL_S` | 1800 | it runs at least this often while its agent's windows allow it |
 | `SUPERVISOR_MIN_INTERVAL_S` | 600 | and never sooner after its last start; a failed run doubles the wait each time |
 | `SUPERVISOR_MAX_DIRECTIVE_S` | 21600 | the latest a directive's `expires_at` may be; a later one is clamped |
-| `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `usage-ok.sh`, at least every 15 minutes |
-| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`libexec/usage-ok.sh`) and wake the supervisor; empty, the repository's owner, members and collaborators |
+| `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `harness usage check`, at least every 15 minutes |
+| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators |
 
 Ticks post as the account `GH_TOKEN` belongs to. When that is an operator's own account, a tick's
 comment that opens with `Operator` would read as that operator's ruling to a later tick. The lint
@@ -557,7 +588,7 @@ What it keeps, all plain files:
 | `state/logs/directive.log` | every apply (the reason, each changed field, each clamp), refusal, clear, expiry, invalid directive, stop and GitHub action |
 | `state/supervisor/` | `last_start`, `last_end`, `last_exit`, `failures`, `last_reason`, `runs.log`, the event stamps, `woken.json` (the wake events that ended a directive's quiet), `loops.json` (each looping candidate's progress as GitHub gave it), and the marks of notes shown and stops sent, pruned after two days |
 | `state/logs/supervisor-<UTC>.log` | each run's output, its answer and exit trailer; the newest 20 are kept |
-| `state/claims.log` | `<issue> <pid> <UTC>` for every claim `libexec/claim.sh` takes while the supervisor is on, for the loop signal; cut to its newest 2000 lines past a MiB |
+| `state/claims.log` | `<issue> <pid> <UTC>` for every claim `harness claim` takes while the supervisor is on, for the loop signal; cut to its newest 2000 lines past a MiB |
 
 ## Fleet
 
@@ -568,11 +599,11 @@ $FLEET_BIN dispatch --device ${FLEET_DEVICE:-auto} --adapter <agent> --workdir $
     --model <model> --wait --timeout <(LONG_TICK_BUDGET_MIN + 30) * 60> [--label tick=landing]
 ```
 
-as an argv, with the composed prompt on stdin and `FLEET_REQUIRE=procfs,flock,timeout` in its
-environment, instead of the agent's local command line: the tick's `libexec/claim.sh`,
-`merge-lock.sh` and `tick-pid.sh` run on the device, where they need those, so fleet places it only
-on a device whose platform offers them (a device whose fleetd reports no platform counts as
-offering them). The entry's agent is the adapter. fleet writes the agent's output to the tick log
+as an argv, with the composed prompt on stdin and `FLEET_REQUIRE=procfs` in its environment,
+instead of the agent's local command line: the tick's `harness claim` and `merge-lock` run on the
+device and find the tick fleetd recorded from `/proc` there, so fleet places it only on a device
+whose platform offers it (a device whose fleetd reports no platform counts as offering it), and the
+device's adapter `env` names its own `HARNESS_BIN`. The entry's agent is the adapter. fleet writes the agent's output to the tick log
 and exits with its
 status, so the model order, the usage-limit cooldown, the exit trailer and chaining work as they do
 locally. The device's `fleetd.toml` fixes the agent's command line, so `AGENT_BIN_<agent>` and
@@ -612,7 +643,7 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
 `prompts/tick.md`; the core prompt does not.
 
 - **The holder is the tick, from its records.** `harness lease run` finds the tick it runs under as
-  `libexec/tick-pid.sh` does ([Tick identity](#tick-identity)): the nearest ancestor that a slot file
+  `harness tick-pid` does ([Tick identity](#tick-identity)): the nearest ancestor that a slot file
   of `$HARNESS_STATE` records by pid and start time, else, on a fleet device, the one the file
   `FLEET_SESSION_TICK` names, so a tick of this host's runner cannot pass for a session. The
   lease's priority class is the slot file's kind (`landing`, `lane` or `work`); a tick fleetd

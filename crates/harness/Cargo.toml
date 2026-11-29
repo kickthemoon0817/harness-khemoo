@@ -13,8 +13,6 @@ bytes = "1"
 clap.workspace = true
 # The lint's patterns are Python's, look-around and backtracking included.
 fancy-regex = "0.16.2"
-# `harness lease` takes and holds its leases through the hub's library.
-fleet.workspace = true
 # The platform record, which fleetd reports too.
 fleet-proto.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
@@ -26,13 +24,24 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # A body the supervisor posts is parsed as GitHub would, so no link or HTML hides in it.
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1.13.2"
-rustix = { workspace = true, features = ["param", "system"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2.6"
 time.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+# This user's home from the password database, which no environment variable can change.
+nix = { version = "0.30.1", default-features = false, features = ["user"] }
+# `harness lease` takes and holds its leases through the hub's library, which builds on Unix only.
+fleet.workspace = true
+rustix = { workspace = true, features = ["param", "system"] }
+
+# Linux reads a process's identity from /proc, as the runner recorded it before; elsewhere the OS
+# keeps its creation time.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo.workspace = true
 
 [lints]
 workspace = true

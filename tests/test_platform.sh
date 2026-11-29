@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Exercises the platform diagnosis: `harness platform` and lib/instance.sh's reading of it, its
-# shell fallback, the helpers, the up-front refusal of tick.sh and worktree-gc.sh on a host that
-# lacks what they need (a Linux PATH without flock, or without timeout), and tick.sh's use of each
-# fleet device's own platform: `tick.sh check` and the FLEET_REQUIRE its dispatch runs with.
+# shell fallback, the helpers, the up-front refusal of tick.sh (a bash older than 4) and
+# worktree-gc.sh (a host without timeout), that tick.sh needs none of util-linux's tools nor GNU
+# timeout, and tick.sh's use of each fleet device's own platform: `tick.sh check` and the
+# FLEET_REQUIRE its dispatch runs with.
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${HARNESS_BIN:?run through tests/run.sh, which builds the harness binary}"
@@ -51,9 +52,12 @@ fi
 if [ "$(uname -s)" = Linux ]; then
     check "proc_args keeps each argument whole" '[ "$(sed -n 5p <<<"$helpers")" = "-c|sleep 5; :|two words|" ]' "$helpers"
 fi
-nohelper=$(bash -c '. "$1/lib/instance.sh"; platform_loaded=1 HARNESS_TIMEOUT=; with_timeout 1 true; echo "rc=$?"' _ "$H" 2>&1)
-check "with_timeout fails, as a missing command does, on a host without one" \
-    'grep -qx "rc=127" <<<"$nohelper" && grep -q "no timeout or gtimeout" <<<"$nohelper"' "$nohelper"
+fallback=$(bash -c '. "$1/lib/instance.sh"; platform_loaded=1 HARNESS_TIMEOUT=; with_timeout 1 sleep 5; echo "rc=$?"; with_timeout -k 1 5 true; echo "rc=$?"' _ "$H" 2>&1)
+check "with_timeout falls back to harness timeout on a host without one" \
+    '[ "$fallback" = $'"'"'rc=124\nrc=0'"'"' ]' "$fallback"
+nohelper=$(HARNESS_BIN=/nonexistent bash -c '. "$1/lib/instance.sh"; platform_loaded=1 HARNESS_TIMEOUT=; with_timeout 1 true; echo "rc=$?"' _ "$H" 2>&1)
+check "with_timeout fails, as a missing command does, on a host without one or a harness binary" \
+    'grep -qx "rc=127" <<<"$nohelper" && grep -q "no timeout, gtimeout or harness binary" <<<"$nohelper"' "$nohelper"
 missing=$(bash -c '. "$1/lib/instance.sh"; platform_loaded=1
     HARNESS_OS=macos HARNESS_CAPS="pgrep"; platform_missing procfs flock timeout pgrep
     HARNESS_OS=linux HARNESS_CAPS="procfs gnu_stat"; platform_missing procfs flock setsid lslocks timeout
@@ -92,63 +96,44 @@ ENV
 export HARNESS_HOME="$H" HOME="$H"
 unset HARNESS_STATE HARNESS_TICK FLEET_SESSION SUPERVISOR TICK_MODELS FLEET_DISPATCH
 if [ "$(uname -s)" = Linux ]; then
-    noflock=$(path_without flock flock)
-    out=$(PATH="$noflock" "$HARNESS_BIN" platform | grep -E '^(flock|setsid) ')
-    check "harness platform finds no flock on a PATH without one" '[ "$out" = $'"'"'flock no\nsetsid yes'"'"' ]' "$out"
-    HARNESS_PATH="$noflock" "$H/bin/tick.sh" check >"$H/check.txt" 2>&1; rc=$?
-    check "tick.sh check refuses a Linux host without flock up front, in one line" \
-        '[ "$rc" -eq 1 ] && [ "$(cat "$H/check.txt")" = "missing: a host that runs ticks: this linux host lacks flock; install the distribution'"'"'s util-linux" ]' \
-        "rc=$rc $(cat "$H/check.txt")"
-    HARNESS_PATH="$noflock" "$H/bin/tick.sh"; rc=$?
-    check "the launcher logs the same refusal once and starts nothing" \
-        '[ "$rc" -eq 0 ] && grep -q " no tick runs here: this linux host lacks flock; install" "$H/state/logs/allocator.log" && [ ! -e "$H/state/locks/slot1.lock" ]' \
-        "rc=$rc $(cat "$H/state/logs/allocator.log" 2>/dev/null)"
-    HARNESS_PATH="$noflock" "$H/bin/tick.sh"
-    check "a refusal that persists is logged once" '[ "$(grep -c "no tick runs here" "$H/state/logs/allocator.log")" -eq 1 ]' "$(cat "$H/state/logs/allocator.log")"
+    noutil=$(path_without util-linux flock setsid lslocks)
+    out=$(PATH="$noutil" "$HARNESS_BIN" platform | grep -E '^(flock|setsid) ')
+    check "harness platform finds no flock or setsid on a PATH without them" '[ "$out" = $'"'"'flock no\nsetsid no'"'"' ]' "$out"
+    HARNESS_PATH="$noutil" "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
+    check "a Linux host without util-linux's tools still runs ticks: the harness binary stands in" \
+        '! grep -q "a host that runs ticks" "$H/check.txt" && grep -q "^harness home:" "$H/check.txt"' "$(cat "$H/check.txt")"
     # A relative PATH entry names wherever a script runs, so neither diagnosis counts what it holds.
+    noflock=$(path_without flock flock)
     mkdir -p "$H/rel"; printf '#!/bin/sh\nexit 0\n' > "$H/rel/flock"; chmod +x "$H/rel/flock"
     out=$(cd "$H/rel" && PATH=".:$noflock" "$HARNESS_BIN" platform | grep '^flock ')
     fallback=$(cd "$H/rel" && PATH=".:$noflock" HARNESS_BIN=/nonexistent bash -c '. "$1/lib/instance.sh"; platform_load; echo "$HARNESS_CAPS"' _ "$H")
     check "a relative PATH entry's flock is no flock, to harness platform or the shell" \
         '[ "$out" = "flock no" ] && [[ " $fallback " != *" flock "* ]] && [[ " $fallback " == *" setsid "* ]]' "out=$out fallback=$fallback"
-    # On a device whose only timeout is gtimeout, with the environment fleetd gives an agent. A
-    # wrapper, not a link: a multicall coreutils (uutils) picks its tool by the name it runs as.
-    gtonly=$(path_without gtimeout-only timeout gtimeout)
-    printf '#!/bin/sh\nexec %s "$@"\n' "$(type -P timeout)" > "$H/path-without-gtimeout-only/gtimeout"
-    chmod +x "$H/path-without-gtimeout-only/gtimeout"
+    # On a device without timeout or gtimeout, with the environment fleetd gives an agent.
+    notimeout=$(path_without timeout timeout gtimeout)
     mkdir -p "$H/tp/libexec" "$H/tp/state/locks"; cp "$here/libexec/tick-pid.sh" "$H/tp/libexec/"
-    out=$(env -i PATH="$gtonly" HARNESS_HOME="$H/tp" HARNESS_STATE="$H/tp/state" bash -c '
-        stat=$(cat /proc/$$/stat); read -ra f <<<"${stat##*) }"
-        printf "%s %s %s codex m work\n" $$ "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" > "$HARNESS_STATE/locks/slot1.tick"
+    out=$(env -i PATH="$notimeout" HARNESS_BIN="$HARNESS_BIN" HARNESS_HOME="$H/tp" HARNESS_STATE="$H/tp/state" bash -c '
+        printf "%s %s codex m work\n" $$ "$("$HARNESS_BIN" identity $$)" > "$HARNESS_STATE/locks/slot1.tick"
         echo "$("$HARNESS_HOME/libexec/tick-pid.sh" 2>&1) $$"')
-    check "tick-pid.sh reads a tick file under gtimeout where that is the only timeout" '[ "${out% *}" = "${out#* }" ]' "$out"
-    mkdir -p "$H/libexec"; cp "$here/libexec/claim.sh" "$here/libexec/merge-lock.sh" "$H/libexec/"
-    out=$(PATH="$noflock" HARNESS_STATE="$H/claims" "$H/libexec/claim.sh" acquire 5 2>&1); rc=$?
-    check "claim.sh takes no claim when flock cannot take its guard" \
-        '[ "$rc" -eq 2 ] && [ ! -e "$H/claims/locks/claim.5" ] && grep -q "^ERROR: flock could not take" <<<"$out"' "rc=$rc $out"
-    out=$(PATH="$noflock" HARNESS_STATE="$H/claims" "$H/libexec/merge-lock.sh" acquire 5 2>&1); rc=$?
-    check "merge-lock.sh takes no slot when flock cannot take its guard" \
-        '[ "$rc" -eq 2 ] && [ ! -e "$H/claims/locks/merge.lock" ] && grep -q "^ERROR: flock could not take" <<<"$out"' "rc=$rc $out"
-    out=$(HARNESS_STATE="$H/claims" "$H/libexec/claim.sh" acquire 5 2>&1)
-    check "with flock, claim.sh takes the claim" '[ "$out" = ACQUIRED ] && [ -s "$H/claims/locks/claim.5" ]' "$out"
-    # A hooks/env.sh that puts flock on the PATH is heard before the host is diagnosed.
-    mkdir -p "$H/flockdir" "$H/instance/hooks"; ln -s "$(type -P flock)" "$H/flockdir/flock"
-    printf 'export PATH="%s:$PATH"\n' "$H/flockdir" > "$H/instance/hooks/env.sh"
-    rm -f "$H/state/logs/allocator.log"
-    printf '#!/usr/bin/env bash\necho "*/2 * * * * $HARNESS_HOME/bin/tick.sh"\n' > "$H/fakebin/crontab"; chmod +x "$H/fakebin/crontab"
-    HARNESS_PATH="$noflock" "$H/bin/tick.sh"
-    check "the launcher diagnoses the PATH hooks/env.sh leaves" \
-        '! grep -q "no tick runs here" "$H/state/logs/allocator.log" && grep -q "instance incomplete" "$H/state/logs/allocator.log"' \
-        "$(cat "$H/state/logs/allocator.log" 2>/dev/null)"
-    rm -f "$H/instance/hooks/env.sh"
+    check "tick-pid.sh finds its tick on a host with no timeout" '[ "${out% *}" = "${out#* }" ]' "$out"
     nolslocks=$(path_without lslocks lslocks pgrep)
     HARNESS_PATH="$nolslocks" "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
     check "a Linux host without lslocks or pgrep still runs ticks: tick.sh needs neither" \
         '! grep -q "a host that runs ticks" "$H/check.txt" && grep -q "^harness home:" "$H/check.txt"' "$(cat "$H/check.txt")"
-    notimeout=$(path_without timeout timeout gtimeout)
     out=$(HARNESS_PATH="$notimeout" "$H/bin/worktree-gc.sh" 2>&1); rc=$?
     check "worktree-gc.sh refuses a host without timeout, removing nothing" \
         '[ "$rc" -eq 1 ] && [ "$out" = "worktree-gc.sh: this linux host lacks timeout; install the distribution'"'"'s coreutils; nothing removed" ]' "rc=$rc $out"
+fi
+# A bash older than 4, as macOS ships, is the one thing tick.sh refuses up front.
+if [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')" -lt 4 ]; then
+    /bin/bash "$H/bin/tick.sh" check >"$H/check.txt" 2>&1; rc=$?
+    check "tick.sh check refuses a bash older than 4 up front, in one line" \
+        '[ "$rc" -eq 1 ] && [ "$(cat "$H/check.txt")" = "missing: a host that runs ticks: this $(sed -n "s/^family //p" <<<"$("$HARNESS_BIN" platform)") host lacks bash4; brew install bash" ]' \
+        "rc=$rc $(cat "$H/check.txt")"
+    /bin/bash "$H/bin/tick.sh"; rc=$?
+    check "the launcher logs the same refusal once and starts nothing" \
+        '[ "$rc" -eq 0 ] && grep -q " no tick runs here: .* lacks bash4" "$H/state/logs/allocator.log" && [ ! -e "$H/state/locks/slot1.lock" ]' \
+        "rc=$rc $(cat "$H/state/logs/allocator.log" 2>/dev/null)"
 fi
 
 # --- dashboard.sh's detached server, with and without setsid -------------------------------------
@@ -169,7 +154,7 @@ if [ "$(uname -s)" = Linux ]; then
     out=$(dashboard_cycle "$PATH" setsid)
     check "dashboard.sh starts its server in a session of its own, reports it and stops it" '[ "$out" = "0 yes 0 no" ]' "$out"
     out=$(dashboard_cycle "$(path_without setsid setsid)" nosetsid)
-    check "without setsid, dashboard.sh still starts, reports and stops its server, in the caller's session" '[ "$out" = "0 no 0 no" ]' "$out"
+    check "without setsid too, dashboard.sh starts its server in a session of its own" '[ "$out" = "0 yes 0 no" ]' "$out"
 else
     out=$(dashboard_cycle "$PATH" here)
     check "dashboard.sh starts, reports and stops its server" '[ "${out%% *}" = 0 ] && [ "${out##* }" = no ] && [ "$(cut -d" " -f3 <<<"$out")" = 0 ]' "$out"
@@ -207,12 +192,12 @@ USAGE_CACHE=$H/usage-cache.json
 USAGE_FETCH=$H/no-fetch
 ENV
 export HARNESS_PATH="$H/fakebin:$PATH"
-if [ "$(uname -s)" = Linux ]; then
+{
     write_status "$(device mac "$(platform macos false false '"gtimeout"')")" \
         "$(device older "")" "$(device lin "$(platform linux true true '"timeout"')")"
     "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
     check "check names each device's platform and what a tick lacks there" \
-        'grep -qx "fleet device:  mac (ssh) reachable, macos aarch64, lacks procfs, flock for a tick, claude 0/1 running" "$H/check.txt" && grep -qx "fleet device:  older (ssh) reachable, claude 0/1 running" "$H/check.txt" && grep -qx "fleet device:  lin (ssh) reachable, linux aarch64, claude 0/1 running" "$H/check.txt" && ! grep -q "missing: a fleet device" "$H/check.txt"' \
+        'grep -qx "fleet device:  mac (ssh) reachable, macos aarch64, lacks procfs for a tick, claude 0/1 running" "$H/check.txt" && grep -qx "fleet device:  older (ssh) reachable, claude 0/1 running" "$H/check.txt" && grep -qx "fleet device:  lin (ssh) reachable, linux aarch64, claude 0/1 running" "$H/check.txt" && ! grep -q "missing: a fleet device" "$H/check.txt"' \
         "$(cat "$H/check.txt")"
     printf '{"version": 1, "generated_at": 0, "devices": [{"name": "bad", "transport": "ssh", "ok": false, "error": {"code": "internal", "message": "x\\u001b]0;owned\\u0007\\u202ey"}, "status": null, "sessions": [], "sessions_truncated": false}]}\n' > "$H/status.json"
     "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
@@ -225,9 +210,9 @@ if [ "$(uname -s)" = Linux ]; then
     echo "FLEET_DEVICE=lin" >> "$H/instance/harness.env"
     write_status "$(device lin "$(platform linux true true null)")"
     "$H/bin/tick.sh" check >"$H/check.txt" 2>&1; rc=$?
-    check "a named device lacking timeout cannot take a tick either" \
-        '[ "$rc" -eq 1 ] && grep -qx "fleet device:  lin (ssh) reachable, linux aarch64, lacks timeout for a tick, claude 0/1 running" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
-    sed -i '/^FLEET_DEVICE=/d' "$H/instance/harness.env"
+    check "a named device lacking timeout takes a tick: its shell needs none" \
+        '[ "$rc" -eq 0 ] && grep -qx "fleet device:  lin (ssh) reachable, linux aarch64, claude 0/1 running" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
+    grep -v '^FLEET_DEVICE=' "$H/instance/harness.env" > "$H/env.new" && mv "$H/env.new" "$H/instance/harness.env"
     write_status "$(device lin "$(platform linux true true '"timeout"' | sed 's/"aarch64"/"x\\u001b]0;y"/')")"
     "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
     check "a device's arch reaches the terminal without its control characters" \
@@ -236,9 +221,9 @@ if [ "$(uname -s)" = Linux ]; then
     "$H/bin/tick.sh"
     for _ in $(seq 1 200); do [ -s "$H/fleet-require" ] && break; sleep 0.05; done
     check "a dispatched tick asks fleet for a device that offers what its shell needs" \
-        '[ "$(cat "$H/fleet-require" 2>/dev/null)" = procfs,flock,timeout ]' "$(cat "$H/fleet-require" 2>/dev/null) $(tail -3 "$H/state/logs/allocator.log" 2>/dev/null)"
+        '[ "$(cat "$H/fleet-require" 2>/dev/null)" = procfs ]' "$(cat "$H/fleet-require" 2>/dev/null) $(tail -3 "$H/state/logs/allocator.log" 2>/dev/null)"
     for _ in $(seq 1 100); do pgrep -f "$H/bin/tick.sh" >/dev/null || break; sleep 0.05; done
-fi
+}
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
