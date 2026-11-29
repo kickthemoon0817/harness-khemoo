@@ -19,7 +19,6 @@ use fleet_proto::{
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::client::{Chunk, Client};
 use crate::pki;
@@ -498,7 +497,8 @@ async fn dispatch(config: Option<&Path>, env: Env<'_>, args: DispatchArgs) -> u8
 }
 
 /// Streams a dispatched session's output and returns the agent's exit status. SIGINT or
-/// SIGTERM cancels the session, best effort, and exits 128 plus the signal.
+/// SIGTERM, on Windows Ctrl+C or Ctrl+Break, cancels the session, best effort, and exits 128
+/// plus the signal.
 async fn wait(dispatched: Dispatched<'_>, timeouts: Timeouts, output: Output) -> u8 {
     let Dispatched {
         device,
@@ -509,10 +509,20 @@ async fn wait(dispatched: Dispatched<'_>, timeouts: Timeouts, output: Output) ->
         Failure::Op(Some(device.name.clone()), e).report();
         EXIT_FLEET_FAILED
     };
-    let (mut int, mut term) = match (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) {
+    #[cfg(unix)]
+    let signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        )
+    };
+    #[cfg(windows)]
+    let signals = (
+        tokio::signal::windows::ctrl_c(),
+        tokio::signal::windows::ctrl_break(),
+    );
+    let (mut int, mut term) = match signals {
         (Ok(i), Ok(t)) => (i, t),
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("fleet: installing signal handlers: {e}");

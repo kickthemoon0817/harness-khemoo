@@ -1,9 +1,9 @@
 //! fleetd.toml: loading, defaults, and validation of the operator's policy.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,7 +16,14 @@ use serde::Deserialize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("no config file: pass --config, or set FLEETD_CONFIG, XDG_CONFIG_HOME or HOME")]
+    #[cfg_attr(
+        unix,
+        error("no config file: pass --config, or set FLEETD_CONFIG, XDG_CONFIG_HOME or HOME")
+    )]
+    #[cfg_attr(
+        windows,
+        error("no config file: pass --config, or set FLEETD_CONFIG or APPDATA")
+    )]
     NoPath,
     #[error("{}: {source}", path.display())]
     Read {
@@ -482,7 +489,15 @@ impl Launch {
     /// one of the roots. Canonicalizing first means neither `..` nor a symlink can leave a
     /// root, and comparing components means `/srv/work` does not admit `/srv/workshop`.
     pub fn resolve_workdir(&self, requested: &Path) -> Result<PathBuf, WireError> {
-        let canonical = std::fs::canonicalize(requested)
+        // The wire takes either OS's absolute paths; one that is not this device's own would be
+        // resolved against fleetd's working directory.
+        if !requested.is_absolute() {
+            return Err(WireError::new(
+                ErrorCode::BadRequest,
+                "the workdir is not an absolute path on this device",
+            ));
+        }
+        let canonical = canonical(requested)
             .map_err(|_| WireError::new(ErrorCode::NotFound, "the workdir does not exist"))?;
         if !canonical.is_dir() {
             return Err(WireError::new(
@@ -515,12 +530,94 @@ pub fn normalize_serial(s: &str) -> Option<String> {
     Some(if trimmed.is_empty() { "0" } else { trimmed }.to_owned())
 }
 
-/// The config file to read: `--config`, else `$FLEETD_CONFIG`, else the XDG location.
+/// The config file to read: `--config`, else `$FLEETD_CONFIG`, else the XDG location, on
+/// Windows `%APPDATA%\fleetd\fleetd.toml`.
 pub fn resolve_path(cli: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
-    cli.or_else(|| env_path("FLEETD_CONFIG"))
+    let found = cli.or_else(|| env_path("FLEETD_CONFIG"));
+    #[cfg(unix)]
+    let found = found
         .or_else(|| env_path("XDG_CONFIG_HOME").map(|d| d.join("fleetd/fleetd.toml")))
-        .or_else(|| env_path("HOME").map(|h| h.join(".config/fleetd/fleetd.toml")))
-        .ok_or(ConfigError::NoPath)
+        .or_else(|| env_path("HOME").map(|h| h.join(".config/fleetd/fleetd.toml")));
+    #[cfg(windows)]
+    let found = found.or_else(|| env_path("APPDATA").map(|d| d.join(r"fleetd\fleetd.toml")));
+    found.ok_or(ConfigError::NoPath)
+}
+
+/// `path` with every symlink resolved, as `std::fs::canonicalize` gives it. On Windows that is
+/// a `\\?\` path, which cmd.exe and other programs cannot run in, so the prefix is dropped where
+/// Windows reads the rest as written, and any other path, such as one on a network share, is
+/// refused.
+pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let found = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let found = win32_path(&found).ok_or_else(|| {
+        io::Error::other(format!(
+            "{} is no drive path Windows programs can run in",
+            found.display()
+        ))
+    })?;
+    Ok(found)
+}
+
+/// `\\?\C:\…` as `C:\…`, when that names the same file: shorter than Windows' path limit, and
+/// with no component Windows would read otherwise, such as a device name or a trailing dot.
+#[cfg(windows)]
+fn win32_path(verbatim: &Path) -> Option<PathBuf> {
+    let rest = verbatim.to_str()?.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    if rest.len() >= 260
+        || b.len() < 3
+        || !b[0].is_ascii_alphabetic()
+        || b[1] != b':'
+        || b[2] != b'\\'
+    {
+        return None;
+    }
+    let device = |c: &str| {
+        let stem = c
+            .split('.')
+            .next()
+            .unwrap_or(c)
+            .trim_end()
+            .to_ascii_uppercase();
+        matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+    };
+    let plain = |c: &str| {
+        !c.ends_with(['.', ' '])
+            && !c
+                .chars()
+                .any(|ch| ch.is_control() || "<>:\"/|?*".contains(ch))
+            && !device(c)
+    };
+    rest[3..]
+        .split('\\')
+        .filter(|c| !c.is_empty())
+        .all(plain)
+        .then(|| PathBuf::from(rest))
+}
+
+/// Whether `exe` is a batch file, which Windows runs through cmd.exe, whose parser reads the
+/// arguments again.
+#[cfg(windows)]
+pub(crate) fn is_batch(exe: &Path) -> bool {
+    exe.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// Whether `arg` reaches a batch file as written: it holds none of the characters cmd.exe gives
+/// a meaning of its own (`%`, `!`, `^`, `&`, `|`, `<`, `>`, `(`, `)`, `"`) and no control
+/// character, so how Rust quotes it for cmd.exe cannot matter.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn batch_safe(arg: &OsStr) -> bool {
+    arg.to_str().is_some_and(|s| {
+        !s.chars()
+            .any(|c| c.is_control() || "%!^&|<>()\"".contains(c))
+    })
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -806,21 +903,10 @@ impl Config {
             .map_err(|e: fleet_proto::Invalid| invalid("device", e.to_string()))?;
         let state_dir = match raw.state_dir {
             Some(p) => absolute("state_dir", p)?,
-            None => env_path("XDG_STATE_HOME")
-                .map(|d| d.join("fleetd"))
-                .or_else(|| env_path("HOME").map(|h| h.join(".local/state/fleetd")))
-                .ok_or_else(|| {
-                    invalid(
-                        "state_dir",
-                        "not set, and neither XDG_STATE_HOME nor HOME is",
-                    )
-                })?,
+            None => default_state_dir()?,
         };
         let unix = UnixConfig {
-            socket: match raw.unix.socket {
-                Some(p) => absolute("unix.socket", p)?,
-                None => state_dir.join("fleetd.sock"),
-            },
+            socket: local_socket(raw.unix.socket, &state_dir)?,
             max_role: raw.unix.max_role.unwrap_or(Role::Dispatch),
         };
         let tls = raw.tls.map(parse_tls).transpose()?;
@@ -920,14 +1006,83 @@ impl Config {
     }
 }
 
+#[cfg(unix)]
+fn default_state_dir() -> Result<PathBuf, ConfigError> {
+    env_path("XDG_STATE_HOME")
+        .map(|d| d.join("fleetd"))
+        .or_else(|| env_path("HOME").map(|h| h.join(".local/state/fleetd")))
+        .ok_or_else(|| {
+            invalid(
+                "state_dir",
+                "not set, and neither XDG_STATE_HOME nor HOME is",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn default_state_dir() -> Result<PathBuf, ConfigError> {
+    env_path("LOCALAPPDATA")
+        .map(|d| d.join("fleetd"))
+        .ok_or_else(|| invalid("state_dir", "not set, and LOCALAPPDATA is not either"))
+}
+
+/// The local listener: a socket path, by default in `state_dir`.
+#[cfg(unix)]
+fn local_socket(raw: Option<PathBuf>, state_dir: &Path) -> Result<PathBuf, ConfigError> {
+    match raw {
+        Some(p) => absolute("unix.socket", p),
+        None => Ok(state_dir.join("fleetd.sock")),
+    }
+}
+
+/// The local listener: a named pipe, by default one for this user apart from every other
+/// user's (`\\.\pipe\fleetd-<SID>`), which is where the hub looks for it too.
+#[cfg(windows)]
+fn local_socket(raw: Option<PathBuf>, _state_dir: &Path) -> Result<PathBuf, ConfigError> {
+    let name = match raw {
+        Some(p) => p,
+        None => fleet_win::pipe::default_name()
+            .map(PathBuf::from)
+            .map_err(|e| invalid("unix.socket", e.to_string()))?,
+    };
+    if name.to_str().is_some_and(fleet_win::pipe::is_pipe_name) {
+        Ok(name)
+    } else {
+        Err(invalid(
+            "unix.socket",
+            "must name a pipe on this machine: \\\\.\\pipe\\ and a name without a backslash",
+        ))
+    }
+}
+
+/// Whether the file is one this OS can execute: one with an execute bit on Unix, and on Windows,
+/// which runs a file by its extension, any regular file.
+fn executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        meta.is_file()
+    }
+}
+
 fn usize_of(v: u64) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
+/// The disk `status` reports without `[metrics] disks`.
+#[cfg(unix)]
+const ROOT_DISK: &str = "/";
+#[cfg(windows)]
+const ROOT_DISK: &str = r"C:\";
+
 fn parse_metrics(raw: RawMetrics) -> Result<MetricsConfig, ConfigError> {
     let disks = raw
         .disks
-        .unwrap_or_else(|| vec![PathBuf::from("/")])
+        .unwrap_or_else(|| vec![PathBuf::from(ROOT_DISK)])
         .into_iter()
         .map(|p| absolute("metrics.disks", p))
         .collect::<Result<_, _>>()?;
@@ -1078,9 +1233,20 @@ fn parse_adapter(name: &str, raw: RawAdapter) -> Result<Adapter, ConfigError> {
 
     let exe = absolute(&key("exe"), exe)?;
     let meta = std::fs::metadata(&exe).map_err(|e| invalid(key("exe"), e.to_string()))?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+    if !executable(&meta) {
         return Err(invalid(key("exe"), "must be an executable regular file"));
     }
+    #[cfg(windows)]
+    check_batch_args(
+        &key("args"),
+        &exe,
+        args.iter()
+            .flat_map(|a| a.0.iter())
+            .filter_map(|p| match p {
+                Piece::Text(t) => Some(t.as_str()),
+                _ => None,
+            }),
+    )?;
     if args.iter().any(Arg::uses_model) && models.is_empty() {
         return Err(invalid(
             key("models"),
@@ -1097,7 +1263,7 @@ fn parse_adapter(name: &str, raw: RawAdapter) -> Result<Adapter, ConfigError> {
         .into_iter()
         .map(|r| {
             let r = absolute(&key("workdir_roots"), r)?;
-            let canonical = std::fs::canonicalize(&r)
+            let canonical = canonical(&r)
                 .map_err(|e| invalid(key("workdir_roots"), format!("{}: {e}", r.display())))?;
             if canonical.is_dir() {
                 Ok(canonical)
@@ -1367,7 +1533,11 @@ fn repo_protocol(repo: &str) -> Option<&'static str> {
     if repo.starts_with('-') || repo.chars().any(char::is_control) || repo.is_empty() {
         return None;
     }
-    if repo.starts_with('/') || repo.starts_with("file:///") {
+    // `C:\repo` is a path on Windows, not the host `C`.
+    if repo.starts_with('/')
+        || repo.starts_with("file:///")
+        || (cfg!(windows) && Path::new(repo).is_absolute())
+    {
         return Some("file");
     }
     if repo.starts_with("https://") {
@@ -1383,6 +1553,29 @@ fn repo_protocol(repo: &str) -> Option<&'static str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b));
     (host_ok && !repo.contains("::")).then_some("ssh")
+}
+
+/// git, where a runner names none.
+#[cfg(unix)]
+const GIT: &str = "/usr/bin/git";
+#[cfg(windows)]
+const GIT: &str = r"C:\Program Files\Git\cmd\git.exe";
+
+/// A batch file's fixed arguments must reach it as written ([`batch_safe`]).
+#[cfg(windows)]
+fn check_batch_args<'a>(
+    key: &str,
+    exe: &Path,
+    mut fixed: impl Iterator<Item = &'a str>,
+) -> Result<(), ConfigError> {
+    if is_batch(exe) && !fixed.all(|t| batch_safe(OsStr::new(t))) {
+        return Err(invalid(
+            key,
+            "exe is a batch file, which cmd.exe runs, and an argument holds a character cmd.exe \
+             reads as its own: % ! ^ & | < > ( ) \"",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Runner, ConfigError> {
@@ -1465,19 +1658,27 @@ fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Ru
         .iter()
         .map(|a| JobArg::parse(&key("args"), a, &raw.params))
         .collect::<Result<Vec<_>, _>>()?;
-    let executable = |field: &str, p: PathBuf| -> Result<PathBuf, ConfigError> {
+    let executable_at = |field: &str, p: PathBuf| -> Result<PathBuf, ConfigError> {
         let p = absolute(&key(field), p)?;
         let meta = std::fs::metadata(&p).map_err(|e| invalid(key(field), e.to_string()))?;
-        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        if !executable(&meta) {
             return Err(invalid(key(field), "must be an executable regular file"));
         }
         Ok(p)
     };
-    let exe = executable("exe", raw.exe)?;
-    let git = executable(
-        "git",
-        raw.git.unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
+    let exe = executable_at("exe", raw.exe)?;
+    #[cfg(windows)]
+    check_batch_args(
+        &key("args"),
+        &exe,
+        args.iter()
+            .flat_map(|a| a.0.iter())
+            .filter_map(|p| match p {
+                JobPiece::Text(t) => Some(t.as_str()),
+                _ => None,
+            }),
     )?;
+    let git = executable_at("git", raw.git.unwrap_or_else(|| PathBuf::from(GIT)))?;
     let protocol = repo_protocol(&raw.repo).ok_or_else(|| {
         invalid(
             key("repo"),
@@ -1485,7 +1686,7 @@ fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Ru
         )
     })?;
     let root = absolute(&key("workdir_root"), raw.workdir_root)?;
-    let workdir_root = std::fs::canonicalize(&root)
+    let workdir_root = canonical(&root)
         .map_err(|e| invalid(key("workdir_root"), format!("{}: {e}", root.display())))?;
     if !workdir_root.is_dir() {
         return Err(invalid(

@@ -98,7 +98,7 @@ impl Registry {
         };
         let ctx = Ctx {
             base,
-            home: non_empty(env("HOME")).map(PathBuf::from),
+            home: home(env),
         };
         build(path, &raw, &ctx, env)
     }
@@ -110,10 +110,9 @@ impl Registry {
     pub fn this_host(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, ConfigError> {
         let ctx = Ctx {
             base: PathBuf::from("."),
-            home: non_empty(env("HOME")).map(PathBuf::from),
+            home: home(env),
         };
-        let socket = default_socket(&ctx, env)
-            .ok_or_else(|| err("no fleetd socket: neither XDG_STATE_HOME nor HOME is set"))?;
+        let socket = default_socket(&ctx, env).ok_or_else(|| err(NO_SOCKET))?;
         Ok(Self {
             path: PathBuf::new(),
             timeouts: Timeouts {
@@ -278,7 +277,7 @@ fn build(
             TransportKind::Local => {
                 only(&key, dev, &["socket"])?;
                 let socket = match &dev.socket {
-                    Some(s) => ctx.path(&format!("{key}.socket"), s)?,
+                    Some(s) => local_socket(&format!("{key}.socket"), ctx, s)?,
                     None => default_socket(ctx, env).ok_or_else(|| {
                         err(format!(
                             "{key}.socket: no default without HOME or XDG_STATE_HOME"
@@ -343,11 +342,48 @@ fn transport_name(t: TransportKind) -> &'static str {
     }
 }
 
+/// Where `~/` leads: `HOME`, and on Windows, where that is rarely set, `USERPROFILE`.
+fn home(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = non_empty(env("HOME"));
+    #[cfg(windows)]
+    let home = home.or_else(|| non_empty(env("USERPROFILE")));
+    home.map(PathBuf::from)
+}
+
+#[cfg(unix)]
+const NO_SOCKET: &str = "no fleetd socket: neither XDG_STATE_HOME nor HOME is set";
+#[cfg(windows)]
+const NO_SOCKET: &str = "no fleetd pipe: this process's user cannot be read";
+
+#[cfg(unix)]
 fn default_socket(ctx: &Ctx, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let state = non_empty(env("XDG_STATE_HOME"))
         .map(PathBuf::from)
         .or_else(|| ctx.home.as_ref().map(|h| h.join(".local/state")))?;
     Some(state.join("fleetd/fleetd.sock"))
+}
+
+/// This user's fleetd's pipe, as fleetd names it without `[unix] socket`.
+#[cfg(windows)]
+fn default_socket(_ctx: &Ctx, _env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    fleet_win::pipe::default_name().ok().map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn local_socket(key: &str, ctx: &Ctx, raw: &str) -> Result<PathBuf, ConfigError> {
+    ctx.path(key, raw)
+}
+
+/// On Windows the local transport is a named pipe, named as it is, never relative to anything.
+#[cfg(windows)]
+fn local_socket(key: &str, _ctx: &Ctx, raw: &str) -> Result<PathBuf, ConfigError> {
+    if fleet_win::pipe::is_pipe_name(raw) {
+        Ok(PathBuf::from(raw))
+    } else {
+        Err(err(format!(
+            "{key}: must name a pipe on this machine: \\\\.\\pipe\\ and a name without a backslash"
+        )))
+    }
 }
 
 fn has_control(s: &str) -> bool {

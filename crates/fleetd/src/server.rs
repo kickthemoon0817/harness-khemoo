@@ -1,22 +1,25 @@
-//! The unix and TLS listeners, with their network policy and auth, and the request loop
-//! every transport shares.
+//! The local and TLS listeners, with their network policy and auth, and the request loop
+//! every transport shares. The local listener is the unix socket, and on Windows a named pipe.
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
+#[cfg(unix)]
+use anyhow::bail;
 use fleet_proto::{
     ClientName, Connection, DispatchSpec, ErrorCode, Hello, LEASE_REVISION, ModelName,
     PROTOCOL_REVISION, PROTOCOL_VERSION, ProtoError, Request, RequestBody, Response, ResponseBody,
     Role, Session, SessionId, StatusReport, WireError,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
@@ -30,7 +33,7 @@ use crate::leases::{Acquired, Leases};
 use crate::logs::{self, Start};
 use crate::records::Records;
 use crate::tls::{self, PerIp};
-use crate::{ensure_private_dir, own_uid, stopped, unix_now};
+use crate::{stopped, unix_now};
 
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
 /// How long a discovery scan answers for, so a stream of `sessions` requests or lookups of
@@ -65,10 +68,12 @@ impl Running {
         self.tls_addr
     }
 
-    /// Stops accepting and closes every connection. Dispatched sessions keep running.
+    /// Stops accepting and closes every connection. Dispatched sessions keep running on Unix;
+    /// on Windows their Job Objects end them as fleetd exits.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
         while self.tasks.join_next().await.is_some() {}
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket);
     }
 }
@@ -103,7 +108,7 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
         inventory: Arc::clone(&inventory),
     });
 
-    let unix = bind_unix(&cfg.unix.socket).await?;
+    let unix = bind_local(&cfg.unix.socket).await?;
     let tcp = match &cfg.tls {
         Some(t) => Some(
             TcpListener::bind(t.listen)
@@ -154,13 +159,25 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     })
 }
 
+/// The local listener: the unix socket, or on Windows the named pipe.
+#[cfg(unix)]
+type LocalListener = UnixListener;
+#[cfg(unix)]
+type LocalStream = UnixStream;
+#[cfg(windows)]
+type LocalListener = fleet_win::pipe::Listener;
+#[cfg(windows)]
+type LocalStream = fleet_win::pipe::Stream;
+
 /// Binds the socket 0600 in a private directory. A socket file nothing answers on is a
 /// leftover and is replaced; one something answers on means another fleetd is running.
-async fn bind_unix(path: &Path) -> anyhow::Result<UnixListener> {
+#[cfg(unix)]
+async fn bind_local(path: &Path) -> anyhow::Result<UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let dir = path
         .parent()
         .context("unix.socket has no parent directory")?;
-    ensure_private_dir(dir).context("unix.socket")?;
+    crate::ensure_private_dir(dir).context("unix.socket")?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
             if UnixStream::connect(path).await.is_ok() {
@@ -176,6 +193,23 @@ async fn bind_unix(path: &Path) -> anyhow::Result<UnixListener> {
         UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Creates the pipe, which only fleetd's user and SYSTEM may open. A pipe of that name that
+/// exists already is never shared: it is another fleetd's, or one another user made first.
+#[cfg(windows)]
+#[allow(clippy::unused_async)]
+async fn bind_local(path: &Path) -> anyhow::Result<fleet_win::pipe::Listener> {
+    let name = path.to_str().context("unix.socket is not text")?;
+    fleet_win::pipe::listen(name).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            anyhow::anyhow!(
+                "{name}: the pipe exists: another fleetd is running, or another user made it first"
+            )
+        } else {
+            anyhow::Error::new(e).context(format!("creating {name}"))
+        }
+    })
 }
 
 async fn prune_loop(sessions: Arc<Sessions>, mut shutdown: watch::Receiver<bool>) {
@@ -207,13 +241,20 @@ async fn sweep_loop(leases: Arc<Leases>, mut shutdown: watch::Receiver<bool>) {
 /// Who is on the other end, for the audit log and the lease limits.
 #[derive(Debug, Clone)]
 enum Peer {
-    /// `client` is the name an ssh relay's pinned command gave its key.
+    /// A local peer, fleetd's own user: by its uid, or on Windows by its process id. `client`
+    /// is the name an ssh relay's pinned command gave its key.
     Unix {
-        uid: u32,
+        id: u32,
         client: Option<ClientName>,
     },
     Tls(tls::Identity),
 }
+
+/// How a local peer's id is logged.
+#[cfg(unix)]
+const LOCAL_ID: &str = "unix uid";
+#[cfg(windows)]
+const LOCAL_ID: &str = "pipe pid";
 
 impl Peer {
     /// The client as lease limits and `allow_clients` count it: `unix`, `ssh:<name>` or
@@ -233,11 +274,11 @@ impl Peer {
 impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unix { uid, client: None } => write!(f, "unix uid {uid}"),
+            Self::Unix { id, client: None } => write!(f, "{LOCAL_ID} {id}"),
             Self::Unix {
-                uid,
+                id,
                 client: Some(name),
-            } => write!(f, "unix uid {uid} relaying ssh:{name}"),
+            } => write!(f, "{LOCAL_ID} {id} relaying ssh:{name}"),
             Self::Tls(id) => write!(f, "tls subject {:?} serial {}", id.subject, id.serial),
         }
     }
@@ -245,6 +286,7 @@ impl fmt::Display for Peer {
 
 /// Only fleetd's own user may use the socket: that user already controls its agents, and
 /// no one else should.
+#[cfg(unix)]
 pub(crate) fn peer_allowed(peer_uid: u32, own_uid: u32) -> bool {
     peer_uid == own_uid
 }
@@ -281,7 +323,7 @@ struct Daemon {
 impl Daemon {
     async fn unix_loop(
         self: Arc<Self>,
-        listener: UnixListener,
+        listener: LocalListener,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut conns = JoinSet::new();
@@ -290,8 +332,12 @@ impl Daemon {
                 () = stopped(&mut shutdown) => return,
                 Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
+                    Ok((stream, peer)) => {
+                        let _ = &peer;
+                        #[cfg(unix)]
                         conns.spawn(Arc::clone(&self).unix_conn(stream));
+                        #[cfg(windows)]
+                        conns.spawn(Arc::clone(&self).unix_conn(stream, peer));
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "unix accept failed");
@@ -302,6 +348,7 @@ impl Daemon {
         }
     }
 
+    #[cfg(unix)]
     async fn unix_conn(self: Arc<Self>, stream: UnixStream) {
         let uid = match stream.peer_cred() {
             Ok(cred) => cred.uid(),
@@ -310,10 +357,27 @@ impl Daemon {
                 return;
             }
         };
-        if !peer_allowed(uid, own_uid()) {
+        if !peer_allowed(uid, crate::os::own_uid()) {
             tracing::warn!(uid, "refused a unix peer of another user");
             return;
         }
+        self.local_conn(stream, uid).await;
+    }
+
+    /// A pipe client whose process, by the id Windows recorded as it connected, is not fleetd's
+    /// user's is closed before a frame is read, as a unix peer of another uid is. The pipe's
+    /// DACL keeps other users out already; this holds should a DACL ever not.
+    #[cfg(windows)]
+    async fn unix_conn(self: Arc<Self>, stream: fleet_win::pipe::Stream, pid: u32) {
+        let same = tokio::task::spawn_blocking(move || fleet_win::identity::same_user(pid)).await;
+        if !matches!(same, Ok(true)) {
+            tracing::warn!(pid, "refused a pipe client of another user");
+            return;
+        }
+        self.local_conn(stream, pid).await;
+    }
+
+    async fn local_conn(self: Arc<Self>, stream: LocalStream, id: u32) {
         let mut conn = Connection::new(stream);
         let limit = self.cfg.handshake_timeout;
         let Ok(permit) = Arc::clone(&self.conns).try_acquire_owned() else {
@@ -330,7 +394,7 @@ impl Daemon {
             return;
         };
         let peer = Peer::Unix {
-            uid,
+            id,
             client: hello.client.clone(),
         };
         self.serve(conn, hello, peer, permit).await;
@@ -1069,6 +1133,7 @@ fn opens_stream(body: &RequestBody) -> bool {
 
 /// Raises the open-file limit to the hard limit, where the system allows it, and returns the
 /// limit in force.
+#[cfg(unix)]
 fn raise_nofile() -> u64 {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let now = getrlimit(Resource::Nofile);
@@ -1087,6 +1152,12 @@ fn raise_nofile() -> u64 {
         }
     }
     current
+}
+
+/// Windows has no open-file limit to raise; its handles run out only far past `max_streams`.
+#[cfg(windows)]
+fn raise_nofile() -> u64 {
+    u64::MAX
 }
 
 /// A grant on its way to its client. Dropped before it is handed over, as when the
@@ -1225,7 +1296,7 @@ pub(crate) async fn refuse<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

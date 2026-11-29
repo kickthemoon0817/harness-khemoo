@@ -2,10 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-
-use rustix::fs::OFlags;
 
 /// fleet.toml and every PEM file are far smaller; the cap keeps a wrong path (a device
 /// node, a huge log) from being read whole.
@@ -17,12 +14,17 @@ pub fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 
 /// Opens a regular file. `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer, so
 /// the type can be checked on the handle rather than on a path that may be swapped between a
-/// check and the open. It has no effect on reads of a regular file.
+/// check and the open. It has no effect on reads of a regular file. Windows has no FIFO on its
+/// file systems, and opens a pipe's client end at once or not at all.
 fn open_regular(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
@@ -39,29 +41,53 @@ fn read_open(file: File, max: u64) -> io::Result<Vec<u8>> {
 }
 
 /// Reads a private key, refusing one that group or others can access. The mode is checked
-/// on the open file, so it is the mode of the bytes read.
+/// on the open file, so it is the mode of the bytes read. On Windows its owner and DACL are, the
+/// same way.
 pub fn read_private_key(path: &Path) -> io::Result<Vec<u8>> {
     let file = open_regular(path)?;
-    let mode = file.metadata()?.mode();
-    if mode & 0o077 != 0 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = file.metadata()?.mode();
+        if mode & 0o077 != 0 {
+            return Err(io::Error::other(format!(
+                "mode {:04o} has group or other permission bits; chmod 600 it",
+                mode & 0o7777
+            )));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(why) = fleet_win::acl::not_private(&file)? {
         return Err(io::Error::other(format!(
-            "mode {:04o} has group or other permission bits; chmod 600 it",
-            mode & 0o7777
+            "{why}; it must be private to this user: icacls <file> /inheritance:r /grant:r \
+             %USERNAME%:F"
         )));
     }
     read_open(file, MAX_CONFIG_LEN)
 }
 
-/// Creates `path` with `mode`, failing if anything already exists there.
+/// Creates `path` with `mode`, failing if anything already exists there. On Windows a mode
+/// without group or other bits gives the file a DACL for this user and SYSTEM alone.
 pub fn create_new(path: &Path, mode: u32) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        let shared = mode & 0o077 != 0;
+        if !shared {
+            fleet_win::acl::restrict(path)?;
+        }
+    }
+    Ok(file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

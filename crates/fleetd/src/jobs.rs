@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,15 +23,15 @@ use fleet_proto::{
     LeaseId, MAX_FRAME_LEN, Priority, ResourceName, Response, ResponseBody, RunnerName,
     SessionState, WaitSecs, WireError,
 };
-use rustix::process::{Pid, Signal};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::config::{Config, Runner};
 use crate::dispatch::{self, LogHandle, LogWriter};
-use crate::leases::{Acquired, Leases, Wait, nofollow, random_hex, write_durably};
+use crate::leases::{Acquired, Leases, Wait, random_hex, write_durably};
 use crate::logs::{self, Start};
+use crate::os::{self, Tree};
 use crate::{ensure_private_dir, unix_now};
 
 const JOB_FILE: &str = "job.json";
@@ -403,13 +402,10 @@ impl Jobs {
             wait_s: WaitSecs::default(),
         };
         let dir = self.root.join(id.as_str());
-        let made = std::fs::DirBuilder::new()
-            .mode(0o700)
+        let made = os::private_dir(&mut std::fs::DirBuilder::new())
             .create(&dir)
             .and_then(|()| {
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(dir.join(ARTIFACTS))
+                os::private_dir(&mut std::fs::DirBuilder::new()).create(dir.join(ARTIFACTS))
             })
             .and_then(|()| create_log(&dir).map(drop));
         if let Err(e) = made {
@@ -857,7 +853,15 @@ impl Jobs {
             let _ = std::fs::remove_dir_all(&repo);
         }
         let git_dir = format!("--git-dir={}", repo.display());
-        git(runner, dir, &["init", "-q", "--bare", "--", REPO], log).await?;
+        let hooks = no_hooks(dir);
+        git(
+            runner,
+            &hooks,
+            dir,
+            &["init", "-q", "--bare", "--", REPO],
+            log,
+        )
+        .await?;
         let mut fetch = vec![
             git_dir.clone(),
             "fetch".to_owned(),
@@ -874,12 +878,13 @@ impl Jobs {
                 .map(|r| format!("+{r}:refs/allowed/{}", r.trim_start_matches("refs/"))),
         );
         let fetch: Vec<&str> = fetch.iter().map(String::as_str).collect();
-        git(runner, dir, &fetch, log).await?;
+        git(runner, &hooks, dir, &fetch, log).await?;
         // The tips and the objects come from the one fetch: a pull request's head or an object the
         // server merely holds is no branch a trusted tick pushed.
         let contains = format!("--contains={commit}");
         let reached = git_run(
             runner,
+            &hooks,
             dir,
             &[
                 &git_dir,
@@ -900,6 +905,7 @@ impl Jobs {
         let path = checkout.to_string_lossy().into_owned();
         git(
             runner,
+            &hooks,
             dir,
             &[
                 &git_dir,
@@ -919,6 +925,7 @@ impl Jobs {
             let linked = format!("--git-dir={}", checkout.join(".git").display());
             git(
                 runner,
+                &hooks,
                 checkout,
                 &[
                     &linked,
@@ -953,16 +960,13 @@ impl Jobs {
         let argv = runner.render(&rec.params, checkout, rec.commit.as_str());
         // Started through the gate, which runs it only once its group is recorded.
         let mut cmd = Command::new(&self.cfg.gate);
-        cmd.arg(GATE_FLAG)
-            .arg("--")
-            .arg(&runner.exe)
-            .args(&argv)
+        cmd.arg(GATE_FLAG).arg("--").arg(&runner.exe).args(&argv);
+        Tree::prepare(&mut cmd)
             .current_dir(checkout)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
         sandbox_env(&mut cmd, runner);
         cmd.envs(&grant.env)
             .env("FLEET_JOB", id.as_str())
@@ -976,26 +980,30 @@ impl Jobs {
                 };
             }
         };
-        let Some(pgid) = child
-            .id()
-            .and_then(|p| i32::try_from(p).ok())
-            .and_then(Pid::from_raw)
-        else {
-            return dispatch::exit_state(child.wait().await);
+        let tree = match Tree::of(&child) {
+            Ok(Some(tree)) => tree,
+            Ok(None) => return dispatch::exit_state(child.wait().await),
+            Err(e) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return SessionState::Failed {
+                    message: format!("could not hold the runner's processes: {e}"),
+                };
+            }
         };
-        if !dispatch::started_in_roots(pgid, std::slice::from_ref(&runner.workdir_root)) {
-            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        let leader = tree.leader();
+        if !dispatch::started_in_roots(leader, std::slice::from_ref(&runner.workdir_root)) {
+            tree.kill();
             let _ = child.wait().await;
             return SessionState::Failed {
                 message: "the runner started outside its workdir_root".to_owned(),
             };
         }
-        dispatch::apply_rlimits(pgid, runner.rlimit_nofile);
-        let leader = u32::try_from(pgid.as_raw_nonzero().get()).unwrap_or(0);
-        let start = dispatch::start_ticks(pgid);
+        dispatch::apply_rlimits(leader, runner.rlimit_nofile);
+        let start = os::start_ticks(leader);
         // Without a record of its group a restart could not stop the runner, and would free its
         // slot under it.
-        let boot = dispatch::boot_id();
+        let boot = os::boot_id();
         if !self
             .update(id, move |r| {
                 r.group = Some((leader, start));
@@ -1003,7 +1011,7 @@ impl Jobs {
             })
             .await
         {
-            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+            tree.kill();
             let _ = child.wait().await;
             return SessionState::Failed {
                 message: "could not record the runner's process group".to_owned(),
@@ -1026,9 +1034,9 @@ impl Jobs {
         let kill_grace = self.cfg.kill_grace;
         let stopped = tokio::select! {
             status = child.wait() => {
-                if dispatch::group_alive(pgid) {
-                    let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
-                    dispatch::clear_group(pgid, tokio::time::Instant::now() + kill_grace).await;
+                if tree.alive() {
+                    let _ = tree.term();
+                    dispatch::clear_group(&tree, tokio::time::Instant::now() + kill_grace).await;
                 }
                 Err(status)
             }
@@ -1039,12 +1047,12 @@ impl Jobs {
         let state = match stopped {
             Err(status) => dispatch::exit_state(status),
             Ok(why) => {
-                let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
+                let _ = tree.term();
                 let reaped = tokio::time::Instant::now() + kill_grace;
                 if tokio::time::timeout_at(reaped, child.wait()).await.is_ok() {
-                    dispatch::clear_group(pgid, reaped).await;
+                    dispatch::clear_group(&tree, reaped).await;
                 } else {
-                    let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+                    tree.kill();
                     let _ = child.wait().await;
                 }
                 Prep::Stopped(why).state()
@@ -1120,8 +1128,9 @@ async fn renew(leases: Arc<Leases>, grant: Grant, lost: Arc<Notify>) {
 /// The environment a runner's child and its git commands start from: `HOME` and `PATH`, the
 /// runner's `env_allow` from fleetd's own, then its static `env`.
 fn sandbox_env(cmd: &mut Command, runner: &Runner) {
-    for name in ["HOME", "PATH"]
-        .into_iter()
+    for name in os::BASE_ENV
+        .iter()
+        .copied()
         .chain(runner.env_allow.iter().map(String::as_str))
     {
         if let Some(value) = std::env::var_os(name) {
@@ -1131,12 +1140,33 @@ fn sandbox_env(cmd: &mut Command, runner: &Runner) {
     cmd.envs(&runner.env);
 }
 
+/// The empty file git reads in place of the global config and the grafts.
+#[cfg(unix)]
+const NULL_FILE: &str = "/dev/null";
+#[cfg(windows)]
+const NULL_FILE: &str = "NUL";
+
+/// Where git looks for hooks: nowhere. On Unix `/dev/null`, which holds nothing; on Windows git
+/// reads `/dev/null` as a path on the current drive, which any user may create, so there it is a
+/// directory fleetd never makes, in the job's own private one.
+fn no_hooks(dir: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        "/dev/null".to_owned()
+    }
+    #[cfg(windows)]
+    {
+        dir.join("no-hooks").display().to_string()
+    }
+}
+
 /// The settings every git command of a job runs with, so neither the repository's content nor
 /// the commit it names can run anything: no hooks, no fsmonitor, no submodule recursion unless
 /// the runner asks for it, and the repository's own protocol only.
-fn git_config(runner: &Runner) -> Vec<String> {
+fn git_config(runner: &Runner, hooks: &str) -> Vec<String> {
     let mut c = vec![
-        "core.hooksPath=/dev/null".to_owned(),
+        format!("core.hooksPath={hooks}"),
         "core.fsmonitor=false".to_owned(),
         "protocol.allow=never".to_owned(),
         format!("protocol.{}.allow=always", runner.protocol),
@@ -1163,16 +1193,15 @@ fn git_config(runner: &Runner) -> Vec<String> {
     c.into_iter().flat_map(|s| ["-c".to_owned(), s]).collect()
 }
 
-fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
+fn git_command(runner: &Runner, hooks: &str, cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(&runner.git);
-    cmd.args(git_config(runner))
-        .args(args)
+    cmd.args(git_config(runner, hooks)).args(args);
+    Tree::prepare(&mut cmd)
         .current_dir(cwd)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true);
     sandbox_env(&mut cmd, runner);
     // Every command names its repository; none is found by looking up from a directory a job
@@ -1183,24 +1212,19 @@ fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", NULL_FILE)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         // Replace refs and grafts could make a stranger's commit look reachable from an allowed
         // ref, or check out other content than the commit named.
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", "/dev/null");
+        .env("GIT_GRAFT_FILE", NULL_FILE);
     cmd
 }
 
 /// What a git command printed on stdout, at most [`GIT_OUTPUT`] of it, or `None` if it failed.
-async fn git_run(runner: &Runner, cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut child = git_command(runner, cwd, args).spawn().ok()?;
-    let _guard = GroupGuard(
-        child
-            .id()
-            .and_then(|p| i32::try_from(p).ok())
-            .and_then(Pid::from_raw),
-    );
+async fn git_run(runner: &Runner, hooks: &str, cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut child = git_command(runner, hooks, cwd, args).spawn().ok()?;
+    let _guard = GroupGuard(Tree::of(&child).ok().flatten());
     let (out, _, status) = tokio::join!(
         tail_of(child.stdout.take()),
         tail_of(child.stderr.take()),
@@ -1216,42 +1240,73 @@ const REPO: &str = "repo.git";
 
 /// The flag that runs fleetd as a runner's gate ([`run_gate`]).
 pub const GATE_FLAG: &str = "--exec-gated";
+/// The gate of a dispatched agent on Windows, which leaves the agent fleetd's stdin, the prompt.
+#[cfg(windows)]
+pub const GATE_STDIN_FLAG: &str = "--exec-gated-stdin";
 /// What fleetd writes to a gate once its runner's group is recorded.
-const GATE_GO: &[u8] = b"go\n";
+pub(crate) const GATE_GO: &[u8] = b"go\n";
 
 /// `fleetd --exec-gated -- EXE ARG...`: waits for fleetd to write `go` on stdin, once the
 /// runner's process group, which this process leads, is recorded; then becomes EXE with stdin
 /// from `/dev/null`. Anything else, fleetd dying first among them, exits without running it, so
-/// no runner ever runs unrecorded.
-pub fn run_gate(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+/// no runner ever runs unrecorded. Windows cannot become another program, so there the gate
+/// runs EXE as its child, which its Job Object then holds too, and exits with its code;
+/// `keep_stdin` (`--exec-gated-stdin`) leaves EXE the rest of stdin, a dispatch's prompt.
+pub fn run_gate(args: &[std::ffi::OsString], keep_stdin: bool) -> std::process::ExitCode {
     use std::io::Read as _;
-    use std::os::unix::process::CommandExt as _;
     let Some((exe, rest)) = args.split_first() else {
         return std::process::ExitCode::from(2);
     };
+    // On Windows the word is read through a handle of its own, unbuffered: std's buffered stdin
+    // would take the start of the prompt behind it, which is the agent's.
+    #[cfg(unix)]
+    let input = std::io::stdin();
+    #[cfg(windows)]
+    let Ok(input) = std::os::windows::io::AsHandle::as_handle(&std::io::stdin())
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+    else {
+        return std::process::ExitCode::from(125);
+    };
     let mut got = Vec::new();
-    let _ = std::io::stdin()
-        .take(GATE_GO.len() as u64)
-        .read_to_end(&mut got);
+    let _ = input.take(GATE_GO.len() as u64).read_to_end(&mut got);
     if got != GATE_GO {
         return std::process::ExitCode::from(125);
     }
-    let e = std::process::Command::new(exe)
+    let stdin = if keep_stdin {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    };
+    #[cfg(unix)]
+    let e = {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new(exe)
+            .args(rest)
+            .stdin(stdin)
+            .exec()
+    };
+    #[cfg(windows)]
+    let e = match std::process::Command::new(exe)
         .args(rest)
-        .stdin(Stdio::null())
-        .exec();
+        .stdin(stdin)
+        .status()
+    {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => e,
+    };
     eprintln!("fleetd: could not start the runner: {e}");
     std::process::ExitCode::from(126)
 }
 
 /// Kills a git command's whole process group when dropped, as a cancel or a timeout drops it:
 /// git's helpers (a remote helper, ssh, index-pack) run in its group, not as its children only.
-struct GroupGuard(Option<Pid>);
+struct GroupGuard(Option<Tree>);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
-            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        if let Some(tree) = &self.0 {
+            tree.kill();
         }
     }
 }
@@ -1276,16 +1331,17 @@ async fn tail_of(r: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
 
 /// Runs one git command of a job, the end of its output going to the job's log. Never through a
 /// shell: the commit and the paths are whole arguments.
-async fn git(runner: &Runner, cwd: &Path, args: &[&str], log: &mut LogWriter) -> Result<(), Prep> {
-    let mut child = git_command(runner, cwd, args)
+async fn git(
+    runner: &Runner,
+    hooks: &str,
+    cwd: &Path,
+    args: &[&str],
+    log: &mut LogWriter,
+) -> Result<(), Prep> {
+    let mut child = git_command(runner, hooks, cwd, args)
         .spawn()
         .map_err(|e| Prep::Failed(format!("could not run git: {e}")))?;
-    let _guard = GroupGuard(
-        child
-            .id()
-            .and_then(|p| i32::try_from(p).ok())
-            .and_then(Pid::from_raw),
-    );
+    let _guard = GroupGuard(Tree::of(&child).ok().flatten());
     let (out, err, status) = tokio::join!(
         tail_of(child.stdout.take()),
         tail_of(child.stderr.take()),
@@ -1330,6 +1386,7 @@ fn info_of(r: &Rec, full: bool) -> JobInfo {
 /// A job's artifacts: the regular files directly in `dir` whose names are artifact names, in
 /// name order, at most `max_n` of them and each at most `max_bytes`. Each is opened without
 /// following a symlink, so a job cannot make fleetd read a file outside its directory.
+#[cfg(unix)]
 fn read_artifacts(dir: &Path, max_n: usize, max_bytes: u64) -> Vec<(ArtifactName, Vec<u8>)> {
     use rustix::fs::{Mode, OFlags};
     // The directory itself is opened without following a symlink, and every file through it.
@@ -1373,6 +1430,45 @@ fn read_artifacts(dir: &Path, max_n: usize, max_bytes: u64) -> Vec<(ArtifactName
     out
 }
 
+/// As on Unix, except that Windows opens no file relative to an open directory: the directory is
+/// refused when it is a link, and then each file opened by its path without following a link.
+#[cfg(windows)]
+fn read_artifacts(dir: &Path, max_n: usize, max_bytes: u64) -> Vec<(ArtifactName, Vec<u8>)> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<ArtifactName> = listing
+        .take(4096)
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        if out.len() >= max_n {
+            break;
+        }
+        let opened = os::open_nofollow(
+            std::fs::OpenOptions::new().read(true),
+            &dir.join(name.as_str()),
+        );
+        let Ok(file) = opened else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        if !meta.is_file() || meta.len() > max_bytes {
+            continue;
+        }
+        let mut data = Vec::new();
+        if file.take(max_bytes + 1).read_to_end(&mut data).is_ok() && data.len() as u64 <= max_bytes
+        {
+            out.push((name, data));
+        }
+    }
+    out
+}
+
 /// Standard base64 with padding.
 fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1399,6 +1495,7 @@ fn base64(data: &[u8]) -> String {
 /// time on this boot, and either its leader runs with that start time or the leader is gone, in
 /// which case the id cannot have been reused while a member lives. Without `/proc` nothing
 /// confirms it, and nothing is signalled.
+#[cfg(unix)]
 fn still_the_runners(
     start: Option<u64>,
     recorded_boot: Option<&str>,
@@ -1413,6 +1510,7 @@ fn still_the_runners(
 
 /// Whether process `pid` was started for job `job`: `FLEET_JOB=<job>` in its environment, which
 /// its gate set; `None` where `/proc` does not say.
+#[cfg(unix)]
 fn started_for(pid: u32, job: &JobId) -> Option<bool> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     let want = format!("FLEET_JOB={job}");
@@ -1422,6 +1520,7 @@ fn started_for(pid: u32, job: &JobId) -> Option<bool> {
 /// Stops what a restart found of a job's runner, once [`still_the_runners`] confirms the group
 /// is its: TERM, then KILL after `grace`. `true` once no group of that id is left, or the one
 /// left is confirmed another's; `false` while one that may be the runner's still runs.
+#[cfg(unix)]
 fn stop_stale_group(
     job: &JobId,
     pgid: u32,
@@ -1429,14 +1528,21 @@ fn stop_stale_group(
     recorded_boot: Option<&str>,
     grace: Duration,
 ) -> bool {
+    use rustix::process::{Pid, Signal};
     let Some(pid) = i32::try_from(pgid).ok().and_then(Pid::from_raw) else {
         return true;
     };
-    if !dispatch::group_alive(pid) {
+    let group_alive = |pid| {
+        !matches!(
+            rustix::process::test_kill_process_group(pid),
+            Err(rustix::io::Errno::SRCH)
+        )
+    };
+    if !group_alive(pid) {
         return true;
     }
-    let boot = dispatch::boot_id();
-    let leader = dispatch::start_ticks(pid);
+    let boot = os::boot_id();
+    let leader = os::start_ticks(pgid);
     let same_boot = boot.is_some() && recorded_boot == boot.as_deref();
     // The leader's environment, where `/proc` shows it, must name the job too: a pid reused on
     // this boot by another process of fleetd's user can have the start time of none of them.
@@ -1457,41 +1563,54 @@ fn stop_stale_group(
         return reused;
     }
     for signal in [Signal::TERM, Signal::KILL] {
-        if !dispatch::group_alive(pid) {
+        if !group_alive(pid) {
             return true;
         }
         let _ = rustix::process::kill_process_group(pid, signal);
         let until = Instant::now() + grace;
-        while Instant::now() < until && dispatch::group_alive(pid) {
+        while Instant::now() < until && group_alive(pid) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    !dispatch::group_alive(pid)
+    !group_alive(pid)
+}
+
+/// What a restart found of a job's runner on Windows needs no signal: its Job Object closed with
+/// the fleetd that started it, which ended every process in it, and the runner never ran outside
+/// one, since its gate waits for that. `true` once its leader, by its id and creation time, has
+/// gone, which it is given `grace` to do; one without a recorded start time cannot be looked for.
+#[cfg(windows)]
+fn stop_stale_group(
+    job: &JobId,
+    pgid: u32,
+    start: Option<u64>,
+    recorded_boot: Option<&str>,
+    grace: Duration,
+) -> bool {
+    let _ = (job, recorded_boot);
+    let runs = || start.is_some_and(|s| fleet_win::identity::alive(pgid, s));
+    let until = Instant::now() + grace;
+    while runs() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !runs()
 }
 
 fn create_log(dir: &Path) -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join(LOG_FILE))
+    os::private(std::fs::OpenOptions::new().append(true).create_new(true)).open(dir.join(LOG_FILE))
 }
 
 fn open_log(dir: &Path) -> io::Result<tokio::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .append(true)
-        .custom_flags(nofollow())
-        .open(dir.join(LOG_FILE))?;
+    let file = os::open_nofollow(
+        std::fs::OpenOptions::new().append(true),
+        &dir.join(LOG_FILE),
+    )?;
     Ok(tokio::fs::File::from_std(file))
 }
 
 fn read_rec(dir: &Path) -> io::Result<Rec> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nofollow())
-        .open(dir.join(JOB_FILE))?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != crate::own_uid() {
+    let file = os::open_nofollow(std::fs::OpenOptions::new().read(true), &dir.join(JOB_FILE))?;
+    if !file.metadata()?.is_file() || !os::owned_by_me(&file)? {
         return Err(io::Error::other("not fleetd's job record"));
     }
     let mut buf = Vec::new();
@@ -1549,8 +1668,7 @@ mod tests {
             .unwrap();
         let pid = child.id();
         std::thread::sleep(Duration::from_millis(100));
-        let start =
-            dispatch::start_ticks(Pid::from_raw(i32::try_from(pid).unwrap()).unwrap()).unwrap();
+        let start = os::start_ticks(pid).unwrap();
         (child, pid, start)
     }
 
@@ -1558,10 +1676,15 @@ mod tests {
     #[test]
     fn a_restart_signals_only_a_group_whose_environment_still_names_its_job() {
         let job: JobId = "j-1-0000000000000000".parse().unwrap();
-        let boot = dispatch::boot_id();
+        let boot = os::boot_id();
         let grace = Duration::from_secs(1);
-        let alive =
-            |pid: u32| dispatch::group_alive(Pid::from_raw(i32::try_from(pid).unwrap()).unwrap());
+        let alive = |pid: u32| {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            !matches!(
+                rustix::process::test_kill_process_group(pid),
+                Err(rustix::io::Errno::SRCH)
+            )
+        };
         // Its environment lost the job, as after `env -i`: kept, unsignalled, not taken for gone.
         let (mut lost, pid, start) = leader(&[]);
         assert!(!stop_stale_group(
@@ -1598,6 +1721,7 @@ mod tests {
         assert!(!alive(pid));
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_group_confirmed_as_the_runners_is_signalled() {
         let b = Some("boot-a");
@@ -1630,6 +1754,7 @@ mod tests {
         assert_eq!(base64(&[0xff, 0xfe]), "//4=");
     }
 
+    #[cfg(unix)]
     #[test]
     fn artifacts_are_regular_files_named_as_artifacts_and_within_limits() {
         let dir = std::env::temp_dir().join(format!("fleetd-art-{}", std::process::id()));

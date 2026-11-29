@@ -6,6 +6,10 @@
 //! only after the whole TTL, so the command is gone before the slot can be another's. The wall
 //! clock is checked too, since the monotonic one stands still while the host is suspended and
 //! the device's does not; a wall clock set forward only fences early.
+//!
+//! On Windows the command's group is a Job Object this process holds, which Windows ends with
+//! everything in it once this process is gone, however it ended; there is no TERM, so a fence
+//! or a passed-on Ctrl+C ends the job at once.
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
@@ -17,9 +21,7 @@ use fleet_proto::{
     LeaseInfo, Priority, RequestBody, ResourceInfo, ResourceKind, ResponseBody, Role, WaitSecs,
     WireError, check_grant_env,
 };
-use rustix::process::{Pid, Signal};
 use tokio::process::{Child, Command};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::client::unexpected;
@@ -70,6 +72,9 @@ pub struct Held<'a> {
     /// When the last request that extended it, the acquire or a renewal, was sent: what its
     /// deadline counts from.
     renewed: Instant,
+    /// The Job Object [`spawn`] put the command in.
+    #[cfg(windows)]
+    job: std::sync::OnceLock<fleet_win::job::Tree>,
 }
 
 /// One device's lease answer, for placement.
@@ -288,6 +293,8 @@ async fn ask<'a>(
         grant,
         mux: Some(mux),
         renewed: sent,
+        #[cfg(windows)]
+        job: std::sync::OnceLock::new(),
     };
     if let Err(e) = check(&held.grant, want.kind) {
         held.release().await;
@@ -338,11 +345,14 @@ impl Held<'_> {
         timeouts: Timeouts,
         ready: impl FnOnce(),
     ) -> Ended {
-        let Some(pgid) = child
+        #[cfg(unix)]
+        let pgid = child
             .id()
             .and_then(|p| i32::try_from(p).ok())
-            .and_then(Pid::from_raw)
-        else {
+            .and_then(rustix::process::Pid::from_raw);
+        #[cfg(windows)]
+        let pgid = self.job.take();
+        let Some(pgid) = pgid else {
             let status = child.wait().await;
             self.release().await;
             return status.map_or_else(
@@ -350,7 +360,12 @@ impl Held<'_> {
                 Ended::Exited,
             );
         };
+        // Windows has no group to name: a device keeps no slot for one there, and the job, which
+        // dies with this process, stands in for the keeper's watch.
+        #[cfg(unix)]
         let group = u32::try_from(pgid.as_raw_nonzero().get()).ok();
+        #[cfg(windows)]
+        let group = None;
         let mut ttl = Duration::from_secs(self.grant.ttl_s.into());
         let (_, mut fence_after, mut grace) = timings(ttl);
         let mut every;
@@ -359,12 +374,8 @@ impl Held<'_> {
         let mut last_ok_wall;
         let mut next;
         let mut wall = tokio::time::interval(Duration::from_secs(1));
-        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::hangup()),
-        ) else {
-            stop_group(&mut child, pgid, grace).await;
+        let Ok(mut passed) = Passed::new() else {
+            stop_group(&mut child, &pgid, grace).await;
             self.release().await;
             return Ended::Fenced(WireError::new(
                 ErrorCode::Internal,
@@ -409,7 +420,7 @@ impl Held<'_> {
                     status = child.wait() => {
                         // The lease lives exactly as long as the command: whatever it left in its
                         // group goes with it.
-                        stop_group(&mut child, pgid, grace).await;
+                        stop_group(&mut child, &pgid, grace).await;
                         self.release().await;
                         return status.map_or_else(
                             |e| Ended::Fenced(WireError::new(ErrorCode::Internal, e.to_string())),
@@ -456,13 +467,11 @@ impl Held<'_> {
                             }
                         }
                     }
-                    _ = term.recv() => pass_on(pgid),
-                    _ = int.recv() => pass_on(pgid),
-                    _ = hup.recv() => pass_on(pgid),
+                    () = passed.next() => pass_on(&pgid),
                 }
             }
         };
-        stop_group(&mut child, pgid, grace).await;
+        stop_group(&mut child, &pgid, grace).await;
         self.release().await;
         Ended::Fenced(lost)
     }
@@ -574,17 +583,84 @@ fn overdue(fence_after: Duration) -> WireError {
     )
 }
 
-fn pass_on(pgid: Pid) {
-    let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
+/// The signals passed on to the command: TERM, INT and HUP; on Windows Ctrl+C, Ctrl+Break and
+/// a closed console.
+#[cfg(unix)]
+struct Passed([tokio::signal::unix::Signal; 3]);
+
+#[cfg(unix)]
+impl Passed {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self([
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::hangup())?,
+        ]))
+    }
+
+    async fn next(&mut self) {
+        let [term, int, hup] = &mut self.0;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Passed(
+    tokio::signal::windows::CtrlC,
+    tokio::signal::windows::CtrlBreak,
+    tokio::signal::windows::CtrlClose,
+);
+
+#[cfg(windows)]
+impl Passed {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+        Ok(Self(ctrl_c()?, ctrl_break()?, ctrl_close()?))
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.0.recv() => {}
+            _ = self.1.recv() => {}
+            _ = self.2.recv() => {}
+        }
+    }
+}
+
+/// The command's process group, or on Windows its Job Object.
+#[cfg(unix)]
+type Group = rustix::process::Pid;
+#[cfg(windows)]
+type Group = fleet_win::job::Tree;
+
+// A reference on Unix too, where the group is a copied id, as the job on Windows is not.
+#[cfg(unix)]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn pass_on(pgid: &Group) {
+    let _ = rustix::process::kill_process_group(*pgid, rustix::process::Signal::TERM);
+}
+
+#[cfg(windows)]
+fn pass_on(job: &Group) {
+    job.end();
 }
 
 /// TERM to the group, then, after `grace` or once the leader is reaped and the rest has had
 /// the same grace, KILL to whatever remains.
-async fn stop_group(child: &mut Child, pgid: Pid, grace: Duration) {
+#[cfg(unix)]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+async fn stop_group(child: &mut Child, pgid: &Group, grace: Duration) {
+    use rustix::process::{Signal, kill_process_group};
+    let pgid = *pgid;
     let deadline = Instant::now() + grace;
-    let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
+    let _ = kill_process_group(pgid, Signal::TERM);
     if timeout(grace, child.wait()).await.is_err() {
-        let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        let _ = kill_process_group(pgid, Signal::KILL);
         let _ = child.wait().await;
         return;
     }
@@ -592,21 +668,56 @@ async fn stop_group(child: &mut Child, pgid: Pid, grace: Duration) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if group_alive(pgid) {
-        let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        let _ = kill_process_group(pgid, Signal::KILL);
     }
 }
 
-fn group_alive(pgid: Pid) -> bool {
+#[cfg(unix)]
+fn group_alive(pgid: Group) -> bool {
     !matches!(
         rustix::process::test_kill_process_group(pgid),
         Err(rustix::io::Errno::SRCH)
     )
 }
 
+/// The job ends at once: Windows has no TERM to give the command a grace for.
+#[cfg(windows)]
+async fn stop_group(child: &mut Child, job: &Group, _grace: Duration) {
+    job.end();
+    let _ = child.wait().await;
+}
+
 /// Spawns `cmd` in a process group of its own with the grant's environment added.
+#[cfg(unix)]
 pub fn spawn(mut cmd: Command, held: &Held<'_>) -> std::io::Result<Child> {
     cmd.envs(held.env()).process_group(0).kill_on_drop(false);
     cmd.spawn()
+}
+
+/// Spawns `cmd` with the grant's environment added, in a Job Object `held` keeps, which ends it
+/// with everything it started once this process is gone. The command must start nothing until
+/// [`Held::run`] calls its `ready`, as the keeper waits to: what it started before it was put in
+/// the job would be outside it.
+#[cfg(windows)]
+pub fn spawn(mut cmd: Command, held: &Held<'_>) -> std::io::Result<Child> {
+    cmd.envs(held.env()).kill_on_drop(false);
+    let mut child = cmd.spawn()?;
+    let adopted = match (child.id(), child.raw_handle()) {
+        (Some(pid), Some(handle)) => fleet_win::job::Tree::adopt(handle, pid),
+        _ => Err(std::io::Error::other(
+            "the command exited before it could be held",
+        )),
+    };
+    match adopted {
+        Ok(job) => {
+            let _ = held.job.set(job);
+            Ok(child)
+        }
+        Err(e) => {
+            let _ = child.start_kill();
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

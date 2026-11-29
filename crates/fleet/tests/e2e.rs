@@ -1,4 +1,6 @@
 //! The `fleet` binary against real fleetd daemons, over the local, tls and ssh transports.
+// Unix sockets and /bin/sh fakes throughout; tests/windows.rs covers Windows.
+#![cfg(unix)]
 
 mod common;
 

@@ -401,8 +401,10 @@ impl fmt::Display for LabelMatch {
 
 string_newtype!(
     /// A working directory as the requester names it: absolute, at most 4096 bytes, no NUL.
-    /// It is not trusted as a location: the daemon canonicalizes it and checks it against
-    /// the adapter's `workdir_roots`.
+    /// Absolute is `/…`, or a Windows drive's `X:\…` (or `X:/…`), since a device may run either
+    /// OS; a device refuses one that is not absolute on its own. It is not trusted as a
+    /// location: the daemon canonicalizes it and checks it against the adapter's
+    /// `workdir_roots`.
     Workdir,
     |s| {
         const FIELD: &str = "workdir";
@@ -415,7 +417,8 @@ string_newtype!(
         if s.contains('\0') {
             return Err(Invalid::BadChar { field: FIELD });
         }
-        if !s.starts_with('/') {
+        let drive = matches!(s.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+        if !s.starts_with('/') && !drive {
             return Err(Invalid::NotAbsolute { field: FIELD });
         }
         Ok(())

@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -15,7 +14,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 use crate::config::{Config, ConfigError, normalize_serial};
-use crate::{own_uid, report_str};
+use crate::report_str;
 
 fn invalid(key: &str, message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
@@ -73,16 +72,33 @@ pub fn load(cfg: &Config) -> Result<Option<Arc<ServerConfig>>, ConfigError> {
     Ok(Some(Arc::new(config)))
 }
 
+#[cfg(unix)]
 fn check_key_file(path: &Path) -> Result<(), ConfigError> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path)
         .map_err(|e| invalid("tls.key", format!("{}: {e}", path.display())))?;
     if meta.mode() & 0o077 != 0 {
         return Err(invalid("tls.key", "must have mode 0600 or 0400"));
     }
-    if meta.uid() != own_uid() {
+    if meta.uid() != crate::os::own_uid() {
         return Err(invalid("tls.key", "must be owned by fleetd's user"));
     }
     Ok(())
+}
+
+/// The DACL in place of the mode: the key's owner must be fleetd's user, and no entry may grant
+/// anyone else access.
+#[cfg(windows)]
+fn check_key_file(path: &Path) -> Result<(), ConfigError> {
+    let fail = |e: std::io::Error| invalid("tls.key", format!("{}: {e}", path.display()));
+    let file = std::fs::File::open(path).map_err(fail)?;
+    match fleet_win::acl::not_private(&file).map_err(fail)? {
+        Some(why) => Err(invalid(
+            "tls.key",
+            format!("must be private to fleetd's user, but {why}"),
+        )),
+        None => Ok(()),
+    }
 }
 
 fn names_device(cert: &CertificateDer<'_>, device: &DeviceName) -> bool {

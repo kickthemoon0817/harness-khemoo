@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/fleet-proto", "crates/fleetd", "crates/fleet", "crates/harness"]
+members = ["crates/fleet-proto", "crates/fleet-win", "crates/fleetd", "crates/fleet", "crates/harness"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 fleet = { path = "crates/fleet" }
 fleet-proto = { path = "crates/fleet-proto" }
+fleet-win = { path = "crates/fleet-win" }
 
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }

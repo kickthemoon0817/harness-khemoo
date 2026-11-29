@@ -6,7 +6,6 @@
 //! read finds where `since` begins by bisecting the file.
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,8 +15,8 @@ use tokio::sync::watch;
 use crate::config::Config;
 use crate::inventory::Inventory;
 use crate::jobs::Jobs;
-use crate::leases::{Leases, nofollow};
-use crate::{ensure_private_dir, stopped, unix_now};
+use crate::leases::Leases;
+use crate::{ensure_private_dir, os, stopped, unix_now};
 
 const DAY: u64 = 86_400;
 /// Far above a day of samples at a second's interval for a few resources.
@@ -104,12 +103,10 @@ impl Records {
         ensure_private_dir(&self.dir)?;
         let day = at / DAY;
         self.forget_before(day.saturating_sub(1))?;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(nofollow())
-            .open(self.day_file(day))?;
+        let mut file = os::open_nofollow(
+            os::private(std::fs::OpenOptions::new().append(true).create(true)),
+            &self.day_file(day),
+        )?;
         if file.metadata()?.len() >= MAX_DAY_FILE {
             return Ok(());
         }
@@ -163,10 +160,8 @@ impl Records {
         let mut pending_len = 0;
         let first = (since / DAY).max((now / DAY).saturating_sub(1));
         for day in first..=now / DAY {
-            let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(nofollow())
-                .open(self.day_file(day))
+            let Ok(file) =
+                os::open_nofollow(std::fs::OpenOptions::new().read(true), &self.day_file(day))
             else {
                 continue;
             };

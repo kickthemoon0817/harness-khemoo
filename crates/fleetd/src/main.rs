@@ -6,7 +6,6 @@ use std::process::ExitCode;
 use clap::Parser;
 use fleet_proto::Role;
 use fleetd::config::{self, Config};
-use tokio::signal::unix::{SignalKind, signal};
 
 /// The fleet device daemon: inventory, agent-session discovery and sandboxed dispatch.
 #[derive(Parser)]
@@ -48,7 +47,14 @@ fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == fleetd::jobs::GATE_FLAG) {
         // Past `--exec-gated --`: a runner's argv, which no option parsing may touch.
-        return fleetd::jobs::run_gate(args.get(3..).unwrap_or_default());
+        return fleetd::jobs::run_gate(args.get(3..).unwrap_or_default(), false);
+    }
+    #[cfg(windows)]
+    if args
+        .get(1)
+        .is_some_and(|a| a == fleetd::jobs::GATE_STDIN_FLAG)
+    {
+        return fleetd::jobs::run_gate(args.get(3..).unwrap_or_default(), true);
     }
     let cli = Cli::parse();
     tracing_subscriber::fmt()
@@ -118,16 +124,42 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 async fn daemon(
     cfg: Config,
     tls: Option<std::sync::Arc<rustls::ServerConfig>>,
 ) -> anyhow::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let running = fleetd::server::start(cfg, tls).await?;
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+    tracing::info!("shutting down");
+    running.shutdown().await;
+    Ok(())
+}
+
+/// Ctrl+C and Ctrl+Break stand for INT and TERM; a closed console and a system shutdown, whose
+/// grace Windows keeps short, too. A logoff is not one: a service hears every user's.
+#[cfg(windows)]
+async fn daemon(
+    cfg: Config,
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
+) -> anyhow::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    let mut int = ctrl_c()?;
+    let mut brk = ctrl_break()?;
+    let mut close = ctrl_close()?;
+    let mut shutdown = ctrl_shutdown()?;
+    let running = fleetd::server::start(cfg, tls).await?;
+    tokio::select! {
+        _ = int.recv() => {}
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
     }
     tracing::info!("shutting down");
     running.shutdown().await;
