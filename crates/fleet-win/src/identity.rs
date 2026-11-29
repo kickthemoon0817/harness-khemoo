@@ -67,20 +67,6 @@ pub fn alive(pid: u32, start: u64) -> bool {
     pid > 0 && start_time(pid) == Some(start)
 }
 
-/// Whether `entry` (`NAME=value`) is in process `pid`'s environment; `None` when it cannot be
-/// read, as for another user's process.
-pub fn environ_has(pid: u32, entry: &str) -> Option<bool> {
-    look(
-        pid,
-        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
-        |p| {
-            let environ = p.environ();
-            // Every process has some environment; none at all is one that could not be read.
-            (!environ.is_empty()).then(|| environ.iter().any(|v| v == entry))
-        },
-    )
-}
-
 /// The boot a start time of [`start_time`] counts from: `epoch-` and the machine's name. A start
 /// time counts from the epoch on every boot, so the name is what tells this machine's
 /// processes from another's.
@@ -132,28 +118,6 @@ mod tests {
         drop(child);
         assert!(!alive(pid, start));
         assert_eq!(user_of(0), None);
-    }
-
-    #[test]
-    fn the_environment_names_a_child_s_variables() {
-        let mut child = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "ping -n 30 127.0.0.1 >NUL"])
-            .env("FLEET_TEST_MARK", "here")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let mut seen = None;
-        for _ in 0..50 {
-            seen = environ_has(pid, "FLEET_TEST_MARK=here");
-            if seen == Some(true) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert_eq!(seen, Some(true));
-        assert_eq!(environ_has(pid, "FLEET_TEST_MARK=elsewhere"), Some(false));
-        child.kill().unwrap();
-        child.wait().unwrap();
     }
 
     #[test]

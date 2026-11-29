@@ -988,7 +988,7 @@ platform record says `family` `windows`, so the hub places by what it offers, as
 `crates/fleet-win` holds the Windows calls, each over a maintained crate's safe API, so no crate
 of the workspace holds unsafe code: `interprocess` for the named pipe and each end's process id,
 `win32job` for Job Objects, `windows-permissions` for owners and DACLs, and `sysinfo` for a
-process's user, creation time and environment.
+process's user and creation time.
 
 ### The named pipe
 
@@ -1830,6 +1830,8 @@ cargo deny check advisories bans licenses sources
 ```
 
 Every crate forbids `unsafe` code. TLS is rustls with the ring provider; there is no OpenSSL. CI
-(`.github/workflows/ci.yml`) runs the commands above but `cargo deny`, and the core's `tests/run.sh`,
+(`.github/workflows/ci.yml`) runs the commands above but `cargo deny` on Linux, macOS and Windows,
+where the Windows tests run Windows' own programs as agents over the named pipe, and the core's
+`tests/run.sh` on Linux and macOS,
 for every change outside `docs/` and the README. `.github/workflows/deny.yml` runs `cargo deny` when a
 manifest or `deny.toml` changes, and weekly for new advisories.
