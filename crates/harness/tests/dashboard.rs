@@ -144,6 +144,8 @@ done
 if [[ "$query" == *"issues("* ]]; then
     name=issues.json; [ -n "$first" ] && name=issues_first.json
     jq -c '{{data: {{repository: {{issues: {{pageInfo: {{hasNextPage: false, endCursor: null}}, nodes: .}}}}}}}}' "{fixtures}/$name"
+elif [[ "$query" == *"pullRequests("* ]]; then
+    jq -c '{{data: {{repository: {{pullRequests: {{nodes: .}}}}}}}}' "{fixtures}/pulls.json"
 elif [[ "$query" == *"search("* && -n "$closed" ]]; then
     jq -c '{{data: {{search: {{nodes: .}}}}}}' "{fixtures}/closed.json"
 elif [[ "$query" == *"search("* ]]; then
@@ -224,7 +226,7 @@ fn once_against_a_bare_instance_prints_a_snapshot_without_those_panels_or_errors
     let gh = root.join("gh");
     write_script(
         &gh,
-        "#!/usr/bin/env bash\necho '{\"data\": {\"repository\": {\"issues\": {\"pageInfo\": {\"hasNextPage\": false}, \"nodes\": []}}, \"search\": {\"nodes\": []}}}'\n",
+        "#!/usr/bin/env bash\necho '{\"data\": {\"repository\": {\"issues\": {\"pageInfo\": {\"hasNextPage\": false}, \"nodes\": []}, \"pullRequests\": {\"nodes\": []}}, \"search\": {\"nodes\": []}}}'\n",
     );
     let output = dashboard()
         .args([
@@ -688,6 +690,8 @@ elif [[ "$query" == *"issueOrPullRequest"* ]]; then
         repository=$(jq -c --arg key "n$n" --arg state "$state" '. + {($key): {state: $state}}' <<< "$repository")
     done
     echo "{\"data\": {\"repository\": $repository}}"
+elif [[ "$query" == *"pullRequests("* ]]; then
+    echo '{"data": {"repository": {"pullRequests": {"nodes": []}}}}'
 else
     echo '{"data": {"search": {"nodes": []}}}'
 fi
