@@ -32,26 +32,29 @@ const MAX_PROJECTS: usize = 256;
 /// What `split` reads of its plans.
 const PLANS_LIMIT: u64 = 1 << 20;
 
-/// `HARNESS_PROJECTS_DIR`, when this host serves a folder of projects.
-pub fn projects_dir(env: Lookup) -> Option<PathBuf> {
-    env("HARNESS_PROJECTS_DIR").map(PathBuf::from)
-}
-
-/// The host's own state directory: the projects folder's `state/`, else the instance's own.
-pub fn host_state(env: Lookup, own: &Path) -> PathBuf {
-    projects_dir(env).map_or_else(|| own.to_path_buf(), |dir| dir.join(HOST_STATE))
+/// `HARNESS_PROJECTS_DIR`, when this host serves a folder of projects. A relative one is refused:
+/// read from another directory it would name another folder, whose projects' ticks the seats
+/// would then not count.
+pub fn projects_dir(env: Lookup) -> Result<Option<PathBuf>, String> {
+    match env("HARNESS_PROJECTS_DIR").map(PathBuf::from) {
+        Some(dir) if dir.is_relative() => Err(format!(
+            "HARNESS_PROJECTS_DIR '{}' is not an absolute path",
+            dir.display()
+        )),
+        dir => Ok(dir),
+    }
 }
 
 /// A host setting: from host.env when this host serves a projects folder, else the instance's
 /// own (the caller's environment, as its harness.env fills it).
-pub fn setting(env: Lookup, key: &str) -> Option<String> {
-    match projects_dir(env) {
+pub fn setting(env: Lookup, key: &str) -> Result<Option<String>, String> {
+    Ok(match projects_dir(env)? {
         Some(dir) => read_keys(&dir.join(HOST_FILE), |name| name == key)
             .remove(key)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
         None => env(key),
-    }
+    })
 }
 
 /// A project name: 1 to 32 of a-z, 0-9, `_` and `-`, starting with a letter or a digit.
@@ -78,11 +81,20 @@ pub struct Project {
     pub state: PathBuf,
 }
 
+/// A projects folder's projects, and those refused because their names read as one key.
+#[derive(Debug, Default)]
+pub struct Folder {
+    pub projects: Vec<Project>,
+    /// `web-app` and `web_app` both weigh by `PROJECT_WEIGHT_web_app`: neither is served, though
+    /// their ticks still count toward the seats.
+    pub refused: Vec<Project>,
+}
+
 /// The projects of `dir`, by name: each subdirectory with a valid name that holds a harness.env.
 /// A project's state is what its harness.env names, else its own `state/`.
-pub fn projects(dir: &Path, home: &Path, env: Lookup) -> Vec<Project> {
+pub fn projects(dir: &Path, home: &Path, env: Lookup) -> Folder {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return Folder::default();
     };
     let user_home = env("HOME");
     let mut found: Vec<Project> = entries
@@ -113,7 +125,12 @@ pub fn projects(dir: &Path, home: &Path, env: Lookup) -> Vec<Project> {
         })
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
-    found
+    let keys: Vec<String> = found.iter().map(|p| key_name(&p.name)).collect();
+    let (refused, projects) = found.into_iter().partition(|project: &Project| {
+        let key = key_name(&project.name);
+        keys.iter().filter(|other| **other == key).count() > 1
+    });
+    Folder { projects, refused }
 }
 
 /// `HARNESS_HOME`, else this binary's checkout.
@@ -125,10 +142,17 @@ fn home_of(env: Lookup) -> Option<PathBuf> {
 
 /// The state directories whose ticks count toward this host's seats: every project's, `own` among
 /// them, or `own` alone without a projects folder. Two projects that name one state count once.
-pub fn states(env: Lookup, own: &Path) -> Vec<PathBuf> {
+pub fn states(env: Lookup, own: &Path) -> Result<Vec<PathBuf>, String> {
     let mut all = vec![own.to_path_buf()];
-    if let (Some(dir), Some(home)) = (projects_dir(env), home_of(env)) {
-        all.extend(projects(&dir, &home, env).into_iter().map(|p| p.state));
+    if let (Some(dir), Some(home)) = (projects_dir(env)?, home_of(env)) {
+        let folder = projects(&dir, &home, env);
+        all.extend(
+            folder
+                .projects
+                .into_iter()
+                .chain(folder.refused)
+                .map(|p| p.state),
+        );
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     all.retain(|state| {
@@ -137,7 +161,7 @@ pub fn states(env: Lookup, own: &Path) -> Vec<PathBuf> {
         seen.push(real);
         fresh
     });
-    all
+    Ok(all)
 }
 
 /// A positive decimal read exactly, `num / 10^scale`: a share or a weight, compared and applied
@@ -239,7 +263,7 @@ pub fn seat_key(agent: &str, account: Option<&str>) -> String {
 pub fn seat_limits(env: Lookup, agent: &str, account: Option<&str>) -> Result<SeatLimits, String> {
     let seat = seat_key(agent, account);
     let share_key = format!("SEAT_SHARE_{seat}");
-    let share = match setting(env, &share_key) {
+    let share = match setting(env, &share_key)? {
         Some(text) => Some(
             Decimal::parse(&text)
                 .filter(|share| !share.is_zero() && !share.above_one())
@@ -250,14 +274,14 @@ pub fn seat_limits(env: Lookup, agent: &str, account: Option<&str>) -> Result<Se
         None => None,
     };
     let cap_key = format!("SEAT_CAP_{seat}");
-    let cap = match setting(env, &cap_key) {
+    let cap = match setting(env, &cap_key)? {
         Some(text) => Some(
             text.parse()
                 .map_err(|_| format!("{cap_key}: '{text}' is not a whole number"))?,
         ),
         None => None,
     };
-    let max_age_s = match (share, setting(env, "USAGE_SHARED_MAX_AGE")) {
+    let max_age_s = match (share, setting(env, "USAGE_SHARED_MAX_AGE")?) {
         (None, _) => None,
         (Some(_), None) => Some(SHARED_MAX_AGE_S),
         (Some(_), Some(text)) => Some(text.parse().map_err(|_| {
@@ -388,12 +412,12 @@ fn split(
 
 /// Each project's weight, `PROJECT_WEIGHT_<project>` (a `-` of its name written `_`), 1 unless
 /// set; 0 gives it no tick. A weight that does not read is reported and gives none either.
-fn weights(env: Lookup, projects: &[Project]) -> (HashMap<String, Decimal>, Vec<String>) {
+fn weights(dir: &Path, projects: &[Project]) -> (HashMap<String, Decimal>, Vec<String>) {
     let mut weights = HashMap::new();
     let mut errors = Vec::new();
     for project in projects {
         let key = format!("PROJECT_WEIGHT_{}", key_name(&project.name));
-        let weight = match setting(env, &key) {
+        let weight = match host_value(dir, &key) {
             None => Decimal { num: 1, scale: 0 },
             Some(text) => Decimal::parse(&text).unwrap_or_else(|| {
                 errors.push(format!(
@@ -409,8 +433,30 @@ fn weights(env: Lookup, projects: &[Project]) -> (HashMap<String, Decimal>, Vec<
 }
 
 /// The host's pause: `HOST_PAUSED=1` in host.env.
-fn paused(env: Lookup) -> bool {
-    setting(env, "HOST_PAUSED").as_deref() == Some("1")
+fn paused(dir: &Path) -> bool {
+    host_value(dir, "HOST_PAUSED").as_deref() == Some("1")
+}
+
+/// host.env's value of `key` in the projects folder `dir`.
+fn host_value(dir: &Path, key: &str) -> Option<String> {
+    read_keys(&dir.join(HOST_FILE), |name| name == key)
+        .remove(key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// A plan's seats, each at most what the host allows it: the width, the host's cap and its share
+/// of the width, so a project cannot claim more of a seat than host.env gives the host.
+fn bounded(env: Lookup, mut plan: Plan) -> Result<Plan, String> {
+    for (seat, cap) in &mut plan.seats {
+        let (agent, account) = crate::usage::split_key(seat)?;
+        let limits = seat_limits(env, &agent, account.as_deref())?;
+        let most = limits
+            .share
+            .map_or(plan.width, |share| share.of(plan.width));
+        *cap = limits.cap.unwrap_or(u32::MAX).min(most).min(*cap);
+    }
+    Ok(plan)
 }
 
 /// One random index below `n`, from the OS: a tie never favours the project listed first.
@@ -456,33 +502,49 @@ enum Sub {
 
 pub fn run(args: &Args) -> ExitCode {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let Some(dir) = projects_dir(&env) else {
-        eprintln!("harness host: HARNESS_PROJECTS_DIR is not set: this host serves one instance");
-        return ExitCode::from(2);
+    let dir = match projects_dir(&env) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => {
+            eprintln!(
+                "harness host: HARNESS_PROJECTS_DIR is not set: this host serves one instance"
+            );
+            return ExitCode::from(2);
+        }
+        Err(message) => {
+            eprintln!("harness host: {message}");
+            return ExitCode::from(2);
+        }
     };
     let Some(home) = home_of(&env) else {
         eprintln!("harness host: no harness home: set HARNESS_HOME");
         return ExitCode::from(2);
     };
-    let projects = projects(&dir, &home, &env);
+    let folder = projects(&dir, &home, &env);
+    for project in &folder.refused {
+        eprintln!(
+            "harness host: {} is not served: another project's name reads as the same key, {}",
+            project.name,
+            key_name(&project.name)
+        );
+    }
     match &args.command {
         Some(Sub::Projects) => {
-            for project in &projects {
+            for project in &folder.projects {
                 println!("{} {}", project.name, project.dir.display());
             }
             ExitCode::SUCCESS
         }
-        Some(Sub::Paused) => ExitCode::from(u8::from(!paused(&env))),
-        Some(Sub::Setting { key }) => match setting(&env, key) {
+        Some(Sub::Paused) => ExitCode::from(u8::from(!paused(&dir))),
+        Some(Sub::Setting { key }) => match host_value(&dir, key) {
             Some(value) => {
                 println!("{value}");
                 ExitCode::SUCCESS
             }
             None => ExitCode::from(1),
         },
-        Some(Sub::Split { limit }) => split_command(&env, &projects, *limit),
+        Some(Sub::Split { limit }) => split_command(&env, &dir, &folder, *limit),
         None => {
-            show(&env, &dir, &projects);
+            show(&dir, &folder);
             ExitCode::SUCCESS
         }
     }
@@ -490,11 +552,11 @@ pub fn run(args: &Args) -> ExitCode {
 
 /// Each project's live ticks (the supervisor's aside: it claims nothing) and the host's ticks on
 /// each seat, the supervisor's included, from every project's slot files.
-fn live(projects: &[Project]) -> (HashMap<String, u32>, HashMap<String, u32>) {
+fn live(folder: &Folder) -> (HashMap<String, u32>, HashMap<String, u32>) {
     let mut running = HashMap::new();
     let mut seats = HashMap::new();
     let mut counted: Vec<PathBuf> = Vec::new();
-    for project in projects {
+    for project in folder.projects.iter().chain(&folder.refused) {
         let ticks = crate::ticks::scan(&project.state.to_string_lossy()).unwrap_or_default();
         let work = ticks
             .iter()
@@ -519,7 +581,8 @@ fn live(projects: &[Project]) -> (HashMap<String, u32>, HashMap<String, u32>) {
     (running, seats)
 }
 
-fn split_command(env: Lookup, projects: &[Project], limit: u32) -> ExitCode {
+fn split_command(env: Lookup, dir: &Path, folder: &Folder, limit: u32) -> ExitCode {
+    let projects = &folder.projects;
     let mut text = String::new();
     if let Err(error) = std::io::stdin().take(PLANS_LIMIT).read_to_string(&mut text) {
         eprintln!("harness host split: stdin: {error}");
@@ -527,39 +590,40 @@ fn split_command(env: Lookup, projects: &[Project], limit: u32) -> ExitCode {
     }
     let mut plans = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match Plan::parse(line) {
+        match Plan::parse(line).and_then(|plan| bounded(env, plan)) {
             Ok(plan) if projects.iter().any(|p| p.name == plan.project) => plans.push(plan),
             Ok(plan) => eprintln!("harness host split: {} is no project here", plan.project),
             Err(message) => eprintln!("harness host split: {message}"),
         }
     }
-    if paused(env) {
+    if paused(dir) {
         return ExitCode::SUCCESS;
     }
-    let (weights, errors) = weights(env, projects);
+    let (weights, errors) = weights(dir, projects);
     for error in errors {
         eprintln!("harness host split: {error}");
     }
-    let (running, seats) = live(projects);
+    let (running, seats) = live(folder);
     for grant in split(&plans, &weights, &running, &seats, limit, &mut random_below) {
         println!("{} {} {}", grant.project, grant.width, grant.seat);
     }
     ExitCode::SUCCESS
 }
 
-fn show(env: Lookup, dir: &Path, projects: &[Project]) {
+fn show(dir: &Path, folder: &Folder) {
+    let projects = &folder.projects;
     println!("projects folder: {}", dir.display());
     println!("host config:     {}", dir.join(HOST_FILE).display());
     println!(
         "host pause:      {}",
-        if paused(env) {
+        if paused(dir) {
             "paused (HOST_PAUSED=1)"
         } else {
             "no"
         }
     );
-    let (weights, errors) = weights(env, projects);
-    let (running, seats) = live(projects);
+    let (weights, errors) = weights(dir, projects);
+    let (running, seats) = live(folder);
     for project in projects {
         println!(
             "project {}: weight {}, {} running, state {}",
@@ -878,6 +942,8 @@ mod tests {
             ("docs", None),
             ("state", Some("")),
             ("Bad", Some("")),
+            ("web-app", Some("")),
+            ("web_app", Some("")),
         ] {
             std::fs::create_dir_all(root.join(name)).unwrap();
             if let Some(text) = env {
@@ -891,19 +957,62 @@ mod tests {
         .unwrap();
         let folder = root.display().to_string();
         let env = move |key: &str| (key == "HARNESS_PROJECTS_DIR").then(|| folder.clone());
-        let found = projects(root, Path::new("/harness"), &env);
-        let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+        let folder = projects(root, Path::new("/harness"), &env);
+        let names: Vec<&str> = folder.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["api", "web"]);
-        assert_eq!(found[0].state, PathBuf::from("/elsewhere/api-state"));
-        assert_eq!(found[1].state, root.join("web/state"));
-        let (weights, errors) = weights(&env, &found);
+        let refused: Vec<&str> = folder.refused.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            refused,
+            ["web-app", "web_app"],
+            "two names that read as one key"
+        );
+        assert_eq!(
+            folder.projects[0].state,
+            PathBuf::from("/elsewhere/api-state")
+        );
+        assert_eq!(folder.projects[1].state, root.join("web/state"));
+        let (weights, errors) = weights(root, &folder.projects);
         assert_eq!(weights.get("web"), Some(&d("3")));
         assert_eq!(weights.get("api"), Some(&d("0")));
         assert_eq!(errors.len(), 1);
-        assert_eq!(host_state(&env, Path::new("/own")), root.join(HOST_STATE));
+    }
+
+    #[test]
+    fn a_relative_projects_folder_is_refused() {
+        let env = |key: &str| (key == "HARNESS_PROJECTS_DIR").then(|| "projects".to_owned());
+        assert!(
+            projects_dir(&env)
+                .unwrap_err()
+                .contains("not an absolute path")
+        );
+        assert!(
+            seat_limits(&env, "claude", None).is_err(),
+            "no seat is read as unshared"
+        );
+        assert!(
+            states(&env, Path::new("/own")).is_err(),
+            "no count leaves its projects out"
+        );
+        assert_eq!(projects_dir(&|_| None), Ok(None));
+    }
+
+    #[test]
+    fn a_plan_claims_no_more_of_a_seat_than_the_host_gives() {
+        let dir = TempDir::new();
+        std::fs::write(
+            dir.path().join(HOST_FILE),
+            "SEAT_CAP_codex=1\nSEAT_SHARE_claude_work=0.5\n",
+        )
+        .unwrap();
+        let folder = dir.path().display().to_string();
+        let env = move |key: &str| (key == "HARNESS_PROJECTS_DIR").then(|| folder.clone());
+        let plan = Plan::parse("a 3 4 claude=99 codex=99 claude@work=99 agy=2").unwrap();
+        let seats = bounded(&env, plan).unwrap().seats;
         assert_eq!(
-            host_state(&|_| None, Path::new("/own")),
-            PathBuf::from("/own")
+            seats,
+            [("claude", 4), ("codex", 1), ("claude@work", 2), ("agy", 2)]
+                .map(|(s, c)| (s.to_owned(), c))
+                .to_vec()
         );
     }
 
@@ -936,6 +1045,7 @@ mod tests {
         }
         let found = projects(root, Path::new("/harness"), &|_| None);
         let (running, seats) = live(&found);
+
         assert_eq!(running, counts(&[("a", 1), ("b", 2)]));
         assert_eq!(seats, counts(&[("claude@work", 3), ("codex", 1)]));
         let folder = root.display().to_string();
@@ -944,7 +1054,7 @@ mod tests {
             "HARNESS_HOME" => Some("/harness".to_owned()),
             _ => None,
         };
-        let states = states(&env, &root.join("a/state"));
+        let states = states(&env, &root.join("a/state")).unwrap();
         assert_eq!(states, [root.join("a/state"), root.join("b/state")]);
     }
 }

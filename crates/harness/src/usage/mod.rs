@@ -811,7 +811,9 @@ pub fn pool(env: Lookup) -> Result<Pool, String> {
     let entries: Vec<Entry> = entries.into_iter().chain(lane).collect();
     shared_sources(env, entries.iter().chain(supervisor_seat(env)?.iter()))?;
     let cooldown = Duration::from_secs(number(env, "MODEL_COOLDOWN_S", 1800)?);
-    let states = state_dir(env).map(|state| crate::host::states(env, &state));
+    let states = state_dir(env)
+        .map(|state| crate::host::states(env, &state))
+        .transpose()?;
     let running = match &states {
         Some(states) => running_by_key(states)?,
         None => HashMap::new(),
@@ -1175,7 +1177,7 @@ fn pick_command(env: Lookup, args: &PickArgs) -> Result<ExitCode, String> {
     let tried =
         Entry::list(args.tried, &default_agent).map_err(|message| format!("--tried: {message}"))?;
     let state = state_dir(env).ok_or("no state directory: set HARNESS_STATE")?;
-    let states = crate::host::states(env, &state);
+    let states = crate::host::states(env, &state)?;
     let cooldown = Duration::from_secs(number(env, "MODEL_COOLDOWN_S", 1800)?);
     let running = running_by_key(&states)?;
     let mut caps = BTreeMap::new();

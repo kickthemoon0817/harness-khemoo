@@ -7,6 +7,8 @@
 #   tick.sh runner <max> <delay>  internal: hold a slot and run exactly one tick
 #   tick.sh runner <max> <delay> landing
 #                                 internal: one tick that claims only a merge slot's ready issue
+#   tick.sh runner <max> <delay> "" <chained>
+#                                 internal: a runner another project's handed over, its count kept
 #   tick.sh supervisor <reason>   internal: one supervisor tick (SUPERVISOR=1)
 #   tick.sh plan [chain|own]      internal: a project's launcher, which tells the host launcher
 #                                 how many ticks it could start instead of starting them
@@ -30,8 +32,15 @@ unset HARNESS_TICK FLEET_SESSION FLEET_ADAPTER
 # another project's: what one harness.env sets must not reach the next project's ticks. Each keeps
 # the environment it started with in host_names/host_values, and host_env puts it back.
 host=""
+# A plan that hangs, on a GitHub call say, must not hold every other project past its firing.
+HOST_PLAN_S=600
 if [ -n "${HARNESS_PROJECTS_DIR:-}" ]; then
     host=1
+    # Absolute before anything reads it: a relative one names another folder from each project's
+    # directory, whose ticks the seats would then not count.
+    HARNESS_PROJECTS_DIR=$(cd "$HARNESS_PROJECTS_DIR" 2>/dev/null && pwd) \
+        || { echo "tick.sh: HARNESS_PROJECTS_DIR names no directory" >&2; exit 1; }
+    export HARNESS_PROJECTS_DIR
     TICK_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
     # These name one instance's files; under a projects folder each project's harness.env names its own.
     [ -z "${HARNESS_INSTANCE_DIR:-}" ] && unset HARNESS_ENV HARNESS_STATE GH_REPO TARGET_REPO WORKTREE_ROOT
@@ -83,13 +92,12 @@ if [ -n "$host" ] && [ -z "${HARNESS_INSTANCE_DIR:-}" ]; then
     if "$hbin" host paused; then host_log "host paused: HOST_PAUSED=1 in host.env; nothing runs"; exit 0; fi
     # Each project plans as its own launcher would: it releases its queued issues, starts its
     # supervisor and landing ticks, and prints how many work ticks it could start, on which seats.
-    # A plan that hangs, on a GitHub call say, must not hold every other project past its firing.
-    HOST_PLAN_S=600
     plans=""
     while read -r name dir; do
         [ -n "$name" ] || continue
         line=$( exec {hfd}>&-; host_env; export HARNESS_INSTANCE_DIR="$dir"
-                exec "$hbin" timeout -k 30 "$HOST_PLAN_S" "$TICK_SH" plan 2>/dev/null )
+                exec "$hbin" timeout -k 30 "$HOST_PLAN_S" "$TICK_SH" plan 2>/dev/null ); rc=$?
+        [ "$rc" -eq 0 ] || host_log "the plan of $name failed (exit $rc$([ "$rc" -eq 124 ] && echo ", past ${HOST_PLAN_S}s")); it starts nothing"
         line=$(printf '%s\n' "$line" | sed -n 's/^plan //p' | tail -n 1)
         [ -n "$line" ] && plans+="$name $line"$'\n'
     done <<<"$projects"
@@ -733,12 +741,24 @@ pick_model() {
 
 # Under a projects folder every project's runners pick from the host's seats: one picks at a time,
 # from its pick until its slot file holds the tick's place, so two never take a seat's last room.
+# A runner that hangs holding it must not stall every other: the wait is bounded (host.env's
+# SEAT_LOCK_WAIT_S, default 120 s), and a runner that gives up starts nothing.
 seat_fd=""
 seat_lock() {
+    local waited=0 most
     [ -n "$host" ] || return 0
+    most=$("$HARNESS_BIN" host setting SEAT_LOCK_WAIT_S 2>/dev/null)
+    [[ "$most" =~ ^[0-9]+$ ]] || most=120
     mkdir -p "$HARNESS_PROJECTS_DIR/state/locks"
     exec {seat_fd}>>"$HARNESS_PROJECTS_DIR/state/locks/seats.lock"
-    "$HARNESS_BIN" lock wait <&"$seat_fd"
+    until "$HARNESS_BIN" lock take <&"$seat_fd"; do
+        if [ "$waited" -ge $(( most * 5 )) ]; then
+            seat_unlock
+            log_changed "slot$slot starts nothing: the host's seats.lock was held past ${most}s"
+            return 1
+        fi
+        sleep 0.2; waited=$(( waited + 1 ))
+    done
 }
 seat_unlock() {
     [ -n "$seat_fd" ] || return 0
@@ -755,7 +775,9 @@ host_next() {
     while read -r name dir; do
         [ -n "$name" ] || continue
         mode=chain; [ "$dir" -ef "$HARNESS_INSTANCE_DIR" ] && mode=own
-        line=$( host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$bin" timeout -k 30 600 "$TICK_SH" plan "$mode" 2>/dev/null )
+        line=$( host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$bin" timeout -k 30 "$HOST_PLAN_S" "$TICK_SH" plan "$mode" 2>/dev/null ); rc=$?
+        [ "$rc" -eq 0 ] || echo "$(date -u +%Y%m%dT%H%M%SZ) the plan of $name at slot$slot's chain boundary failed (exit $rc)" \
+            >>"$HARNESS_PROJECTS_DIR/state/logs/host.log"
         line=$(printf '%s\n' "$line" | sed -n 's/^plan //p' | tail -n 1)
         [ -n "$line" ] && plans+="$name $line"$'\n'
     done <<<"$projects"
@@ -1241,6 +1263,8 @@ if [ "${1:-}" = "runner" ]; then
     slotmax=${2:-1}
     stagger=${3:-0}
     landing=""; [ "${4:-}" = landing ] && landing=1
+    # A runner a handover started goes on counting the ticks it chained, so MAX_CHAIN bounds it.
+    chained=${5:-0}
     # Stagger keeps concurrent runners from claiming the same issue in the same second.
     [ "$stagger" -gt 0 ] && sleep "$stagger"
     # A pause set while the launcher staggered its runners still stops the ones not yet started.
@@ -1269,7 +1293,7 @@ if [ "${1:-}" = "runner" ]; then
 
     # A slot does not wait for the next cron firing: when a tick ends early and work is
     # still queued, the slot starts the next tick at once, each with a fresh context.
-    chain=0
+    chain=$chained
     while :; do
         ts=$(date -u +%Y%m%dT%H%M%SZ)
         log="$LOGS/tick-$ts-slot$slot.log"
@@ -1282,7 +1306,7 @@ if [ "${1:-}" = "runner" ]; then
         tried=""; entry=""; rc=0
         net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""; net_budget=""
         while :; do
-            seat_lock
+            seat_lock || break
             if [ -n "$net_again" ]; then
                 net_again=""
                 lane=$tick_lane
@@ -1439,7 +1463,7 @@ if [ "${1:-}" = "runner" ]; then
                 echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot hands over to project $next_name after ${dur}s" >>"$LOGS/allocator.log"
                 eval "exec $fd>&-"; rm -f "$runner_file"; trap - EXIT
                 host_env; export HARNESS_INSTANCE_DIR="$next_dir"
-                exec "$TICK_SH" runner "$next_width" 0
+                exec "$TICK_SH" runner "$next_width" 0 "" "$chain"
             fi
             lane_known=""
             echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot chains tick $(( chain + 1 )) after ${dur}s: the host's split gives it this project" \
@@ -1550,10 +1574,15 @@ fi
 
 # The issue release (#58): at each firing, the queued issues whose dependencies closed, under the
 # cap, that overlap no work in progress, become the ticks' to claim (`harness release`).
+# It runs only here, from cron's launcher: gh gets the config's token, which no tick may hold. Its
+# own bound keeps a slow GitHub from spending the whole plan's.
 if [ -n "${QUEUED_LABEL:-}" ] && [ -z "$light" ]; then
     err=$(mktemp)
-    ( [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN; exec "$HARNESS_BIN" release ) >/dev/null 2>"$err" \
-        || log_changed "ERROR harness release failed ($(tail -n 1 "$err" | cut -c1-200)); nothing released"
+    if out=$( [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN; with_timeout -k 10 300 "$HARNESS_BIN" release 2>"$err" ); then
+        printf '%s\n' "$out" | sed -n 's/^note: //p' | while IFS= read -r line; do log_changed "release: $line"; done
+    else
+        log_changed "ERROR harness release failed ($(tail -n 1 "$err" | cut -c1-200)); nothing released"
+    fi
     rm -f "$err"
 fi
 

@@ -1169,7 +1169,7 @@ pub fn resolve(text: &str, marker_size: usize, changelog: bool) -> (String, bool
 /// those its devices report; with none known, none is idle.
 fn resources_idle(settings: &Settings, idle_s: u64, now: u64) -> Result<(), String> {
     let env = |key: &str| env_nonempty(key);
-    let states = crate::host::states(&env, &settings.state);
+    let states = crate::host::states(&env, &settings.state)?;
     let mut known = local_evidence(&states, &settings.idle_kind, idle_s, now)?;
     if let Some(fleet) = &settings.fleet {
         known += fleet_evidence(fleet, &settings.idle_kind, idle_s, now)?;

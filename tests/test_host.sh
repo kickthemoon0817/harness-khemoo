@@ -28,6 +28,8 @@ if [ -e "$FAKE_SEEN/handoff.$project" ]; then
     echo 1 > "$FAKE_SEEN/work.$(cat "$FAKE_SEEN/other.$project")"
 fi
 [ -e "$FAKE_SEEN/once.$project" ] && rm -f "$FAKE_SEEN/once.$project" "$FAKE_SEEN/work.$project"
+# Each tick does one issue of its project's work.
+[ -e "$FAKE_SEEN/each.$project" ] && echo $(( $(cat "$FAKE_SEEN/work.$project") - 1 )) > "$FAKE_SEEN/work.$project"
 while [ -e "$FAKE_SEEN/hold" ]; do sleep 0.1; done
 exit 0
 EOF
@@ -101,7 +103,7 @@ reset() {
     rm -f "$H/seen/hold"
     while pgrep -f "$H/fakebin/claude" >/dev/null && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
     pkill -f "$H/bin/tick.sh" 2>/dev/null; settle
-    rm -f "$H/seen"/[ab].[0-9]* "$H/seen"/work.* "$H/seen"/handoff.* "$H/seen"/once.*
+    rm -f "$H/seen"/[ab].[0-9]* "$H/seen"/work.* "$H/seen"/handoff.* "$H/seen"/once.* "$H/seen"/each.*
     rm -f "$P"/*/state/paused "$P"/*/state/locks/slot*.tick "$P"/*/state/logs/allocator.log "$P/state/logs/host.log"
     rm -rf "$P"/*/state/model-cooldown
     : > "$P/host.env"
@@ -204,11 +206,50 @@ check "the runner it became works in b's state, with none of a's settings" \
     'grep -q "^state=$P/b/state slot=1 " "$H"/seen/b.* && grep -q "repo=example-org/b only_a=unset" "$H"/seen/b.*' "$(cat "$H"/seen/b.* 2>&1)"
 check "a's slot is free again once its runner moved on" '"$HARNESS_BIN" lock test "$P/a/state/locks/slot1.lock"' ""
 reset
-# A boundary with work left in the runner's own project chains there.
+# With no work left anywhere, the boundary ends the chain.
 printf '%s\n' STAGGER_SECONDS=0 > "$P/host.env"
 echo 1 > "$H/seen/work.a"; touch "$H/seen/once.a"
 "$H/bin/tick.sh"; settle
 check "with no other work, the boundary ends the chain" '[ "$(ran a)" -eq 1 ] && [ "$(ran b)" -eq 0 ]' "a=$(ran a) b=$(ran b)"
+reset
+# With work left in the runner's own project and none elsewhere, it chains there: one runner, as
+# the seat's host cap allows one.
+printf '%s\n' STAGGER_SECONDS=0 SEAT_CAP_claude=1 > "$P/host.env"
+echo 2 > "$H/seen/work.a"; touch "$H/seen/each.a"
+"$H/bin/tick.sh"; settle
+check "a boundary with work left in its own project chains there" \
+    '[ "$(ran a)" -eq 2 ] && [ "$(ran b)" -eq 0 ] && grep -q "slot1 chains tick 2 after .*the host.s split gives it this project" "$P/a/state/logs/allocator.log"' \
+    "a=$(ran a) b=$(ran b) $(cat "$P/a/state/logs/allocator.log" 2>&1)"
+reset
+# The ticks a runner chained count across a handover: b's MAX_CHAIN of 2 ends it after one tick there.
+project b MAX_CHAIN=2
+echo 1 > "$H/seen/work.a"; touch "$H/seen/handoff.a"
+"$H/bin/tick.sh"; settle
+check "MAX_CHAIN bounds a runner across the projects it moved through" \
+    '[ "$(ran a)" -eq 1 ] && [ "$(ran b)" -eq 1 ]' "a=$(ran a) b=$(ran b) $(cat "$P"/*/state/logs/allocator.log 2>&1)"
+project b
+reset
+
+# --- a relative folder, and a seat lock held too long ---------------------------------------------
+usage 75
+touch "$H/seen/hold"; echo 2 > "$H/seen/work.a"; echo 2 > "$H/seen/work.b"
+( cd "$H" && HARNESS_PROJECTS_DIR=projects "$H/bin/tick.sh" ); live 1; sleep 0.3
+( cd "$H" && HARNESS_PROJECTS_DIR=./projects "$H/bin/tick.sh" ); sleep 0.5
+check "a relative HARNESS_PROJECTS_DIR still keeps one seat's cap across projects" \
+    '[ $(( $(ran a) + $(ran b) )) -eq 1 ]' \
+    "a=$(ran a) b=$(ran b)"
+reset
+usage 10
+printf '%s\n' STAGGER_SECONDS=0 SEAT_LOCK_WAIT_S=1 > "$P/host.env"
+echo 1 > "$H/seen/work.a"
+( exec 9>>"$P/state/locks/seats.lock"; "$HARNESS_BIN" lock take <&9; sleep 6 ) &
+holder=$!
+sleep 0.3
+HARNESS_INSTANCE_DIR="$P/a" "$H/bin/tick.sh" runner 2 0
+check "a seat lock held too long makes the runner start nothing, and says so" \
+    '[ "$(ran a)" -eq 0 ] && grep -q "slot1 starts nothing: the host.s seats.lock was held past 1s" "$P/a/state/logs/allocator.log"' \
+    "a=$(ran a) $(cat "$P/a/state/logs/allocator.log" 2>&1)"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
