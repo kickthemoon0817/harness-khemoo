@@ -1239,8 +1239,8 @@ cap and its reading; the page never asks an agent's CLI itself.
 
 The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick
-exited non-zero within the history window, the harness's pause, a `hooks/hold` hold the launcher
-logged and no tick has followed, a host or project pause, a seat signed out, a sign-in that ends in
+exited non-zero within the history window, the harness's pause, a `hooks/hold` hold (the launcher
+keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, a seat signed out, a sign-in that ends in
 under 3 days or has ended, a fleet device that cannot be asked (one line when this host's own
 network is down), a machine down, an issue the release holds for a reason other than waiting on a
 dependency or the cap, and an issue parked for an operator. A sidebar (a segmented control on a

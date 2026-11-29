@@ -15,6 +15,10 @@ use super::render::{
     sample_time, t, truthy,
 };
 
+/// The most jobs listed queued or running, and the most recent ones.
+const JOBS_SHOWN: usize = 50;
+const RECENT_SHOWN: usize = 20;
+
 /// One thing the operator should look at now: its level, what it is (HTML), and the view that
 /// shows more.
 struct Alert {
@@ -675,7 +679,7 @@ pub fn jobs_panel(snapshot: &Value) -> String {
     let phase = |name: &str| -> Vec<&Value> {
         jobs.iter()
             .filter(|job| s(&job["phase"]) == name)
-            .take(50)
+            .take(JOBS_SHOWN)
             .collect()
     };
     let (queued, running) = (phase("queued"), phase("running"));
@@ -684,7 +688,7 @@ pub fn jobs_panel(snapshot: &Value) -> String {
         .filter(|job| !matches!(s(&job["phase"]), "queued" | "running"))
         .collect();
     recent.sort_by(|a, b| s(&b["submitted_at"]).cmp(s(&a["submitted_at"])));
-    recent.truncate(20);
+    recent.truncate(RECENT_SHOWN);
     let mut notes = String::new();
     for error in list(&view["errors"]) {
         write!(notes, r#"<li class="err">{}</li>"#, e(error)).ok();

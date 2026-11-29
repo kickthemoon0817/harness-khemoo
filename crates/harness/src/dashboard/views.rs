@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 
 use super::collector::{Collector, Source, TAIL_BYTES, lock};
 use super::files::{read_tail, read_text_limited};
-use super::models::AllocatorLine;
 use super::parsers;
 use super::redact::redact;
 use super::text::{age, iso};
@@ -24,25 +23,22 @@ use super::text::{age, iso};
 const TICK_LOGS_READ: usize = 64;
 /// What of a tick log's end is read for its trailer.
 const TRAILER_BYTES: u64 = 2048;
-/// The most jobs a panel lists of each kind, and the most job files read.
-const JOBS_SHOWN: usize = 50;
+/// The most fleet errors listed, and the most job files read, the newest by name.
+const ERRORS_SHOWN: usize = 50;
 const JOB_FILES_READ: usize = 512;
 /// The most held issues one release decision lists.
 const HELD_SHOWN: usize = 100;
 
-/// The hold `hooks/hold` gives, while it holds: the launcher logs `held: <why>` once when a hold
-/// begins and starts nothing while it lasts, so a hold is current until a tick starts or chains,
-/// or the hold is logged as ended.
-pub fn hold_of(lines: &[AllocatorLine]) -> Option<String> {
-    let last = lines.iter().rposition(|line| {
-        line.text.starts_with("held:")
-            || line.text.starts_with("hold ended")
-            || matches!(line.kind.as_str(), "spawn" | "chain" | "landing")
-    })?;
-    lines[last]
-        .text
-        .strip_prefix("held:")
-        .map(|why| redact(why.trim()))
+/// The hold `hooks/hold` gives, while it holds: the launcher keeps its reason in the state
+/// directory and removes it once the hook stops holding.
+pub fn hold_of(state: &Path) -> Option<String> {
+    let text = read_text_limited(&state.join("held"), 4096).ok()?;
+    let reason = text.lines().next().unwrap_or_default().trim();
+    Some(redact(if reason.is_empty() {
+        "hooks/hold"
+    } else {
+        reason
+    }))
 }
 
 /// The issue release's last decision in a state directory: its cap, the issues implementing and
@@ -77,17 +73,19 @@ pub fn release_view(state: &Path) -> Option<Value> {
 /// `20261129T101502Z` as an ISO time.
 fn stamp_iso(stamp: &str) -> Option<String> {
     let bytes = stamp.as_bytes();
-    (bytes.len() == 16 && bytes[8] == b'T' && bytes[15] == b'Z').then(|| {
-        format!(
-            "{}-{}-{}T{}:{}:{}Z",
-            &stamp[0..4],
-            &stamp[4..6],
-            &stamp[6..8],
-            &stamp[9..11],
-            &stamp[11..13],
-            &stamp[13..15]
-        )
-    })
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    (bytes.len() == 16 && digits(0..8) && bytes[8] == b'T' && digits(9..15) && bytes[15] == b'Z')
+        .then(|| {
+            format!(
+                "{}-{}-{}T{}:{}:{}Z",
+                &stamp[0..4],
+                &stamp[4..6],
+                &stamp[6..8],
+                &stamp[9..11],
+                &stamp[11..13],
+                &stamp[13..15]
+            )
+        })
 }
 
 /// A tick log's trailer, `[tick.sh] exit=<rc> duration=<n>s agent=<seat> model=<model>`, as its
@@ -198,12 +196,12 @@ impl Collector {
                     .canonicalize()
                     .unwrap_or_else(|_| project.state.clone());
                 json!({
-                    "name": project.name,
+                    "name": redact(&project.name),
                     "own": state == own,
                     "weight": weights.get(&project.name).map(ToString::to_string),
                     "running": running.get(&project.name).copied().unwrap_or(0),
                     "paused": project.state.join("paused").exists(),
-                    "held": hold_of(&lines),
+                    "held": hold_of(&project.state),
                     "claimable": claimable,
                     "release": release_view(&project.state),
                 })
@@ -213,7 +211,7 @@ impl Collector {
             "error": null,
             "paused": crate::host::paused(&dir),
             "projects": projects,
-            "refused": folder.refused.iter().map(|project| project.name.clone()).collect::<Vec<_>>(),
+            "refused": folder.refused.iter().map(|project| redact(&project.name)).collect::<Vec<_>>(),
             "errors": errors.iter().map(|error| redact(error)).collect::<Vec<_>>(),
         }))
     }
@@ -291,13 +289,19 @@ impl Collector {
     pub fn jobs_view(&self, now: f64) -> Option<Value> {
         let configured = !self.config.fleet_jobs_command.is_empty();
         let dir = self.config.state_dir().join("jobs");
-        let mut files: Vec<Value> = std::fs::read_dir(&dir)
+        // A job's id starts `h-<unix>-`, so the names sort by when each was submitted.
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .take(JOB_FILES_READ)
-            .filter_map(|entry| read_text_limited(&entry.path(), 1 << 16).ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort_unstable_by(|a, b| b.cmp(a));
+        paths.truncate(JOB_FILES_READ);
+        let mut files: Vec<Value> = paths
+            .iter()
+            .filter_map(|path| read_text_limited(path, 1 << 16).ok())
             .filter_map(|text| serde_json::from_str(&text).ok())
             .collect();
         if files.is_empty() && !configured {
@@ -362,7 +366,7 @@ impl Collector {
                 )))
             })
             .collect();
-        errors.truncate(JOBS_SHOWN);
+        errors.truncate(ERRORS_SHOWN);
         Some(json!({
             "configured": configured,
             "error": if configured { meta.as_ref().map_or_else(|| Some("not read yet".to_owned()), |meta| meta.error.clone()) } else { None },

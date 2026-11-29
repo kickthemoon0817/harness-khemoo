@@ -338,7 +338,7 @@ impl Collector {
             snapshot["accounts"] = self.accounts_view(now);
         }
         // The overview's and the host panels' parts, each left out while it has nothing to show.
-        if let Some(hold) = super::views::hold_of(&allocator_lines) {
+        if let Some(hold) = super::views::hold_of(&state_dir) {
             snapshot["hold"] = Value::String(hold);
         }
         let failed_ticks = self.failed_ticks(now);

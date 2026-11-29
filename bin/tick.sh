@@ -797,7 +797,9 @@ cron_active() { crontab -l 2>/dev/null | grep -qE '^[[:space:]]*[^#[:space:]].*b
 # installation holds while something every tick needs is down, so no tick spends its claim
 # finding that out. The launcher starts nothing and a runner chains nothing while paused or held;
 # a tick already running finishes its own claim. A hook that fails or hangs past HOLD_TIMEOUT_S
-# holds nothing, so a broken hook cannot stop the harness. Sets held while the hook holds.
+# holds nothing, so a broken hook cannot stop the harness. Sets held while the hook holds, and
+# keeps its reason in $HARNESS_STATE/held for the dashboard, which cannot tell from the log when
+# a hold ended.
 harness_paused() {
     local out
     held=""
@@ -806,9 +808,11 @@ harness_paused() {
     if out=$(HOOK_TIMEOUT_S="$HOLD_TIMEOUT_S" harness_hook hold 2>/dev/null); then
         out=$(printf '%s\n' "$out" | head -1)
         log_changed "held: ${out:-hooks/hold}"
+        printf '%s\n' "${out:-hooks/hold}" >"$HARNESS_STATE/held"
         held=1
         return 0
     fi
+    rm -f "$HARNESS_STATE/held"
     [ -s "$HOLD_RELEASED" ] && hold_ended
     cron_active || return 0
     return 1

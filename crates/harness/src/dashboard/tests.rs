@@ -3519,11 +3519,7 @@ fn the_overview_reads_the_hold_the_failed_slots_and_the_release_from_state() {
     let home = directory.path();
     let logs = home.join("state/logs");
     std::fs::create_dir_all(&logs).ok();
-    std::fs::write(
-        logs.join("allocator.log"),
-        "20261126T010000Z allowed=2 -> spawning 1\n20261126T012000Z held: the <b>farm</b> is down\n",
-    )
-    .ok();
+    std::fs::write(home.join("state/held"), "the <b>farm</b> is down\n").ok();
     let trailer =
         |rc: i32| format!("work...\n[tick.sh] exit={rc} duration=42s agent=claude model=opus\n");
     for (name, text) in [
@@ -3537,6 +3533,7 @@ fn the_overview_reads_the_hold_the_failed_slots_and_the_release_from_state() {
             "still running\n".to_owned(),
         ),
         ("tick-20261120T003000Z-slot4.log", trailer(1)),
+        ("tick-20261126T010\u{e9}0Z-slot5.log", trailer(1)),
     ] {
         std::fs::write(logs.join(name), text).ok();
     }
@@ -3568,12 +3565,8 @@ fn the_overview_reads_the_hold_the_failed_slots_and_the_release_from_state() {
         assert!(rendered.contains(text), "{text}");
     }
     assert!(!rendered.contains("<script>x"));
-    // A tick that starts after the hold ends it.
-    std::fs::write(
-        logs.join("allocator.log"),
-        "20261126T012000Z held: the farm is down\n20261126T013000Z allowed=2 -> spawning 1\n",
-    )
-    .ok();
+    // The launcher removes the kept reason once the hook stops holding.
+    std::fs::remove_file(home.join("state/held")).ok();
     assert!(
         bare_collector(home, |_| {})
             .snapshot()

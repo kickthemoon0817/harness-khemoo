@@ -109,7 +109,12 @@
     }
 
     function showView(moveFocus) {
-        const name = decodeURIComponent(location.hash.slice(1));
+        let name = "";
+        try {
+            name = decodeURIComponent(location.hash.slice(1));
+        } catch {
+            // A malformed hash names nothing: the overview shows.
+        }
         const target = name ? document.getElementById(name) : null;
         let view = target?.closest("main > .view");
         if (!view && target && current?.isConnected) view = current;
@@ -140,6 +145,11 @@
             if (response.status === 304) return;
             if (!response.ok) throw Error("Section index: " + response.status);
             const versions = await response.json();
+            // A panel whose source came up after the page loaded has no place in it yet.
+            if (Object.keys(versions).some(name => !sections.has(name) && !name.startsWith("machine-"))) {
+                location.reload();
+                return;
+            }
             const changed = Object.entries(versions).filter(([name, hash]) => sections.get(name)?.dataset.version !== hash);
             const updates = await Promise.all(changed.map(async ([name, hash]) => {
                 const fragment = await fetch(url("/api/sections/" + hash));

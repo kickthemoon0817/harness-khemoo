@@ -197,7 +197,8 @@ pub struct Config {
     pub fleet_records_command: Vec<String>,
     /// An argv printing `fleet leases --json`, run as the records command is.
     pub fleet_leases_command: Vec<String>,
-    /// An argv printing `fleet jobs --json`, run as the records command is.
+    /// An argv printing the jobs document (`fleet_proto::output::JobsOutput`), run as the
+    /// records command is.
     pub fleet_jobs_command: Vec<String>,
     pub fleet_environment: Vec<(String, String)>,
     pub fleet_interval_s: f64,

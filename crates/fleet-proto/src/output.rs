@@ -1,5 +1,5 @@
-//! The documents `fleet status --json`, `fleet sessions --json`, `fleet leases --json`,
-//! `fleet records --json` and `fleet jobs --json` print. They are the hub's
+//! The documents `fleet status --json`, `fleet sessions --json`, `fleet leases --json` and
+//! `fleet records --json` print, and the jobs document. They are the hub's
 //! contract with scripts and the dashboard, versioned by [`OUTPUT_VERSION`] apart from the
 //! wire protocol.
 
@@ -96,7 +96,8 @@ pub struct DeviceLeases {
     pub leases: Vec<LeaseInfo>,
 }
 
-/// `fleet jobs --json`: every device's jobs, queued, running and kept since they ended.
+/// The jobs document the dashboard's `FLEET_JOBS_CMD` prints: every device's jobs, queued,
+/// running and kept since they ended, as each device's `jobs` request answers them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobsOutput {
     pub version: u32,
@@ -106,7 +107,7 @@ pub struct JobsOutput {
     pub devices: Vec<DeviceJobs>,
 }
 
-/// One device in `fleet jobs`. `error` is set when the device could not be asked; `jobs` is then
+/// One device in the jobs document. `error` is set when the device could not be asked; `jobs` is then
 /// empty. A job's project and issue show only to the lease role, as for leases.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceJobs {

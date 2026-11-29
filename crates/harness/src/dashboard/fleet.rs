@@ -295,13 +295,13 @@ pub fn parse_leases(text: &str) -> Result<fleet_proto::output::LeasesOutput, Str
     Ok(document)
 }
 
-/// Parses the stdout of `fleet jobs --json`.
+/// Parses the jobs document `FLEET_JOBS_CMD` prints.
 pub fn parse_jobs(text: &str) -> Result<fleet_proto::output::JobsOutput, String> {
     let document: fleet_proto::output::JobsOutput = serde_json::from_str(text)
-        .map_err(|error| format!("fleet jobs output does not read: {error}"))?;
+        .map_err(|error| format!("the jobs document does not read: {error}"))?;
     if i64::from(document.version) != OUTPUT_VERSION {
         return Err(format!(
-            "fleet jobs output version {}, expected {OUTPUT_VERSION}",
+            "the jobs document's version {}, expected {OUTPUT_VERSION}",
             document.version
         ));
     }
