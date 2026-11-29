@@ -219,10 +219,7 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     };
     let mut argv = argv;
     argv[0] = gh.display().to_string();
-    let environment = Environment::Inherit(vec![(
-        "GH_TOKEN".to_owned(),
-        config.get("GH_TOKEN").unwrap_or_default(),
-    )]);
+    let environment = Environment::Exactly(gh_environment(config));
     let Ok(output) = command::run(&argv, environment, GH_TIMEOUT, MAX_OUTPUT_BYTES) else {
         return;
     };
@@ -261,6 +258,42 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     for line in lines {
         println!("  {line}");
     }
+}
+
+/// The whole environment the gh that holds the token runs with. Nothing comes from the tick's:
+/// a proxy, a CA file, a loader variable or a `GH_*` setting there would let the tick read or
+/// redirect the token. What gh may need besides is taken from harness.env alone.
+fn gh_environment(config: &Config) -> Vec<(String, String)> {
+    let mut environment = vec![
+        (
+            "GH_TOKEN".to_owned(),
+            config.get("GH_TOKEN").unwrap_or_default(),
+        ),
+        ("PATH".to_owned(), SYSTEM_PATH.to_owned()),
+    ];
+    if let Some(home) = password_home() {
+        environment.push(("HOME".to_owned(), home));
+    }
+    for key in [
+        "GH_HOST",
+        "GH_CONFIG_DIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+    ] {
+        if let Some(value) = config.file(key) {
+            environment.push((key.to_owned(), value));
+        }
+    }
+    // Windows programs cannot start their network stack without these, and they name only the
+    // system's own directories.
+    #[cfg(windows)]
+    for key in ["SystemRoot", "windir"] {
+        if let Ok(value) = std::env::var(key) {
+            environment.push((key.to_owned(), value));
+        }
+    }
+    environment
 }
 
 /// Where none is set, the directories a system's own gh is installed in.
