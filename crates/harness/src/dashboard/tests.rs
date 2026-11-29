@@ -3162,7 +3162,10 @@ fn every_agents_windows_are_weighed_into_the_pool() {
     let rendered = page(&snapshot);
     let figure_of = |agent: &str| {
         rendered
-            .split(&format!(r#"<span class="k">{agent}</span>"#))
+            .split(&format!(
+                r#"<span class="k">{}{agent}</span>"#,
+                render::agent_mark(agent)
+            ))
             .nth(1)
             .and_then(|rest| rest.split(r#"<div class="figure"#).next())
             .unwrap_or_default()
@@ -3508,7 +3511,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
     );
     let rendered = page(&snapshot);
     for text in [
-        r#"<span class="k">claude@work</span><div class="uses"><div><span class="w">5-hour</span>"#,
+        r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@work</span><div class="uses"><div><span class="w">5-hour</span>"##,
         "Accounts",
         "signed in (claude.ai)",
         "under 3 days",

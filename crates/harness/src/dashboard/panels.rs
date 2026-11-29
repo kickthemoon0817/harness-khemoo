@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    clock, duration, e, escape, freshness_pill, issue_link, list, percent, pill, reset_text, s,
-    sample_time, t, truthy,
+    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, list, percent, pill,
+    reset_text, s, sample_time, t, truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -457,7 +457,8 @@ pub fn seats_panel(snapshot: &Value) -> String {
         };
         write!(
             rows,
-            r#"<tr><td><b>{name}</b>{cooling}</td><td class="num">{} <span class="sub">of cap {}</span></td><td>{limits}</td><td>{windows}</td><td>{sign_in}</td><td>{}</td></tr>"#,
+            r#"<tr><td>{}<b>{name}</b>{cooling}</td><td class="num">{} <span class="sub">of cap {}</span></td><td>{limits}</td><td>{windows}</td><td>{sign_in}</td><td>{}</td></tr>"#,
+            agent_mark(s(&seat["agent"])),
             t(&seat["running"]),
             t(&seat["cap"]),
             freshness_pill(seat)
