@@ -174,7 +174,7 @@ Closing a connection ends every request in progress on it, and with them its acq
 | `jobs` | none | monitor | one `jobs` frame; revision 2 |
 | `job_submit` | `runner`, `commit`, `deadline`, `holder`, `priority`, `key`; `params` | lease | one `submitted` frame; revision 2 |
 | `job_status` | `job` | monitor | one `job` frame; revision 2 |
-| `job_wait` | `job` | monitor | `event` frames with the job's output, `artifact` frames, then `job_end`; revision 2 |
+| `job_wait` | `job` | lease | `event` frames with the job's output, `artifact` frames, then `job_end`; revision 2 |
 | `job_cancel` | `job`, `token` | lease | one `job_cancelled` frame; revision 2 |
 | `records` | `since` (Unix s) | monitor | one `records` frame; revision 2 |
 
@@ -296,15 +296,25 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   past the expiry and never past `max_hold_s`, and `leases` lists it with `kept`. fleetd checks
   all this by `/proc`, so a device without one, macOS among them, keeps no slot for a group.
 - **Quiet.** A `quiet` resource marks the device as one where timing reads run. While one of its
-  leases is held, or an acquire waits for it, the kinds in its `excludes` (`build` and `docker` by
-  default) are kept off the device: an acquire of such a kind is `busy` at once, whatever it would
-  wait, and one already waiting is answered `busy`, so the hub places it on another device; a job of
-  such a kind waits in the queue instead. A quiet acquire is granted only once no lease of a kind it
-  excludes is held on the device, so the builds already running finish, and are never frozen; it
-  waits for them at most its resource's `quiet_wait_s` from when the same request first queued,
-  whatever its `wait_s`, and is then answered `busy`, letting what it held back go on. Its holder
-  is then refused any quiet wait on the device for another `quiet_wait_s` (a grant that needs no
-  wait is still made), so asking again keeps builds back at most half the time.
+  leases is held, or an acquire waits for it, what its `excludes` names is kept off the device:
+  every resource of a kind it names (`build` and `docker` by default), and each resource it names,
+  such as the card a timing read runs on. An acquire that only such resources match is `busy` at
+  once, whatever it would wait, and one already waiting is answered `busy`, so the hub places it on
+  another device; a job waits in the queue instead. A quiet resource's `grant_env` may carry
+  `CUDA_VISIBLE_DEVICES`, so one quiet lease gives a timing job both the quiet role and its card,
+  which its `excludes` then keeps other work off.
+  - A quiet acquire is granted only once no lease it excludes is held on the device, so the
+    builds already running finish, and are never frozen. It waits for them at most its
+    resource's `quiet_wait_s`, counted while such a lease holds it up and from when the same
+    request first queued, whatever its `wait_s`, and is then answered `busy`, letting what it
+    held back go on. One that waits only behind another quiet lease waits as long as it asked.
+  - A client whose quiet wait was turned away, or that gave one up while held up, is refused any
+    quiet wait on the device for another `quiet_wait_s`, whatever holder it names; a grant that
+    needs no wait is still made. A client holds or waits for at most `quiet_max_per_client`
+    quiet leases of the device (1 by default), and a quiet lease is held at most
+    `quiet_max_hold_s` (one hour by default). These bound one client; a quiet resource should
+    also name its clients in `allow_clients`, since any client it admits can keep the device's
+    builds back.
 - **Limits.** fleetd refuses an acquire, `forbidden`, when the client already holds or waits for
   `max_per_client` leases, or the holder (its boot, pid and start time) `max_per_holder`, and
   answers `busy` when `max_waiters` acquires already wait. It counts by the authenticated client
@@ -369,16 +379,19 @@ without `[resources]` answers `records` so, as a fleetd before them does.
   `busy`. The job joins the device's lease queue at once, as an acquire for a slot of a resource of
   the runner's `kind` whose labels meet its `match`, in the same order as the ticks' acquires
   ([Leases](#leases)): class, then the project's leases there, then age; `allow_clients` and
-  `[leases.max_class]` apply to it as to them. It is not counted against `max_per_client`,
-  `max_per_holder` or `max_waiters`, which bound connections a job does not hold. A job not granted
-  by its `deadline` ends `failed`, `not started by its deadline`.
+  `[leases.max_class]` apply to it as to them. Jobs are not counted against the lease limits,
+  which bound connections a job does not hold, but against their own: `[jobs] max_per_client` and
+  `max_per_holder` jobs queued or running, refused `forbidden`. A `deadline` further than `[jobs]
+  max_deadline_s` ahead is `bad_request`. A job not granted by its `deadline` ends `failed`, `not
+  started by its deadline`.
 - **Running.** Once granted, fleetd holds the job's lease and renews it itself, fetches the commit
   and runs the runner in a checkout of it ([Job sandbox](#job-sandbox)), within the runner's
   `timeout_s` from the grant, and releases the lease when the job ends. A lease lost (`max_hold_s`
   among the reasons) stops the job, `failed`. The holder's liveness does not end a job: it runs on
   the device whatever host its tick is on.
 - **Following.** `job_status` answers the job (`JobInfo`); `jobs` lists them, newest first, at
-  most 256 and as many as fit a frame. `job_wait` streams the job's whole log from its start as
+  most 256 and as many as fit a frame. `job_wait`, which needs the `lease` role since a job's log
+  and artifacts are its submitter's, streams the job's whole log from its start as
   `event` frames, follows it while it is queued or runs, with an empty `event` every 30 seconds,
   then sends one `artifact` frame per artifact and `job_end` with its state and record. A job that
   never started reports the first resource its runner could have had, slot 0 and `run_s` 0. A
@@ -390,15 +403,17 @@ without `[resources]` answers `records` so, as a fleetd before them does.
   resource and slot that ran it. Ended jobs are kept for `session_retention_s`, and at most the
   newest 1024.
 - **Restarts.** A job fleetd finds queued or running when it starts becomes `failed`, `fleetd
-  restarted while the job ran`. Its runner's process group, recorded and synced with its leader's
-  start time and the boot it counts from before the runner can do anything under the lease, is
-  stopped when `/proc` confirms it is still the runner's: the same boot, and its leader running
-  with that start time or gone (for a record that names no boot, the leader running with that
-  start time). Once the group is gone, or confirmed another's, the job's lease is given back and
-  its checkout removed. A live group that cannot be confirmed, as on a device without `/proc`, is
-  not signalled, and keeps the job's lease, whose recorded group holds the slot while it runs for
-  at most one TTL past its expiry, and its checkout; each later start looks at it again. A runner
-  whose group cannot be recorded is stopped at once.
+  restarted while the job ran`. Its runner started through fleetd's gate, which ran it only once
+  its process group was recorded and synced, with its leader's start time and the boot it counts
+  from; a gate whose fleetd died first never runs it. Once fleetd serves, it stops every such
+  group at once, each where `/proc` confirms it is still the runner's: `FLEET_JOB` naming the job
+  in its leader's environment, or the same boot with its leader running at that start time or
+  gone. Once the group is gone, or confirmed another's, the job's lease is given back and its
+  checkout removed. A live group that cannot be confirmed, as on a device without `/proc`, is not
+  signalled, and keeps the job's lease and its checkout. That lease is restored for at most one
+  TTL, and its recorded group keeps the slot one TTL past that, so the slot is held about two
+  lease lifetimes, not for as long as the group runs. Each later start looks at the group again,
+  and a pruned job's checkout goes with it.
 
 `records` with `since` (Unix seconds) answers the samples taken at `since` or later, in time
 order, as many as fit one frame, ending only between two sampling times, so a reader asks again
@@ -656,8 +671,8 @@ fleetd listens on TCP with rustls, TLS 1.3 only, and requires a client certifica
 
 | Request | monitor | lease | dispatch |
 |---|---|---|---|
-| `status`, `sessions`, `logs`, `wait`, `leases`, `jobs`, `job_status`, `job_wait`, `records` | yes | yes | yes |
-| `lease_acquire`, `lease_renew`, `lease_release`, `job_submit`, `job_cancel` | no | yes | yes |
+| `status`, `sessions`, `logs`, `wait`, `leases`, `jobs`, `job_status`, `records` | yes | yes | yes |
+| `lease_acquire`, `lease_renew`, `lease_release`, `job_submit`, `job_wait`, `job_cancel` | no | yes | yes |
 | `dispatch`, `cancel` | no | no | yes |
 
 `Role::permits(op)` and `Op::required_role()` in fleet-proto are this table. fleetd checks every
@@ -755,24 +770,35 @@ prompts or secrets, are never included. A discovered session's `model` is the va
 A job selects among what the operator configured for its runner, as a dispatch does for its
 adapter, and everything a job brings with it is data:
 
-- **The code is a commit, fetched without a shell.** fleetd keeps the runner's own bare clone at
-  `<workdir_root>/<runner>/clone.git` and fetches the job's commit into it from the runner's
-  `repo`, which the job cannot name, by its id; a repository that refuses a fetch by id has its
-  branches fetched and the commit looked up there. It checks the commit out, detached, at
-  `<workdir_root>/<runner>/<job id>`, and removes that checkout when the job ends. Every git
-  command runs with the runner's absolute `git`, no shell and no PATH lookup, the commit and the
-  paths as whole arguments, a cleared environment (`HOME`, `PATH`, the runner's `env_allow` and
-  `env`, `GIT_TERMINAL_PROMPT=0`), and `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
-  `protocol.allow=never` with only the repository's own protocol (`file`, `https` or `ssh`)
-  allowed, no submodule recursion unless the runner sets `submodules`, no automatic gc or
-  maintenance, and Git LFS's filter off. So neither a commit nor the content of the repository can
-  run a hook, reach another transport, or leave the clone. Each git command runs in its own process
-  group, which a cancel or a timeout kills whole, and only the last 8 KiB of its output is kept.
-  Filters the operator's own git config defines still apply to a checkout.
+- **The code is a commit an allowed ref reaches.** For every job fleetd makes a fresh bare
+  repository, `<workdir_root>/<runner>/<job id>.git`, that no job has ever written to. It lists
+  the tips of the runner's `allow_refs` (`refs/heads/*` by default) from the runner's `repo`,
+  which the job cannot name, with `git ls-remote`, fetches those refs into the fresh repository,
+  and runs the job only if `git merge-base --is-ancestor` finds its commit under one of those
+  exact tips. So a pull request's head, or an object the server merely holds, never runs, and
+  nothing an earlier job could plant (refs, replace refs, grafts, a commit-graph, alternates) is
+  consulted. The commit is checked out, detached, from that repository at
+  `<workdir_root>/<runner>/<job id>`, and both go when the job ends. The cost is a fetch of the
+  allowed refs' whole history for every job; narrow `allow_refs`, such as the namespace ticks push
+  their issue branches to, keep it small.
+- **git runs bare of anything but fleetd's settings.** Every git command runs with the runner's
+  absolute `git`, no shell and no PATH lookup, the commit and the paths as whole arguments, a
+  cleared environment (`HOME`, `PATH`, the runner's `env_allow` and `env`,
+  `GIT_TERMINAL_PROMPT=0`), neither the system's nor the user's git config
+  (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`; a fetch over ssh still finds the key
+  through `SSH_AUTH_SOCK` in `env_allow`), no replace objects or grafts, and
+  `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `protocol.allow=never` with only the
+  repository's own protocol (`file`, `https` or `ssh`) allowed, no commit-graph or
+  multi-pack-index, `fetch.fsckObjects`, no submodule recursion unless the runner sets
+  `submodules`, no automatic gc or maintenance, and Git LFS's filter off. Each git command runs in
+  its own process group, which a cancel or a timeout kills whole, and only the last 8 KiB of its
+  output is kept.
 - **The argv is the runner's.** `exe` is an absolute path and `args` a fixed list whose only
   substitutions are the runner's `{param}`s, each one whole value, `{workdir}` (the checkout) and
   `{commit}`.
-- **The child** runs in the checkout, in its own process group, with stdin from `/dev/null` and a
+- **The child** starts through fleetd's gate (`fleetd --exec-gated`), which leads its process
+  group and becomes the runner only once fleetd has recorded that group, synced, and told the
+  device's lease; it runs in the checkout, with stdin from `/dev/null` and a
   cleared environment: `HOME` and `PATH`, the runner's `env_allow` from fleetd's environment, its
   static `env` (which may not name `FLEET_*`), then the grant's `env` ([Leases](#leases)), then
   `FLEET_JOB` (the job id), `FLEET_JOB_ARTIFACTS` (the directory its artifacts go in) and
@@ -782,7 +808,7 @@ adapter, and everything a job brings with it is data:
   lost lease, and whatever is left of it when the runner exits. The job's lease records the
   runner's group, so, as for a tick's command, its slot stays held while the group runs, past a
   renewal that came too late, for at most one TTL; without `/proc`, while any group of that id
-  runs.
+  runs, for no longer.
 - **Output is bounded.** git's output and the child's go to `<state_dir>/jobs/<id>/output.log`
   (mode 0600) up to the runner's `log_max_bytes`, as a session's log does. Artifacts are the regular
   files directly in `FLEET_JOB_ARTIFACTS` (`<state_dir>/jobs/<id>/artifacts`) whose names are
@@ -841,7 +867,7 @@ A lease must never have two holders, nor outlive its holder.
 - **`grant_env` is checked twice.** fleetd checks it when it loads its config; the hub checks
   every grant again before any of it reaches the holder, since a device is less trusted than the
   hub: at most 16 names, each `FLEET_LEASE_*` or on its kind's list (`CUDA_VISIBLE_DEVICES` for
-  `gpu`, `DOCKER_HOST` for `docker`, none for the other kinds) and none containing `TOKEN`,
+  `gpu` and `quiet`, `DOCKER_HOST` for `docker`, none for the other kinds) and none containing `TOKEN`,
   `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `KEY`, and each value at most 1024 bytes,
   without control characters or a password in a URL. A grant that fails is released and refused
   as `protocol`. `{slot}` is the only placeholder.
@@ -860,7 +886,7 @@ A lease must never have two holders, nor outlive its holder.
 | `<state_dir>/leases.json` | 0600 | fleetd's user; every lease with its token, and each resource's generation |
 | `<state_dir>/jobs/<id>/job.json`, `output.log`, `artifacts/` | 0600, 0700 for directories | fleetd's user; a job with its token, its log and its artifacts |
 | `<state_dir>/records/samples-<day>.jsonl` | 0600 | fleetd's user; the resources' samples |
-| `<workdir_root>/<runner>/` | 0700 | fleetd's user; the runner's clone and its jobs' checkouts. The root itself is the operator's, checked as `workdir_roots` are |
+| `<workdir_root>/<runner>/` | 0700 | fleetd's user; each job's repository, `<job id>.git`, and checkout, `<job id>`. The root itself is the operator's, checked as `workdir_roots` are |
 | a TLS private key (`[tls] key`, the hub's `key`, `ca.key`) | 0600 or 0400 | its reader; fleetd and fleet refuse a key file with group or other permission bits |
 
 ### What fleet does not protect against
@@ -891,15 +917,19 @@ A lease must never have two holders, nor outlive its holder.
 - A holder whose command, on a device that is not the holder's own, keeps running after both its
   keeper and its renewer were killed; the runner's `harness lease release` at the tick's end stops
   it (docs/INSTANCE.md, Leases).
-- A job's own code. A runner runs the commit a job names, which a tick wrote, with fleetd's user's
-  rights, as an adapter runs an agent: the sandbox keeps the job's parameters out of the argv's
-  shape and its commit from running anything during the fetch and checkout, not the code from
-  doing what fleetd's user may. Grant `job_submit`, the `lease` role, as such, give runners only
-  repositories whose branches trusted ticks push, and keep `workdir_root` to fleetd's user.
+- A job's own code. Jobs run as fleetd's user, so a job's code can tamper with anything that
+  user owns: another job's repository or checkout while it runs, fleetd's state, even
+  fleetd.toml. `allow_refs` governs what a tick may submit: no commit that no allowed ref carries,
+  such as a stranger's pull request, ever runs. It does not contain a job whose code already runs.
+  The sandbox keeps a job's parameters out of the argv's shape and its commit from running
+  anything during the fetch and checkout, not its code from doing what fleetd's user may. Grant
+  `job_submit`, the `lease` role, as such, and give runners only repositories whose allowed refs
+  trusted ticks push. Running jobs under a uid of their own, or in a container, is the way to real
+  isolation, and is not built yet.
 - A job's runner after fleetd restarted on a device without `/proc`, such as macOS, or after a
   record from another boot: with nothing to confirm its group is still the runner's, it is not
-  signalled, and its slot is held only one TTL past the lease's expiry, so a runner that goes on
-  longer can run beside the slot's next holder.
+  signalled, and its slot is held about two lease lifetimes, so a runner that goes on longer can
+  run beside the slot's next holder.
 - Two hubs placing quiet leases at once: `QUIET_HOSTS_MAX` is checked by each hub before it asks,
   so two asking together can pass it briefly.
 - Certificate revocation beyond `revoked_serials`, which fleetd checks against the client's leaf
@@ -1155,10 +1185,12 @@ everything else behaves as before.
 | `slots` | integer 1 to 64 | 1 | leases held at once, one slot each |
 | `labels` | table of strings or numbers | `{}` | `key=value` pairs that acquires match on; keys follow the label rule; `family` and `arch` are set from the device's platform and may not be set here |
 | `max_hold_s` | integer 1 to 2592000 | 86400 | past it, a lease is not renewed |
-| `grant_env` | table of strings | `{}` | the holder's environment: names `FLEET_LEASE_*` or the kind's own (`CUDA_VISIBLE_DEVICES` for `gpu`, `DOCKER_HOST` for `docker`), none naming a credential, nor `FLEET_LEASE_GEN`, `FLEET_LEASE_SLOT` or `FLEET_LEASE_RESOURCE`, which fleetd sets itself; values at most 1024 bytes without control characters or a password in a URL; `{slot}` is replaced by the slot number, and any other `{` or `}` is a config error |
+| `grant_env` | table of strings | `{}` | the holder's environment: names `FLEET_LEASE_*` or the kind's own (`CUDA_VISIBLE_DEVICES` for `gpu` and `quiet`, `DOCKER_HOST` for `docker`), none naming a credential, nor `FLEET_LEASE_GEN`, `FLEET_LEASE_SLOT` or `FLEET_LEASE_RESOURCE`, which fleetd sets itself; values at most 1024 bytes without control characters or a password in a URL; `{slot}` is replaced by the slot number, and any other `{` or `}` is a config error |
 | `allow_clients` | array of strings | `[]` (any client) | the clients that may lease it: `unix` (a local peer, or an ssh relay without `--client`), `ssh:<name>` (a relay pinned with `--client <name>`), `tls:<common name>` |
-| `excludes` | array of kinds | `["build", "docker"]` | for a `quiet` resource only: the kinds its leases keep off the device ([Leases](#leases)); never `quiet` |
-| `quiet_wait_s` | integer 1 to 86400 | 600 | for a `quiet` resource only: how long an acquire waits for the excluded leases already held to end |
+| `excludes` | array of kinds and resource names | `["build", "docker"]` | for a `quiet` resource only: the kinds, and the other resources by name, its leases keep off the device ([Leases](#leases)); never `quiet` |
+| `quiet_wait_s` | integer 1 to 86400 | 600 | for a `quiet` resource only: how long an acquire waits while excluded leases already held hold it up |
+| `quiet_max_hold_s` | integer 1 to `max_hold_s` | 3600 | for a `quiet` resource only: past it, a quiet lease is not renewed |
+| `quiet_max_per_client` | integer 1 to 64 | 1 | for a `quiet` resource only: quiet leases one client holds or waits for at once |
 | `gpu` | integer 0 to 1023 | none | for a `gpu` resource only: its card's index in the GPU probe's lines, which its records read the card's use from |
 
 Example, a machine with two cards and a docker daemon:
@@ -1181,17 +1213,36 @@ slots = 4
 grant_env = { DOCKER_HOST = "unix:///run/docker.sock" }
 ```
 
-A timing host and its builds:
+A timing host, its builds and its card: a timing job of a `quiet` runner gets the card from the
+quiet lease, which keeps builds and other jobs off the card meanwhile.
 
 ```toml
 [resources.build]
 kind = "build"
 slots = 4
 
-[resources.quiet]
+[resources.gpu0]
+kind = "gpu"
+gpu = 0
+grant_env = { CUDA_VISIBLE_DEVICES = "0" }
+
+[resources.timing]
 kind = "quiet"
+excludes = ["build", "docker", "gpu0"]
+grant_env = { CUDA_VISIBLE_DEVICES = "0" }
 quiet_wait_s = 900
+allow_clients = ["tls:hub"]
 ```
+
+### `[jobs]`
+
+What bounds jobs, whose queue holds no connection; printed by `--check` only with `[runners]`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `max_per_client` | integer 1 to 4096 | 64 | jobs one authenticated client has queued or running |
+| `max_per_holder` | integer 1 to 4096 | 16 | jobs one tick has queued or running |
+| `max_deadline_s` | integer 60 to 2592000 | 604800 | how far ahead a job's `deadline` may be |
 
 ### `[runners.<name>]`
 
@@ -1212,7 +1263,8 @@ answers every job request `not_supported`. See [Jobs and records](#jobs-and-reco
 | `submodules` | boolean | false | check submodules out too, under the same protocol rule |
 | `env_allow` | array of names | `[]` | variables copied from fleetd's environment, such as `SSH_AUTH_SOCK` for a fetch over ssh |
 | `env` | table of strings | `{}` | variables the operator sets, names `[A-Z_][A-Z0-9_]*` outside `FLEET_*`, values without NUL; `--check` prints them |
-| `timeout_s` | integer 1 to 604800 | 3600 | the longest a job may take from its grant, fetch and checkout included |
+| `timeout_s` | integer 1 to 604800 | 3600 | the longest a job may take from its grant, fetch and checkout included; at most the `max_hold_s` of every resource it matches |
+| `allow_refs` | array of ref patterns | `["refs/heads/*"]` | the refs of `repo` whose tips a job's commit must be reachable from: `refs/...` of `[A-Za-z0-9._/-]`, a `*` only as the whole last component |
 | `log_max_bytes` | integer 4096 to 1073741824 | 16777216 | the job's log cap |
 | `max_artifacts` | integer 0 to 64 | 16 | artifacts a job may leave |
 | `artifact_max_bytes` | integer 1 to 49152 | 49152 | one artifact's size, so its base64 fits one event |

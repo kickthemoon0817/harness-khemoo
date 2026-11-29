@@ -703,6 +703,16 @@ fills in its named parameters. It runs under a lease on the device's own resourc
 frees takes the next job, whichever issue or project queued it, and the tick does its own host
 work meanwhile.
 
+Nothing in the core's `bin/` or prompts calls `harness job` yet: an instance's prompts adopt it
+for the work its devices' runners do. A tick that has pushed its issue branch might run, say:
+
+```bash
+job=$(harness job submit --runner arm --param arm=identity-3 \
+        --ref "$(git rev-parse HEAD)" --deadline 3600 | jq -r .job)
+make check                                  # its own host work, meanwhile
+harness job wait "$job" --artifacts out/ > out/job.json
+```
+
 ```text
 harness job submit --runner R [--param KEY=VALUE]... --ref COMMIT --deadline S [--kind K] [--match COND]...
 harness job status JOB [--artifacts DIR]
@@ -713,20 +723,28 @@ harness job cancel JOB
 - **The holder is the tick, from its records,** exactly as for `harness lease run`: its slot file
   or fleetd's tick file, its kind as the class, its claim as the issue, harness.env's repository as
   the project. Outside a tick `submit` exits 2.
-- **The commit** is the full 40- or 64-digit id of a commit on a branch the device's runner can
-  fetch: push the issue branch first, then pass `git rev-parse HEAD`. A name such as `HEAD` or a
-  branch is refused before anything is asked.
+- **The commit** is the full 40- or 64-digit id of a commit one of the runner's `allow_refs`
+  (`refs/heads/*` by default) reaches: push the issue branch first, then pass `git rev-parse
+  HEAD`. A name such as `HEAD` or a branch is refused before anything is asked, and a commit no
+  allowed ref reaches never runs.
 - **Placement.** `--kind` (default `gpu`) and `--match` describe the resources the runner takes,
   for placement only: the hub asks the devices in the leases' order, this host first and then the
   least load per slot of such resources, then any other device that answered, until one has the
-  runner and queues it. Build and docker jobs skip a host that is quiet. Once queued, a job stays
-  on its device; `--deadline S` drops it if it has not started within `S` seconds.
-- **Host state.** Each job is recorded in `$HARNESS_STATE/jobs/<job>.json`, mode 0600: its device,
-  id and the token that cancels it, its runner, project and issue. `status`, `wait` and `cancel`
-  name only jobs recorded there, and exit 2 for any other. A job outlives the tick that queued it:
+  runner and queues it. Build and docker jobs skip a host that is quiet, and a quiet job keeps to
+  `QUIET_HOSTS_MAX` as a quiet lease does. `--deadline S` drops it if it has not started within
+  `S` seconds.
+- **Moving.** While `status` or `wait` finds a job still queued, it moves it to another device
+  that has a matching slot free: it cancels the job where it waits, then submits it there with the
+  same key, so it never runs twice; `wait` looks every 5 seconds. A job nothing polls stays where
+  it was queued. A job that started in the instant before the cancel is stopped and runs again on
+  the free device.
+- **Host state.** Each job gets this host's own id, `h-<unix>-<16 hex>`, which `submit` prints
+  as `job`, and is recorded in `$HARNESS_STATE/jobs/<id>.json`, mode 0600: what it asked for, so it
+  can be placed again, its device, the device's id for it and the token that cancels it. `status`,
+  `wait` and `cancel` take that id, name only jobs recorded there, and exit 2 for any other. A job outlives the tick that queued it:
   a later tick of the same state can collect its result, which its device keeps for its
   `session_retention_s`.
-- **Results.** Each subcommand prints one JSON object: `device`, `job`, `runner`, `phase`
+- **Results.** Each subcommand prints one JSON object: `job`, `device`, `device_job`, `runner`, `phase`
   (`queued`, `running`, `ended`), `state`, `exit_code`, `record` (`wait_s`, `run_s`, `resource`,
   `slot`), and, once the job has ended, `log_tail` (its last 64 KiB of output, `log_cut` true when
   more came before), and `artifacts` (each `name` and `size_bytes`). `--artifacts DIR` writes each
@@ -734,7 +752,8 @@ harness job cancel JOB
   is an error. `wait` exits with the job's own code, 128 + a signal, 124 when it timed out, 130 when
   cancelled and 125 when it failed or fleet did; the other subcommands exit 0, or 1 on a failure.
 - **Records.** The first `status` or `wait` that sees a job ended appends it, once, to the day's
-  records.
+  records, however many look at once; the wait and run times its device reports are bounded by
+  this host's own clock since the submit.
 
 ## Records
 
