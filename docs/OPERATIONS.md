@@ -124,8 +124,8 @@ target/release/harness release --dry-run   # each release it would make, each is
 ```
 
 An issue is held while it `waits on #N` (an open dependency), `waits on the cap`, `overlaps #N in
-<file>` (its code conflicts with that issue's), or has a `Depends on:` line that is not `#N`
-numbers; fix the line, and the next firing reads it. To change the order, edit the operator's file
+<file>` (its code conflicts with that issue's), names a dependency that `cannot be read`, or has
+a `Depends on:` line that is not `#N` numbers; fix the line, and the next firing reads it. To change the order, edit the operator's file
 (`RELEASE_ORDER`, default `instance/release-order`), one issue number a line. A failed release is
 logged in `allocator.log` as `ERROR harness release failed (...)`, and the firing goes on.
 

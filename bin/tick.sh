@@ -46,8 +46,9 @@ host_env() {
 
 if [ -n "$host" ] && [ -z "${HARNESS_INSTANCE_DIR:-}" ]; then
     harness_host_load
-    hbin=$HARNESS_BIN
     export PATH="${HARNESS_PATH:-$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin}"
+    # By its path: a project's processes start on the host's own PATH, which may not reach it.
+    hbin=$(type -P -- "$HARNESS_BIN" || printf '%s' "$HARNESS_BIN")
     HOST_STATE="$HARNESS_PROJECTS_DIR/state"
     HOST_LOG="$HOST_STATE/logs/host.log"
     mkdir -p "$HOST_STATE/logs" "$HOST_STATE/locks"
@@ -82,10 +83,13 @@ if [ -n "$host" ] && [ -z "${HARNESS_INSTANCE_DIR:-}" ]; then
     if "$hbin" host paused; then host_log "host paused: HOST_PAUSED=1 in host.env; nothing runs"; exit 0; fi
     # Each project plans as its own launcher would: it releases its queued issues, starts its
     # supervisor and landing ticks, and prints how many work ticks it could start, on which seats.
+    # A plan that hangs, on a GitHub call say, must not hold every other project past its firing.
+    HOST_PLAN_S=600
     plans=""
     while read -r name dir; do
         [ -n "$name" ] || continue
-        line=$( exec {hfd}>&-; host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$TICK_SH" plan 2>/dev/null )
+        line=$( exec {hfd}>&-; host_env; export HARNESS_INSTANCE_DIR="$dir"
+                exec "$hbin" timeout -k 30 "$HOST_PLAN_S" "$TICK_SH" plan 2>/dev/null )
         line=$(printf '%s\n' "$line" | sed -n 's/^plan //p' | tail -n 1)
         [ -n "$line" ] && plans+="$name $line"$'\n'
     done <<<"$projects"
@@ -745,17 +749,18 @@ seat_unlock() {
 # Prints `<width> <project> <dir>` of the project the host's split gives the next tick, or nothing
 # when it gives none: each project plans as at a firing, this runner's own slot counted free.
 host_next() {
-    local projects name dir mode line plans="" grant width
-    projects=$("$HARNESS_BIN" host projects 2>/dev/null) || return 0
+    local projects name dir mode line plans="" grant width bin
+    bin=$(type -P -- "$HARNESS_BIN" || printf '%s' "$HARNESS_BIN")
+    projects=$("$bin" host projects 2>/dev/null) || return 0
     while read -r name dir; do
         [ -n "$name" ] || continue
         mode=chain; [ "$dir" -ef "$HARNESS_INSTANCE_DIR" ] && mode=own
-        line=$( host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$TICK_SH" plan "$mode" 2>/dev/null )
+        line=$( host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$bin" timeout -k 30 600 "$TICK_SH" plan "$mode" 2>/dev/null )
         line=$(printf '%s\n' "$line" | sed -n 's/^plan //p' | tail -n 1)
         [ -n "$line" ] && plans+="$name $line"$'\n'
     done <<<"$projects"
     [ -n "$plans" ] || return 0
-    grant=$(printf '%s' "$plans" | "$HARNESS_BIN" host split --limit 1 2>/dev/null | head -n 1)
+    grant=$(printf '%s' "$plans" | "$bin" host split --limit 1 2>/dev/null | head -n 1)
     [ -n "$grant" ] || return 0
     read -r name width _ <<<"$grant"
     dir=$(awk -v n="$name" '$1 == n { sub(/^[^ ]+ /, ""); print; exit }' <<<"$projects")

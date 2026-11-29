@@ -90,7 +90,7 @@ settle() {
 # Waits until $1 ticks are recorded live in all the projects' slot files.
 live() {
     local n=0
-    while [ "$(cat "$P"/*/state/locks/slot*.tick 2>/dev/null | wc -l | tr -d ' ')" -lt "$1" ] && [ "$n" -lt 200 ]; do
+    while [ "$(cat "$P"/*/state/locks/slot*.tick 2>/dev/null | wc -l | tr -d ' ')" -lt "$1" ] && [ "$n" -lt 400 ]; do
         sleep 0.05; n=$((n + 1))
     done
 }

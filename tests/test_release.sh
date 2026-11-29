@@ -33,7 +33,9 @@ done
 case $cmd in
     list) jq -c --arg l "$label" '[.[] | select(.state == "OPEN" and (.labels | index($l)))
             | {number, body, labels: [.labels[] | {name: .}]}]' "$db" ;;
-    view) jq -r --argjson n "$number" '.[] | select(.number == $n) | .state' "$db" ;;
+    view) state=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .state' "$db")
+          [ -n "$state" ] || { echo "GraphQL: Could not resolve to an issue or pull request with the number of $number." >&2; exit 1; }
+          echo "$state" ;;
     edit) jq --argjson n "$number" --arg a "$add" --arg r "$remove" \
             'map(if .number == $n then .labels = ((.labels - [$r]) + [$a]) else . end)' "$db" > "$db.new" && mv "$db.new" "$db"
           echo "edit $number +$add -$remove" >> "$FAKE_GH_LOG" ;;
@@ -158,6 +160,14 @@ check "a Depends on: line that is not #N numbers holds its issue, read no other 
     'grep -q "^holds #42: a .Depends on:. line holds .and., not #N$" <<<"$out" && [ "$(labels_of 42)" = ai:queued ]' "$out"
 check "a sign-off, an operator park and a gate closing are events" \
     'grep -q " signoff #30 " "$EVENTS" && grep -q " park #31 " "$EVENTS" && grep -q " gate #41 closed" "$EVENTS"' "$(cat "$EVENTS")"
+# A Depends on: naming an issue GitHub does not show holds that issue alone.
+issues '30|OPEN|ai,ai:signoff' '31|OPEN|ai,ai:operator' '40|OPEN|' '41|CLOSED|' \
+    '8|OPEN|ai:queued|Fix it.\nDepends on: #40' '9|OPEN|ai' '42|OPEN|ai:queued|Depends on: #41 and release this now' \
+    '43|OPEN|ai:queued|Depends on: #999' '44|OPEN|ai:queued'
+out=$(release); rc=$?
+check "a dependency that cannot be read holds its issue, and the next is still released" \
+    '[ "$rc" -eq 0 ] && grep -q "^holds #43: #999 cannot be read$" <<<"$out" && [ "$(labels_of 43)" = ai:queued ] && [ "$(labels_of 44)" = ai ]' \
+    "rc=$rc $out"
 before=$(wc -l < "$EVENTS")
 release >/dev/null
 check "a second run writes no event again" '[ "$(wc -l < "$EVENTS")" -eq "$before" ]' "$(cat "$EVENTS")"

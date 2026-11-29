@@ -218,7 +218,9 @@ has to: an issue labelled `QUEUED_LABEL` gets
 Candidates go in the order of the operator's file (`RELEASE_ORDER`, one issue number a line, `#`
 before it or not; other lines are passed over), then by number. A `Depends on:` line is read
 strictly: `#N` numbers, separated by commas or spaces, and nothing else. A line that holds
-anything else keeps its issue queued and is read no other way, so no issue text steers a release.
+anything else keeps its issue queued and is read no other way, so no issue text steers a release;
+so do more than 10 dependencies, and one GitHub does not show (missing, private or deleted). Such
+an issue alone waits: the rest of the queue goes on.
 
 Code is compared as each issue's own diff replayed onto the current head (`origin/WORK_BRANCH`,
 else `origin/HEAD`, else the repository's `HEAD`): `git merge-tree --merge-base=<own base>` with the

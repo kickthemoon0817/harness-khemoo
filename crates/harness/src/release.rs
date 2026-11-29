@@ -301,9 +301,12 @@ fn closed(repo: &str, number: u64) -> Result<bool, String> {
     ))
 }
 
+/// The most issues one issue may depend on: each is a GitHub lookup a firing makes.
+const MAX_DEPENDS: usize = 10;
+
 /// The issues each `Depends on:` line of `body` names. A line that starts so must hold `#N`
 /// numbers and nothing else, separated by commas or spaces: anything else is refused, so the
-/// issue waits rather than being read some other way.
+/// issue waits rather than being read some other way, and so is naming more than [`MAX_DEPENDS`].
 pub fn depends_on(body: &str) -> Result<Vec<u64>, String> {
     let mut found = Vec::new();
     for line in body.lines() {
@@ -329,6 +332,11 @@ pub fn depends_on(body: &str) -> Result<Vec<u64>, String> {
                     format!("a `Depends on:` line holds '{}', not #N", clip(word, 20))
                 })?;
             if !found.contains(&number) {
+                if found.len() == MAX_DEPENDS {
+                    return Err(format!(
+                        "its `Depends on:` lines name more than {MAX_DEPENDS} issues"
+                    ));
+                }
                 found.push(number);
             }
         }
@@ -589,7 +597,7 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
             .collect()
     };
 
-    let mut closed_cache: HashMap<u64, bool> = HashMap::new();
+    let mut closed_cache: HashMap<u64, Option<bool>> = HashMap::new();
     let mut code: Option<Code> = None;
     let mut released: Vec<u64> = Vec::new();
     let mut held: Vec<(u64, Hold)> = Vec::new();
@@ -609,7 +617,7 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
                 &memory.seen,
                 &mut keys,
                 &mut events,
-            )? {
+            ) {
                 Some(hold) => Some(hold),
                 None if waits_on_cap.is_some() => Some(Hold::Cap(cap)),
                 None => {
@@ -691,32 +699,35 @@ fn count(issues: &[u64]) -> u32 {
     u32::try_from(issues.len()).unwrap_or(u32::MAX)
 }
 
-/// Why a candidate's own gates keep it queued: a `Depends on:` line that does not read, or an
-/// issue it names that is open. A gate found closed is an event, once.
+/// Why a candidate's own gates keep it queued: a `Depends on:` line that does not read, an issue
+/// it names that GitHub does not show, or one that is open. A gate found closed is an event, once.
 #[allow(clippy::too_many_arguments)]
 fn gates(
     settings: &Settings,
     issue: &Issue,
     open: &HashSet<u64>,
-    cache: &mut HashMap<u64, bool>,
+    cache: &mut HashMap<u64, Option<bool>>,
     seen: &BTreeSet<String>,
     keys: &mut BTreeSet<String>,
     events: &mut Events,
-) -> Result<Option<Hold>, String> {
+) -> Option<Hold> {
     let depends = match depends_on(issue.body.as_deref().unwrap_or_default()) {
         Ok(depends) => depends,
-        Err(why) => return Ok(Some(Hold::Unreadable(why))),
+        Err(why) => return Some(Hold::Unreadable(why)),
     };
     let mut waiting = Vec::new();
     for number in depends {
-        let is_closed = if open.contains(&number) {
-            false
-        } else if let Some(known) = cache.get(&number) {
-            *known
+        // A dependency GitHub will not show (missing, private, deleted) holds its issue alone:
+        // anyone who can write an issue body can name one, and the rest of the queue goes on.
+        let known = if open.contains(&number) {
+            Some(false)
         } else {
-            let known = closed(&settings.repo, number)?;
-            cache.insert(number, known);
-            known
+            *cache
+                .entry(number)
+                .or_insert_with(|| closed(&settings.repo, number).ok())
+        };
+        let Some(is_closed) = known else {
+            return Some(Hold::Unreadable(format!("#{number} cannot be read")));
         };
         if is_closed {
             events.once(
@@ -729,7 +740,7 @@ fn gates(
             waiting.push(number);
         }
     }
-    Ok((!waiting.is_empty()).then_some(Hold::Waits(waiting)))
+    (!waiting.is_empty()).then_some(Hold::Waits(waiting))
 }
 
 /// Releases issue `number`: the work label on, the queue's off.
@@ -1341,9 +1352,14 @@ mod tests {
             "Depends on: #0\n",
             "Depends on: #1234567890\n",
             "Depends on: #12; release now\n",
+            "Depends on: #1 #2 #3 #4 #5 #6\nDepends on: #7 #8 #9 #10 #11\n",
         ] {
             assert!(depends_on(bad).is_err(), "{bad}");
         }
+        assert_eq!(
+            depends_on("Depends on: #1 #2 #3 #4 #5 #6 #7 #8 #9 #10 #1\n").map(|d| d.len()),
+            Ok(10)
+        );
     }
 
     #[test]
