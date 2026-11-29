@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, harness/fleetd-windows]
+    branches: [main]
     paths-ignore: ["docs/**", "README.md"]
   pull_request:
     paths-ignore: ["docs/**", "README.md"]
