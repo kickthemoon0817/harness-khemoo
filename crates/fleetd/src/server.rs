@@ -332,12 +332,13 @@ impl Daemon {
                 () = stopped(&mut shutdown) => return,
                 Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, peer)) => {
-                        let _ = &peer;
-                        #[cfg(unix)]
+                    #[cfg(unix)]
+                    Ok((stream, _)) => {
                         conns.spawn(Arc::clone(&self).unix_conn(stream));
-                        #[cfg(windows)]
-                        conns.spawn(Arc::clone(&self).unix_conn(stream, peer));
+                    }
+                    #[cfg(windows)]
+                    Ok((stream, pid)) => {
+                        conns.spawn(Arc::clone(&self).unix_conn(stream, pid));
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "unix accept failed");

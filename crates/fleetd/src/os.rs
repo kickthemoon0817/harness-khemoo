@@ -132,21 +132,63 @@ pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
 }
 
 /// The boot [`start_ticks`] counts from, so a record a crash left behind is not taken for a
-/// process of another boot: `/proc/sys/kernel/random/boot_id` on Linux; on Windows, whose start
-/// times count from the epoch on every boot, `epoch-` and the machine's name.
-pub(crate) fn boot_id() -> Option<String> {
-    #[cfg(windows)]
-    {
-        fleet_win::identity::boot_id()
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty())
-    }
+/// process of another boot: `/proc/sys/kernel/random/boot_id` on Linux.
+#[cfg(unix)]
+pub(crate) fn boot_id(_state_dir: &Path) -> Option<String> {
+    proc_boot_id()
 }
+
+#[cfg(unix)]
+pub(crate) fn proc_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+/// On Windows, whose start times count from the epoch on every boot, the boot only has to tell
+/// this machine's processes from another's: a random secret, `epoch-` and 32 hex digits, kept
+/// in `<state_dir>/boot` with the boot time it was made at, and made again once the boot time
+/// has moved by more than [`SAME_BOOT_S`], as a reboot moves it. A holder that names it is taken
+/// for one on this device, so it is never reported: the machine's name, which anyone may know,
+/// would let a client elsewhere pass for a local holder.
+#[cfg(windows)]
+pub(crate) fn boot_id(state_dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let boot = sysinfo::System::boot_time();
+    let path = state_dir.join(BOOT_FILE);
+    let kept = open_nofollow(OpenOptions::new().read(true), &path)
+        .ok()
+        .filter(|f| private_to_me(f).unwrap_or(false))
+        .and_then(|f| {
+            let mut text = String::new();
+            f.take(256).read_to_string(&mut text).ok()?;
+            let (at, secret) = text.trim().split_once(' ')?;
+            Some((at.parse::<u64>().ok()?, secret.to_owned()))
+        })
+        .filter(|(at, secret)| {
+            at.abs_diff(boot) <= SAME_BOOT_S
+                && secret.len() == 32
+                && secret.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let secret = if let Some((_, secret)) = kept {
+        secret
+    } else {
+        let secret = crate::leases::random_hex(16)?;
+        crate::leases::write_durably(&path, format!("{boot} {secret}\n").as_bytes()).ok()?;
+        secret
+    };
+    Some(format!("epoch-{secret}"))
+}
+
+/// Where the Windows boot secret is kept, in `state_dir`.
+#[cfg(windows)]
+pub(crate) const BOOT_FILE: &str = "boot";
+
+/// How far the boot time, the wall clock less the time since boot, may move within one boot:
+/// the clock is set while the machine runs, and a reboot moves it by at least the boot's length.
+#[cfg(windows)]
+const SAME_BOOT_S: u64 = 60;
 
 /// The processes of one command fleetd started, which it stops as one: on Unix the process
 /// group the command leads, on Windows a Job Object every process the command starts joins and
@@ -157,6 +199,13 @@ pub(crate) struct Tree {
     pgid: rustix::process::Pid,
     #[cfg(windows)]
     job: std::sync::Arc<fleet_win::job::Tree>,
+}
+
+/// Has a Windows child find no program in its working directory before `PATH`, as cmd.exe does
+/// by default: an npm `.cmd` shim runs `node`, which a workdir could otherwise hold.
+#[cfg(windows)]
+pub(crate) fn no_search_in_cwd(cmd: &mut Command) -> &mut Command {
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1")
 }
 
 /// Gives a command on Windows a console of its own without a window (`CREATE_NO_WINDOW`), so it

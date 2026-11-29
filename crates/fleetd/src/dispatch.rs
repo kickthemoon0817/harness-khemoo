@@ -295,7 +295,7 @@ impl Sessions {
             }
         };
         apply_rlimits(tree.leader(), launch.rlimit_nofile);
-        write_tick(&dir, tree.leader());
+        write_tick(&dir, &self.cfg.state_dir, tree.leader());
         if let Some(mut stdin) = child.stdin.take() {
             let prompt = spec.prompt;
             // Its own task, so an agent that never reads stdin cannot hold up the reply.
@@ -555,6 +555,8 @@ fn spawn(
         }
     }
     cmd.envs(&launch.env);
+    #[cfg(windows)]
+    os::no_search_in_cwd(&mut cmd);
     // Set last, so no env table can forge them: the harness finds the process a session started
     // through the tick file (`harness tick-pid`) and the agent its usage windows are read for
     // (`harness usage check`).
@@ -680,8 +682,8 @@ fn create_log(dir: &Path) -> io::Result<tokio::fs::File> {
 /// reused pid does not share, and the boot it counts from. Written whole, by rename, and
 /// readable by fleetd's user only. Without a start time to record there is no file. On Windows
 /// the pid is the gate's, which the agent runs under.
-fn write_tick(dir: &Path, pid: u32) {
-    let (Some(start), Some(boot_id)) = (os::start_ticks(pid), os::boot_id()) else {
+fn write_tick(dir: &Path, state_dir: &Path, pid: u32) {
+    let (Some(start), Some(boot_id)) = (os::start_ticks(pid), os::boot_id(state_dir)) else {
         return;
     };
     let result = (|| {

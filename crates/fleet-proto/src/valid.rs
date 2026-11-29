@@ -402,7 +402,8 @@ impl fmt::Display for LabelMatch {
 string_newtype!(
     /// A working directory as the requester names it: absolute, at most 4096 bytes, no NUL.
     /// Absolute is `/…`, or a Windows drive's `X:\…` (or `X:/…`), since a device may run either
-    /// OS; a device refuses one that is not absolute on its own. It is not trusted as a
+    /// OS, and never two separators first, which name a share or a device on Windows; a device
+    /// refuses one that is not absolute on its own. It is not trusted as a
     /// location: the daemon canonicalizes it and checks it against the adapter's
     /// `workdir_roots`.
     Workdir,
@@ -418,7 +419,10 @@ string_newtype!(
             return Err(Invalid::BadChar { field: FIELD });
         }
         let drive = matches!(s.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
-        if !s.starts_with('/') && !drive {
+        // `//host/share`, `/\host\share` and `//./pipe/x` name a network share or a device on
+        // Windows, which opening would reach, so no OS's workdir starts with two separators.
+        let share = matches!(s.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]);
+        if share || (!s.starts_with('/') && !drive) {
             return Err(Invalid::NotAbsolute { field: FIELD });
         }
         Ok(())

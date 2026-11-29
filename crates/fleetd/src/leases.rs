@@ -292,7 +292,7 @@ impl Leases {
             })
             .collect();
         let now = Instant::now();
-        let boot = os::boot_id();
+        let boot = os::boot_id(&cfg.state_dir);
         // Without resources there is nothing to lease: the file is neither read nor written,
         // so a device that leases nothing behaves as one that predates leases.
         if cfg.resources.is_empty() {

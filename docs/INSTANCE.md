@@ -663,6 +663,10 @@ never placed on it ([`docs/FLEET.md`](FLEET.md#windows-devices) says what differ
    env_allow = ["ANTHROPIC_API_KEY", "APPDATA", "LOCALAPPDATA", "TEMP"]
    ```
 
+   An npm-installed CLI is a `.cmd` shim that runs `node`: point `exe` at `node.exe` itself and
+   put the CLI's script first in `args`, so neither cmd.exe nor its search for `node` is in the
+   way; fleetd refuses a shim any argument cmd.exe would read as its own.
+
    Keep the key under the user's profile, whose DACL admits only the user, SYSTEM and the
    Administrators: fleetd refuses a key, and a `state_dir`, whose DACL admits anyone else, and
    `C:\ProgramData` admits every user. `icacls <key> /inheritance:r /grant:r "%USERNAME%:F"`

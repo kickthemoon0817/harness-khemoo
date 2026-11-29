@@ -2,6 +2,10 @@
 //! mode bits. What fleet makes private gets a protected DACL granting this user and SYSTEM full
 //! control, which what is created inside inherits; what fleet reads as private is checked on the
 //! open handle, so the answer is about the bytes read, not a path swapped after the check.
+//!
+//! `windows-permissions` has had no release since 2021. Its wrappers are thin and sound for the
+//! few calls used here, and they panic on a DACL entry they cannot decode, which [`not_private`]
+//! catches and reads as not private.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -9,7 +13,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 use windows_permissions::constants::{AceType, SeObjectType, SecurityInformation};
-use windows_permissions::wrappers::{ConvertSidToStringSid, GetSecurityInfo, SetNamedSecurityInfo};
+use windows_permissions::wrappers::{ConvertSidToStringSid, GetSecurityInfo, SetSecurityInfo};
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 
 use crate::identity::{ADMINISTRATORS, SYSTEM, me};
@@ -18,6 +22,10 @@ use crate::identity::{ADMINISTRATORS, SYSTEM, me};
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Opens a symlink or junction itself instead of what it points to.
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// The access a DACL is read and set with, and the file's type read.
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 /// Who may own a private file besides this user: SYSTEM, and the Administrators, who own what
 /// an elevated process of this user creates. Either can take any file anyway.
 const OWNERS: [&str; 2] = [SYSTEM, ADMINISTRATORS];
@@ -43,21 +51,29 @@ pub fn open_nofollow(options: &mut OpenOptions, path: &Path) -> io::Result<File>
 
 /// Gives `path` a protected DACL: full control for this user and SYSTEM, and nothing for anyone
 /// else, the parent's entries no longer inherited. A directory's entries are inherited by what
-/// is created in it.
+/// is created in it. The DACL is set on a handle opened without following a link, so a junction
+/// swapped in at `path` is refused rather than having its target restricted.
 pub fn restrict(path: &Path) -> io::Result<()> {
-    let inherit = if std::fs::symlink_metadata(path)?.is_dir() {
-        "OICI"
-    } else {
-        ""
-    };
+    let mut file = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let kind = file.metadata()?.file_type();
+    if kind.is_symlink() {
+        return Err(io::Error::other(format!(
+            "{}: is a symlink or junction",
+            path.display()
+        )));
+    }
+    let inherit = if kind.is_dir() { "OICI" } else { "" };
     let me = me()?;
     let sd: LocalBox<SecurityDescriptor> =
         format!("D:P(A;{inherit};FA;;;{SYSTEM})(A;{inherit};FA;;;{me})").parse()?;
     let dacl = sd
         .dacl()
         .ok_or_else(|| io::Error::other("the private DACL did not parse"))?;
-    SetNamedSecurityInfo(
-        path.as_os_str(),
+    SetSecurityInfo(
+        &mut file,
         SeObjectType::SE_FILE_OBJECT,
         SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
         None,
@@ -103,19 +119,39 @@ pub fn not_private(file: &File) -> io::Result<Option<String>> {
     verdict.unwrap_or_else(|_| Ok(Some("has a DACL that cannot be read".to_owned())))
 }
 
-fn judge(sd: &SecurityDescriptor, me: &str) -> io::Result<Option<String>> {
+/// Why the object open as `file`, a file or a pipe, is not owned by this user, SYSTEM or the
+/// Administrators, or `None` when it is.
+pub fn owner_not_mine(file: &File) -> io::Result<Option<String>> {
+    let me = me()?;
+    let sd = GetSecurityInfo(
+        file,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Owner,
+    )?;
+    std::panic::catch_unwind(|| owner_problem(&sd, me))
+        .unwrap_or_else(|_| Ok(Some("has an owner that cannot be read".to_owned())))
+}
+
+fn owner_problem(sd: &SecurityDescriptor, me: &str) -> io::Result<Option<String>> {
     let owner = match sd.owner() {
         Some(sid) => sid_string(sid)?,
         None => return Ok(Some("has no owner".to_owned())),
     };
-    if owner != me && !OWNERS.contains(&owner.as_str()) {
-        return Ok(Some(format!("is owned by {owner}, not this user")));
+    Ok((owner != me && !OWNERS.contains(&owner.as_str()))
+        .then(|| format!("is owned by {owner}, not this user")))
+}
+
+fn judge(sd: &SecurityDescriptor, me: &str) -> io::Result<Option<String>> {
+    if let Some(why) = owner_problem(sd, me)? {
+        return Ok(Some(why));
     }
     let Some(dacl) = sd.dacl() else {
         return Ok(Some("has no DACL, which grants everyone access".to_owned()));
     };
     for i in 0..dacl.len() {
-        let Some(ace) = dacl.get_ace(i) else { break };
+        let Some(ace) = dacl.get_ace(i) else {
+            return Ok(Some("has an entry that cannot be read".to_owned()));
+        };
         let grants = !matches!(
             ace.ace_type(),
             AceType::ACCESS_DENIED_ACE_TYPE
@@ -152,6 +188,8 @@ fn sid_string(sid: &Sid) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use windows_permissions::wrappers::SetNamedSecurityInfo;
+
     use super::*;
 
     fn temp(name: &str) -> std::path::PathBuf {
@@ -226,6 +264,31 @@ mod tests {
             dir_not_private(&target).unwrap().as_deref(),
             Some("is not a directory")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_junction_is_neither_restricted_nor_taken_for_a_private_dir() {
+        let dir = temp("junction");
+        create_private_dir(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.join("link");
+        // A junction needs no privilege, unlike a symlink.
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(restrict(&link).is_err());
+        assert_eq!(
+            dir_not_private(&link).unwrap().as_deref(),
+            Some("is not a directory")
+        );
+        assert!(open_nofollow(OpenOptions::new().read(true), &link).is_err());
+        std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

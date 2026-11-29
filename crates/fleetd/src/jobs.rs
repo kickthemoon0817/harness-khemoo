@@ -24,7 +24,7 @@ use fleet_proto::{
     SessionState, WaitSecs, WireError,
 };
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::config::{Config, Runner};
@@ -853,15 +853,13 @@ impl Jobs {
             let _ = std::fs::remove_dir_all(&repo);
         }
         let git_dir = format!("--git-dir={}", repo.display());
-        let hooks = no_hooks(dir);
-        git(
+        let git = Git {
             runner,
-            &hooks,
-            dir,
-            &["init", "-q", "--bare", "--", REPO],
-            log,
-        )
-        .await?;
+            hooks: no_hooks(dir),
+            gate: &self.cfg.gate,
+        };
+        git.run(dir, &["init", "-q", "--bare", "--", REPO], log)
+            .await?;
         let mut fetch = vec![
             git_dir.clone(),
             "fetch".to_owned(),
@@ -878,34 +876,31 @@ impl Jobs {
                 .map(|r| format!("+{r}:refs/allowed/{}", r.trim_start_matches("refs/"))),
         );
         let fetch: Vec<&str> = fetch.iter().map(String::as_str).collect();
-        git(runner, &hooks, dir, &fetch, log).await?;
+        git.run(dir, &fetch, log).await?;
         // The tips and the objects come from the one fetch: a pull request's head or an object the
         // server merely holds is no branch a trusted tick pushed.
         let contains = format!("--contains={commit}");
-        let reached = git_run(
-            runner,
-            &hooks,
-            dir,
-            &[
-                &git_dir,
-                "for-each-ref",
-                "--count=1",
-                &contains,
-                "--format=%(refname)",
-                "refs/allowed/",
-            ],
-        )
-        .await
-        .is_some_and(|found| !found.trim().is_empty());
+        let reached = git
+            .output(
+                dir,
+                &[
+                    &git_dir,
+                    "for-each-ref",
+                    "--count=1",
+                    &contains,
+                    "--format=%(refname)",
+                    "refs/allowed/",
+                ],
+            )
+            .await
+            .is_some_and(|found| !found.trim().is_empty());
         if !reached {
             return Err(Prep::Failed(
                 "the commit is reachable from no tip of the runner's allow_refs".into(),
             ));
         }
         let path = checkout.to_string_lossy().into_owned();
-        git(
-            runner,
-            &hooks,
+        git.run(
             dir,
             &[
                 &git_dir,
@@ -923,9 +918,7 @@ impl Jobs {
         if runner.submodules {
             let work = format!("--work-tree={path}");
             let linked = format!("--git-dir={}", checkout.join(".git").display());
-            git(
-                runner,
-                &hooks,
+            git.run(
                 checkout,
                 &[
                     &linked,
@@ -1013,7 +1006,7 @@ impl Jobs {
         let start = os::start_ticks(leader);
         // Without a record of its group a restart could not stop the runner, and would free its
         // slot under it.
-        let boot = os::boot_id();
+        let boot = os::boot_id(&self.cfg.state_dir);
         if !self
             .update(id, move |r| {
                 r.group = Some((leader, start));
@@ -1148,6 +1141,8 @@ fn sandbox_env(cmd: &mut Command, runner: &Runner) {
         }
     }
     cmd.envs(&runner.env);
+    #[cfg(windows)]
+    os::no_search_in_cwd(cmd);
 }
 
 /// The empty file git reads in place of the global config and the grafts.
@@ -1203,46 +1198,119 @@ fn git_config(runner: &Runner, hooks: &str) -> Vec<String> {
     c.into_iter().flat_map(|s| ["-c".to_owned(), s]).collect()
 }
 
-fn git_command(runner: &Runner, hooks: &str, cwd: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(&runner.git);
-    cmd.args(git_config(runner, hooks)).args(args);
-    Tree::prepare(&mut cmd)
-        .current_dir(cwd)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    sandbox_env(&mut cmd, runner);
-    // Every command names its repository; none is found by looking up from a directory a job
-    // could write.
-    cmd.env("GIT_CEILING_DIRECTORIES", cwd);
-    // Neither the system's nor the user's git config applies: a filter or a hook defined there
-    // could be set off by what a commit holds.
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PROTOCOL_FROM_USER", "0")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_CONFIG_GLOBAL", NULL_FILE)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        // Replace refs and grafts could make a stranger's commit look reachable from an allowed
-        // ref, or check out other content than the commit named.
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", NULL_FILE);
-    cmd
+/// How one job's git commands run: the runner's git with fleetd's settings, its hooks nowhere,
+/// each in a tree of its own.
+struct Git<'a> {
+    runner: &'a Runner,
+    hooks: String,
+    gate: &'a Path,
 }
 
-/// What a git command printed on stdout, at most [`GIT_OUTPUT`] of it, or `None` if it failed.
-async fn git_run(runner: &Runner, hooks: &str, cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut child = git_command(runner, hooks, cwd, args).spawn().ok()?;
-    let _guard = GroupGuard(Tree::of(&child).ok().flatten());
-    let (out, _, status) = tokio::join!(
-        tail_of(child.stdout.take()),
-        tail_of(child.stderr.take()),
-        child.wait()
-    );
-    status
-        .is_ok_and(|s| s.success())
-        .then(|| String::from_utf8_lossy(&out).into_owned())
+impl Git<'_> {
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+        // On Windows git starts through the gate, so its helpers (a remote helper, ssh,
+        // index-pack) start inside its Job Object.
+        #[cfg(unix)]
+        let mut cmd = {
+            let _ = self.gate;
+            let mut cmd = Command::new(&self.runner.git);
+            cmd.stdin(Stdio::null());
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new(self.gate);
+            cmd.arg(GATE_FLAG)
+                .arg("--")
+                .arg(&self.runner.git)
+                .stdin(Stdio::piped());
+            cmd
+        };
+        cmd.args(git_config(self.runner, &self.hooks)).args(args);
+        Tree::prepare(&mut cmd)
+            .current_dir(cwd)
+            .env_clear()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        sandbox_env(&mut cmd, self.runner);
+        // Every command names its repository; none is found by looking up from a directory a job
+        // could write.
+        cmd.env("GIT_CEILING_DIRECTORIES", cwd);
+        // Neither the system's nor the user's git config applies: a filter or a hook defined there
+        // could be set off by what a commit holds.
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PROTOCOL_FROM_USER", "0")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_CONFIG_GLOBAL", NULL_FILE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Replace refs and grafts could make a stranger's commit look reachable from an allowed
+            // ref, or check out other content than the commit named.
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", NULL_FILE);
+        cmd
+    }
+
+    /// Starts a git command in its tree; one whose tree cannot be held does not run.
+    #[cfg_attr(unix, allow(clippy::unused_async))]
+    async fn spawn(&self, cwd: &Path, args: &[&str]) -> io::Result<(Child, GroupGuard)> {
+        let mut child = self.command(cwd, args).spawn()?;
+        let tree = match Tree::of(&child) {
+            Ok(Some(tree)) => tree,
+            Ok(None) => return Err(io::Error::other("git exited before it could be held")),
+            Err(e) => {
+                let _ = child.start_kill();
+                return Err(e);
+            }
+        };
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncWriteExt as _;
+            let mut gate = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("git's gate has no stdin"))?;
+            gate.write_all(GATE_GO).await?;
+        }
+        Ok((child, GroupGuard(Some(tree))))
+    }
+
+    /// What a git command printed on stdout, at most [`GIT_OUTPUT`] of it, or `None` if it failed.
+    async fn output(&self, cwd: &Path, args: &[&str]) -> Option<String> {
+        let (mut child, _guard) = self.spawn(cwd, args).await.ok()?;
+        let (out, _, status) = tokio::join!(
+            tail_of(child.stdout.take()),
+            tail_of(child.stderr.take()),
+            child.wait()
+        );
+        status
+            .is_ok_and(|s| s.success())
+            .then(|| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Runs one git command of a job, the end of its output going to the job's log. Never through
+    /// a shell: the commit and the paths are whole arguments.
+    async fn run(&self, cwd: &Path, args: &[&str], log: &mut LogWriter) -> Result<(), Prep> {
+        let (mut child, _guard) = self
+            .spawn(cwd, args)
+            .await
+            .map_err(|e| Prep::Failed(format!("could not run git: {e}")))?;
+        let (out, err, status) = tokio::join!(
+            tail_of(child.stdout.take()),
+            tail_of(child.stderr.take()),
+            child.wait()
+        );
+        let mut said = out;
+        said.extend_from_slice(&err);
+        log.write(&said).await;
+        if status.is_ok_and(|s| s.success()) {
+            Ok(())
+        } else {
+            let line = format!("[fleetd: git {} failed]\n", args[0]);
+            log.write(line.as_bytes()).await;
+            Err(Prep::Failed(format!("git {} failed", args[0])))
+        }
+    }
 }
 
 /// The bare repository a job's checkout comes from, in the job's directory under fleetd's state.
@@ -1337,36 +1405,6 @@ async fn tail_of(r: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
         }
     }
     keep
-}
-
-/// Runs one git command of a job, the end of its output going to the job's log. Never through a
-/// shell: the commit and the paths are whole arguments.
-async fn git(
-    runner: &Runner,
-    hooks: &str,
-    cwd: &Path,
-    args: &[&str],
-    log: &mut LogWriter,
-) -> Result<(), Prep> {
-    let mut child = git_command(runner, hooks, cwd, args)
-        .spawn()
-        .map_err(|e| Prep::Failed(format!("could not run git: {e}")))?;
-    let _guard = GroupGuard(Tree::of(&child).ok().flatten());
-    let (out, err, status) = tokio::join!(
-        tail_of(child.stdout.take()),
-        tail_of(child.stderr.take()),
-        child.wait()
-    );
-    let mut said = out;
-    said.extend_from_slice(&err);
-    log.write(&said).await;
-    if status.is_ok_and(|s| s.success()) {
-        Ok(())
-    } else {
-        let line = format!("[fleetd: git {} failed]\n", args[0]);
-        log.write(line.as_bytes()).await;
-        Err(Prep::Failed(format!("git {} failed", args[0])))
-    }
 }
 
 /// Where a job's checkout lives: beside the runner's clone, named by the job's id.
@@ -1551,7 +1589,7 @@ fn stop_stale_group(
     if !group_alive(pid) {
         return true;
     }
-    let boot = os::boot_id();
+    let boot = os::proc_boot_id();
     let leader = os::start_ticks(pgid);
     let same_boot = boot.is_some() && recorded_boot == boot.as_deref();
     // The leader's environment, where `/proc` shows it, must name the job too: a pid reused on
@@ -1686,7 +1724,7 @@ mod tests {
     #[test]
     fn a_restart_signals_only_a_group_whose_environment_still_names_its_job() {
         let job: JobId = "j-1-0000000000000000".parse().unwrap();
-        let boot = os::boot_id();
+        let boot = os::proc_boot_id();
         let grace = Duration::from_secs(1);
         let alive = |pid: u32| {
             let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();

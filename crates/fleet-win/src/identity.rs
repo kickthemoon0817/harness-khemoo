@@ -1,7 +1,7 @@
 //! Users and processes by the identity Windows keeps for them: a user by its SID, a process by its
 //! id and creation time. The creation time counts from the Unix epoch, not from boot, so a pid
 //! with the same creation time is the same process across boots too, and the boot only needs to
-//! say which machine the clock is that of ([`boot_id`]).
+//! say which machine the clock is that of.
 
 use std::fmt::Write as _;
 use std::io;
@@ -67,25 +67,6 @@ pub fn alive(pid: u32, start: u64) -> bool {
     pid > 0 && start_time(pid) == Some(start)
 }
 
-/// The boot a start time of [`start_time`] counts from: `epoch-` and the machine's name. A start
-/// time counts from the epoch on every boot, so the name is what tells this machine's
-/// processes from another's.
-pub fn boot_id() -> Option<String> {
-    let host = System::host_name()?;
-    let name: String = host
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .take(57)
-        .collect();
-    (!name.is_empty()).then(|| format!("epoch-{name}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,14 +99,5 @@ mod tests {
         drop(child);
         assert!(!alive(pid, start));
         assert_eq!(user_of(0), None);
-    }
-
-    #[test]
-    fn the_boot_id_is_a_boot_id_and_stable() {
-        let id = boot_id().unwrap();
-        assert!(id.starts_with("epoch-"));
-        assert!(id.len() <= 64);
-        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-        assert_eq!(boot_id(), Some(id));
     }
 }

@@ -298,8 +298,7 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   while a process fleetd may signal is still in the group. A kept slot is held at most one TTL
   past the expiry and never past `max_hold_s`, and `leases` lists it with `kept`. fleetd checks
   all this by `/proc`, so a device without one, macOS among them, keeps no slot for a group. A
-  Windows device has no process group to watch and refuses one, `forbidden`; there the Job Object
-  the holder keeps its command in ends the command with the holder.
+  Windows device has no process group to watch and refuses one, `forbidden`.
 - **Quiet.** A `quiet` resource marks the device as one where timing reads run. While one of its
   leases is held, or an acquire waits for it, what its `excludes` names is kept off the device:
   every resource of a kind it names (`build` and `docker` by default), and each resource it names,
@@ -451,7 +450,7 @@ at 256 MiB.
 | Field | Rule |
 |---|---|
 | `adapter` | `[a-z0-9][a-z0-9_-]{0,31}` |
-| `workdir` | absolute, at most 4096 bytes, no NUL. Absolute is `/…`, or a Windows drive's `X:\…` or `X:/…`; a device refuses one that is not absolute on its own OS with `bad_request` |
+| `workdir` | absolute, at most 4096 bytes, no NUL. Absolute is `/…`, or a Windows drive's `X:\…` or `X:/…`, and never two separators first (`//host/share`, `/\host`), which name a share or a device on Windows; a device refuses one that is not absolute on its own OS with `bad_request` |
 | `model` | optional; `[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}` |
 | `prompt` | 1 byte to 256 KiB of UTF-8, with no control characters (C0, DEL or C1) other than tab, LF and CR. It is a JSON string, not base64. Excluding control characters bounds JSON escaping to twice the size, so a dispatch always fits in one frame. |
 | `timeout_s` | optional; 1 to 604800 |
@@ -970,8 +969,9 @@ devices](#windows-devices)).
     and every private file whatever their DACL, as root does on Unix;
   - a process that takes a gone holder's pid within the second the holder ended, which passes for
     it, since creation times are kept to the second;
-  - two Windows machines of one name, each of which takes the other's local holders for its own,
-    and refuses them;
+  - a process of fleetd's user that duplicates fleetd's handle to a Job Object, which it may, since
+    it can open fleetd's process: the job, and what runs in it, then outlives fleetd and its end.
+    That process could do as much to fleetd itself;
   - a workdir swapped for a junction as a dispatch starts, which is not caught, as on macOS;
   - a job that swaps its artifact directory for a junction between fleetd's check and its reads,
     which can have fleetd read files through it: Windows opens no file relative to an open
@@ -986,9 +986,10 @@ rules are the same everywhere; this section is what Windows gives differently. A
 platform record says `family` `windows`, so the hub places by what it offers, as for any device.
 
 `crates/fleet-win` holds the Windows calls, each over a maintained crate's safe API, so no crate
-of the workspace holds unsafe code: `interprocess` for the named pipe and each end's process id,
+of the workspace holds unsafe code: `interprocess` for the named pipe and its client's process id,
 `win32job` for Job Objects, `windows-permissions` for owners and DACLs, and `sysinfo` for a
-process's user and creation time.
+process's user and creation time. `windows-permissions` has had no release since 2021; its calls
+are few and thin, and a DACL it cannot decode reads as not private.
 
 ### The named pipe
 
@@ -1004,9 +1005,14 @@ so both ends check the other:
   closes a client whose process does not run as fleetd's user, or whose user cannot be read,
   before reading a frame, as it does a unix peer of another uid. The DACL keeps other users out
   already; this holds should a DACL ever not. Logs name such a peer `pipe pid N`.
-- The hub and `fleetd --stdio` read the server's process id and refuse a pipe whose server does
-  not run as their own user, `unreachable`, so a pipe another user made first cannot take their
-  requests.
+- The hub and `fleetd --stdio` read the pipe's owner from the handle they opened and refuse a
+  pipe owned by anyone but their own user, SYSTEM or the Administrators (who own what an elevated
+  fleetd creates), `unreachable`, so a pipe another user made first cannot take their requests.
+  They open it at the identification level, so no server, even one that holds the privilege to
+  impersonate, can act as them.
+- A client that connects and leaves before fleetd waits on its instance does not stop the next:
+  the instance it left is handed out as connected, found closed and dropped, and the next instance
+  already listens.
 
 TLS is unchanged on Windows. With `listen = "127.0.0.1:<port>"` it is the local option for a
 client that cannot reach the pipe, such as a harness under WSL, whose Linux is another machine to
@@ -1016,10 +1022,12 @@ to the pipe.
 ### Job Objects
 
 - Every dispatched session, job runner and git command runs in a Job Object that ends every
-  process in it once its last handle closes, and fleetd holds its only handle. Every process the
-  command starts joins it, and none can leave it, since fleetd allows no breakaway.
+  process in it once its last handle closes, and fleetd holds the handle. Every process the
+  command starts joins it, and fleetd allows no breakaway, so no process leaves it on its own
+  ([What fleet does not protect against](#what-fleet-does-not-protect-against)).
 - A process joins a job only once it has started, so a command must start nothing before then.
-  An agent therefore starts through fleetd's gate, as a runner does on every system: the gate
+  An agent and each git command of a job therefore start through fleetd's gate, as a runner does
+  on every system, and one whose job cannot be made does not run: the gate
   (`fleetd --exec-gated-stdin`) runs the agent as its child only once fleetd has put the gate in
   the job and written its word on the gate's stdin. The gate reads the word through a handle of
   its own, unbuffered, so the prompt after it reaches the agent whole, and exits with the agent's
@@ -1034,15 +1042,15 @@ to the pipe.
   job's lease and removes its checkout.
 - Every child gets a console of its own without a window (`CREATE_NO_WINDOW`), so it neither
   flashes one on the desktop nor receives the Ctrl+C typed at fleetd's console.
-- The hub's lease holder keeps the command it runs in a Job Object of its own, which Windows ends
-  once the holder is gone, however it ends: what the keeper does on Unix. It names no process
-  group in a renewal, which a Windows device refuses. Ctrl+C, Ctrl+Break or a closed console ends
-  the job, and the command reads as ended by Ctrl+C (`0xC000013A`), not as exiting 0.
+- The hub's lease holder, which runs a command for `harness lease run` under the harness's
+  keeper, is Unix's only, as the harness's ticks are. A Windows device refuses a process group
+  named in a renewal, since there is none it could watch.
 
 ### Files
 
 - `state_dir` and every directory fleetd creates get a protected DACL: full control for fleetd's
-  user and SYSTEM, which what is created inside inherits. Each mode check of [Files](#files) is a
+  user and SYSTEM, which what is created inside inherits. It is set on a handle to the new
+  directory opened without following a link, so a junction swapped in is refused, not restricted. Each mode check of [Files](#files) is a
   check of the owner and the DACL instead, made on the open handle: `state_dir`, the leases file,
   a job's record and `[tls] key`, and the hub's keys. The file must be owned by fleetd's user, or
   by SYSTEM or the Administrators, who own what an elevated process creates, and no entry of its
@@ -1059,24 +1067,34 @@ to the pipe.
 
 ### A process's identity
 
-A process's start time is its creation time in seconds since the Unix epoch, and the boot is
-`epoch-` and the machine's name. A creation time never repeats for a pid, across boots too, so the
-two name one process, and the name tells this machine's processes from another's. So a holder on
-the device is one that names `epoch-<name>` with the pid and creation time of a process that runs,
-which gets `gpu` and `cpu` leases, and a restart confirms a runner by its gate's pid and creation
-time. Without a boot clock the leases file is restored by the wall clock, as on macOS. The
+A process's start time is its creation time in seconds since the Unix epoch. A creation time never
+repeats for a pid, across boots too, so the two name one process, and the boot only has to tell
+this machine's processes from another's: it is `epoch-` and a random secret of 32 hex digits, kept
+in `<state_dir>/boot` with the boot time it was made at, and made again once the boot time has moved
+by more than a minute, as a reboot moves it. It is never reported, so no client elsewhere can name
+it; a holder on the device, which can read fleetd's state as its user, names it with the pid and
+creation time of a process that runs, and gets `gpu` and `cpu` leases. A restart confirms a runner
+by its gate's pid and creation time. Without a boot clock the leases file is restored by the wall clock, as on macOS. The
 working-directory check after the spawn and the rlimits are Linux's only.
 
 ### Paths and agents
 
 - fleetd reads `%APPDATA%\fleetd\fleetd.toml` and keeps its state in `%LOCALAPPDATA%\fleetd`;
   `disks` is `['C:\']` and `git` `C:\Program Files\Git\cmd\git.exe` by default.
+- A requested workdir is checked by its text before anything opens it: it must be a drive path,
+  `X:\…`, whose every component Windows reads as written, and within a root, compared in any
+  case, or it is `bad_request` or `forbidden`. Opening a share's path (`\\host\share`, or
+  `//host/share`, which the wire refuses on every OS) would offer the device user's credentials to
+  the host it names, and a device path (`\\.\pipe\x`) would open a device. Only then is it
+  canonicalized and checked again. A junction in a root that points to a share is followed, so the
+  roots must be writable only by trusted users, as on Unix.
 - A canonical path is a drive path: the `\\?\` prefix Windows gives it is dropped where the rest
-  names the same file, and any other, such as a network share, a component Windows reads as a
-  device or a path past 259 characters, is refused, at load for a root and `not_found` for a
-  workdir. A workdir must be absolute on Windows: `/work` is `bad_request` there.
+  names the same file, and any other, such as a path past 259 characters, is refused, at load for
+  a root and `not_found` for a workdir.
 - The sandbox copies `USERPROFILE`, Windows' `HOME`, and `SystemRoot`, without which Windows' own
-  libraries fail to load, besides `HOME` and `PATH`.
+  libraries fail to load, besides `HOME` and `PATH`, and sets `NoDefaultCurrentDirectoryInExePath`
+  for every child, so cmd.exe finds no program in the working directory before `PATH`: an npm
+  `.cmd` shim runs `node`, which a workdir could otherwise hold.
 - An agent CLI's `exe` may be its `.exe` or a `.cmd` shim, as npm installs one. A batch file runs
   through cmd.exe, which reads its arguments again, so fleetd refuses one an argument holding `%`,
   `!`, `^`, `&`, `|`, `<`, `>`, `(`, `)`, `"` or a control character: a fixed one at load, a

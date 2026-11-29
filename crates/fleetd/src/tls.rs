@@ -86,8 +86,9 @@ fn check_key_file(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// The DACL in place of the mode: the key's owner must be fleetd's user, and no entry may grant
-/// anyone else access.
+/// The DACL in place of the mode: the key's owner must be fleetd's user, SYSTEM or the
+/// Administrators, who own what an elevated process creates, and no entry may grant anyone else
+/// access.
 #[cfg(windows)]
 fn check_key_file(path: &Path) -> Result<(), ConfigError> {
     let fail = |e: std::io::Error| invalid("tls.key", format!("{}: {e}", path.display()));

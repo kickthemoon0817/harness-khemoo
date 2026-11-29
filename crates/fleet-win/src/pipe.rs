@@ -2,20 +2,22 @@
 //! one namespace for every user of the machine, with no directory to keep others out, so both
 //! ends check the other: the pipe's DACL lets only this user and SYSTEM open it, fleetd closes a
 //! client whose process is not this user's before reading a frame, and a client closes a pipe
-//! whose server is not this user's, one another user may have made first to catch fleet's
-//! clients.
+//! whose owner is not this user, one another user may have made first to catch fleet's clients,
+//! and lets no server act as it.
 
+use std::fs::OpenOptions;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::OwnedHandle;
 use std::time::Duration;
 
-use interprocess::ConnectWaitMode;
 use interprocess::os::windows::named_pipe::PipeListenerOptions;
 use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
 use interprocess::os::windows::named_pipe::tokio::{PipeListener, PipeStream};
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use widestring::U16CString;
 
-use crate::identity::{SYSTEM, me, same_user};
+use crate::identity::{SYSTEM, me};
 
 /// A connection over a pipe, either end.
 pub type Stream = PipeStream<Bytes, Bytes>;
@@ -24,6 +26,13 @@ pub type Stream = PipeStream<Bytes, Bytes>;
 pub const PREFIX: &str = r"\\.\pipe\";
 /// How long a client waits for a free instance of a pipe that has one but is busy.
 const BUSY_WAIT: Duration = Duration::from_secs(10);
+/// `ERROR_PIPE_BUSY`: every instance has a client.
+const ERROR_PIPE_BUSY: i32 = 231;
+/// The client end is read through tokio, which needs overlapped I/O.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+/// The server may learn who the client is, and never act as it: a server another user made, if
+/// one holds the privilege to impersonate, gets nothing of the client's rights.
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
 /// Whether `name` names a pipe on this machine: [`PREFIX`], then a name without a backslash,
 /// 256 characters in all at most, as Windows allows.
@@ -57,26 +66,50 @@ pub fn listen(name: &str) -> io::Result<Listener> {
 }
 
 impl Listener {
-    /// The next client, and its process id as Windows recorded it when it connected.
+    /// The next client, and its process id as Windows recorded it when it connected. A client
+    /// that connected and left before this waited on its instance does not stop the next: tokio
+    /// takes the instance it left (`ERROR_NO_DATA`) as connected, so it is handed out, its id
+    /// unreadable or its end closed, and dropped, and the next instance is already listening.
     pub async fn accept(&self) -> io::Result<(Stream, u32)> {
-        let stream = self.0.accept().await?;
-        let pid = stream.client_process_id()?;
-        Ok((stream, pid))
+        loop {
+            let stream = self.0.accept().await?;
+            if let Ok(pid) = stream.client_process_id() {
+                return Ok((stream, pid));
+            }
+        }
     }
 }
 
-/// Connects to pipe `name`, refusing it unless its server runs as this user.
+/// Connects to pipe `name`, refusing it unless the pipe is owned by this user, or SYSTEM or the
+/// Administrators, as one an elevated fleetd made is. The owner is read from the open handle,
+/// not from a process the server's id may name by then. The server may identify the client but
+/// never impersonate it.
 pub async fn connect(name: &str) -> io::Result<Stream> {
-    let stream =
-        Stream::connect_by_path_with_wait_mode(name, ConnectWaitMode::Timeout(BUSY_WAIT)).await?;
-    let server = stream.server_process_id()?;
-    if !same_user(server) {
+    let deadline = tokio::time::Instant::now() + BUSY_WAIT;
+    let file = loop {
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name);
+        match opened {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => break other?,
+        }
+    };
+    if let Some(why) = crate::acl::owner_not_mine(&file)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{name}: its server, process {server}, is not this user's"),
+            format!("{name}: the pipe {why}"),
         ));
     }
-    Ok(stream)
+    Ok(Stream::try_from(OwnedHandle::from(file))?)
 }
 
 #[cfg(test)]
@@ -84,6 +117,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::identity::same_user;
 
     fn name(what: &str) -> String {
         format!("{PREFIX}fleet-win-test-{what}-{}", std::process::id())
@@ -142,6 +176,31 @@ mod tests {
         let mut second = connect(&name).await.unwrap();
         let mut byte = [0u8; 1];
         second.read_exact(&mut byte).await.unwrap();
+        accepting.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_gone_before_accept_waits_does_not_wedge_the_pipe() {
+        let name = name("wedge");
+        let listener = listen(&name).unwrap();
+        // It connects to the one instance, and leaves before any accept waits on it.
+        drop(connect(&name).await.unwrap());
+        let accepting = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if stream.write_all(b"x").await.is_ok() && stream.flush().await.is_ok() {
+                    return;
+                }
+            }
+        });
+        let next = async {
+            let mut client = connect(&name).await.unwrap();
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(20), next)
+            .await
+            .expect("the next client was served");
         accepting.await.unwrap();
     }
 

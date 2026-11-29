@@ -478,6 +478,14 @@ fn a_windows_drive_path_is_absolute_but_not_a_relative_or_share_path() {
         r"work\repo",
         r"\\server\share\repo",
         r"1:\work",
+        "//attacker/share/x",
+        r"/\host\share",
+        "//host@80/x",
+        "//./pipe/x",
+        "//?/C:/x",
+        r"\\?\C:\x",
+        r"\\.\pipe\x",
+        "//srv/work",
     ] {
         assert_eq!(
             relative.parse::<Workdir>(),

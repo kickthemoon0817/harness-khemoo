@@ -497,6 +497,29 @@ impl Launch {
                 "the workdir is not an absolute path on this device",
             ));
         }
+        // Nothing is opened before the path is a drive path within the roots by its text alone:
+        // opening a share's path would offer this user's credentials to the host it names.
+        #[cfg(windows)]
+        {
+            let Some(asked) = drive_components(requested) else {
+                return Err(WireError::new(
+                    ErrorCode::BadRequest,
+                    "the workdir must be a drive path, such as C:\\work: fleetd opens no share, \
+                     device or \\\\?\\ path, nor a component Windows reads otherwise",
+                ));
+            };
+            let inside = self
+                .workdir_roots
+                .iter()
+                .filter_map(|r| drive_components(r))
+                .any(|root| asked.starts_with(&root));
+            if !inside {
+                return Err(WireError::new(
+                    ErrorCode::Forbidden,
+                    "the workdir is outside the adapter's workdir_roots",
+                ));
+            }
+        }
         let canonical = canonical(requested)
             .map_err(|_| WireError::new(ErrorCode::NotFound, "the workdir does not exist"))?;
         if !canonical.is_dir() {
@@ -573,32 +596,72 @@ fn win32_path(verbatim: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let device = |c: &str| {
-        let stem = c
-            .split('.')
-            .next()
-            .unwrap_or(c)
-            .trim_end()
-            .to_ascii_uppercase();
-        matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit())
-    };
-    let plain = |c: &str| {
-        !c.ends_with(['.', ' '])
-            && !c
-                .chars()
-                .any(|ch| ch.is_control() || "<>:\"/|?*".contains(ch))
-            && !device(c)
-    };
     rest[3..]
         .split('\\')
         .filter(|c| !c.is_empty())
-        .all(plain)
+        .all(win32_plain)
         .then(|| PathBuf::from(rest))
+}
+
+/// Whether Windows reads path component `c` as written: no device name such as `NUL`, no
+/// trailing dot or space it would drop, and none of the characters it gives a meaning, `:`
+/// among them, which would name a file's stream.
+#[cfg(windows)]
+fn win32_plain(c: &str) -> bool {
+    let stem = c
+        .split('.')
+        .next()
+        .unwrap_or(c)
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit());
+    !c.ends_with(['.', ' '])
+        && !c
+            .chars()
+            .any(|ch| ch.is_control() || "<>:\"/|?*".contains(ch))
+        && !device
+}
+
+/// `path`'s components, lower-cased and with `.` and `..` resolved by the text alone, when it is a drive
+/// path whose every component Windows reads as written; `None` for any other, such as a share
+/// (`\\host\share`), a device (`\\.\pipe\x`) or a `\\?\` path, which opening could
+/// reach over the network, offering the user's credentials to whatever host the path names, or
+/// open a device.
+#[cfg(windows)]
+fn drive_components(path: &Path) -> Option<Vec<String>> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return None;
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return None;
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut out = vec![format!("{}:", char::from(drive).to_ascii_lowercase())];
+    for part in parts {
+        match part {
+            Component::Normal(name) => {
+                let name = name.to_str().filter(|n| win32_plain(n))?;
+                out.push(name.to_lowercase());
+            }
+            Component::ParentDir => {
+                if out.len() > 1 {
+                    out.pop();
+                }
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Whether `exe` is a batch file, which Windows runs through cmd.exe, whose parser reads the
