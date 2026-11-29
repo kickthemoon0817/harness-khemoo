@@ -58,7 +58,7 @@ pub fn quiet_busy(resources: &[ResourceInfo]) -> bool {
 
 /// Whether work of `kind` stays off a device that is quiet: the kinds a quiet resource
 /// excludes by default. fleetd refuses whatever its own config excludes as well.
-fn kept_off_by_quiet(kind: ResourceKind) -> bool {
+pub fn kept_off_by_quiet(kind: ResourceKind) -> bool {
     matches!(kind, ResourceKind::Build | ResourceKind::Docker)
 }
 
@@ -93,6 +93,26 @@ pub async fn list(
     }
 }
 
+/// Whether a quiet request is at its `quiet_hosts_max`: as many of the devices placed on hold or
+/// wait for a quiet lease, this host's own counted with the rest.
+pub fn quiet_capped(probes: &[Probe<'_>], want: &Want) -> bool {
+    want.kind == ResourceKind::Quiet
+        && want
+            .quiet_hosts_max
+            .is_some_and(|max| probes.iter().filter(|p| quiet_busy(&p.resources)).count() >= max)
+}
+
+/// Whether `want` may go to the device `probe` answered for: not build or docker work to a quiet
+/// device, nor a quiet request at its cap to a device not quiet already.
+pub fn may_place(probe: &Probe<'_>, want: &Want, capped: bool) -> bool {
+    let quiet = quiet_busy(&probe.resources);
+    if quiet {
+        !kept_off_by_quiet(want.kind)
+    } else {
+        !capped
+    }
+}
+
 /// The order devices are asked in: those on this host first, then the least loaded per slot
 /// of the resources that match, ties broken at random so equal devices share the load. A
 /// device with no matching resource is left out, as is, for build and docker work, one that is
@@ -100,15 +120,11 @@ pub async fn list(
 /// already quiet are kept.
 pub fn rank(probes: &[Probe<'_>], want: &Want) -> Vec<usize> {
     let random = std::collections::hash_map::RandomState::new();
-    let capped = want.kind == ResourceKind::Quiet
-        && want
-            .quiet_hosts_max
-            .is_some_and(|max| probes.iter().filter(|p| quiet_busy(&p.resources)).count() >= max);
+    let capped = quiet_capped(probes, want);
     let mut scored: Vec<(bool, f64, u64, usize)> = probes
         .iter()
         .enumerate()
-        .filter(|(_, p)| !(kept_off_by_quiet(want.kind) && quiet_busy(&p.resources)))
-        .filter(|(_, p)| !capped || quiet_busy(&p.resources))
+        .filter(|(_, p)| may_place(p, want, capped))
         .filter_map(|(i, p)| {
             let matching: Vec<&ResourceInfo> = p
                 .resources
@@ -211,7 +227,15 @@ pub async fn acquire<'a>(
         let slice = (want.wait / 4).clamp(Duration::from_secs(1), WAIT_SLICE);
         match ask(device, timeouts, want, left.min(slice)).await {
             Ok(held) => return Ok(held),
-            Err(e) if e.code == ErrorCode::Busy => why = e,
+            Err(e) if e.code == ErrorCode::Busy => {
+                // A device that is busy at once, such as one resting a quiet requester, is not
+                // asked again in a tight loop.
+                why = e;
+                if started.elapsed() < RETRY {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(RETRY.min(left)).await;
+                }
+            }
             Err(e) => {
                 // Another device may serve it; a device that fails at once is not retried in
                 // a tight loop.

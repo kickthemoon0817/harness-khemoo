@@ -624,7 +624,17 @@ impl Leases {
             blocked_since: None,
         };
         if self.held_up(&st, &waiter) {
-            waiter.blocked_since = Some(now);
+            // From the request's first queueing, so one given up and queued again keeps its
+            // bound rather than starting a fresh one.
+            let quiet_wait = self.quiet_wait_of(&waiter.spec);
+            if since + quiet_wait <= now {
+                rest(&mut st, client.to_owned(), now + quiet_wait);
+                return Err(err(
+                    ErrorCode::Busy,
+                    "the work a quiet lease excludes did not end within quiet_wait_s",
+                ));
+            }
+            waiter.blocked_since = Some(since);
         }
         st.waiters.push(waiter);
         if quiet {
@@ -654,10 +664,25 @@ impl Leases {
         {
             seen.left = Some(now);
         }
-        // A quiet waiter gone may let the work it kept off the device start.
+        // A quiet waiter gone may let the work it kept off the device start; one that gave up
+        // while that work held it up rests, as one turned away does, so giving up and queueing
+        // again cannot keep the work off for longer.
         if waiter.spec.kind == fleet_proto::ResourceKind::Quiet {
+            if waiter.blocked_since.is_some() {
+                let quiet_wait = self.quiet_wait_of(&waiter.spec);
+                rest(&mut st, waiter.client.clone(), now + quiet_wait);
+            }
             self.serve_all(&mut st, now);
         }
+    }
+
+    /// The longest `quiet_wait_s` of the resources `spec` matches.
+    fn quiet_wait_of(&self, spec: &AcquireSpec) -> Duration {
+        (0..self.cfg.resources.len())
+            .filter(|&i| self.matches(i, spec))
+            .map(|i| self.resource(i).quiet_wait)
+            .max()
+            .unwrap_or_default()
     }
 
     /// What each resource holds now, in config order, for its records: its busy slots, the
@@ -901,13 +926,7 @@ impl Leases {
                 None
             };
         }
-        let quiet_wait = |w: &Waiter| {
-            (0..self.cfg.resources.len())
-                .filter(|&i| self.matches(i, &w.spec))
-                .map(|i| self.resource(i).quiet_wait)
-                .max()
-                .unwrap_or_default()
-        };
+        let quiet_wait = |w: &Waiter| self.quiet_wait_of(&w.spec);
         let (late, kept): (Vec<Waiter>, Vec<Waiter>) = waiters
             .into_iter()
             .partition(|w| w.blocked_since.is_some_and(|t| now >= t + quiet_wait(w)));

@@ -1004,6 +1004,8 @@ async fn a_quiet_lease_is_budgeted_and_rested_per_client_whatever_holder_it_name
     tick.send(&json!({"id": 1, "body": acquire("quiet", 101, "q1", 600)}))
         .await
         .unwrap();
+    // Requests on one connection are served concurrently; the first is queued first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     // One quiet lease a client at once, by default.
     tick.send(&json!({"id": 2, "body": acquire("quiet", 102, "q2", 600)}))
         .await
@@ -1093,4 +1095,81 @@ fn a_gate_runs_its_runner_only_once_told_to() {
     assert!(!ran.exists());
     assert!(run(b"go\n").success());
     assert!(ran.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_wait_given_up_and_queued_again_keeps_its_bound() {
+    let dir = TempDir::new();
+    let running = start(&config(&dir, QUIET)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire("build", 100, "b1", 0)}))
+        .await
+        .unwrap();
+    let _build = granted(&mut conn, 1).await.unwrap();
+    let mut tick = lease_conn(&running).await;
+    // Held up by the build, it gives up after a second, and asks again at once.
+    tick.send(&json!({"id": 1, "body": acquire("quiet", 101, "q1", 1)}))
+        .await
+        .unwrap();
+    assert_eq!(granted(&mut tick, 1).await.unwrap_err(), "busy");
+    tick.send(&json!({"id": 2, "body": acquire("quiet", 101, "q1", 60)}))
+        .await
+        .unwrap();
+    let asked = Instant::now();
+    assert_eq!(granted(&mut tick, 2).await.unwrap_err(), "busy");
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "refused at once, not waited"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replace_ref_a_job_plants_makes_no_strangers_commit_reachable() {
+    let dir = TempDir::new();
+    let stranger_script = "touch \"$FLEET_JOB_ARTIFACTS/pwned\"\n";
+    // The job splices the stranger's commit under its own with a replace ref in the shared
+    // clone, so it would look reachable from the allowed branch.
+    let plant = "gd=$(git rev-parse --git-common-dir)\n\
+                 git --git-dir=\"$gd\" fetch -q \"$SRC\" \"$STRANGER\"\n\
+                 spliced=$(git --git-dir=\"$gd\" commit-tree \"$(git rev-parse HEAD^{tree})\" -p \"$STRANGER\" -m x)\n\
+                 git --git-dir=\"$gd\" replace \"$(git rev-parse HEAD)\" \"$spliced\"\n\
+                 git --git-dir=\"$gd\" pack-refs --all\n";
+    let (src, commit) = repo(&dir, plant);
+    let stranger = commit_on(&src, "refs/pull/2/head", stranger_script);
+    let root = dir.mkdir("jobs");
+    let path = std::env::var("PATH").unwrap();
+    let extra = format!(
+        "env = {{ PATH = \"{}:{path}\", SRC = \"{}\", STRANGER = \"{stranger}\" }}",
+        git_path().parent().unwrap().display(),
+        src.display()
+    );
+    let running = start(&config(
+        &dir,
+        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, &extra)),
+    ))
+    .await;
+    let mut conn = lease_conn(&running).await;
+    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", "k1")).await;
+    let (out, _, end) = wait_job(&mut conn, 2, &job).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    let clone = root.canonicalize().unwrap().join("arm/clone.git");
+    let planted = Command::new(git_path())
+        .args(["for-each-ref", "refs/replace/"])
+        .current_dir(&clone)
+        .output()
+        .unwrap();
+    assert!(
+        !planted.stdout.is_empty(),
+        "the job planted its replace ref"
+    );
+    let (job, _) = submitted(&mut conn, 3, submit("arm", &stranger, "a", "k2")).await;
+    let (_, artifacts, end) = wait_job(&mut conn, 4, &job).await;
+    assert!(
+        matches!(&end.state, SessionState::Failed { message } if message.contains("allow_refs")),
+        "{:?}",
+        end.state
+    );
+    assert!(artifacts.is_empty(), "the stranger's commit never ran");
+    running.shutdown().await;
 }

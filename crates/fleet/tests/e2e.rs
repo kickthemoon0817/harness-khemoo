@@ -1147,6 +1147,7 @@ fn job_want(runner: &str, commit: &str, key: &str) -> fleet::job::JobWant {
         key: w.key,
         kind: fleet_proto::ResourceKind::Gpu,
         matches: Vec::new(),
+        quiet_hosts_max: None,
     }
 }
 
@@ -1164,7 +1165,7 @@ fn job_repo(dir: &Path) -> (PathBuf, String) {
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(
         repo.join("run.sh"),
-        "sleep 2\necho \"ran $1 on card $CUDA_VISIBLE_DEVICES\"\nprintf ok > \"$FLEET_JOB_ARTIFACTS/out.txt\"\n",
+        "[ \"$1\" = slow ] && sleep 20\nsleep 2\necho \"ran $1 on card $CUDA_VISIBLE_DEVICES\"\nprintf ok > \"$FLEET_JOB_ARTIFACTS/out.txt\"\n",
     )
     .unwrap();
     let git = |args: &[&str]| {
@@ -1292,5 +1293,130 @@ async fn two_jobs_go_to_two_free_cards_and_come_back_with_their_results() {
     }
     let table = run_fleet(&config, &["records"], b"", &[]).await;
     assert!(table.stdout.contains("gpu0  held"), "{}", table.stdout);
+    drop(daemons);
+}
+
+/// Two devices with a card and the runner each.
+async fn two_cards(dir: &TempDir) -> (Vec<Daemon>, PathBuf, String) {
+    let (repo, commit) = job_repo(dir.path());
+    let mut daemons = Vec::new();
+    let mut text = String::new();
+    for name in ["a", "b"] {
+        let root = dir.join(format!("jobs-{name}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let d = Daemon::start_with(
+            &dir.join(name),
+            &format!("dev-{name}"),
+            1,
+            None,
+            &card_and_runner(&repo, &root),
+            fleetd_bin(),
+        )
+        .await;
+        text += &local(name, &d);
+        daemons.push(d);
+    }
+    (daemons, write_config(dir.path(), &text), commit)
+}
+
+/// A job queued behind a long one on one device moves to a card that is free on another, and
+/// never runs where it was queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_job_moves_to_a_card_that_frees_elsewhere() {
+    let dir = TempDir::new();
+    let (daemons, config, commit) = two_cards(&dir).await;
+    let reg = registry(&config);
+    let all: Vec<_> = reg.devices.iter().collect();
+    let only_a: Vec<_> = reg
+        .devices
+        .iter()
+        .filter(|d| d.name.as_str() == "a")
+        .collect();
+    let mut slow = job_want("arm", &commit, "slow");
+    slow.params = fleet_proto::Labels::try_from(std::collections::BTreeMap::from([(
+        "arm".to_owned(),
+        "slow".to_owned(),
+    )]))
+    .unwrap();
+    let long = fleet::job::submit(&only_a, reg.timeouts, &slow)
+        .await
+        .unwrap();
+    let mut queued_want = job_want("arm", &commit, "queued");
+    queued_want.holder.issue = Some(8);
+    let queued = fleet::job::submit(&only_a, reg.timeouts, &queued_want)
+        .await
+        .unwrap();
+    assert_eq!(queued.device.name.as_str(), "a");
+    let started = std::time::Instant::now();
+    let moved = fleet::job::replace(
+        &all,
+        reg.timeouts,
+        queued.device,
+        &queued.job,
+        &queued.token,
+        &queued_want,
+    )
+    .await
+    .unwrap()
+    .expect("moved to the free card");
+    assert_eq!(moved.device.name.as_str(), "b");
+    let outcome = fleet::job::wait(moved.device, reg.timeouts, &moved.job)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.end.state,
+        fleet_proto::SessionState::Exited { code: 0 }
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it did not wait for the long job"
+    );
+    let left = fleet::job::status(
+        queued.device,
+        reg.timeouts,
+        &queued.job,
+        fleet_proto::Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(left.state, Some(fleet_proto::SessionState::Cancelled {}));
+    assert_eq!(left.started_at, None, "it never ran where it was queued");
+    // A running job stays where it is.
+    assert!(
+        fleet::job::replace(
+            &all,
+            reg.timeouts,
+            long.device,
+            &long.job,
+            &long.token,
+            &slow
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    drop(daemons);
+}
+
+/// A quiet runner's job keeps to QUIET_HOSTS_MAX as a quiet lease does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_job_keeps_to_the_quiet_hosts_cap() {
+    let dir = TempDir::new();
+    let (daemons, config, commit) = two_cards(&dir).await;
+    let reg = registry(&config);
+    let all: Vec<_> = reg.devices.iter().collect();
+    let mut want = job_want("arm", &commit, "q");
+    want.kind = fleet_proto::ResourceKind::Quiet;
+    want.quiet_hosts_max = Some(0);
+    let refused = fleet::job::submit(&all, reg.timeouts, &want)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code.as_str(), "busy", "{refused:?}");
+    assert!(
+        refused.message.contains("QUIET_HOSTS_MAX"),
+        "{}",
+        refused.message
+    );
     drop(daemons);
 }

@@ -142,6 +142,10 @@ pub async fn leases(devices: &[&Device], timeouts: Timeouts, now: u64, role: Rol
 /// The most pages of samples read from one device for one window: far more than a day at a
 /// second's interval for a few resources, so a device that keeps answering cannot hold the hub.
 const MAX_RECORD_PAGES: usize = 128;
+/// The most samples, and distinct resources and runners, kept of one device's read: far more than
+/// an honest device's day, so a device cannot make the hub hold what it likes.
+const MAX_SAMPLES: usize = 500_000;
+const MAX_NAMES: usize = 256;
 /// How far past the hub's clock a sample may be dated, for devices whose clocks drift.
 const CLOCK_SLACK_S: u64 = 300;
 
@@ -217,8 +221,28 @@ async fn samples(
                 }),
         );
         from = last.saturating_add(1);
+        few_names(&all)?;
+        if all.len() >= MAX_SAMPLES {
+            all.truncate(MAX_SAMPLES);
+            break;
+        }
     }
     Ok(all)
+}
+
+/// Refuses samples that name more than [`MAX_NAMES`] resources or runners.
+fn few_names(samples: &[ResourceSample]) -> Result<(), WireError> {
+    let resources: std::collections::BTreeSet<&ResourceName> =
+        samples.iter().map(|s| &s.resource).collect();
+    let runners: std::collections::BTreeSet<&fleet_proto::RunnerName> =
+        samples.iter().flat_map(|s| &s.runners).collect();
+    if resources.len() > MAX_NAMES || runners.len() > MAX_NAMES {
+        return Err(WireError::new(
+            ErrorCode::Protocol,
+            format!("the device sent more than {MAX_NAMES} resources or runners"),
+        ));
+    }
+    Ok(())
 }
 
 /// Each resource's busy time from its samples, in name order. A sample counts until the next,
@@ -413,6 +437,32 @@ mod tests {
         assert_eq!(r.held_s, 5 + 5 + 2);
         assert_eq!(r.used_s, Some(5 + 10));
         assert_eq!(r.runners.get("arm"), Some(&10));
+    }
+
+    #[test]
+    fn a_device_naming_too_many_resources_or_runners_is_refused() {
+        let named = |n: usize, runner: bool| -> Vec<ResourceSample> {
+            (0..n)
+                .map(|i| ResourceSample {
+                    resource: if runner {
+                        "r0".to_owned()
+                    } else {
+                        format!("r{i}")
+                    }
+                    .parse()
+                    .unwrap(),
+                    runners: if runner {
+                        vec![format!("x{i}").parse().unwrap()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..sample(0, 0, None, None)
+                })
+                .collect()
+        };
+        assert!(few_names(&named(MAX_NAMES, false)).is_ok());
+        assert!(few_names(&named(MAX_NAMES + 1, false)).is_err());
+        assert!(few_names(&named(MAX_NAMES + 1, true)).is_err());
     }
 
     #[test]

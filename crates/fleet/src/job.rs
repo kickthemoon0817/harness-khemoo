@@ -17,7 +17,7 @@ use fleet_proto::{
 use tokio::time::timeout;
 
 use crate::client::unexpected;
-use crate::lease::{self, Probe, Want, is_local, quiet_busy};
+use crate::lease::{self, Probe, Want, is_local};
 use crate::mux::Mux;
 use crate::registry::{Device, Timeouts};
 
@@ -41,6 +41,60 @@ pub struct JobWant {
     /// runner decides what it runs on.
     pub kind: ResourceKind,
     pub matches: Vec<LabelMatch>,
+    /// For a quiet runner's job, the fleet's `QUIET_HOSTS_MAX`, as for a quiet lease.
+    pub quiet_hosts_max: Option<usize>,
+}
+
+impl JobWant {
+    /// The lease this job's placement is ranked as.
+    fn placing(&self) -> Want {
+        Want {
+            kind: self.kind,
+            matches: self.matches.clone(),
+            holder: self.holder.clone(),
+            priority: self.priority,
+            key: self.key.clone(),
+            wait: Duration::ZERO,
+            quiet_hosts_max: self.quiet_hosts_max,
+        }
+    }
+
+    fn spec(&self) -> JobSpec {
+        JobSpec {
+            runner: self.runner.clone(),
+            params: self.params.clone(),
+            commit: self.commit.clone(),
+            deadline: self.deadline,
+            holder: self.holder.clone(),
+            priority: self.priority,
+            key: self.key.clone(),
+        }
+    }
+}
+
+/// The devices of `devices` that answer for their resources, but `except`.
+async fn probe<'a>(
+    devices: &[&'a Device],
+    timeouts: Timeouts,
+    except: Option<&Device>,
+    why: &mut WireError,
+) -> Vec<Probe<'a>> {
+    let mut probes = Vec::new();
+    for &device in devices
+        .iter()
+        .filter(|d| is_local(d) || d.auto)
+        .filter(|d| except.is_none_or(|e| e.name != d.name))
+    {
+        match lease::list(device, timeouts, Role::Monitor).await {
+            Ok((resources, _)) => probes.push(Probe {
+                device,
+                local: is_local(device),
+                resources,
+            }),
+            Err(e) => *why = e,
+        }
+    }
+    probes
 }
 
 /// A job a device queued.
@@ -72,43 +126,27 @@ pub async fn submit<'a>(
         ErrorCode::NotFound,
         format!("no device has runner {}", want.runner),
     );
-    let mut probes = Vec::new();
-    for &device in devices.iter().filter(|d| is_local(d) || d.auto) {
-        match lease::list(device, timeouts, Role::Monitor).await {
-            Ok((resources, _)) => probes.push(Probe {
-                device,
-                local: is_local(device),
-                resources,
-            }),
-            Err(e) => why = e,
-        }
+    let probes = probe(devices, timeouts, None, &mut why).await;
+    let placing = want.placing();
+    let capped = lease::quiet_capped(&probes, &placing);
+    if capped
+        && probes
+            .iter()
+            .all(|p| !lease::may_place(p, &placing, capped))
+    {
+        return Err(WireError::new(
+            ErrorCode::Busy,
+            "QUIET_HOSTS_MAX hosts are quiet already",
+        ));
     }
-    let placing = Want {
-        kind: want.kind,
-        matches: want.matches.clone(),
-        holder: want.holder.clone(),
-        priority: want.priority,
-        key: want.key.clone(),
-        wait: Duration::ZERO,
-        quiet_hosts_max: None,
-    };
     let mut order = lease::rank(&probes, &placing);
-    let kept_off = matches!(want.kind, ResourceKind::Build | ResourceKind::Docker);
     order.extend(
         (0..probes.len())
             .filter(|i| !order.contains(i))
-            .filter(|&i| !(kept_off && quiet_busy(&probes[i].resources)))
+            .filter(|&i| lease::may_place(&probes[i], &placing, capped))
             .collect::<Vec<_>>(),
     );
-    let spec = JobSpec {
-        runner: want.runner.clone(),
-        params: want.params.clone(),
-        commit: want.commit.clone(),
-        deadline: want.deadline,
-        holder: want.holder.clone(),
-        priority: want.priority,
-        key: want.key.clone(),
-    };
+    let spec = want.spec();
     'devices: for i in order {
         let device = probes[i].device;
         // Once a submit has been sent the device may have queued it, so a lost answer is asked
@@ -144,6 +182,54 @@ pub async fn submit<'a>(
         return Err(lost_answer(device, &why));
     }
     Err(why)
+}
+
+/// Moves a job still queued on `current` to another device that has a matching slot free now,
+/// so a card that frees elsewhere takes it rather than it waiting behind work here. The job is
+/// cancelled on `current` first, so it never runs twice, and submitted elsewhere with the same
+/// key. A job that started in the instant before the cancel is stopped and runs again there.
+/// `None` when it stays: started, ended, or with no free slot elsewhere.
+pub async fn replace<'a>(
+    devices: &[&'a Device],
+    timeouts: Timeouts,
+    current: &Device,
+    job: &JobId,
+    token: &HolderToken,
+    want: &JobWant,
+) -> Result<Option<Submitted<'a>>, WireError> {
+    let info = status(current, timeouts, job, Role::Lease).await?;
+    if info.phase != fleet_proto::JobPhase::Queued {
+        return Ok(None);
+    }
+    let mut why = WireError::new(ErrorCode::NotFound, "no device answered");
+    let probes = probe(devices, timeouts, Some(current), &mut why).await;
+    let placing = want.placing();
+    let capped = lease::quiet_capped(&probes, &placing);
+    let free = |p: &Probe<'_>| {
+        lease::may_place(p, &placing, capped)
+            && p.resources.iter().any(|r| {
+                r.kind == want.kind
+                    && r.accepts(&want.matches)
+                    && r.held < r.slots
+                    && r.waiting == 0
+            })
+    };
+    let Some(target) = probes.iter().find(|p| free(p)) else {
+        return Ok(None);
+    };
+    cancel(current, timeouts, job, token).await?;
+    let mux = Mux::connect(target.device, timeouts, Role::Lease).await?;
+    match mux
+        .call(RequestBody::JobSubmit(want.spec()), timeouts.request)
+        .await?
+    {
+        ResponseBody::Submitted { job, token } => Ok(Some(Submitted {
+            device: target.device,
+            job,
+            token,
+        })),
+        other => Err(unexpected(&other)),
+    }
 }
 
 /// How many times a submit whose answer was lost is sent to its device.

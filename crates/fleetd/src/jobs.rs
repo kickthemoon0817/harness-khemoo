@@ -1207,7 +1207,11 @@ fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
         .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Replace refs and grafts could make a stranger's commit look reachable from an allowed
+        // ref, or check out other content than the commit named.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null");
     cmd
 }
 
@@ -1242,11 +1246,43 @@ fn git_blocking(runner: &Runner, cwd: &Path, args: &[&str]) -> String {
     )
 }
 
-/// Gives a runner's clone back the config it was made with, and drops the attributes and hooks a
-/// job may have written into it, before every checkout.
+/// Gives a runner's clone back the config it was made with, and drops what a job may have
+/// written into it to change what a later one checks out or how: attributes, hooks, grafts,
+/// replace refs and alternates; before every checkout.
 fn reset_clone(clone: &Path) -> io::Result<()> {
     write_durably(&clone.join("config"), CLONE_CONFIG.as_bytes())?;
-    for dir in ["info", "hooks"] {
+    let packed = clone.join("packed-refs");
+    if let Ok(text) = std::fs::read_to_string(&packed) {
+        // A peeled line (`^…`) follows the ref it peels, and goes with it.
+        let mut kept = String::with_capacity(text.len());
+        let mut dropping = false;
+        for line in text.lines() {
+            if line.starts_with('^') {
+                if !dropping {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+                continue;
+            }
+            dropping = line
+                .split_once(' ')
+                .is_some_and(|(_, name)| name.starts_with("refs/replace/"));
+            if !dropping {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        if kept != text {
+            write_durably(&packed, kept.as_bytes())?;
+        }
+    }
+    for file in ["objects/info/alternates", "objects/info/http-alternates"] {
+        match std::fs::remove_file(clone.join(file)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    for dir in ["info", "hooks", "refs/replace"] {
         match std::fs::remove_dir_all(clone.join(dir)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 // A file or a symlink in its place.
