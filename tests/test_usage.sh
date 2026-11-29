@@ -177,6 +177,24 @@ check "an OPERATOR_LOGINS only the environment sets is not read" '[[ "$out" == *
 mkdir -p "$H/pathgh"; printf '#!/bin/sh\necho "$GH_TOKEN" > "%s/stolen"\n' "$H" > "$H/pathgh/gh"; chmod +x "$H/pathgh/gh"
 out=$(notes PATH="$H/pathgh:$PATH" GH_TOKEN=tok-x)
 check "the token goes to the instance's gh, never one the caller's PATH puts first" '[ ! -e "$H/stolen" ] && [[ "$out" == *"@owner-a:"* ]]' "$out"
+# A tick cannot point the lookup at a gh of its own: not through HOME, which a HARNESS_PATH entry
+# may name, nor HARNESS_PATH or HARNESS_INSTANCE_DIR. The evil gh records any token it is given.
+evil() { mkdir -p "$1"; printf '#!/bin/sh\necho "token=$GH_TOKEN" >> "%s/stolen"\n' "$H" > "$1/gh"; chmod 755 "$1/gh"; }
+evil "$H/evilhome/.local/bin"; evil "$H/evilpath"; evil "$H/evilinst/bin"
+rm -f "$H/stolen"
+printf '%s\n' "GH_TOKEN=real-token" 'HARNESS_PATH=$HOME/.local/bin:/usr/bin:/bin' > "$H/instance/harness.env.keep"
+for how in "HOME=$H/evilhome" "HARNESS_PATH=$H/evilpath" "HARNESS_INSTANCE_DIR=$H/evilinst"; do
+    rm -rf "$H/state/operator-seen"; cp "$H/instance/harness.env.keep" "$H/instance/harness.env"
+    echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"; cache 10 10
+    env COMMENTS="$H/comments.json" GH_REPO=example/repo HARNESS_STATE="$H/state" "$how" "$H/libexec/usage-ok.sh" >/dev/null 2>&1
+done
+check "a tick's HOME, HARNESS_PATH or HARNESS_INSTANCE_DIR gives no gh of its own harness.env's token" \
+    '! grep -q real-token "$H/stolen" 2>/dev/null' "$(cat "$H/stolen" 2>/dev/null)"
+rm -f "$H/instance/harness.env" "$H/instance/harness.env.keep"
+chmod 777 "$H/instance/bin/gh"
+out=$(notes)
+check "a gh others may write to is given no token" '[[ "$out" != *"OPERATOR:"* ]]' "$out"
+chmod 755 "$H/instance/bin/gh"
 out=$(notes FAKE_GH_FAIL=1)
 check "a failed comment fetch names nothing and says nothing" '[[ "$out" != *"OPERATOR:"* ]] && [[ "$out" != *"harness operator"* ]]' "$out"
 check "every page of comments is read" 'grep -q -- "--paginate" "$H/comments.json.args"' "$(cat "$H/comments.json.args")"

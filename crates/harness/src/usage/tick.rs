@@ -210,25 +210,15 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     .map(str::to_owned)
     .to_vec();
     // The instance's bin/ first, as the scripts run gh; the token reaches gh alone.
-    // gh gets harness.env's token, so it is found where the launcher's scripts find it: the
-    // instance's bin/, then HARNESS_PATH, never the PATH the tick's shell may have changed.
-    let instance_bin = crate::config::instance_dir(config.home(), &env_nonempty).join("bin");
-    let harness_path = config.get("HARNESS_PATH").unwrap_or_else(|| {
-        let home = env_nonempty("HOME").unwrap_or_default();
-        format!("{home}/.local/bin:/usr/local/bin:/usr/bin:/bin")
-    });
-    let path = std::env::join_paths(
-        std::iter::once(instance_bin).chain(std::env::split_paths(&harness_path)),
-    )
-    .map(|path| path.to_string_lossy().into_owned())
-    .unwrap_or_default();
-    let environment = Environment::Inherit(vec![
-        (
-            "GH_TOKEN".to_owned(),
-            config.get("GH_TOKEN").unwrap_or_default(),
-        ),
-        ("PATH".to_owned(), path),
-    ]);
+    let Some(gh) = trusted_gh(config) else {
+        return;
+    };
+    let mut argv = argv;
+    argv[0] = gh.display().to_string();
+    let environment = Environment::Inherit(vec![(
+        "GH_TOKEN".to_owned(),
+        config.get("GH_TOKEN").unwrap_or_default(),
+    )]);
     let Ok(output) = command::run(&argv, environment, GH_TIMEOUT, MAX_OUTPUT_BYTES) else {
         return;
     };
@@ -267,6 +257,41 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     for line in lines {
         println!("  {line}");
     }
+}
+
+/// Where none is set, the directories a system's own gh is installed in.
+const SYSTEM_PATH: &str = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin";
+
+/// The gh that may be handed harness.env's token: the first on the `bin/` of the instance that
+/// harness.env lives in, then harness.env's `HARNESS_PATH`, else [`SYSTEM_PATH`]. Nothing of the
+/// tick's environment picks it: neither its `PATH`, its `HARNESS_PATH` nor its `HOME`, so a
+/// `HARNESS_PATH` entry that names `$HOME` or any other variable is passed over. It must be a
+/// regular file of this user or root that no one else may write to.
+fn trusted_gh(config: &Config) -> Option<PathBuf> {
+    let instance_bin = config.path().parent()?.join("bin");
+    let path = config.file_raw("HARNESS_PATH").unwrap_or(SYSTEM_PATH);
+    std::iter::once(instance_bin)
+        .chain(
+            path.split(':')
+                .filter(|entry| entry.starts_with('/') && !entry.contains('$'))
+                .map(PathBuf::from),
+        )
+        .map(|dir| dir.join("gh"))
+        .find(|gh| gh.is_absolute() && std::fs::metadata(gh).is_ok_and(|meta| trusted(&meta)))
+}
+
+#[cfg(unix)]
+fn trusted(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file()
+        && (meta.uid() == 0 || crate::os::owned_by_me(meta))
+        && !crate::os::others_may_write(meta)
+}
+
+/// Windows' ACLs are not read here, so no gh is trusted with the token there.
+#[cfg(not(unix))]
+fn trusted(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// The supervisor's notes on this tick's issue, and a stop it named this tick in, each once per

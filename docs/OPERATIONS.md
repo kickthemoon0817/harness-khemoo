@@ -192,8 +192,11 @@ The tools keep the scripts' output, exit codes and record formats, with these de
 - `harness usage check` reads harness.env itself, as the sourcing script did: a key the file
   assigns wins over the environment's. Its values are read, not sourced, so only `$HARNESS_HOME`,
   `$HARNESS_INSTANCE_DIR`, `$HARNESS_BIN`, `$HOME` and a leading `~/` expand in them.
-  `OPERATOR_LOGINS` comes from harness.env only, and `gh` is found on the instance's `bin/` and
-  `HARNESS_PATH`, not the tick's `PATH`.
+  `OPERATOR_LOGINS` comes from harness.env only. The `gh` that gets harness.env's `GH_TOKEN` is
+  the first on the `bin/` of the instance that harness.env is in, then harness.env's own
+  `HARNESS_PATH` (an entry naming `$HOME` or another variable is passed over), else
+  `/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin`; it must be a regular file of this user or root
+  that no one else may write to. Nothing in the tick's environment picks it.
 - Error messages on stderr are worded for the subcommands (`ERROR: no tick … call harness claim
   from the tick's own shell`).
 

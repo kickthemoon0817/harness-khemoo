@@ -379,6 +379,16 @@ impl Config {
         &self.home
     }
 
+    /// The harness.env this read.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// harness.env's value of `key` as written, nothing expanded.
+    pub fn file_raw(&self, key: &str) -> Option<&str> {
+        self.file.get(key).map(String::as_str)
+    }
+
     /// harness.env's value of `key`, expanded, when it sets one that is not empty.
     pub fn file(&self, key: &str) -> Option<String> {
         let raw = self.file.get(key).filter(|value| !value.is_empty())?;
