@@ -89,10 +89,11 @@ settle() {
         sleep 0.05; n=$((n + 1))
     done
 }
-# Waits until $1 ticks are recorded live in all the projects' slot files.
+# Waits until $1 ticks have started, across both projects: a slot file alone may still hold only
+# the place its runner took for the tick.
 live() {
     local n=0
-    while [ "$(cat "$P"/*/state/locks/slot*.tick 2>/dev/null | wc -l | tr -d ' ')" -lt "$1" ] && [ "$n" -lt 400 ]; do
+    while [ "$(ls "$H/seen" | grep -c '^[ab]\.[0-9]')" -lt "$1" ] && [ "$n" -lt 400 ]; do
         sleep 0.05; n=$((n + 1))
     done
 }
