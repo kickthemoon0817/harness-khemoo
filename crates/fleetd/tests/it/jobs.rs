@@ -683,7 +683,19 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     first.shutdown().await;
 
     let second = start(&toml).await;
-    assert!(!crate::support::alive(pid), "the job's runner was stopped");
+    // Without /proc nothing confirms the group is the runner's, so it is not signalled.
+    if cfg!(target_os = "linux") {
+        assert!(!crate::support::alive(pid), "the job's runner was stopped");
+    } else {
+        assert!(
+            crate::support::alive(pid),
+            "an unconfirmed group is left alone"
+        );
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::Signal::KILL,
+        );
+    }
     let mut conn = lease_conn(&second).await;
     let info = status(&mut conn, 1, &job).await;
     assert!(
@@ -697,4 +709,33 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     };
     assert_eq!(resources[0].held, 0);
     second.shutdown().await;
+
+    // A record from another boot names a group that is no longer the runner's.
+    let third = start(&toml).await;
+    let mut conn = lease_conn(&third).await;
+    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "b", "k2")).await;
+    let pid_file = dir.join(&format!("state/jobs/{job}/artifacts/pid"));
+    crate::support::eventually("the job runs", || pid_file.exists()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(conn);
+    third.shutdown().await;
+    let record = dir.join(&format!("state/jobs/{job}/job.json"));
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    rec["boot"] = json!("another-boot");
+    std::fs::write(&record, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let fourth = start(&toml).await;
+    assert!(
+        crate::support::alive(pid),
+        "a group from another boot is not signalled"
+    );
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid).unwrap(),
+        rustix::process::Signal::KILL,
+    );
+    fourth.shutdown().await;
 }

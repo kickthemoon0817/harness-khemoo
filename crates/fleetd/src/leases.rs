@@ -584,6 +584,10 @@ impl Leases {
         // Counted from the request's first queueing, so a wait placed again keeps its bound.
         let until = quiet.then(|| since + quiet_wait);
         if until.is_some_and(|t| t <= now) {
+            // Forgotten, as a request served is: the rest keeps the holder off meanwhile.
+            if let Some(of) = st.first_seen.get_mut(client) {
+                of.remove(&Request::of(&spec));
+            }
             rest(&mut st, tick, now + quiet_wait);
             return Err(err(
                 ErrorCode::Busy,

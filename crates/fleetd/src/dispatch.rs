@@ -660,7 +660,7 @@ pub(crate) fn start_ticks(_pid: Pid) -> Option<u64> {
 
 /// This boot's id: start times count from boot, so a file a crash left behind must not match a
 /// process of the next one.
-fn boot_id() -> Option<String> {
+pub(crate) fn boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
         .map(|id| id.trim().to_owned())

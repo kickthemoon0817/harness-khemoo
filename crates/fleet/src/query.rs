@@ -200,20 +200,22 @@ async fn samples(
         let Some(last) = page.last().map(|s| s.at) else {
             break;
         };
-        if page
-            .iter()
-            .any(|s| s.at < from || s.at > now.saturating_add(CLOCK_SLACK_S))
-        {
+        if page.iter().any(|s| s.at < from) {
             return Err(WireError::new(
                 ErrorCode::Protocol,
-                "the device sent samples from outside the time asked",
+                "the device sent samples from before the time asked",
             ));
         }
-        // The holders are not reported, and would hold the most memory.
-        all.extend(page.into_iter().map(|s| ResourceSample {
-            holders: Vec::new(),
-            ..s
-        }));
+        // A sample dated past the hub's clock is left out, so a device whose clock runs fast
+        // keeps the rest; the holders are not reported, and would hold the most memory.
+        all.extend(
+            page.into_iter()
+                .filter(|s| s.at <= now.saturating_add(CLOCK_SLACK_S))
+                .map(|s| ResourceSample {
+                    holders: Vec::new(),
+                    ..s
+                }),
+        );
         from = last.saturating_add(1);
     }
     Ok(all)

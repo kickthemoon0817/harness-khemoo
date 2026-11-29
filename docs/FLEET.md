@@ -390,9 +390,12 @@ without `[resources]` answers `records` so, as a fleetd before them does.
   resource and slot that ran it. Ended jobs are kept for `session_retention_s`, and at most the
   newest 1024.
 - **Restarts.** A job fleetd finds queued or running when it starts becomes `failed`, `fleetd
-  restarted while the job ran`: its runner's process group is stopped first, and its lease is
-  given back. The group is recorded, synced, before the runner can do anything under the lease; a
-  runner whose group cannot be recorded is stopped at once.
+  restarted while the job ran`, and its lease is given back. Its runner's process group, recorded
+  and synced with its leader's start time and the boot it counts from before the runner can do
+  anything under the lease, is stopped first when `/proc` confirms it is still the runner's: the
+  same boot, and its leader running with that start time or gone. A group that cannot be
+  confirmed, as on a device without `/proc`, is not signalled. A runner whose group cannot be
+  recorded is stopped at once.
 
 `records` with `since` (Unix seconds) answers the samples taken at `since` or later, in time
 order, as many as fit one frame, ending only between two sampling times, so a reader asks again
@@ -773,9 +776,10 @@ adapter, and everything a job brings with it is data:
   `FLEET_RUNNER`, which no table overrides. fleetd checks the child's working directory against
   `workdir_root` right after the spawn on Linux, sets `RLIMIT_CORE` 0 and `RLIMIT_NOFILE` to the
   runner's `rlimit_nofile`, and stops the group, TERM and then KILL, on its timeout, a cancel or a
-  lost lease, and whatever is left of it when the runner exits. On a device with `/proc` the job's
-  lease records the runner's group, so, as for a tick's command, its slot stays held while the
-  group runs, past a renewal that came too late, for at most one TTL.
+  lost lease, and whatever is left of it when the runner exits. The job's lease records the
+  runner's group, so, as for a tick's command, its slot stays held while the group runs, past a
+  renewal that came too late, for at most one TTL; without `/proc`, while any group of that id
+  runs.
 - **Output is bounded.** git's output and the child's go to `<state_dir>/jobs/<id>/output.log`
   (mode 0600) up to the runner's `log_max_bytes`, as a session's log does. Artifacts are the regular
   files directly in `FLEET_JOB_ARTIFACTS` (`<state_dir>/jobs/<id>/artifacts`) whose names are
@@ -889,9 +893,9 @@ A lease must never have two holders, nor outlive its holder.
   shape and its commit from running anything during the fetch and checkout, not the code from
   doing what fleetd's user may. Grant `job_submit`, the `lease` role, as such, give runners only
   repositories whose branches trusted ticks push, and keep `workdir_root` to fleetd's user.
-- A reused process group on a device without `/proc`, such as macOS: with no start time to tell a
-  job's runner group from another of fleetd's user's that took its id while fleetd was down, a
-  restart stops whatever group has it.
+- A job's runner after fleetd restarted on a device without `/proc`, such as macOS: with nothing
+  to confirm its group is still the runner's, it is not signalled, though its slot is freed, so it
+  can run beside the slot's next holder until it ends.
 - Two hubs placing quiet leases at once: `QUIET_HOSTS_MAX` is checked by each hub before it asks,
   so two asking together can pass it briefly.
 - Certificate revocation beyond `revoked_serials`, which fleetd checks against the client's leaf

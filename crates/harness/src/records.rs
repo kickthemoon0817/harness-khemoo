@@ -229,13 +229,23 @@ mod tests {
     fn records_append_by_day_read_back_and_old_days_are_forgotten() {
         let state = std::env::temp_dir().join(format!("harness-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
-        let now = 1_764_374_400 + 3600;
+        let now = super::now();
         let old = now - KEEP_DAYS * DAY;
         append(&state, &record(old, Of::Lease, "gpu", Some(1), 1, 1));
         append(&state, &record(now - DAY, Of::Lease, "gpu", Some(1), 2, 30));
         append(&state, &record(now, Of::Job, "gpu", Some(2), 5, 60));
         append(&state, &record(now, Of::Lease, "gpu", Some(1), 0, 40));
         assert!(!dir(&state).join(format!("{}.jsonl", date(old))).exists());
+        // A record dated far ahead forgets nothing: the days kept count from this host's clock.
+        append(
+            &state,
+            &record(now + 400 * DAY, Of::Lease, "gpu", None, 0, 0),
+        );
+        assert!(
+            dir(&state)
+                .join(format!("{}.jsonl", date(now - DAY)))
+                .exists()
+        );
         let days = read(&state, now, 2);
         assert_eq!(days.len(), 2);
         assert_eq!(days[0].1.len(), 1);

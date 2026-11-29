@@ -93,6 +93,9 @@ struct Rec {
     /// The runner's process group and its leader's start time where `/proc` gives one, so a
     /// restart can stop it.
     group: Option<(u32, Option<u64>)>,
+    /// The boot that start time counts from.
+    #[serde(default)]
+    boot: Option<String>,
 }
 
 impl Rec {
@@ -160,7 +163,7 @@ impl Jobs {
             };
             if rec.state.is_none() {
                 if let Some((pgid, start)) = rec.group {
-                    stop_stale_group(pgid, start, jobs.cfg.kill_grace);
+                    stop_stale_group(pgid, start, rec.boot.as_deref(), jobs.cfg.kill_grace);
                 }
                 if let Some((lease, token)) = rec.lease.take() {
                     let _ = jobs.leases.release(&lease, &token, Instant::now());
@@ -302,6 +305,7 @@ impl Jobs {
             record: None,
             lease: None,
             group: None,
+            boot: None,
         };
         // In the queue before the answer, so its place counts from its submission.
         let acquired = match self.leases.acquire_job(acquire, client, Instant::now()) {
@@ -809,8 +813,12 @@ impl Jobs {
         let start = dispatch::start_ticks(pgid);
         // Without a record of its group a restart could not stop the runner, and would free its
         // slot under it.
+        let boot = dispatch::boot_id();
         if !self
-            .update(id, move |r| r.group = Some((leader, start)))
+            .update(id, move |r| {
+                r.group = Some((leader, start));
+                r.boot = boot;
+            })
             .await
         {
             let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
@@ -819,14 +827,14 @@ impl Jobs {
                 message: "could not record the runner's process group".to_owned(),
             };
         }
-        if let Some(start) = start {
-            let leases = Arc::clone(&self.leases);
-            let (lease, token) = (grant.lease.clone(), grant.token.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                leases.set_job_group(&lease, &token, leader, start, Instant::now())
-            })
-            .await;
-        }
+        // Without /proc there is no start time, and the slot is kept while any group of that id
+        // runs: holding it too long is bounded, and signals nothing.
+        let leases = Arc::clone(&self.leases);
+        let (lease, token) = (grant.lease.clone(), grant.token.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            leases.set_job_group(&lease, &token, leader, start.unwrap_or(0), Instant::now())
+        })
+        .await;
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let mut drain = tokio::spawn(dispatch::drain(stdout, stderr, log));
         let kill_grace = self.cfg.kill_grace;
@@ -1162,17 +1170,39 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Stops what a restart found of a job's runner: its group, when its leader still runs with
-/// the start time recorded, or, once the leader is gone, any member left.
-fn stop_stale_group(pgid: u32, start: Option<u64>, grace: Duration) {
+/// Whether a group a restart found recorded is still the job's runner's: recorded with a start
+/// time on this boot, and either its leader runs with that start time or the leader is gone, in
+/// which case the id cannot have been reused while a member lives. Without `/proc` nothing
+/// confirms it, and nothing is signalled.
+fn still_the_runners(
+    start: Option<u64>,
+    recorded_boot: Option<&str>,
+    boot: Option<&str>,
+    leader_start: Option<u64>,
+) -> bool {
+    let (Some(start), Some(recorded), Some(boot)) = (start, recorded_boot, boot) else {
+        return false;
+    };
+    recorded == boot && leader_start.is_none_or(|found| found == start)
+}
+
+/// Stops what a restart found of a job's runner, once [`still_the_runners`] confirms the group
+/// is its: TERM, then KILL after `grace`.
+fn stop_stale_group(pgid: u32, start: Option<u64>, recorded_boot: Option<&str>, grace: Duration) {
     let Some(pid) = i32::try_from(pgid).ok().and_then(Pid::from_raw) else {
         return;
     };
-    // A leader running with another start time is a reused pid; without `/proc` there is
-    // nothing to compare, and the group is taken for the runner's.
-    if let (Some(want), Some(found)) = (start, dispatch::start_ticks(pid))
-        && want != found
-    {
+    let boot = dispatch::boot_id();
+    if !still_the_runners(
+        start,
+        recorded_boot,
+        boot.as_deref(),
+        dispatch::start_ticks(pid),
+    ) {
+        tracing::warn!(
+            pgid,
+            "a job's runner group cannot be confirmed after the restart; it is not signalled"
+        );
         return;
     }
     for signal in [Signal::TERM, Signal::KILL] {
@@ -1253,6 +1283,28 @@ fn same(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_group_confirmed_as_the_runners_is_signalled() {
+        let b = Some("boot-a");
+        assert!(still_the_runners(Some(7), b, b, Some(7)));
+        // The leader is gone; its id is not reused while a member lives.
+        assert!(still_the_runners(Some(7), b, b, None));
+        assert!(!still_the_runners(Some(7), b, b, Some(8)), "a reused pid");
+        assert!(
+            !still_the_runners(Some(7), Some("boot-b"), b, Some(7)),
+            "another boot"
+        );
+        assert!(!still_the_runners(None, b, b, Some(7)), "no start time");
+        assert!(
+            !still_the_runners(Some(7), None, b, Some(7)),
+            "no recorded boot"
+        );
+        assert!(
+            !still_the_runners(Some(7), b, None, Some(7)),
+            "no /proc now"
+        );
+    }
 
     #[test]
     fn base64_matches_the_standard_alphabet_and_padding() {
