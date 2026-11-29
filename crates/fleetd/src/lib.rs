@@ -6,6 +6,7 @@ pub mod config;
 pub mod discovery;
 pub mod dispatch;
 pub mod inventory;
+pub mod jobs;
 pub mod leases;
 mod logs;
 pub mod relay;

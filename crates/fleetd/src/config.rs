@@ -1195,14 +1195,20 @@ fn parse_resource(name: &str, raw: RawResource) -> Result<Resource, ConfigError>
         Vec::new()
     };
     if excludes.contains(&ResourceKind::Quiet) {
-        return Err(invalid(key("excludes"), "a quiet resource cannot exclude quiet"));
+        return Err(invalid(
+            key("excludes"),
+            "a quiet resource cannot exclude quiet",
+        ));
     }
     if raw.gpu.is_some() && raw.kind != ResourceKind::Gpu {
         return Err(invalid(key("gpu"), "is for a gpu resource"));
     }
     let gpu = raw
         .gpu
-        .map(|g| u32::try_from(ranged(&key("gpu"), Some(g), 0, 0, 1023)?).map_err(|_| invalid(key("gpu"), "out of range")))
+        .map(|g| {
+            u32::try_from(ranged(&key("gpu"), Some(g), 0, 0, 1023)?)
+                .map_err(|_| invalid(key("gpu"), "out of range"))
+        })
         .transpose()?;
     Ok(Resource {
         name: resource_name,
@@ -1243,11 +1249,7 @@ fn repo_protocol(repo: &str) -> Option<&'static str> {
     (host_ok && !repo.contains("::")).then_some("ssh")
 }
 
-fn parse_runner(
-    name: &str,
-    raw: RawRunner,
-    resources: &[Resource],
-) -> Result<Runner, ConfigError> {
+fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Runner, ConfigError> {
     let key = |field: &str| format!("runners.{name}.{field}");
     let runner_name: RunnerName = name
         .parse()
@@ -1282,17 +1284,16 @@ fn parse_runner(
     }
     let mut seen = HashSet::new();
     for p in &raw.params {
-        let ok = p
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase())
+        let ok = p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
             && p.len() <= 32
             && p.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
         if !ok || p == "workdir" || p == "commit" || !seen.insert(p.as_str()) {
             return Err(invalid(
                 key("params"),
-                format!("{p:?} must be a distinct [a-z][a-z0-9_]{{0,31}} other than workdir and commit"),
+                format!(
+                    "{p:?} must be a distinct [a-z][a-z0-9_]{{0,31}} other than workdir and commit"
+                ),
             ));
         }
     }
@@ -1316,7 +1317,10 @@ fn parse_runner(
         Ok(p)
     };
     let exe = executable("exe", raw.exe)?;
-    let git = executable("git", raw.git.unwrap_or_else(|| PathBuf::from("/usr/bin/git")))?;
+    let git = executable(
+        "git",
+        raw.git.unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
+    )?;
     let protocol = repo_protocol(&raw.repo).ok_or_else(|| {
         invalid(
             key("repo"),
@@ -1338,7 +1342,11 @@ fn parse_runner(
             format!("{bad:?} is not a variable name"),
         ));
     }
-    if let Some(bad) = raw.env.keys().find(|n| !is_static_env_name(n) || n.starts_with("FLEET_")) {
+    if let Some(bad) = raw
+        .env
+        .keys()
+        .find(|n| !is_static_env_name(n) || n.starts_with("FLEET_"))
+    {
         return Err(invalid(
             key("env"),
             format!("{bad:?} is not an upper-case variable name outside FLEET_*"),
@@ -1367,7 +1375,13 @@ fn parse_runner(
         env_allow: raw.env_allow,
         env: raw.env,
         timeout: secs(&key("timeout_s"), raw.timeout_s, 3600, 1, 604_800)?,
-        log_max_bytes: ranged(&key("log_max_bytes"), raw.log_max_bytes, 16 << 20, 4096, 1 << 30)?,
+        log_max_bytes: ranged(
+            &key("log_max_bytes"),
+            raw.log_max_bytes,
+            16 << 20,
+            4096,
+            1 << 30,
+        )?,
         max_artifacts: usize_of(ranged(&key("max_artifacts"), raw.max_artifacts, 16, 0, 64)?),
         artifact_max_bytes: ranged(
             &key("artifact_max_bytes"),

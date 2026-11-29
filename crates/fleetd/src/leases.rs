@@ -143,6 +143,9 @@ struct Waiter {
     /// A job's, which holds no connection and is bounded by its runner's queue instead of the
     /// lease limits.
     job: bool,
+    /// For a quiet acquire, when it is turned away: the work it keeps off the device waits for
+    /// it at most its resources' `quiet_wait_s`, whatever its own `wait_s`.
+    until: Option<Instant>,
 }
 
 /// What an acquire got.
@@ -537,7 +540,10 @@ impl Leases {
         if !job && self.quiet_blocks(&st, spec.kind) {
             return Err(err(
                 ErrorCode::Busy,
-                format!("a quiet lease on this device keeps {} work off it", spec.kind),
+                format!(
+                    "a quiet lease on this device keeps {} work off it",
+                    spec.kind
+                ),
             ));
         }
         if let Some(i) = admitted.iter().copied().find(|&i| self.can_grant(&st, i)) {
@@ -558,6 +564,13 @@ impl Leases {
         let id = st.next_waiter;
         let since = remember(&mut st, client, &spec, now);
         let quiet = spec.kind == fleet_proto::ResourceKind::Quiet;
+        let until = quiet.then(|| {
+            now + admitted
+                .iter()
+                .map(|&i| self.resource(i).quiet_wait)
+                .max()
+                .unwrap_or_default()
+        });
         st.waiters.push(Waiter {
             id,
             spec,
@@ -565,6 +578,7 @@ impl Leases {
             since,
             tx,
             job,
+            until,
         });
         if quiet {
             for &i in &admitted {
@@ -599,19 +613,6 @@ impl Leases {
         }
     }
 
-    /// How long an acquire of `spec` may wait, past its own `wait_s`: a quiet one waits for the
-    /// excluded leases already held to end for at most its resources' `quiet_wait_s`, so the
-    /// work it keeps off the device is held back only that long.
-    pub fn wait_bound(&self, spec: &AcquireSpec) -> Option<Duration> {
-        (spec.kind == fleet_proto::ResourceKind::Quiet).then(|| {
-            (0..self.cfg.resources.len())
-                .filter(|&i| self.matches(i, spec))
-                .map(|i| self.resource(i).quiet_wait)
-                .max()
-                .unwrap_or_default()
-        })
-    }
-
     /// What each resource holds now, in config order, for its records: its busy slots, the
     /// opaque holder of each, and the keys of the job leases among them, which are their jobs'
     /// ids.
@@ -627,10 +628,7 @@ impl Leases {
                     r.name.clone(),
                     count(st.slots[i].iter().filter(|s| s.is_some())),
                     on.iter().map(|l| l.hash.clone()).collect(),
-                    on.iter()
-                        .filter(|l| l.job)
-                        .map(|l| l.key.clone())
-                        .collect(),
+                    on.iter().filter(|l| l.job).map(|l| l.key.clone()).collect(),
                 )
             })
             .collect()
@@ -668,7 +666,10 @@ impl Leases {
             if !w.job && excludes.contains(&w.spec.kind) {
                 let _ = w.tx.send(Err(err(
                     ErrorCode::Busy,
-                    format!("a quiet lease on this device keeps {} work off it", w.spec.kind),
+                    format!(
+                        "a quiet lease on this device keeps {} work off it",
+                        w.spec.kind
+                    ),
                 )));
             } else {
                 kept.push(w);
@@ -804,6 +805,22 @@ impl Leases {
         for id in doomed {
             tracing::info!(lease = %id, "lease ended: it ran out");
             self.end(st, &id, now);
+        }
+        let (late, kept): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut st.waiters)
+            .into_iter()
+            .partition(|w| w.until.is_some_and(|t| t <= now));
+        st.waiters = kept;
+        if !late.is_empty() {
+            for w in late {
+                if let Some(of) = st.first_seen.get_mut(&w.client) {
+                    of.remove(&Request::of(&w.spec));
+                }
+                let _ = w.tx.send(Err(err(
+                    ErrorCode::Busy,
+                    "the work a quiet lease excludes did not end within quiet_wait_s",
+                )));
+            }
+            self.serve_all(st, now);
         }
     }
 
