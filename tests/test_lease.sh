@@ -164,15 +164,16 @@ check "a keeper killed under its command ends the run as fenced, 76" \
 
 # A holder that left no runner to clean up, as a tick fleetd started does: the next `lease run`, or
 # `release --gone`, stops what it left once its renewer is gone.
-setsid sleep 60 & orphan=$!
+# Started through a shell that exits at once, so this one never owns it: a child of this shell
+# would linger as a zombie until reaped, and its process group with it, which `--gone` waits out.
+orphan=$(sh -c 'setsid sleep 60 >/dev/null 2>&1 & echo $!')
 for _ in $(seq 20); do [ -r "/proc/$orphan/stat" ] && break; sleep 0.05; done
 ostat=$(cat "/proc/$orphan/stat"); read -ra of <<<"${ostat##*) }"
 mkdir -p "$H/state/leases/tick-1-2"
 printf '{"device":"dev-a","lease":"l-1-00","token":"%s","pid":%s,"start_ticks":%s,"renewer":999999,"renewer_start":1}' \
     "$(printf '0%.0s' $(seq 32))" "$orphan" "${of[19]}" > "$H/state/leases/tick-1-2/l-1-00.json"
 "$HARNESS_BIN" lease release --gone 2>"$H/err8"
-# The orphan is this shell's own child, so until the shell reaps it, a stopped one is a zombie that
-# `kill -0` still finds.
+# A zombie counts as stopped: where nothing reaps orphans (a container without an init), it stays one.
 stopped() { local st; st=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null); [ -z "$st" ] || [ "$st" = Z ]; }
 check "release --gone stops a command whose renewer is gone, on a device's record too" \
     'stopped "$orphan" && [ ! -d "$H/state/leases/tick-1-2" ]' "$(cat "$H/err8")"

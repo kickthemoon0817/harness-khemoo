@@ -1309,8 +1309,9 @@ if [ "${1:-}" = "runner" ]; then
         # the same tick on the same entry (net_retry).
         tried=""; entry=""; rc=0
         net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""; net_budget=""
+        seat_gave_up=""
         while :; do
-            seat_lock || break
+            seat_lock || { seat_gave_up=1; break; }
             if [ -n "$net_again" ]; then
                 net_again=""
                 lane=$tick_lane
@@ -1441,6 +1442,9 @@ if [ "${1:-}" = "runner" ]; then
         done
         # No entry could run the retry.
         [ -n "$net_standin" ] && net_release
+        # A runner that gave up on the host's seat lock starts nothing: chaining would retry the
+        # lock and start a tick once it frees, after the runner logged that it starts nothing.
+        [ -n "$seat_gave_up" ] && break
 
         # Only tick logs: the allocator's, the directive's and the supervisor's own logs live beside them.
         ls -1t "$LOGS"/tick-* 2>/dev/null | tail -n +$(( LOG_RETENTION + 1 )) | while read -r old; do rm -f "$old"; done
