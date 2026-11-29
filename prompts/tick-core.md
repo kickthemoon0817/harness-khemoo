@@ -4,7 +4,9 @@ these rails, never loosen them. Where the two disagree, the stricter one holds.
 
 ENVIRONMENT: `$HARNESS_HOME` (this harness's checkout), `$HARNESS_INSTANCE_DIR` (this installation's
 prompts, hooks and config), `$HARNESS_STATE` (logs and locks), `$TARGET_REPO` (your starting directory)
-and `$WORKTREE_ROOT` are in your environment, with any other path the installation exports. Read
+and `$WORKTREE_ROOT` are in your environment, with any other path the installation exports.
+`$HARNESS_BIN` is the harness binary every `"$HARNESS_BIN"` command below runs; if your environment
+has none, set `HARNESS_BIN=$HARNESS_HOME/target/release/harness` in your shell before the first. Read
 `$HARNESS_INSTANCE_DIR/prompts/glossary.md` and `$HARNESS_INSTANCE_DIR/prompts/public-record.md` if they
 exist: the first defines the project's terms, the second adds the project's rules to the public record.
 Never read the installation's `harness.env`: it may hold credentials. Never run `"$HARNESS_BIN" directive` or

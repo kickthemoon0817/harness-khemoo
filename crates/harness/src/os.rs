@@ -1,6 +1,7 @@
 //! What the harness's file handling needs that Unix and Windows give differently: an owner, a mode
 //! and opens that never follow a symlink or block. Windows keeps a file's access in its ACL, which
-//! a user's own profile directory already limits to that user, so there these hold without a check.
+//! this does not read, so there a check of an owner or of who may write fails closed: what needs one
+//! (the dashboard's private files, an account's folder) is refused on Windows until it reads ACLs.
 
 use std::fs::{Metadata, OpenOptions};
 use std::io;
@@ -16,7 +17,7 @@ pub fn owned_by_me(meta: &Metadata) -> bool {
     #[cfg(not(unix))]
     {
         let _ = meta;
-        true
+        false
     }
 }
 
@@ -30,7 +31,7 @@ pub fn others_may_write(meta: &Metadata) -> bool {
     #[cfg(not(unix))]
     {
         let _ = meta;
-        false
+        true
     }
 }
 

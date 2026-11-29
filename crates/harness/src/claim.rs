@@ -13,11 +13,12 @@
 //! command wait for each other.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::dashboard::files;
 use crate::process;
 use crate::supervisor::iso_of;
 use crate::ticks::{caller_tick, tick_state};
@@ -238,7 +239,9 @@ fn run(state: &Path, hold: &Hold, act: &Act, issue: &str) -> ExitCode {
 /// claim its runner handed it, is no new claim for the loop signal.
 fn acquire(hold: &Hold, issue: &str, tick: &str, again: bool) -> Result<(), String> {
     let line = format!("{issue} {tick} {}\n", iso_of(now_s()));
-    std::fs::write(&hold.record, &line)
+    // Written beside it and renamed over it, so a symlink planted at its path is replaced, never
+    // written through.
+    files::write_replacing(&hold.record, &line)
         .map_err(|error| format!("{}: {error}", hold.record.display()))?;
     if let Some(log) = hold.log.as_ref().filter(|_| !again) {
         append_trimmed(log, &line).map_err(|error| format!("{}: {error}", log.display()))?;
@@ -253,20 +256,18 @@ fn take_guard(path: &Path) -> Result<File, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
+    let file = crate::os::private(OpenOptions::new().create(true).write(true).truncate(false))
         .open(path)
         .map_err(fail)?;
     file.lock().map_err(fail)?;
     Ok(file)
 }
 
-/// The record's text without its trailing newlines, or `None` when it is missing or empty.
+/// The record's text without its trailing newlines, or `None` when it is missing, empty or no
+/// regular file: a FIFO planted in its place must not hang every claim behind the guard.
 fn read_record(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
-    File::open(path)
+    crate::regular::open(path)
         .ok()?
         .take(RECORD_LIMIT)
         .read_to_end(&mut bytes)
@@ -302,36 +303,34 @@ fn holding(hold: &Hold, holder: &str) -> bool {
 }
 
 fn slot_holds(locks: &Path, holder: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(locks) else {
+    let (Ok(entries), Some(boot)) = (std::fs::read_dir(locks), process::boot()) else {
         return false;
     };
-    let first_line =
-        |path: &Path| read_record(path).and_then(|text| text.lines().next().map(str::to_owned));
+    // `pid start boot`, the first line of a file of this user's that names this boot.
+    let fields = |path: &Path| {
+        let owned = std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && crate::ticks::owned(&meta, false));
+        let line = read_record(path).filter(|_| owned)?;
+        let mut words = line.lines().next()?.split_whitespace();
+        let (pid, start, file_boot) = (words.next()?, words.next()?, words.next()?);
+        (file_boot == boot).then(|| (pid.to_owned(), start.to_owned()))
+    };
     entries.flatten().any(|entry| {
         let name = entry.file_name();
         let Some(slot) = name
             .to_str()
             .and_then(|name| name.strip_prefix("slot")?.strip_suffix(".tick"))
+            .filter(|slot| !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit()))
         else {
             return false;
         };
-        let recorded = first_line(&entry.path())
-            .is_some_and(|line| line.split_whitespace().next() == Some(holder));
-        recorded
-            && first_line(&locks.join(format!("slot{slot}.runner"))).is_some_and(|line| {
-                let mut fields = line.split_whitespace();
-                let (Some(pid), Some(start), Some(boot)) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    return false;
-                };
+        fields(&entry.path()).is_some_and(|(tick, _)| tick == holder)
+            && fields(&locks.join(format!("slot{slot}.runner"))).is_some_and(|(pid, start)| {
                 pid.parse::<u32>()
                     .ok()
                     .filter(|pid| *pid > 1)
                     .and_then(process::identity)
-                    .is_some_and(|identity| {
-                        identity.start.to_string() == start && identity.boot == boot
-                    })
+                    .is_some_and(|identity| identity.start.to_string() == start)
             })
     })
 }
@@ -351,20 +350,14 @@ fn now_s() -> u64 {
 
 /// Appends `line` to `path`, and past [`CLAIMS_LOG_LIMIT`] keeps only its newest lines.
 fn append_trimmed(path: &Path, line: &str) -> std::io::Result<()> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(line.as_bytes())?;
-    if std::fs::metadata(path)?.len() <= CLAIMS_LOG_LIMIT {
+    files::append(path, line)?;
+    if std::fs::symlink_metadata(path)?.len() <= CLAIMS_LOG_LIMIT {
         return Ok(());
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = files::read_text(path)?;
     let lines: Vec<&str> = text.lines().collect();
     let kept = lines[lines.len().saturating_sub(CLAIMS_LOG_KEPT)..].join("\n") + "\n";
-    let fresh = path.with_extension("log.new");
-    std::fs::write(&fresh, kept)?;
-    std::fs::rename(fresh, path)
+    files::write_replacing(path, &kept)
 }
 
 #[cfg(test)]

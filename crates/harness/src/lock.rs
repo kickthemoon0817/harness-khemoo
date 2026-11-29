@@ -48,6 +48,12 @@ pub fn run(args: &Args) -> ExitCode {
             .map_err(|error| format!("{}: {error}", file.display())),
     };
     let wait = matches!(args.command, Command::Wait);
+    // A shell whose stdin was closed hands this /dev/null, whose lock would mean nothing.
+    let file = file.and_then(|file| match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok(file),
+        Ok(_) => Err("stdin is not a regular file: open the lock file on it".to_owned()),
+        Err(error) => Err(format!("stdin: {error}")),
+    });
     let result = file.and_then(|file| {
         let taken = if wait {
             file.lock().map_err(TryLockError::Error)

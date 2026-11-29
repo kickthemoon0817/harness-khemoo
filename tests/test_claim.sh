@@ -39,9 +39,9 @@ out=$(HARNESS_STATE="$H/st" "$CLAIM" acquire 12); check "the claim lives under H
 # A dead holder that a slot file still records is held while that slot's runner lives: the runner is
 # deciding whether to retry the tick. A leftover child holding the slot lock is no runner.
 echo "16 $D 2026-09-28T00:00:00Z" > "$L/claim.16"
-echo "$D 1 x claude m work" > "$L/slot2.tick"
 sleep 30 & R=$!
 runner_id=$("$HARNESS_BIN" identity "$R"); read -r runner_start runner_boot <<<"$runner_id"
+echo "$D 1 $runner_boot claude m work" > "$L/slot2.tick"
 echo "$R $runner_id" > "$L/slot2.runner"
 out=$("$CLAIM" acquire 16); rc=$?; st=$("$CLAIM" status 16)
 check "a dead holder whose runner still lives keeps the issue" '[ "$rc" -eq 1 ] && [[ "$out" == "BUSY 16 $D "* ]] && [[ "$st" == "HELD 16 $D "* ]]' "rc=$rc $out $st"
@@ -57,6 +57,24 @@ check "with the runner gone, a leftover holding the slot lock keeps nothing" '[[
 out=$("$CLAIM" acquire 16); check "and the issue is free" '[[ "$out" == ACQUIRED ]]' "$out"
 kill "$K"; wait "$K" 2>/dev/null
 rm -f "$L/slot2.tick" "$L/slot2.runner"
+
+# Planted files: a forged runner record, a FIFO and a symlink in place of records.
+echo "20 $D 2026-09-28T00:00:00Z" > "$L/claim.20"
+echo "$D 1 $runner_boot claude m work" > "$L/slotZZ.tick"; echo "$$ $("$HARNESS_BIN" identity $$)" > "$L/slotZZ.runner"
+echo "$D 1 other-boot claude m work" > "$L/slot5.tick"; echo "$$ $("$HARNESS_BIN" identity $$)" > "$L/slot5.runner"
+st=$("$CLAIM" status 20)
+check "a runner record of no numeric slot, or a slot file of another boot, holds nothing" '[[ "$st" == "ORPHAN 20 $D "* ]]' "$st"
+rm -f "$L"/slotZZ.* "$L"/slot5.*
+mkfifo "$L/claim.21"
+"$HARNESS_BIN" timeout 5 "$CLAIM" status 21 > "$H/fifo.out" 2>&1; rc=$?
+check "a FIFO in place of a claim is no record and hangs nothing" '[ "$rc" -eq 0 ] && grep -qx free "$H/fifo.out"' "rc=$rc $(cat "$H/fifo.out")"
+rm -f "$L/claim.21"
+echo keep > "$H/elsewhere"; ln -s "$H/elsewhere" "$L/claim.22"
+out=$("$CLAIM" acquire 22)
+check "a symlink in place of a claim is replaced, never written through" \
+    '[[ "$out" == ACQUIRED ]] && [ "$(cat "$H/elsewhere")" = keep ] && [ ! -L "$L/claim.22" ] && grep -q "^22 $$ " "$L/claim.22"' "$out"
+"$HARNESS_BIN" lock take </dev/null 2>/dev/null; rc=$?
+check "lock take refuses a stdin that is no lock file" '[ "$rc" -eq 2 ]' "rc=$rc"
 
 # With the supervisor on every new claim is logged for its loop signal, a holder's own again none.
 out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17; HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17)

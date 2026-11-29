@@ -163,6 +163,40 @@ panel means that account's ticks start no more: sign in to its folder again, and
 launcher firing after its last check is five minutes old notices. The other accounts and agents run on meanwhile. A sign-in ending in
 under 3 days is marked on the dashboard; sign in again before it ends.
 
+## Upgrading
+
+The tick-side tools are `harness` subcommands; `libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh`
+and `usage-ok.sh` exec them. Before a launcher host or a fleet device runs ticks on this version:
+
+- **Build the binary** (`cargo build --release --bin harness`): `tick.sh check` names a
+  `HARNESS_BIN` without `harness identity` as missing, and the launcher starts nothing with one.
+- **Name it on each fleet device.** fleetd gives a dispatched agent only its adapter's `env`, so
+  add `HARNESS_BIN` there, beside `HARNESS_HOME` (templates/instance/fleetd.toml.example). The
+  prompt tells a tick without it to use `$HARNESS_HOME/target/release/harness`, but a device
+  should not rely on that. `fleet status` does not show an adapter's `env`, so `check` cannot see
+  a missing one.
+
+The tools keep the scripts' output, exit codes and record formats, with these deliberate changes:
+
+- A claim or merge lock whose holder field is `0` or negative reads `ORPHAN` and is taken over;
+  the scripts' `kill -0` read `0` and `-1` as a live process group.
+- A dead holder's claim is held while its slot's runner lives only when `slot<n>.runner`, and the
+  slot file naming the holder, are this user's regular files of this boot with a numeric slot,
+  and the runner's pid is above 1.
+- A shell that no slot file records takes no claim even where `libexec/tick-pid.sh` is missing:
+  there is no fallback to the caller's parent.
+- Claim records are written owner-only, beside the record and renamed over it; a symlink or FIFO
+  at a record's path is replaced or read as no record, never written through or waited on.
+- `harness claim`, `merge-lock` and `tick-pid` read `HARNESS_STATE` from the environment, else
+  `<home>/state`, never from harness.env alone.
+- `harness usage check` reads harness.env itself, as the sourcing script did: a key the file
+  assigns wins over the environment's. Its values are read, not sourced, so only `$HARNESS_HOME`,
+  `$HARNESS_INSTANCE_DIR`, `$HARNESS_BIN`, `$HOME` and a leading `~/` expand in them.
+  `OPERATOR_LOGINS` comes from harness.env only, and `gh` is found on the instance's `bin/` and
+  `HARNESS_PATH`, not the tick's `PATH`.
+- Error messages on stderr are worded for the subcommands (`ERROR: no tick … call harness claim
+  from the tick's own shell`).
+
 ## Recovery
 
 **Orphaned claim or merge lock.** `libexec/claim.sh status <issue>` and `libexec/merge-lock.sh status`
