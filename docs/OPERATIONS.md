@@ -4,6 +4,7 @@
 
 ```bash
 target/release/harness platform   # this host's OS, arch and the tools the harness relies on
+target/release/harness net        # this host's network (NET_CHECK): `up`, or `down: <why>` (exit 1)
 ./bin/tick.sh check           # what the instance resolves to; exit 1 names what is missing
 ./bin/tick.sh                 # one firing, right now
 crontab -e                    # */2 * * * * /path/to/harness/bin/tick.sh
@@ -55,6 +56,30 @@ Other lines name a state the launcher noticed, logged once rather than at every 
 hit its usage limit, an account signed out or signed in again, or no fresh usage reading. A line with `ERROR queue count failed` means the
 queue count could not be read (a GitHub outage, or a broken `QUEUE_DEPTH_CMD`); the launcher then
 counts one claimable issue so a tick still runs.
+
+**An outage in the logs.** A tick that ends on a connection error (DNS, a reset or refused
+connection, the API out of reach, HTTP 5xx) is retried as the same tick, its claims kept
+([`docs/INSTANCE.md`](INSTANCE.md#connection-errors)). Each attempt leaves its own `[tick.sh] exit=`
+trailer in the one tick log, and `allocator.log` reads:
+
+```
+20261128T091902Z slot2 claude:claude-opus-5-5 ended on a connection error; retry 1 in 30s, until 20261128T094902Z, holding #41
+20261128T091932Z slot2 waits for the local network: down: api.github.com does not resolve (failed to lookup address information)
+20261128T092533Z slot2 claude:claude-opus-5-5 ended on a connection error; retry 2 in 60s, until 20261128T094902Z, holding #41
+```
+
+then nothing more when the next attempt runs through, or
+`slot2 claude:claude-opus-5-5 gives up on connection error <n>: NET_RETRY_S (1800s) passed` (or the
+budget, or the usage check) when it ends as a failed tick. A retry also waits while the harness is
+held; a claim it gives up then resumes first after the hold, logged as `hold ended; the claims it
+released resume first: #41`. While the local network is down (`harness net` exits 1), the
+dashboard shows each fleet device it cannot ask as `unreachable (local network)`, not as a failed
+device: the outage is this host's. A script of the instance that scores remote hosts should skip
+its probe while `harness net` exits 1, so no host is marked down for it; ordering hosts is the
+instance's, not the core's. On a host that reaches GitHub only through a proxy, `harness net`
+checks the proxy that `HTTPS_PROXY` or `HTTP_PROXY` names; where that does not fit either, set
+`NET_CHECK` ([`docs/INSTANCE.md`](INSTANCE.md#connection-errors)), or every outage reads as this
+host's.
 
 ## The supervisor
 
@@ -152,8 +177,14 @@ work abandoned rather than resumed.
 and give the instance a `hooks/hold` that holds the harness while it is down, so no tick spends
 its claim finding that out.
 
-**After an outage.** Nothing to repair: slots released with their processes, and claims are
-liveness-based. Restore infrastructure, confirm `gh auth status`, fire once manually.
+**After an outage.** Nothing to repair: a tick that met it retried and kept its claim, or gave up
+and left its claim to be resumed, and claims are liveness-based. Restore infrastructure, confirm
+`harness net` and `gh auth status`, fire once manually.
+
+**Paused edits.** A tick pauses an issue's edits as a WIP commit on its own branch
+(`harness pause-edits <worktree>`), never in `git stash`, whose list every worktree shares. If you
+find a stash entry left by hand, apply only the one whose line reads `On <the issue's branch>:`
+(`git stash list`, then `git stash apply stash@{n}`), never `git stash pop`.
 
 ## Tuning
 

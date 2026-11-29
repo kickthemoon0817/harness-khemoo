@@ -55,6 +55,10 @@ enum Command {
     /// Run a command under a time limit, as GNU timeout does.
     #[cfg(unix)]
     Timeout(harness::timeout::Args),
+    /// Check this host's default route and DNS: is the local network up?
+    Net(harness::net::Args),
+    /// Commit a paused issue's edits as a WIP commit on its own branch, never to the stash.
+    PauseEdits(harness::pause::Args),
 }
 
 fn main() -> ExitCode {
@@ -94,5 +98,7 @@ fn main() -> ExitCode {
         Command::Session(args) => harness::session::run(&args),
         #[cfg(unix)]
         Command::Timeout(args) => harness::timeout::run(&args),
+        Command::Net(args) => harness::net::run(&args),
+        Command::PauseEdits(args) => harness::pause::run(&args),
     }
 }

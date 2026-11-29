@@ -16,8 +16,10 @@ pub mod lease;
 pub mod lint;
 #[cfg(unix)]
 pub mod lock;
+pub mod net;
 pub mod operator;
 mod os;
+pub mod pause;
 pub mod platform;
 pub mod process;
 mod regular;

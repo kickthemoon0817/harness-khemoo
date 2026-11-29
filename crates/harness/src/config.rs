@@ -432,6 +432,9 @@ const KNOWN: &[(&str, &str)] = &[
     ("LONG_TICK_BUDGET_MIN", "240"),
     ("TICK_EXPORTS", ""),
     ("HOLD_TIMEOUT_S", "5"),
+    ("NET_RETRY_S", "1800"),
+    ("NET_BACKOFF_S", "30"),
+    ("NET_CHECK", ""),
     ("LOG_RETENTION", "200"),
     ("AGENT_ACCOUNTS_DIR", ""),
     ("SUPERVISOR", ""),
@@ -478,10 +481,11 @@ const KNOWN: &[(&str, &str)] = &[
 ];
 
 /// Per-agent and per-window keys: each one set is listed.
-const FAMILIES: [&str; 7] = [
+const FAMILIES: [&str; 8] = [
     "AGENT_BIN_",
     "AGENT_FLAGS_",
     "AGENT_LIMIT_RE_",
+    "AGENT_NETERR_RE_",
     "USAGE_SOURCE_",
     "USAGE_FETCH_",
     "USAGE_STEPS_",

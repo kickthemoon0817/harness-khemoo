@@ -30,7 +30,7 @@ skipped.
 `PUBLIC_RECORD_PR_SECTIONS` and `PUBLIC_RECORD_ISSUE_SECTIONS`, and the label keys (`ISSUE_LABEL`,
 `WIP_LABEL`, `READY_LABEL`, `SIGNOFF_LABEL`, `OPERATOR_LABEL`, `LONG_LABEL`, `FIRST_LABEL`, `LOW_LABEL`,
 `LANE_LABEL`), and the agent and fleet keys (`TICK_AGENT`, `FLEET_DISPATCH`, `FLEET_DEVICE`, `FLEET_BIN`,
-`FLEET_CONFIG`). None of them is secret. No other config key reaches a tick's environment unless
+`FLEET_CONFIG`), and `BRANCH_PREFIX`, which `harness pause-edits` reads. None of them is secret. No other config key reaches a tick's environment unless
 `TICK_EXPORTS` lists it. `GH_TOKEN` and `GITHUB_TOKEN` never do: `tick.sh` unexports both, whether
 the environment, `TICK_EXPORTS` or `hooks/env.sh` exported them, and passes `GH_TOKEN` only to the
 queue count. `pr-sweep.sh` and
@@ -193,6 +193,73 @@ headless CLI, and on some hosts it is first on `PATH`; install the CLI, or point
 `AGENT_BIN_agy` at it (`$HOME/.local/bin/agy` by the CLI's installer). agy keeps its one sign-in in
 the OS keyring and its settings in `~/.gemini/antigravity-cli/settings.json`, and an unauthenticated
 run ends on `authentication required`.
+
+### Connection errors
+
+A tick that ends on a connection error, the network or the API out of reach, runs again as the same
+tick instead of ending: the same entry, slot, tick log and lane line, its local claims kept, and no
+chained tick counted. An attempt ended on one when it failed and `AGENT_NETERR_RE_<agent>`, an
+extended regex, matches one of the last 5 non-empty lines of its output while the agent's limit
+regex matches none of them, or for agy, when the error of its `ERROR` result matches it and not
+the limit regex, case-insensitive. Text an agent writes in its turn, or an attempt that exits 0,
+is never one, and a usage limit is never retried as one. Set but empty, `check` refuses it.
+Another agent, through fleet, takes claude's and codex's joined.
+
+| Agent | `AGENT_NETERR_RE_<agent>` default |
+|---|---|
+| `claude` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|[Cc]onnection (reset\|refused\|error)\|Can't reach the API server\|API Error: (5[0-9][0-9]\|Request timed out)` |
+| `codex` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|[Cc]onnection (reset\|refused)\|error sending request\|dns error\|status:? 5[0-9][0-9]\|5[0-9][0-9] (Internal Server Error\|Bad Gateway\|Service Unavailable\|Gateway Timeout)` |
+| `agy` | `EAI_AGAIN\|ENOTFOUND\|ECONNRESET\|ECONNREFUSED\|ETIMEDOUT\|connection (reset\|refused)\|service unavailable\|\b5(00\|02\|03\|04)\b` |
+
+The attempt's claims never look free. Until the runner has decided on a retry, its slot file still
+records the dead attempt, and `harness claim` counts a dead holder's claim held while a slot file
+records it and that slot's runner lives: the runner writes its pid, start time and boot to
+`$HARNESS_STATE/locks/slot<n>.runner` when it takes the slot and removes it when it exits, so a
+leftover child that inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
+pid, which stands for the tick in the slot file while it waits, and to the next attempt as soon as
+its process starts, before it can reach `harness claim`; that attempt's lane line names them, and its
+`harness claim acquire` of a claim it already holds is logged as no new claim (the supervisor's loop
+signal, `claims.log`). Before waiting, the runner stops what the dead attempt left running in its
+process group: TERM, then KILL after 10 s.
+
+The runner waits `NET_BACKOFF_S` (default 30 s), doubling at each retry to at most 300 s, then until
+`harness net` finds the local network up and the harness is neither paused nor held, then checks
+that the agent's usage is under its stand-down point (`harness usage check`) and gives up when it
+is not. A stop sent to the tick while it waits (TERM to its process group) ends it as a stopped
+tick, an `exit=143` trailer and its claims released. The runner gives up `NET_RETRY_S` (default
+1800 s) after an outage's first error, or once the tick's own budget has passed since it started
+(`LONG_TICK_BUDGET_MIN` when an issue it holds carries `LONG_LABEL`, which `gh` is asked once the
+network is back, else `TICK_BUDGET_MIN`; the longer one until `gh` answers), or when the usage
+check fails: the claims go back to the attempt that died, as a failed tick leaves them,
+and the slot chains no further tick. An attempt that ran for at least 300 s, or half of
+`NET_RETRY_S` when that is less, had the network back, so its error starts a new outage with a
+bound and a backoff of its own. A claim given up while the harness is held resumes first when the
+hold ends (Hooks, below). Nothing is posted to GitHub by the runner either way.
+
+Three things are not kept. With `FLEET_DISPATCH=1` the claims live on the device, out of the
+runner's reach: the retry dispatches the tick again and the device's claim is free to whichever
+tick takes it first, the retried one usually, as its lane line asks. The merge lock is not carried
+either: a landing tick's retry takes it again when it is free, so another landing may go first,
+which the lock allows. Nor are leases: each attempt's end releases its slot's leases, as any
+tick's does (`harness lease release --slot <n>`, Leases below), and the retried attempt leases
+again what it runs.
+
+`harness net` (Starting and stopping in docs/OPERATIONS.md) runs with `NET_CHECK`. A host that
+reaches GitHub only through a proxy has no default route or DNS for it: with `HTTPS_PROXY` or
+`HTTP_PROXY` set, `NET_CHECK` unset and no `NO_PROXY` entry for `api.github.com` (`*`,
+`github.com` or `.github.com` among them), the check is that the proxy resolves and takes a TCP
+connection; set `NET_CHECK=off` where no check fits, and every connection error is retried at once
+on its backoff.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NET_RETRY_S` | `1800` | how long after an outage's first connection error a tick keeps retrying |
+| `NET_BACKOFF_S` | `30` | the first wait between attempts, and how often a wait checks the network again |
+| `NET_CHECK` | `auto` | what `harness net` checks: `dns` (a default route and `api.github.com` resolving), `route` (the route alone), `off` (always up), `auto` (the proxy when one is set, else `dns`) |
+| `AGENT_NETERR_RE_<agent>` | above | the agent's connection errors |
+
+`check` refuses `NET_RETRY_S` or `NET_BACKOFF_S` unless it is a whole number of seconds above 0, and
+any other `NET_CHECK`.
 
 ### Tick identity
 
@@ -665,6 +732,16 @@ number, as in `app-42`) on a `<BRANCH_PREFIX><issue>-<slug>` branch. `worktree-g
 worktree's issue from its branch, else from the trailing number of its directory name, and never removes one that names no
 issue. The dashboard reads the issue from the directory name the same way.
 
+`harness pause-edits [--include-untracked] <worktree>` is how a tick pauses an issue's edits
+(prompts/tick-core.md): the changes to tracked files, and with `--include-untracked` the untracked
+files git does not ignore, become one `WIP: paused edits of #<n>` commit on the worktree's branch,
+with no hook run, no signature and nothing pushed. Untracked files it leaves out it names. It
+refuses a worktree outside `WORKTREE_ROOT` (it must be set), a branch that is not
+`<BRANCH_PREFIX><issue>-<slug>`, a detached HEAD, unmerged paths, and a merge, cherry-pick,
+revert, rebase or `git am` in progress, and commits nothing on a clean tree. A submodule keeps only
+its recorded commit: edits inside it are not committed. The rule never to `git stash` lives in the
+tick prompt; no tool stops a tick from running `git stash`.
+
 ## Hooks
 
 `harness_hook <name> [args]` returns 3 when the hook is absent. A hook whose name ends in `.sh` is
@@ -675,8 +752,8 @@ sets that variable.
 | Hook | Called | Contract |
 |---|---|---|
 | `hooks/env.sh` | sourced by `tick.sh` after the config, in launcher and runner mode (not in `check`) | what it exports reaches every tick; a non-zero status is logged once as `hooks/env.sh failed (exit N); ticks run without it` |
-| `hooks/hold` | executed with no arguments, under `HOLD_TIMEOUT_S` (default 5 s), when the launcher starts, when a runner starts, and before each chained tick | exit 0 means held: the launcher starts nothing and runners chain nothing. The first line of stdout is the reason, logged as `held: <reason>` once until the state changes. Any other exit, or a timeout, means not held |
-| `hooks/worktree-busy` | executed by `worktree-gc.sh` with no arguments, under `WORKTREE_BUSY_TIMEOUT_S` (default 30 s) | prints paths in use, one a line (for example what containers mount); a worktree that holds one of them is kept. A non-zero exit or a timeout removes nothing |
+| `hooks/hold` | executed with no arguments, under `HOLD_TIMEOUT_S` (default 5 s), when the launcher starts, when a runner starts, before each chained tick and while a retry waits | exit 0 means held: the launcher starts nothing, runners chain nothing and a retry waits. The first line of stdout is the reason, logged as `held: <reason>` once until the state changes. Any other exit, or a timeout, means not held. A claim that a retry gave up while held is kept in `$HARNESS_STATE/locks/hold-released`; when the hold ends it moves to `resume-first`, logged as `hold ended; the claims it released resume first: #<n> ...`; until a tick claims one, or for an hour at most, the launcher wants a tick for each and the lane line of every work or lane tick names them |
+| `hooks/worktree-busy` | executed by `worktree-gc.sh` with no arguments, under `WORKTREE_BUSY_TIMEOUT_S` (default 30 s) | prints paths in use, one a line (for example what containers mount, or the trees a queued run still names while its holder lives); a worktree that holds one of them is kept. A non-zero exit or a timeout removes nothing |
 | `hooks/worktree-remove` | executed by `worktree-gc.sh --apply` with every removed worktree's path | removes what `git worktree remove --force` could not, such as root-owned files or copies elsewhere; its output and status are ignored |
 
 The templates ship `hooks/env.sh.example` and `hooks/hold.example`. Copy them without the
@@ -712,6 +789,11 @@ The prompt's first line tells the tick which issues it may claim:
 | `This tick runs on <LANE_MODEL>, the model lane: claim only an issue labelled <LANE_LABEL>. ...` | claimable lane issues outnumber the young lane ticks |
 | `This tick runs on <model>. <LANE_MODEL> cannot run now, on its usage limit or windows, so an issue labelled <LANE_LABEL> may be claimed too.` | `LANE_MODEL` is cooling down, or its agent's windows allow no tick |
 | `This tick is the merge slot's landing tick: claim only an issue labelled <READY_LABEL>. ...` | a landing tick started past the usage width while every allowed slot is held |
+
+A retry (Connection errors, above) appends `A connection error ended this tick's previous attempt.
+Its claim on #<n> is still this tick's: resume it from its recorded state, and claim nothing else.`
+when the attempt held a claim. After a hold, a work or lane tick appends `A hold released the claims
+on #<n> ...: among the issues you may claim, resume those first.`
 
 A directive's `focus` and `avoid` append `The supervisor asks: among the issues you may claim,
 prefer #<n>, ...` and `The supervisor asks: do not claim #<n>, ...` to whichever line applies.
@@ -803,7 +885,9 @@ model, pid (else id), state, age, workdir, and its issue: the `issue` label, els
 workdir lies in. Every string from fleet goes through the dashboard's redaction. The command runs
 without any variable whose name holds `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`,
 `PRIVATE_KEY` or `CREDENTIAL`, in any case, and its stdout is capped at 8 MiB: past that it is
-killed and the read fails.
+killed and the read fails. When a device could not be asked, the dashboard runs `harness net`
+(`HARNESS_BIN net`, under 10 s, with harness.env's `NET_CHECK`); when that exits 1, this host's own network is down, and every
+device that could not be asked shows `unreachable (local network)`, greyed, not as a failed device.
 
 ### `RESOURCE_STATUS_CMD` output
 
