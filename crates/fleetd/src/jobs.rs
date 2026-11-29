@@ -255,9 +255,8 @@ impl Jobs {
             let _ = self.leases.release(&lease, &token, Instant::now());
         }
         if let Some(runner) = self.cfg.runner(&runner) {
-            let checkout = checkout_dir(runner, job);
-            let _ = std::fs::remove_dir_all(job_repo(&checkout));
-            let _ = std::fs::remove_dir_all(checkout);
+            let _ = std::fs::remove_dir_all(dir.join(REPO));
+            let _ = std::fs::remove_dir_all(checkout_dir(runner, job));
         }
         write_rec(&dir, &rec);
     }
@@ -644,7 +643,6 @@ impl Jobs {
                 tracing::warn!(dir = %dir.display(), error = %e, "could not delete a job");
             }
             if let Some(c) = checkout {
-                let _ = std::fs::remove_dir_all(job_repo(&c));
                 let _ = std::fs::remove_dir_all(c);
             }
         }
@@ -815,7 +813,7 @@ impl Jobs {
         let mut log = LogWriter::new(log, runner.log_max_bytes, progress);
         let checkout = checkout_dir(runner, id);
         let prepared = tokio::select! {
-            r = self.prepare(runner, &rec.commit, &checkout, &mut log) => r,
+            r = self.prepare(runner, &rec.commit, dir, &checkout, &mut log) => r,
             () = tokio::time::sleep_until(deadline) => Err(Stopped::TimedOut.into()),
             () = stop.notified() => Err(Stopped::Cancelled.into()),
             () = lost.notified() => Err(Stopped::LeaseLost.into()),
@@ -829,46 +827,35 @@ impl Jobs {
             }
             Err(e) => e.state(),
         };
-        self.remove_checkout(runner, id, &checkout).await;
+        self.remove_checkout(id, dir, &checkout).await;
         state
     }
 
     /// Checks the commit out, detached, at `checkout`, from a bare repository made for this job
-    /// alone, once it is reachable from a tip one of the runner's `allow_refs` names, as the
-    /// repository itself lists them now. Nothing a job before it could write is consulted: not
-    /// a clone it shared, nor any ref, graft, graph or alternate in one.
+    /// alone in its directory under fleetd's state, outside every `workdir_root`, once a tip of
+    /// one of the runner's `allow_refs`, fetched into that same repository, reaches it. Nothing a
+    /// job before it could write is consulted: no clone it shared, nor any ref, graft, graph,
+    /// alternate or config in one, nor a repository git would discover from a directory a job
+    /// can write, since every command names its repository.
     async fn prepare(
         &self,
         runner: &Runner,
         commit: &CommitRef,
+        dir: &Path,
         checkout: &Path,
         log: &mut LogWriter,
     ) -> Result<(), Prep> {
         let base = runner.workdir_root.join(runner.name.as_str());
         ensure_private_dir(&base)
             .map_err(|e| Prep::Failed(format!("the runner's directory: {e}")))?;
-        let repo = job_repo(checkout);
+        let repo = dir.join(REPO);
         if repo.exists() {
             let _ = std::fs::remove_dir_all(&repo);
         }
-        let name = repo.to_string_lossy().into_owned();
-        git(runner, &base, &["init", "-q", "--bare", "--", &name], log).await?;
-        // The allowed tips, as the repository lists them: a pull request's head or an object the
-        // server merely holds is no branch a trusted tick pushed.
-        let mut list = vec!["ls-remote", "--", runner.repo.as_str()];
-        list.extend(runner.allow_refs.iter().map(String::as_str));
-        let listed = git_run(runner, &base, &list)
-            .await
-            .ok_or_else(|| Prep::Failed("could not list the repository's refs".into()))?;
-        let tips: Vec<&str> = listed
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .filter(|(oid, name)| {
-                is_oid(oid) && runner.allow_refs.iter().any(|r| ref_matches(r, name))
-            })
-            .map(|(oid, _)| oid)
-            .collect();
+        let git_dir = format!("--git-dir={}", repo.display());
+        git(runner, dir, &["init", "-q", "--bare", "--", REPO], log).await?;
         let mut fetch = vec![
+            git_dir.clone(),
             "fetch".to_owned(),
             "-q".to_owned(),
             "--no-tags".to_owned(),
@@ -883,11 +870,31 @@ impl Jobs {
                 .map(|r| format!("+{r}:refs/allowed/{}", r.trim_start_matches("refs/"))),
         );
         let fetch: Vec<&str> = fetch.iter().map(String::as_str).collect();
-        git(runner, &repo, &fetch, log).await?;
+        git(runner, dir, &fetch, log).await?;
+        // The tips and the objects come from the one fetch: a pull request's head or an object the
+        // server merely holds is no branch a trusted tick pushed.
+        let listed = git_run(
+            runner,
+            dir,
+            &[
+                &git_dir,
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/allowed/",
+            ],
+        )
+        .await
+        .ok_or_else(|| Prep::Failed("could not list the allowed refs".into()))?;
         let mut reached = false;
-        for tip in tips {
-            let ancestor = ["merge-base", "--is-ancestor", commit.as_str(), tip];
-            if git_run(runner, &repo, &ancestor).await.is_some() {
+        for tip in listed.lines().filter(|l| is_oid(l)) {
+            let ancestor = [
+                git_dir.as_str(),
+                "merge-base",
+                "--is-ancestor",
+                commit.as_str(),
+                tip,
+            ];
+            if git_run(runner, dir, &ancestor).await.is_some() {
                 reached = true;
                 break;
             }
@@ -900,8 +907,9 @@ impl Jobs {
         let path = checkout.to_string_lossy().into_owned();
         git(
             runner,
-            &repo,
+            dir,
             &[
+                &git_dir,
                 "worktree",
                 "add",
                 "-q",
@@ -914,10 +922,20 @@ impl Jobs {
         )
         .await?;
         if runner.submodules {
+            let work = format!("--work-tree={path}");
+            let linked = format!("--git-dir={}", checkout.join(".git").display());
             git(
                 runner,
                 checkout,
-                &["submodule", "update", "-q", "--init", "--recursive"],
+                &[
+                    &linked,
+                    &work,
+                    "submodule",
+                    "update",
+                    "-q",
+                    "--init",
+                    "--recursive",
+                ],
                 log,
             )
             .await?;
@@ -1046,8 +1064,8 @@ impl Jobs {
     }
 
     /// Removes a job's checkout and the repository it came from, best effort.
-    async fn remove_checkout(&self, _runner: &Runner, id: &JobId, checkout: &Path) {
-        for dir in [checkout.to_path_buf(), job_repo(checkout)] {
+    async fn remove_checkout(&self, id: &JobId, dir: &Path, checkout: &Path) {
+        for dir in [checkout.to_path_buf(), dir.join(REPO)] {
             let gone = tokio::task::spawn_blocking(move || {
                 if dir.exists() {
                     std::fs::remove_dir_all(&dir)
@@ -1163,6 +1181,9 @@ fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
         .process_group(0)
         .kill_on_drop(true);
     sandbox_env(&mut cmd, runner);
+    // Every command names its repository; none is found by looking up from a directory a job
+    // could write.
+    cmd.env("GIT_CEILING_DIRECTORIES", cwd);
     // Neither the system's nor the user's git config applies: a filter or a hook defined there
     // could be set off by what a commit holds.
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -1201,18 +1222,8 @@ fn is_oid(oid: &str) -> bool {
     (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Whether ref `name` is one `pattern` names: itself, or under it for a `refs/.../*` pattern.
-fn ref_matches(pattern: &str, name: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix) && name.len() > prefix.len(),
-        None => name == pattern,
-    }
-}
-
-/// The bare repository a job's checkout comes from, beside it.
-fn job_repo(checkout: &Path) -> PathBuf {
-    checkout.with_extension("git")
-}
+/// The bare repository a job's checkout comes from, in the job's directory under fleetd's state.
+const REPO: &str = "repo.git";
 
 /// The flag that runs fleetd as a runner's gate ([`run_gate`]).
 pub const GATE_FLAG: &str = "--exec-gated";

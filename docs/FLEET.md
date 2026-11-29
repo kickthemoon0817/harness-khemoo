@@ -771,14 +771,16 @@ A job selects among what the operator configured for its runner, as a dispatch d
 adapter, and everything a job brings with it is data:
 
 - **The code is a commit an allowed ref reaches.** For every job fleetd makes a fresh bare
-  repository, `<workdir_root>/<runner>/<job id>.git`, that no job has ever written to. It lists
-  the tips of the runner's `allow_refs` (`refs/heads/*` by default) from the runner's `repo`,
-  which the job cannot name, with `git ls-remote`, fetches those refs into the fresh repository,
-  and runs the job only if `git merge-base --is-ancestor` finds its commit under one of those
-  exact tips. So a pull request's head, or an object the server merely holds, never runs, and
-  nothing an earlier job could plant (refs, replace refs, grafts, a commit-graph, alternates) is
-  consulted. The commit is checked out, detached, from that repository at
-  `<workdir_root>/<runner>/<job id>`, and both go when the job ends. The cost is a fetch of the
+  repository, `<state_dir>/jobs/<id>/repo.git`, in fleetd's own state and outside every
+  `workdir_root`, that no job has run beside yet. It fetches the runner's `allow_refs`
+  (`refs/heads/*` by default) from the runner's `repo`, which the job cannot name, into it, and
+  runs the job only if `git merge-base --is-ancestor` finds its commit under one of the tips that
+  fetch brought, so the tips and the objects come from one fetch in one repository. A pull
+  request's head, or an object the server merely holds, never runs, and nothing an earlier job
+  could plant (refs, replace refs, grafts, a commit-graph, alternates, a config or a repository
+  for git to discover) is consulted: every git command names its repository with `--git-dir`,
+  under a `GIT_CEILING_DIRECTORIES` of its own directory. The commit is checked out, detached,
+  from that repository at `<workdir_root>/<runner>/<job id>`, and both go when the job ends. The cost is a fetch of the
   allowed refs' whole history for every job; narrow `allow_refs`, such as the namespace ticks push
   their issue branches to, keep it small.
 - **git runs bare of anything but fleetd's settings.** Every git command runs with the runner's
@@ -886,7 +888,8 @@ A lease must never have two holders, nor outlive its holder.
 | `<state_dir>/leases.json` | 0600 | fleetd's user; every lease with its token, and each resource's generation |
 | `<state_dir>/jobs/<id>/job.json`, `output.log`, `artifacts/` | 0600, 0700 for directories | fleetd's user; a job with its token, its log and its artifacts |
 | `<state_dir>/records/samples-<day>.jsonl` | 0600 | fleetd's user; the resources' samples |
-| `<workdir_root>/<runner>/` | 0700 | fleetd's user; each job's repository, `<job id>.git`, and checkout, `<job id>`. The root itself is the operator's, checked as `workdir_roots` are |
+| `<state_dir>/jobs/<id>/repo.git` | 0700 | fleetd's user; the job's own repository, while it runs |
+| `<workdir_root>/<runner>/` | 0700 | fleetd's user; each job's checkout, `<job id>`. The root itself is the operator's, checked as `workdir_roots` are |
 | a TLS private key (`[tls] key`, the hub's `key`, `ca.key`) | 0600 or 0400 | its reader; fleetd and fleet refuse a key file with group or other permission bits |
 
 ### What fleet does not protect against
@@ -918,7 +921,7 @@ A lease must never have two holders, nor outlive its holder.
   keeper and its renewer were killed; the runner's `harness lease release` at the tick's end stops
   it (docs/INSTANCE.md, Leases).
 - A job's own code. Jobs run as fleetd's user, so a job's code can tamper with anything that
-  user owns: another job's repository or checkout while it runs, fleetd's state, even
+  user owns: another job's repository or checkout while it runs, wherever it lies, fleetd's state, even
   fleetd.toml. `allow_refs` governs what a tick may submit: no commit that no allowed ref carries,
   such as a stranger's pull request, ever runs. It does not contain a job whose code already runs.
   The sandbox keeps a job's parameters out of the argv's shape and its commit from running

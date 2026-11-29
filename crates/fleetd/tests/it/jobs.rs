@@ -2,6 +2,7 @@
 //! for it; and the quiet role, which keeps excluded work off a device for a bounded while.
 
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -1160,5 +1161,92 @@ async fn nothing_a_job_plants_makes_a_strangers_commit_reachable() {
         SessionState::Exited { code: 0 },
         "an allowed one still runs: {out}"
     );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_planted_where_a_runners_checkouts_live_changes_nothing_fetched() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "echo allowed\n");
+    // A stranger's repository whose main branch carries a commit that is nowhere in the runner's.
+    let other = {
+        let other = dir.mkdir("other");
+        let git = |args: &[&str]| {
+            let out = Command::new(git_path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&other)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            other.join("run.sh"),
+            "touch \"$FLEET_JOB_ARTIFACTS/pwned\"\n",
+        )
+        .unwrap();
+        git(&["add", "run.sh"]);
+        git(&["commit", "-q", "-m", "stranger"]);
+        other
+    };
+    let stranger = String::from_utf8(
+        Command::new(git_path())
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&other)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let root = dir.mkdir("jobs");
+    // A repository where the runner's checkouts live, whose config sends the runner's repository
+    // to the stranger's.
+    let base = root.join("arm");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        Command::new(git_path())
+            .args(["init", "-q"])
+            .current_dir(&base)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        base.join(".git/config"),
+        format!(
+            "[url \"{}\"]\n\tinsteadOf = {}\n[remote \"origin\"]\n\turl = {}\n",
+            other.display(),
+            src.display(),
+            other.display()
+        ),
+    )
+    .unwrap();
+    let running = start(&config(
+        &dir,
+        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, "")),
+    ))
+    .await;
+    let mut conn = lease_conn(&running).await;
+    let (job, _) = submitted(&mut conn, 1, submit("arm", &stranger, "a", "k1")).await;
+    let (_, artifacts, end) = wait_job(&mut conn, 2, &job).await;
+    assert!(
+        matches!(&end.state, SessionState::Failed { message } if message.contains("allow_refs")),
+        "{:?}",
+        end.state
+    );
+    assert!(artifacts.is_empty(), "the stranger's commit never ran");
+    let (job, _) = submitted(&mut conn, 3, submit("arm", &commit, "a", "k2")).await;
+    let (out, _, end) = wait_job(&mut conn, 4, &job).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    assert!(out.contains("allowed"), "{out}");
     running.shutdown().await;
 }
