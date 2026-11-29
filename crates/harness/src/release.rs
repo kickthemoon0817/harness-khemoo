@@ -53,8 +53,10 @@ const MAX_DEPENDS: usize = 10;
 /// then makes a bounded number of calls, however long the queue.
 const LOOKUP_BUDGET: usize = 100;
 const LOOKUP_BATCH: usize = 50;
-/// How long a dependency found closed is taken as closed without asking again.
+/// How long a dependency found closed is taken as closed without asking again, and one found open
+/// as open: those a firing need not ask about leave its budget to the candidates after them.
 const CLOSED_TTL_S: u64 = 6 * 3600;
+const OPEN_TTL_S: u64 = 600;
 /// A held issue's reason names at most this many conflicting paths.
 const PATHS_SHOWN: usize = 3;
 /// Replays are dated alike, so the same replay is the same object at every firing.
@@ -527,12 +529,13 @@ impl std::fmt::Display for Hold {
 }
 
 /// What the state keeps between firings: the last raise (its cap the base once it returned),
-/// which events were written, and the dependencies found closed, with when.
+/// which events were written, and the dependencies found closed and open, with when.
 struct Memory {
     dir: PathBuf,
     raised: Option<Raised>,
     seen: BTreeSet<String>,
     closed: HashMap<u64, u64>,
+    open: HashMap<u64, u64>,
 }
 
 impl Memory {
@@ -553,6 +556,7 @@ impl Memory {
             at: *at,
         });
         let closed = pairs("closed").into_iter().collect();
+        let open = pairs("open").into_iter().collect();
         let seen = files::read_text_limited(&dir.join("seen"), 1 << 20)
             .unwrap_or_default()
             .lines()
@@ -563,6 +567,7 @@ impl Memory {
             raised,
             seen,
             closed,
+            open,
         }
     }
 
@@ -600,23 +605,38 @@ impl Memory {
             &lines(&mut self.seen.iter().cloned()),
         )
         .map_err(fail)?;
-        let mut closed: Vec<(&u64, &u64)> = self
-            .closed
-            .iter()
-            .filter(|(_, at)| now.saturating_sub(**at) < CLOSED_TTL_S)
-            .collect();
-        closed.sort();
-        files::write_replacing(
-            &self.dir.join("closed"),
-            &lines(&mut closed.into_iter().map(|(n, at)| format!("{n} {at}"))),
-        )
-        .map_err(fail)
+        for (name, known, ttl) in [
+            ("closed", &self.closed, CLOSED_TTL_S),
+            ("open", &self.open, OPEN_TTL_S),
+        ] {
+            let mut kept: Vec<(&u64, &u64)> = known
+                .iter()
+                .filter(|(_, at)| now.saturating_sub(**at) < ttl)
+                .collect();
+            kept.sort();
+            files::write_replacing(
+                &self.dir.join(name),
+                &lines(&mut kept.into_iter().map(|(n, at)| format!("{n} {at}"))),
+            )
+            .map_err(fail)?;
+        }
+        Ok(())
     }
 
-    fn known_closed(&self, number: u64, now: u64) -> bool {
-        self.closed
-            .get(&number)
-            .is_some_and(|at| now.saturating_sub(*at) < CLOSED_TTL_S)
+    /// Whether `number` was found closed (`Some(true)`) or open (`Some(false)`) recently enough.
+    fn known(&self, number: u64, now: u64) -> Option<bool> {
+        let fresh = |known: &HashMap<u64, u64>, ttl: u64| {
+            known
+                .get(&number)
+                .is_some_and(|at| now.saturating_sub(*at) < ttl)
+        };
+        if fresh(&self.closed, CLOSED_TTL_S) {
+            Some(true)
+        } else if fresh(&self.open, OPEN_TTL_S) {
+            Some(false)
+        } else {
+            None
+        }
     }
 }
 
@@ -687,7 +707,7 @@ impl Lookups {
             for number in depends_on(issue.body.as_deref().unwrap_or_default()).unwrap_or_default()
             {
                 if !open.contains(&number)
-                    && !memory.known_closed(number, now)
+                    && memory.known(number, now).is_none()
                     && !wanted.contains(&number)
                 {
                     wanted.push(number);
@@ -786,9 +806,11 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
     };
     let lookups = Lookups::ask(&settings.repo, &candidates, &open, &memory, now);
     for (number, known) in &lookups.known {
-        if *known == Some(true) {
-            memory.closed.insert(*number, now);
-        }
+        match known {
+            Some(true) => memory.closed.insert(*number, now),
+            Some(false) => memory.open.insert(*number, now),
+            None => None,
+        };
     }
 
     let mut code: Option<Result<Code, String>> = None;
@@ -917,8 +939,8 @@ impl Gate<'_> {
             // alone: anyone who can write an issue body can name one, and the queue goes on.
             let is_closed = if self.open.contains(&number) {
                 false
-            } else if self.memory.known_closed(number, self.now) {
-                true
+            } else if let Some(closed) = self.memory.known(number, self.now) {
+                closed
             } else {
                 match self.lookups.known.get(&number) {
                     None => {
@@ -1019,7 +1041,8 @@ struct Code {
     notes: Vec<String>,
 }
 
-/// git with no system or user config, no replace refs, no prompt, no protocol and no token.
+/// git from an empty environment, but for what it needs: no system or user config, no replace
+/// refs, no fsmonitor, no prompt, no protocol and no token reaches it.
 fn hardened(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
@@ -1027,10 +1050,24 @@ fn hardened(dir: &Path) -> Command {
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
+            "core.fsmonitor=false",
+            "-c",
             "protocol.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
         ])
         .current_dir(dir)
         .stdin(Stdio::null())
+        .env_clear();
+    for name in ["PATH", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    if let Some(home) = password_home() {
+        command.env("HOME", home);
+    }
+    command
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -1041,27 +1078,21 @@ fn hardened(dir: &Path) -> Command {
         .env("GIT_COMMITTER_EMAIL", "harness@localhost")
         .env("GIT_AUTHOR_DATE", REPLAY_DATE)
         .env("GIT_COMMITTER_DATE", REPLAY_DATE);
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_ATTR_SOURCE",
-        "GIT_EXEC_PATH",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_ASKPASS",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-    ] {
-        command.env_remove(name);
-    }
     command
+}
+
+/// This user's home directory from the password database, which no environment can change.
+#[cfg(unix)]
+fn password_home() -> Option<String> {
+    nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .ok()
+        .flatten()
+        .map(|user| user.dir.display().to_string())
+}
+
+#[cfg(not(unix))]
+fn password_home() -> Option<String> {
+    None
 }
 
 /// Runs `command`, its stdout trimmed; an error naming `what` when it fails.
@@ -1109,6 +1140,12 @@ impl Code {
         write(
             private.join("info/attributes"),
             "* merge=harness-release\n".to_owned(),
+        )?;
+        // Written whole at each firing, as the alternates and attributes are, so nothing another
+        // process wrote into it (an fsmonitor, a filter, an include) is ever read.
+        write(
+            private.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n".to_owned(),
         )?;
         let exe = std::env::current_exe().map_err(|error| format!("this binary: {error}"))?;
         let mut code = Self {

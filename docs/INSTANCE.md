@@ -163,7 +163,7 @@ environment are dropped, since each project names its own. The other scripts (`p
 |---|---|---|
 | `PROJECT_WEIGHT_<project>` | 1 | the project's weight in the split, a decimal; 0 gives it no work tick; a `-` of the name is written `_` |
 | `HOST_PAUSED` | | `1` pauses every project: nothing starts and no runner chains |
-| `SEAT_CAP_<seat>` | | the most ticks the host's projects run on the seat together |
+| `SEAT_CAP_<seat>` | | the most work and lane ticks the host's projects run on the seat together; landing and supervisor ticks are outside it ([Seats](#seats)) |
 | `SEAT_SHARE_<seat>` | | the fraction above 0 and at most 1 of the seat's computed cap this host may use, for a seat other hosts use too |
 | `USAGE_SHARED_MAX_AGE` | 600 | seconds a reading of a shared seat stays fresh, at most `USAGE_MAX_AGE` |
 | `STAGGER_SECONDS` | 8 | seconds between the runners one firing starts |
@@ -248,7 +248,8 @@ issue alone waits: the rest of the queue goes on, and an issue that cannot be la
 A firing asks GitHub about at most 100 dependencies, 50 to a GraphQL query, so it makes a few calls
 however long the queue; a candidate whose dependency the budget left unasked waits for the next
 firing (`the lookup budget is spent before #N`). A dependency found closed is taken as closed for
-six hours without asking again.
+six hours without asking again, and one found open as open for ten minutes, so the next firings
+ask about the candidates the budget left over.
 
 Code is compared as each issue's own diff replayed onto the current head (`origin/WORK_BRANCH`
 with `WORK_BRANCH` set, else `origin/HEAD`; the repository's `HEAD` when that names no commit): `git merge-tree --merge-base=<own base>` with the
@@ -263,8 +264,11 @@ An issue's code, by one rule: the state of its worktree (the one checked out on 
 under `WORKTREE_ROOT` named `<name>-<issue>`), its uncommitted edits to tracked files layered on
 that worktree's HEAD; else its one issue branch, a WIP pause commit included, here or, for an issue
 worked on a fleet device, only on `origin`; else the head. An issue with several branches and no
-worktree to say which is unreadable, and so is code that shares no history with the head: a
-candidate compared with it waits (`#N's code cannot be read: ...`), and the rest go on. When the
+worktree to say which is unreadable, and so is code that shares no history with the head. While
+an implementing issue's code cannot be read, every candidate that has code of its own waits
+(`#N's code cannot be read: ...`), since none can be shown not to overlap it; candidates with no
+code of their own still go. A worktree's snapshot holds its edits to tracked files only: a file it
+added and never staged is not compared. When the
 release compares against `HEAD`, `allocator.log` says so. The release fetches nothing: the head
 is as new as the repository's last fetch, which ticks make.
 
@@ -272,9 +276,11 @@ Ticks can write the target repository's config and attributes, which could name 
 to run, so the comparison runs in a bare repository of the release's own,
 `$HARNESS_STATE/release/repo.git`, which borrows the target's objects through its alternates and
 reads the target's refs and worktrees only as lists. A worktree's edits are hashed through an
-index of the release's own. No system or user config is read, no replace ref and no protocol
-applies, no token reaches git, and nothing the target configures runs; the target gains no ref,
-index change or object.
+index of the release's own. Its config, alternates and attributes are written whole at each
+firing, so nothing another process wrote there is read. Git starts from an empty environment
+but its `PATH`, `LANG` and this user's home from the password database; no system or user config
+is read, and no fsmonitor, replace ref or protocol applies, so no token reaches git and nothing
+the target configures runs. The target gains no ref, index change or object.
 
 The cap is `RELEASE_CAP`. With `IDLE_S` set it rises by one, up to `RELEASE_CAP_MAX`, when an
 issue waits on the cap alone and every resource of kind `IDLE_KIND` has stood idle for `IDLE_S`,

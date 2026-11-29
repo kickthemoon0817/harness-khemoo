@@ -186,6 +186,8 @@ before=$(wc -l < "$EVENTS")
 release >/dev/null
 check "a second run writes no event again" '[ "$(wc -l < "$EVENTS")" -eq "$before" ]' "$(cat "$EVENTS")"
 jq 'map(if .number == 40 then .state = "CLOSED" else . end)' "$DB" > "$DB.new" && mv "$DB.new" "$DB"
+# #40 was found open a moment ago, an answer kept ten minutes: let that time pass.
+rm -f "$S/release/open"
 release >/dev/null; release >/dev/null
 check "once its dependency closes the issue is released, and the gate is one event" \
     '[ "$(labels_of 8)" = ai ] && [ "$(grep -c " gate #40 closed" "$EVENTS")" -eq 1 ] && [ "$(grep -c " signoff #30 " "$EVENTS")" -eq 1 ]' "$(cat "$EVENTS")"
@@ -274,6 +276,25 @@ check "an issue whose code is several branches holds what it would be compared w
     'grep -q "^holds #73: #72.s code cannot be read: #72 has several branches" <<<"$out" && [ "$rc" -eq 0 ] && [ "$(labels_of 74)" = ai ]' "$out"
 check "nothing the target repository's config or attributes name runs" \
     '[ ! -e "$H/pwned-merge" ] && [ ! -e "$H/pwned-filter" ]' "$(ls "$H")"
+# Whatever another process writes into the release's own repository's config is gone by the next
+# firing: an fsmonitor, a filter and an include there would run with that firing's git.
+cat > "$H/planted.inc" <<EOF
+[merge "harness-release"]
+	driver = touch $H/pwned-include; false
+EOF
+cat >> "$S/release/repo.git/config" <<EOF
+[core]
+	fsmonitor = touch $H/pwned-fsmonitor; false
+[filter "evil"]
+	clean = touch $H/pwned-own-filter; cat
+[include]
+	path = $H/planted.inc
+EOF
+printf '* filter=evil\n' > "$S/release/repo.git/info/attributes"
+again=$(release)
+check "a config planted in the release's own repository is rewritten before git reads it" \
+    '[ ! -e "$H/pwned-fsmonitor" ] && [ ! -e "$H/pwned-own-filter" ] && [ ! -e "$H/pwned-include" ] && ! grep -q fsmonitor "$S/release/repo.git/config" && grep -q "^holds #80: overlaps #79 in lib.rs$" <<<"$again"' \
+    "$(ls "$H") $(cat "$S/release/repo.git/config") $again"
 check "the worktree's edits stay where they were, and the target gains no ref" \
     'grep -q "not committed" "$WT/work-79/lib.rs" && [ -n "$(git -C "$WT/work-79" status --porcelain)" ] && ! git -C "$R" for-each-ref | grep -qv "refs/heads/\|refs/remotes/origin/"' \
     "$(git -C "$R" for-each-ref)"
@@ -293,11 +314,19 @@ out=$(release)
 check "a firing asks GitHub about a bounded number of dependencies, in few calls" \
     '[ "$(grep -c "^graphql" "$CALLS")" -eq 2 ] && [ "$(wc -l < "$CALLS")" -eq 4 ] && [ "$(grep -c "lookup budget is spent" <<<"$out")" -eq 20 ] && [ "$(grep -c "waits on #" <<<"$out")" -eq 100 ]' \
     "$(cat "$CALLS") $(tail -3 <<<"$out")"
+: > "$CALLS"
+out=$(release)
+check "dependencies found open are remembered, so the next firing asks about those left over" \
+    '[ "$(grep -c "^graphql" "$CALLS")" -eq 1 ] && [ "$(grep "^graphql" "$CALLS" | wc -w)" -eq 21 ] && ! grep -q "lookup budget" <<<"$out" && [ "$(grep -c "waits on #" <<<"$out")" -eq 120 ]' \
+    "$(cat "$CALLS") $(tail -3 <<<"$out")"
 fresh
 issues '230|OPEN|ai:queued|Depends on: #1230, #1231' '1230|CLOSED|' '1231|OPEN|'
 release >/dev/null; : > "$CALLS"; release >/dev/null
-check "a dependency found closed is not asked about again at the next firing" \
-    'grep -q "^graphql 1231 $" "$CALLS"' "$(cat "$CALLS")"
+check "a dependency found closed or open is not asked about again at the next firing" \
+    '[ "$(grep -c "^graphql" "$CALLS")" -eq 0 ]' "$(cat "$CALLS")"
+sed -i.bak "s/^1231 [0-9]*$/1231 $(( $(date +%s) - 700 ))/" "$S/release/open" && rm -f "$S/release/open.bak"
+: > "$CALLS"; release >/dev/null
+check "an open one is asked about again once its answer is ten minutes old" 'grep -q "^graphql 1231 $" "$CALLS"' "$(cat "$CALLS")"
 
 # --- the launcher runs it ------------------------------------------------------------------------------
 cp "$here/bin/tick.sh" "$H/bin/"; cp "$here/lib/instance.sh" "$H/lib/"
