@@ -218,11 +218,17 @@ pub(crate) fn registry(lookup: Lookup<'_>) -> Result<Registry, String> {
     }
 }
 
-/// How this host's devices weigh in placement: the live ticks of this state's slot files but the
-/// one asking, and `PLACE_LOCAL_MARGIN`, else [`LOCAL_MARGIN`].
+/// How this host's devices weigh in placement: the live ticks of every project's slot files on
+/// this host ([`crate::host::states`]) but the one asking, and `PLACE_LOCAL_MARGIN`, else
+/// [`LOCAL_MARGIN`].
 pub(crate) fn locality(lookup: Lookup<'_>, state: &Path, asking: u32) -> Locality {
-    let others = ticks::scan(&state.to_string_lossy())
-        .map_or(0, |ticks| ticks.iter().filter(|t| t.pid != asking).count());
+    let env = |k: &str| crate::config::env_nonempty(k);
+    let states = crate::host::states(&env, state).unwrap_or_else(|_| vec![state.to_path_buf()]);
+    let others = states
+        .iter()
+        .flat_map(|s| ticks::scan(&s.to_string_lossy()).unwrap_or_default())
+        .filter(|t| t.pid != asking)
+        .count();
     let margin = lookup("PLACE_LOCAL_MARGIN")
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|m| m.is_finite() && *m >= 0.0)

@@ -927,10 +927,10 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   else this host's own fleetd at its default socket. A `gpu` or `cpu` lease is taken only on a
   `local` device; other kinds also on devices with `auto = true`. Each device is scored by its
   load per slot of the matching resources, held and waiting; a device on this host also counts
-  the live ticks of this state's slot files, the asking tick's own aside, since fleetd sees only
-  leases. Devices on this host are asked first, as nothing need be moved to them, unless their
-  score exceeds the best other device's by more than `PLACE_LOCAL_MARGIN`; then the rest by score,
-  ties broken at random. A device that is busy passes the request on to the next, and when every
+  the live ticks of every project's slot files on this host ([Projects folder](#projects-folder)),
+  the asking tick's own aside, since fleetd sees only leases. Devices on this host are asked
+  first, as nothing need be moved to them, unless their score exceeds the best other device's by
+  more than `PLACE_LOCAL_MARGIN`; then the rest by score, ties broken at random. A device that is busy passes the request on to the next, and when every
   one is busy the best is waited on, for a quarter of the wait at a time and at most a minute,
   placed again after each. It goes on waiting on the same device while that device answers, so it
   keeps the age the device remembers for it; a device that fails while it is waited on passes the
