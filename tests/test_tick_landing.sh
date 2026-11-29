@@ -51,19 +51,18 @@ usage() { printf '{"timestamp": %s000, "data": {"fiveHourPercent": %s, "weeklyPe
 until_ok() { local n=0; until "$@"; do [ "$n" -lt 400 ] || return 1; sleep 0.05; n=$((n + 1)); done; }
 # Records process $1 as slot $2's tick of kind $3 in state directory $4 (default this home's).
 record() {
-    local stat state=${4:-$H/state}; local -a f
+    local state=${4:-$H/state}
     mkdir -p "$state/locks"
-    stat=$(cat "/proc/$1/stat"); read -ra f <<<"${stat##*) }"
-    printf '%s %s %s claude fake-model %s\n' "$1" "${f[19]}" "$(cat /proc/sys/kernel/random/boot_id)" "$3" > "$state/locks/slot$2.tick"
+    printf '%s %s claude fake-model %s\n' "$1" "$("$HARNESS_BIN" identity "$1")" "$3" > "$state/locks/slot$2.tick"
 }
-# A claude tick holding slot $1. -o: the lock is flock's own, so killing it frees the slot. Returns
-# once the slot is held.
+# A claude tick holding slot $1, as a tick holds its runner's lock: the sleep keeps the descriptor,
+# so killing it frees the slot. Returns once the slot is held.
 hold() {
-    flock -o "$L/slot$1.lock" sleep 60 >/dev/null 2>&1 & holders+=($!)
+    bash -c 'exec 9>"$1"; until "$HARNESS_BIN" lock take <&9; do sleep 0.05; done; exec sleep 60' _ "$L/slot$1.lock" >/dev/null 2>&1 & holders+=($!)
     until_ok held "$1"
     record "$!" "$1" work
 }
-held() { ! flock -n "$L/slot$1.lock" true; }
+held() { ! "$HARNESS_BIN" lock test "$L/slot$1.lock"; }
 # Starts a stand-in tick of kind $1, recorded as slot 9's in state directory $2 (default this home's).
 live() {
     sleep 30 & holders+=("$!")

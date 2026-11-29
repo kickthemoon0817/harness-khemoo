@@ -34,7 +34,7 @@ const TAIL: u64 = 4096;
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Reads harness.env as the dashboard does, the environment winning, and the state directory. Exits
+Reads harness.env as the dashboard does, its path keys from the environment first, and the state directory. Exits
 1 when the snapshot cannot be built.")]
 pub struct Args {
     /// Print the JSON document instead of a summary.
@@ -429,6 +429,7 @@ pub fn recent_ticks(logs: &Path, live: &[String]) -> Vec<Value> {
 }
 
 /// Free and total space of each named directory's filesystem, in MiB.
+#[cfg(unix)]
 fn disk(dirs: &[(&str, PathBuf)]) -> Value {
     let mut out = Map::new();
     for (name, dir) in dirs {
@@ -449,14 +450,17 @@ fn disk(dirs: &[(&str, PathBuf)]) -> Value {
     Value::Object(out)
 }
 
+/// Windows reports no free space here yet.
+#[cfg(not(unix))]
+fn disk(_dirs: &[(&str, PathBuf)]) -> Value {
+    Value::Object(Map::new())
+}
+
 /// The instance's `hooks/hold`, run as the launcher runs it: executed, under `HOLD_TIMEOUT_S`; exit
 /// 0 is held, its first line the reason. A hook that fails or hangs holds nothing.
 fn held(instance: &Path, setting: &dyn Fn(&str) -> Option<String>) -> Value {
-    use std::os::unix::fs::PermissionsExt as _;
     let hook = instance.join("hooks").join("hold");
-    if !std::fs::metadata(&hook)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    {
+    if !std::fs::metadata(&hook).is_ok_and(|meta| crate::os::executable(&meta)) {
         return json!({"held": false, "hook": false});
     }
     let timeout = Duration::from_secs(number(setting, "HOLD_TIMEOUT_S", 5));
@@ -759,6 +763,8 @@ mod tests {
         assert!(summary(&doc).contains("accounts:   claude@work signed_in"));
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn the_snapshot_has_its_sections_and_signals() {
         let dir = TempDir::new();

@@ -32,6 +32,17 @@ pub struct TickCandidate {
 
 pub type ProcessTable = HashMap<i64, ProcessInfo>;
 
+/// What /proc's times count in; only Linux has one.
+#[cfg(unix)]
+fn clock_ticks_per_second() -> u64 {
+    rustix::param::clock_ticks_per_second()
+}
+
+#[cfg(not(unix))]
+fn clock_ticks_per_second() -> u64 {
+    100
+}
+
 /// Reads the process table and recognises harness ticks.
 pub struct ProcessScanner {
     pub state_dir: PathBuf,
@@ -50,7 +61,7 @@ impl ProcessScanner {
     pub fn scan_processes(&self) -> io::Result<ProcessTable> {
         let boot_epoch = self.boot_epoch()?;
         #[allow(clippy::cast_precision_loss)]
-        let clock_ticks = rustix::param::clock_ticks_per_second() as f64;
+        let clock_ticks = clock_ticks_per_second() as f64;
         let mut processes = HashMap::new();
         for entry in std::fs::read_dir(&self.proc_root)? {
             let Ok(entry) = entry else { continue };

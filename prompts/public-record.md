@@ -22,7 +22,7 @@ body alone? If a sentence is only true on this host, it does not belong in the b
 | a path on this host: `/home/…`, `~/…`, `/tmp/…`, a worktree | nobody else can open it | the path inside the repository at a named commit (`docs/evidence/1234/INDEX.md` at `249643293`), or "not in the repository" and what it holds |
 | a host name, an IP address, `DOCKER_HOST`, `ssh://…` | infrastructure, not the change | what the host did: "the build host", "the second test host" |
 | a process id, a device slot, a lane, a container name, a lock, a merge slot | the harness's bookkeeping | the condition it implies, if it matters: "with no other process on the machine" |
-| a harness file: `claim.sh`, `merge-lock.sh`, `state/…` | not in the repository | the repository command that does the same: `make test` |
+| a harness file or command: `claim.sh`, `harness claim`, `state/…` | not in the repository | the repository command that does the same: `make test` |
 | a worktree name, a tick budget, "(mine)", "the next tick" | tick-to-tick asides | nothing; the labels carry the harness state |
 | an operator timestamp in place of the decision ("operator 05:31Z") | the reader cannot open the thread by time | the decision in one sentence, linking the comment |
 | a comparison of two readings taken in different sessions | the host drifts between sessions | both readings in one session, or a single reading named as such |

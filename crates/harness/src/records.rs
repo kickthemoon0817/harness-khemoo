@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -80,17 +79,11 @@ pub fn append(state: &Path, record: &Record) {
 
 fn try_append(state: &Path, record: &Record) -> std::io::Result<()> {
     let dir = dir(state);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    std::fs::create_dir_all(&dir)?;
+    crate::os::set_owner_only(&dir)?;
     let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+    let mut file = crate::os::private(std::fs::OpenOptions::new().append(true).create(true))
         .open(dir.join(format!("{}.jsonl", date(record.at))))?;
     if file.metadata()?.len() < MAX_DAY_FILE {
         file.write_all(&line)?;
@@ -117,10 +110,8 @@ pub fn read(state: &Path, now: u64, days: u64) -> Vec<(String, Vec<Record>)> {
         .map(|day| {
             let path = dir(state).join(format!("{day}.jsonl"));
             let mut text = String::new();
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-                .open(path)
+            if let Ok(file) =
+                crate::os::no_follow_nonblocking(std::fs::OpenOptions::new().read(true)).open(path)
             {
                 let _ = file.take(MAX_DAY_FILE).read_to_string(&mut text);
             }

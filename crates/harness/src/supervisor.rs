@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::config::RAIL_KEYS;
 use crate::dashboard::files;
 use crate::dashboard::text::{iso, parse_iso};
 use crate::home::harness_home;
@@ -52,54 +53,22 @@ const PLACE_KEYS: [&str; 5] = [
     "HOLD_TIMEOUT_S",
 ];
 
-/// The rails: what the supervisor and its directive may do. Read from harness.env only, never from
-/// the environment, which a process of this user could set to loosen them.
-const RAIL_KEYS: [&str; 22] = [
-    "SUPERVISOR_MAX_PARKS_PER_DAY",
-    "OPERATOR_LOGINS",
-    "ISSUE_LABEL",
-    "OPERATOR_LABEL",
-    "FIRST_LABEL",
-    "LOW_LABEL",
-    "LANE_LABEL",
-    "WIP_LABEL",
-    "TICK_MODELS",
-    "TICK_AGENT",
-    "MAX_SLOTS",
-    "TICK_WIDTH",
-    "MODEL_COOLDOWN_S",
-    "TICK_BUDGET_MIN",
-    "LONG_TICK_BUDGET_MIN",
-    "SUPERVISOR",
-    "SUPERVISOR_MODEL",
-    "SUPERVISOR_BUDGET_MIN",
-    "SUPERVISOR_INTERVAL_S",
-    "SUPERVISOR_MIN_INTERVAL_S",
-    "SUPERVISOR_MAX_DIRECTIVE_S",
-    "SUPERVISOR_STOP_GRACE_S",
-];
-
 /// A key as the supervisor's and the directive's commands read it: a rail ([`RAIL_KEYS`]) from
 /// harness.env only; a place ([`PLACE_KEYS`]) from the environment, else harness.env; anything else,
 /// the usage keys among them, from the environment, as `harness usage` reads it. harness.env is
 /// sourced, not exported, so a supervisor tick has none of it in its environment.
 pub fn config_lookup() -> impl Fn(&str) -> Option<String> {
-    let file = harness_home()
-        .map(|home| {
-            crate::dashboard::env::read_keys(
-                &crate::dashboard::env_path(&home, &crate::dashboard::env_nonempty),
-                |key| RAIL_KEYS.contains(&key) || PLACE_KEYS.contains(&key),
-            )
-        })
-        .unwrap_or_default();
+    // Its own order over the one loader's file: the launcher exports the usage keys a supervisor
+    // command weighs, narrowed as each call needs, so those come from the environment only.
+    let config =
+        crate::config::Config::load(|key| RAIL_KEYS.contains(&key) || PLACE_KEYS.contains(&key))
+            .ok();
     move |key: &str| {
-        let from_file = || file.get(key).cloned().filter(|value| !value.is_empty());
+        let from_file = || config.as_ref().and_then(|config| config.file(key));
         if RAIL_KEYS.contains(&key) {
             return from_file();
         }
-        std::env::var(key)
-            .ok()
-            .filter(|value| !value.is_empty())
+        crate::config::env_nonempty(key)
             .or_else(|| PLACE_KEYS.contains(&key).then(from_file).flatten())
     }
 }
@@ -711,7 +680,7 @@ pub fn last_exit(text: &str) -> Option<i64> {
         .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
 }
 
-/// `claims.log`: `<issue> <pid> <UTC time>` a line, as libexec/claim.sh appends it.
+/// `claims.log`: `<issue> <pid> <UTC time>` a line, as `harness claim` appends it.
 pub fn read_claims(state: &Path) -> Vec<Claim> {
     read_tail(&state.join("claims.log"), CLAIMS_TAIL)
         .lines()
@@ -1021,7 +990,8 @@ pub fn view(env: Lookup, paths: &Paths, now: u64) -> Value {
     })
 }
 
-#[cfg(test)]
+// The supervisor's private directory is refused on Windows (`crate::os`).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1365,7 +1335,8 @@ mod room_tests {
     }
 }
 
-#[cfg(test)]
+// The supervisor's private directory is refused on Windows (`crate::os`).
+#[cfg(all(test, unix))]
 mod queue_tests {
     use super::*;
 

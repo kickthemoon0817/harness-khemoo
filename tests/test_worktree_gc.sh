@@ -3,6 +3,9 @@
 # a worktree belongs to, and a worktree-busy hook that hangs. A fake gh lists the open issues.
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+: "${HARNESS_BIN:?run through tests/run.sh, which builds the harness binary}"
+# worktree-gc.sh finds the worktrees processes run in through /proc, and refuses a host without it.
+"$HARNESS_BIN" platform | grep -qx "procfs yes" || { echo "SKIP test_worktree_gc.sh: this host has no /proc"; exit 0; }
 H=$(mktemp -d)
 trap 'rm -rf "$H"' EXIT
 mkdir -p "$H/instance/hooks" "$H/fake" "$H/trees"

@@ -739,9 +739,9 @@ A dispatch only selects among what the operator configured. For an adapter:
   which fleetd writes right after the spawn (mode 0600, by rename) as the agent's
   `pid starttime bootid`, from field 22 of `/proc/<pid>/stat` and `/proc/sys/kernel/random/boot_id`,
   and removes when the session ends: the harness's
-  `libexec/tick-pid.sh` takes the process it records as the tick. Without `/proc` no file is
+  `harness tick-pid` takes the process it records as the tick. Without `/proc` no file is
   written, so a harness tick there could claim nothing; the harness dispatches its ticks with
-  `FLEET_REQUIRE=procfs,flock,timeout`. Secrets therefore come from the device, never from the
+  `FLEET_REQUIRE=procfs`. Secrets therefore come from the device, never from the
   request.
 - At most `max_concurrent` dispatched sessions of the adapter run at once.
 - The effective timeout is the lesser of the request's `timeout_s` and the adapter's.
@@ -1302,9 +1302,8 @@ timeout_s = 7200
 
 ### Running harness ticks on a device
 
-A device that runs the harness's dispatched ticks needs a platform with `procfs`, `flock` and
-`timeout` (Linux, with util-linux and coreutils), and its own harness checkout with its own
-instance. Point the adapter at them with `env`, and give the claude preset a `timeout_s` that
+A device that runs the harness's dispatched ticks needs a platform with `procfs` (Linux), and its
+own harness checkout, with its `harness` binary built, and its own instance. Point the adapter at them with `env`, and give the claude preset a `timeout_s` that
 covers the tick budget:
 
 ```toml
@@ -1315,8 +1314,9 @@ workdir_roots = ["/srv/work"]
 env_allow = ["ANTHROPIC_API_KEY"]
 timeout_s = 7200                    # at least the tick budget
 
-[adapters.claude.env]               # a PATH set here must keep flock and timeout on it
+[adapters.claude.env]               # a PATH set here must keep the harness binary on it
 HARNESS_HOME = "/srv/harness"
+HARNESS_BIN = "/srv/harness/target/release/harness"   # a tick claims through it
 HARNESS_INSTANCE_DIR = "/srv/harness-instance"
 TARGET_REPO = "/srv/work/repo"
 ```

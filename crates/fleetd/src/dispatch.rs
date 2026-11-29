@@ -399,9 +399,11 @@ impl Sessions {
         {
             drain.abort();
         }
-        // A cancel racing a natural exit does not relabel it.
+        // `stop` records why before it signals, so the signal's own exit, which the wait may see
+        // before the stop's wake-up, still ends as the stop it was. A stop that lands after a
+        // natural exit but before the run is taken above labels that exit too: a window of a few
+        // instructions, where the stop's caller could not tell the two apart anyway.
         let state = match ending {
-            _ if on_its_own => exit_state(status),
             Some(Ending::Cancelled) => SessionState::Cancelled {},
             Some(Ending::TimedOut) => SessionState::TimedOut {},
             None => exit_state(status),
@@ -510,8 +512,8 @@ fn spawn(
     }
     cmd.envs(&launch.env);
     // Set last, so no env table can forge them: the harness finds the process a session started
-    // through the tick file (libexec/tick-pid.sh) and the agent its usage windows are read for
-    // (libexec/usage-ok.sh).
+    // through the tick file (`harness tick-pid`) and the agent its usage windows are read for
+    // (`harness usage check`).
     cmd.env("FLEET_SESSION", id.as_str())
         .env("FLEET_SESSION_TICK", tick)
         .env("FLEET_ADAPTER", adapter.as_str());

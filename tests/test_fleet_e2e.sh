@@ -13,6 +13,12 @@ if ! command -v cargo >/dev/null 2>&1; then
     echo "SKIP test_fleet_e2e.sh: cargo is not installed, so fleet and fleetd cannot be built"
     exit 0
 fi
+# fleetd records the agent it starts by its /proc start time, and fleet places a tick only on a
+# device that offers /proc: elsewhere this host's fleetd takes no tick.
+if [ "$(uname -s)" != Linux ]; then
+    echo "SKIP test_fleet_e2e.sh: a fleet tick runs only on a device with /proc"
+    exit 0
+fi
 # The workspace pins its toolchain in rust-toolchain.toml, which rustup reads from the cwd.
 (cd "$here" && cargo build --quiet --locked --bin fleet --bin fleetd --bin harness) || { echo "FAIL cargo build"; exit 1; }
 target=$(cd "$here" && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)

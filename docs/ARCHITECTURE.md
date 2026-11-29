@@ -38,7 +38,7 @@ Ordered cheapest-first because it runs every couple of minutes:
 
 ### Runner (`tick.sh runner <max> <delay>`)
 
-Sleeps for its stagger, takes the first free slot via `flock`, and runs an agent CLI (Claude Code,
+Sleeps for its stagger, takes the first free slot's lock (`harness lock`), and runs an agent CLI (Claude Code,
 Codex or agy, the Antigravity CLI) with the composed prompt on stdin, as one stream-json line for
 agy: the lane line, `prompts/tick-core.md`, then the instance's `prompts/tick.md`. If no slot is
 free it exits silently — losing the race is a normal outcome, not an error.
@@ -48,9 +48,10 @@ The runner starts every tick as its own child and records it in its slot's
 and kind (work, lane or landing). A tick is
 live while its pid has that start time, so a reused pid is never mistaken for one, and a slot holds
 one tick at most, so a tool child that outlives its tick is never a second. `harness ticks` counts
-live ticks from these files, and `libexec/tick-pid.sh` gives a claim to the first ancestor a slot
-file records; on a device, to the process fleetd started. Both read only `/proc/<pid>/stat`, which
-stays readable for an agent CLI that marks itself non-dumpable, as the release Codex CLI does. Two
+live ticks from these files, and `harness tick-pid` gives a claim to the first ancestor a slot
+file records; on a device, to the process fleetd started. Both read only a process's start time
+(`/proc/<pid>/stat` on Linux), which stays readable for an agent CLI that marks itself
+non-dumpable, as the release Codex CLI does. Two
 installations on one host, and an operator's own agent sessions, stay out of each other's counts.
 
 With `FLEET_DISPATCH=1` the runner hands the same prompt to `fleet dispatch --wait` on stdin
@@ -140,7 +141,7 @@ A directive narrows or reorders what the configuration allows, never widens it:
 | `width` | at most this many ticks; 0 starts nothing new, a landing tick included | clamped to the configured width, then to what the usage windows allow |
 | `models` | the entries to try, in this order | a subset or reordering of the configured list; any other entry is refused |
 | `focus`, `avoid` | a sentence on each tick's lane line | changes what a tick prefers, never what it may claim |
-| `notes` | one line to the tick working an issue, through `libexec/usage-ok.sh`, as `SUPERVISOR (advisory) on #N: …` | shown once per tick; refused if it names an operator or starts as the harness's own notice |
+| `notes` | one line to the tick working an issue, through `harness usage check`, as `SUPERVISOR (advisory) on #N: …` | shown once per tick; refused if it names an operator or starts as the harness's own notice |
 | `stop` | TERM to the tick's own process group `SUPERVISOR_STOP_GRACE_S` after a directive first named it, which naming it again does not put off; its runner writes the trailer (`exit=143`) and chains as usual; its issue is avoided while the directive lasts | only a live tick of this installation whose start time still matches and that leads its own group; any other is refused and logged |
 
 The usage ceiling and caps, claims, the merge lock, the token's handling, the lint and the human's
@@ -164,8 +165,8 @@ checks bound what such a file could do; only a separate user for ticks would clo
 
 ### Slots
 
-`state/locks/slotN.lock` held with a non-blocking `flock` for the lifetime of the tick
-process. Slots give three properties for free: a hard concurrency bound, an accurate live-tick
+`state/locks/slotN.lock` locked without waiting (`harness lock take`, an `flock` on the open file
+the runner's shell holds) for the lifetime of the tick process, which inherits the descriptor. Slots give three properties for free: a hard concurrency bound, an accurate live-tick
 count (count the held locks), and automatic release on death — the kernel drops the lock when
 the process exits, so a crashed tick never leaks a slot.
 
@@ -181,7 +182,7 @@ and stops well under the ceiling, because the ticks already running keep spendin
 a window under a day fills several times faster, so it stops at 80 % and a longer one at 88 %.
 With no fresh reading an agent starts nothing. The pool's cap is the agents' caps summed, at most
 `TICK_WIDTH`, so when one vendor's windows fill the next vendor's entries take the pool. The
-ceiling itself is held inside the ticks: each runs `libexec/usage-ok.sh` for its own agent before
+ceiling itself is held inside the ticks: each runs `harness usage check` for its own agent before
 starting work and pauses two points under it, so its wind-down stays under it too.
 
 Reading percentages rather than counting tokens keeps the harness honest about usage it did
@@ -190,9 +191,9 @@ not cause — the human's own sessions consume the same budget.
 ### Ownership by liveness
 
 A lock held for a long session is fragile: if the holder dies, others cannot tell whether the
-thing it guards is still in use. So the harness pairs a short `flock`, which serializes the
-handoff, with a record of `issue PID timestamp` held for the session. `libexec/claim.sh` (one tick per
-issue) and `libexec/merge-lock.sh` (one landing at a time) both work this way. Ownership is then testable
+thing it guards is still in use. So the harness pairs a short lock, which serializes the
+handoff, with a record of `issue PID timestamp` held for the session. `harness claim` (one tick per
+issue) and `harness merge-lock` (one landing at a time) both work this way. Ownership is then testable
 by anyone with `kill -0`, and a dead owner's record is taken over at once.
 
 This is the single most important pattern in the harness: **ownership is proven by process
@@ -223,21 +224,21 @@ the capabilities the harness relies on (`harness platform`, docs/INSTANCE.md). B
 a capability, never on the family. fleetd reports its device's record, so whatever acts on a device
 reads that device's record, not the hub's.
 
-- **The launcher host** (cron and `tick.sh`) runs on Linux today, and on Windows through WSL, which
-  is Linux. It is meant to run on macOS too. There `tick.sh` refuses to start: a tick's identity is
-  its process start time in `/proc`, which no install gives macOS, and nothing emulates it in shell.
-  Ticks will run on macOS once the `harness` binary reads process start times, and the lock holders
-  `lslocks` reads from `/proc/locks` for the dashboard, itself. The dashboard and the fleet hub run
-  on macOS today.
+- **The launcher host** (cron and `tick.sh`) runs on Linux and macOS, and on Windows through
+  WSL, which is Linux. It needs bash 4 and the `harness` binary: the locks, a tick's identity and
+  session and the time limits are the binary's, so nothing else of util-linux's, coreutils' or
+  `/proc` is needed. A tick's identity is its pid and start time: on Linux the start time and boot
+  id `/proc` gives, the fields a shell reading `/proc` records too; elsewhere the creation time the
+  OS keeps. The dashboard and the fleet hub run on macOS too.
 - **Devices** (fleetd and the agent CLIs) are meant to run on Linux, macOS and Windows. fleetd runs
   on Linux and macOS today; a Windows port is planned, and the wire protocol already carries a
-  Windows device's record. A harness tick is dispatched only to a device whose record offers what
-  the tick's own shell needs (`procfs`, `flock`, `timeout`), which today means Linux.
-- **The tick-side tools** (`libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh`, `usage-ok.sh`) are
-  bash scripts, run from the agent's shell, that need `flock`, `timeout` and `/proc`; `tick-pid.sh`
-  reads `/proc` itself, as `worktree-gc.sh` does to find busy worktrees. So a tick runs only where
-  bash and those exist, and no agent's shell other than a POSIX one can run them. Moving them into
-  the `harness` binary, so any agent's shell runs them, PowerShell included, is planned.
+  Windows device's record. A harness tick is dispatched only to a device whose record offers
+  `procfs`, which fleetd records the tick it starts from: today, Linux.
+- **The tick-side tools** (`harness claim`, `merge-lock`, `tick-pid`, `usage check`) are
+  subcommands of the binary, the same on Linux, macOS and Windows, so any agent's shell runs
+  them, PowerShell included. `libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh` and `usage-ok.sh`
+  exec them for callers that name the scripts. `worktree-gc.sh` still reads `/proc` itself to find
+  busy worktrees, so it runs on Linux.
 
 ## Failure model
 
@@ -268,7 +269,7 @@ What the design leaves open, knowingly:
 
 ## What is deliberately absent
 
-**No daemon** — cron plus flock is more robust than a process that must stay up and can itself die;
+**No daemon** — cron plus file locks is more robust than a process that must stay up and can itself die;
 the supervisor is one more tick that cron's launcher starts and that ends.
 **No queue database** — GitHub already is one, and it is auditable.
 **No inter-tick messaging** — ticks coordinate through issue labels; anything richer would

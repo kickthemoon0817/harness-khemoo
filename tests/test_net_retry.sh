@@ -116,19 +116,19 @@ env_file claude:model-a NET_RETRY_S=60
 fresh neterr neterr ok
 runner
 check "two connection errors, then the same tick completes" \
-    '[ "$(cat "$H/attempts")" = 3 ] && [ "$(trailers)" = 3 ] && [ "$(ls "$S"/logs/tick-*.log | wc -l)" = 1 ] && tail -1 "$S"/logs/tick-*.log | grep -q "exit=0"' "$(state)"
+    '[ "$(cat "$H/attempts")" = 3 ] && [ "$(trailers)" = 3 ] && [ "$(( $(ls "$S"/logs/tick-*.log | wc -l) ))" = 1 ] && tail -1 "$S"/logs/tick-*.log | grep -q "exit=0"' "$(state)"
 check "each retry is logged once" \
     '[ "$(grep -c "ended on a connection error; retry 1 in 1s" "$LOG")" = 1 ] && [ "$(grep -c "retry 2 in 2s" "$LOG")" = 1 ] && grep -q "holding #7" "$LOG"' "$(state)"
 check "a retry is no chained tick" '! grep -q "chains tick" "$LOG"' "$(state)"
 check "each retry finds the claim held and still its own, and takes no other" \
     '[ "$(grep -c "^acquire: ACQUIRED" "$H/seen")" = 3 ] && [ "$(grep "^before: " "$H/seen" | sed -n 2p | cut -d" " -f2-3)" = "HELD 7" ] \
-     && [ "$(ls "$L"/claim.[0-9]* | wc -l)" = 1 ]' "$(state)"
+     && [ "$(( $(ls "$L"/claim.[0-9]* | wc -l) ))" = 1 ]' "$(state)"
 p2=$(sed -n 's/^attempt 2 pid \([0-9]*\).*/\1/p' "$H/seen")
 check "the claim moves to the retry before it starts" \
     'grep "^before: " "$H/seen" | sed -n 2p | grep -q "^before: HELD 7 $p2 "' "$(state)"
 check "the retry's lane line names the claim it holds" \
     'grep "^lane: " "$H/seen" | sed -n 2p | grep -q "Its claim on #7 is still this tick.s: resume it"' "$(state)"
-check "no outage: harness net is asked only before a retry" '[ "$(wc -l < "$H/net-calls")" = 2 ]' "$(cat "$H/net-calls")"
+check "no outage: harness net is asked only before a retry" '[ "$(( $(wc -l < "$H/net-calls") ))" = 2 ]' "$(cat "$H/net-calls")"
 
 fresh neterr ok
 touch "$H/netdown"
@@ -198,7 +198,7 @@ check "a resume-first entry over an hour old is no longer named" '! grep -q "A h
 fresh neterr ok
 env_file claude:model-a NET_RETRY_S=60 NET_BACKOFF_S=30
 # As the launcher starts it, in a session of its own.
-setsid bash "$H/bin/tick.sh" runner 1 0 & rpid=$!
+"$HARNESS_BIN" session bash "$H/bin/tick.sh" runner 1 0 & rpid=$!
 n=0; until grep -q "retry 1 in 30s" "$LOG" 2>/dev/null || [ "$n" -ge 200 ]; do sleep 0.05; n=$((n + 1)); done
 standin=$(cut -d' ' -f1 "$L/slot1.tick" 2>/dev/null)
 kill -TERM -- "-$standin" 2>/dev/null

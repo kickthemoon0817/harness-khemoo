@@ -15,17 +15,18 @@ infrastructure live in an instance directory that you own.
   so most firings cost nothing.
 - The launcher spawns runners up to the width the agents' usage windows allow (for Claude, its
   5-hour and weekly windows), but never more than there are claimable issues. A runner takes a
-  free slot (an `flock`ed file) or exits quietly.
+  free slot (a locked file) or exits quietly.
 - The runner composes the prompt (a lane line, `prompts/tick-core.md`, then the instance's
   `prompts/tick.md`) and pipes it to the agent CLI of the best `TICK_MODELS` entry
   (`agent:model`) that is not cooling down and whose agent has room under its windows. An entry
   may name one of several accounts of an agent, `agent@account:model`, each a folder signed in to by
   hand and counted on its own (`AGENT_ACCOUNTS_DIR`, docs/INSTANCE.md; check the providers' terms
   first).
-- The tick claims an issue (`libexec/claim.sh`, a `WIP_LABEL` label and a claim comment), works in a
-  worktree under `WORKTREE_ROOT`, lints every body with `"$HARNESS_BIN" lint` before posting
-  it, and ends with a summary. It stays inside its budget and the usage ceiling (`libexec/usage-ok.sh`).
-- A ready PR lands under `libexec/merge-lock.sh`, one at a time.
+- The tick claims an issue (`"$HARNESS_BIN" claim`, a `WIP_LABEL` label and a claim comment), works
+  in a worktree under `WORKTREE_ROOT`, lints every body with `"$HARNESS_BIN" lint` before posting
+  it, and ends with a summary. It stays inside its budget and the usage ceiling
+  (`"$HARNESS_BIN" usage check`).
+- A ready PR lands under `"$HARNESS_BIN" merge-lock`, one at a time.
 - When a tick ends with work still queued, the runner starts the next tick at once on a fresh
   context. It stops after a short tick, after `MAX_CHAIN` ticks, or when the harness is paused,
   held or out of usage.
@@ -40,10 +41,12 @@ infrastructure live in an instance directory that you own.
 
 ## Quickstart
 
-Ticks run on Linux, with bash 4+, `flock` and `setsid` (util-linux), `timeout` (coreutils) and
-`/proc`; Windows runs them through WSL, and macOS does not run them. `harness platform` prints
-what a host has, and `bin/tick.sh check` refuses a host that lacks one, naming it and its
-install ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platforms)).
+The launcher (`bin/tick.sh`) runs on Linux and on macOS, and on Windows through WSL. Of the host
+it needs bash 4 or later (on macOS, `brew install bash`) and the `harness` binary, which takes the
+locks, reads a tick's identity and runs its time limits itself. The tools a tick calls are
+`harness` subcommands, which run on Windows too. `harness platform` prints what a host has,
+`harness config` what each setting comes to and where from, and `bin/tick.sh check` refuses a host
+that lacks bash 4 ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platforms)).
 
 ```bash
 git clone <this repo> ~/harness && cd ~/harness
@@ -73,10 +76,10 @@ elsewhere, and `0 * * * * ~/harness/bin/worktree-gc.sh --apply` removes worktree
 | Lives in | What |
 |---|---|
 | `bin/` (core) | what cron and operators run: `tick.sh`, `pr-sweep.sh`, `worktree-gc.sh`, `dashboard.sh` |
-| `libexec/` (core) | what the launcher and ticks call: claims, the merge lock, the usage check, the lint, the dashboard server |
+| `libexec/` (core) | wrappers of the `harness` subcommands ticks call, for callers that name the scripts: claims, the merge lock, the tick's pid, the usage check |
 | `lib/` (core) | shell sourced by the scripts: loading the instance |
 | `prompts/` (core) | the rules every tick follows and the supervisor's |
-| `crates/` (core) | the Rust workspace: `harness` (the lint, the queue count, live ticks, usage windows, the supervisor's health and directive, the dashboard), and `fleet`, `fleetd` and their protocol ([`docs/FLEET.md`](docs/FLEET.md)) |
+| `crates/` (core) | the Rust workspace: `harness` (the tick-side tools, the lint, the queue count, live ticks, usage windows, the config loader, the supervisor's health and directive, the dashboard), and `fleet`, `fleetd` and their protocol ([`docs/FLEET.md`](docs/FLEET.md)) |
 | `instance/harness.env` | required: paths, labels, pool sizing, models, the dashboard's optional sources |
 | `instance/prompts/tick.md` | required: the installation's mission, appended to the core prompt |
 | `instance/prompts/` | optional: `runbook.md`, `glossary.md`, `public-record.md`, which the tick reads, and `supervisor.md` for the supervisor |
@@ -115,12 +118,15 @@ tests/run.sh
 ```
 
 It builds the `harness` binary (unless `HARNESS_BIN` names one) and runs every `tests/test_*.sh`,
-plus any suites under `instance/tests/`. The shell suites need Linux: bash 4+, `flock`, `setsid` and
-`lslocks` (util-linux), `pgrep` (procps), GNU `stat`, `date` and `env` (coreutils 8.31 or later),
-a C compiler (`cc`), `bc`, `zstd`, `jq`, `curl`, `git` and `cargo`. On another OS, run them in a container started with `--init`, so killed processes are
-reaped. The Rust tests (`cargo test`) cover the lint, the queue count, live ticks, usage windows, the
-dashboard and fleet; they run anywhere and leave out the cases that need
-`/proc` and `lslocks` where those are missing.
+plus any suites under `instance/tests/`. The shell suites run on Linux and macOS, with bash 4+,
+`pgrep`, `jq`, `git` and `cargo`; on Linux also a C compiler (`cc`), `bc`, `zstd` and `curl`, and
+util-linux's `flock`, where they check that its lock and the harness's are one. The cases that need
+`/proc` (the fleet suite, `worktree-gc.sh`, a non-dumpable agent) run on Linux only. In a
+container, start it with `--init`, so killed processes are reaped. The Rust tests (`cargo test`)
+cover the tick-side tools, the lint, the queue count, live ticks, usage windows, the dashboard and
+fleet; they run on Linux, macOS and Windows (there `-p fleet-proto -p harness`, the crates that
+build for it), and leave out the cases that need `/proc`, `lslocks` or a shell where those are
+missing.
 
 ## Safety posture
 

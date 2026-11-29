@@ -281,6 +281,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg(unix)]
     fn holder(pid: i64) -> (i64, ProcessInfo) {
         let argv = ["bash", "/h/bin/run_queue.sh", "--issue", "2502"]
             .map(str::to_owned)
@@ -393,6 +394,8 @@ mod tests {
         );
     }
 
+    // The glob is a Unix path's: a Windows one's separators read as escapes.
+    #[cfg(unix)]
     #[test]
     fn read_queues_names_state_issue_and_liveness() {
         let root = TempDir::new();

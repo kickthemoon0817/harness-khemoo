@@ -1,5 +1,6 @@
 //! `harness lease keep`, the keeper a leased command runs under: it takes the command's whole
 //! group down once the renewer that started it is gone, on every system it runs on.
+#![cfg(unix)]
 
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
