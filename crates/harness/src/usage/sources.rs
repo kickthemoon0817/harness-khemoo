@@ -173,7 +173,8 @@ pub fn parse_normalized(bytes: &[u8]) -> Result<Reading, String> {
 }
 
 /// Claude Code's cache: `{"timestamp": <ms>, "data": {"fiveHourPercent": n, "weeklyPercent": n}}`,
-/// with optional `fiveHourResetsAt` and `weeklyResetsAt`. Both windows must be there.
+/// with optional `fiveHourResetsAt` and `weeklyResetsAt`. The weekly window must be there; a missing
+/// or null `fiveHourPercent` is a plan without a five-hour limit, read as the weekly window alone.
 pub fn parse_claude_cache(bytes: &[u8]) -> Result<Reading, String> {
     let doc: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("not a usage cache: {error}"))?;
@@ -191,22 +192,27 @@ pub fn parse_claude_cache(bytes: &[u8]) -> Result<Reading, String> {
     let resets = |key: &str| data.get(key).filter(|value| value.is_string()).cloned();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let taken_ms = taken_ms as u64;
+    let mut windows = Vec::with_capacity(2);
+    if data
+        .get("fiveHourPercent")
+        .is_some_and(|value| !value.is_null())
+    {
+        windows.push(window(
+            "five_hour".to_owned(),
+            pct("fiveHourPercent")?,
+            300,
+            resets("fiveHourResetsAt"),
+        )?);
+    }
+    windows.push(window(
+        "weekly".to_owned(),
+        pct("weeklyPercent")?,
+        10_080,
+        resets("weeklyResetsAt"),
+    )?);
     Ok(Reading {
         taken_ms,
-        windows: vec![
-            window(
-                "five_hour".to_owned(),
-                pct("fiveHourPercent")?,
-                300,
-                resets("fiveHourResetsAt"),
-            )?,
-            window(
-                "weekly".to_owned(),
-                pct("weeklyPercent")?,
-                10_080,
-                resets("weeklyResetsAt"),
-            )?,
-        ],
+        windows,
         holds_until_reset: false,
     })
 }
@@ -479,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn the_claude_cache_gives_two_windows() {
+    fn the_claude_cache_gives_its_windows_and_weekly_alone_without_a_five_hour_limit() {
         let reading = parse_claude_cache(
             br#"{"timestamp": 1700000000000, "data": {"fiveHourPercent": 61, "weeklyPercent": 12.5, "weeklyResetsAt": "2026-12-01T00:00:00Z"}}"#,
         )
@@ -493,10 +499,24 @@ mod tests {
             reading.windows[1].resets_at,
             Some(Value::from("2026-12-01T00:00:00Z"))
         );
+        for weekly_only in [
+            &br#"{"timestamp": 1, "data": {"weeklyPercent": 40}}"#[..],
+            br#"{"timestamp": 1, "data": {"fiveHourPercent": null, "weeklyPercent": 40}}"#,
+        ] {
+            let reading = parse_claude_cache(weekly_only).unwrap();
+            let names: Vec<_> = reading.windows.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["weekly"],
+                "{}",
+                String::from_utf8_lossy(weekly_only)
+            );
+        }
         for bad in [
             &b"{}"[..],
             br#"{"timestamp": 1, "data": {"fiveHourPercent": 1}}"#,
             br#"{"timestamp": 1, "data": {"fiveHourPercent": 1, "weeklyPercent": null}}"#,
+            br#"{"timestamp": 1, "data": {"fiveHourPercent": "1", "weeklyPercent": 1}}"#,
             br#"{"data": {"fiveHourPercent": 1, "weeklyPercent": 1}}"#,
             b"[1, 2]",
         ] {
