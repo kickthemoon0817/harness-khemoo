@@ -763,6 +763,8 @@ mod tests {
         assert!(summary(&doc).contains("accounts:   claude@work signed_in"));
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn the_snapshot_has_its_sections_and_signals() {
         let dir = TempDir::new();

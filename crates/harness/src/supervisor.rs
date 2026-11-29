@@ -990,7 +990,8 @@ pub fn view(env: Lookup, paths: &Paths, now: u64) -> Value {
     })
 }
 
-#[cfg(test)]
+// The supervisor's private directory is refused on Windows (`crate::os`).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1334,7 +1335,8 @@ mod room_tests {
     }
 }
 
-#[cfg(test)]
+// The supervisor's private directory is refused on Windows (`crate::os`).
+#[cfg(all(test, unix))]
 mod queue_tests {
     use super::*;
 

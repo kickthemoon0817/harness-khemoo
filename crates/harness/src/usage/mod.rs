@@ -1888,6 +1888,8 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    // An account's folder is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn caps_cooldowns_and_the_pool_count_per_account() {
         let dir = std::env::temp_dir().join(format!("usage-pool-accounts-{}", std::process::id()));
@@ -2070,6 +2072,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // An account's folder is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn two_seats_reading_one_file_are_refused_when_one_is_an_account() {
         let dir = std::env::temp_dir().join(format!("usage-shared-{}", std::process::id()));

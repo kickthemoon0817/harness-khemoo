@@ -1701,6 +1701,8 @@ mod tests {
         );
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn an_invalid_or_expired_directive_is_logged_once() {
         let dir = TempDir::new();
@@ -1761,6 +1763,8 @@ mod tests {
         );
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn only_a_person_ends_a_pause_and_a_reset_ends_only_wake_at() {
         let dir = TempDir::new();
@@ -1809,6 +1813,8 @@ mod tests {
         assert_eq!(quiet(&unpaused, &[EventKind::Unpaused]), None);
     }
 
+    // The supervisor's private directory is refused on Windows (`crate::os`).
+    #[cfg(unix)]
     #[test]
     fn a_wake_is_remembered_for_its_directive_after_its_sign_goes() {
         let dir = TempDir::new();
