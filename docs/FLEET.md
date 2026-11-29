@@ -273,6 +273,12 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
   holder, `priority`, `kind` and `matches`, so age gathered under one request never carries over
   to another. fleetd remembers at most 64 such requests per client, and forgets one once it is
   granted or two minutes after its waiter left.
+- **Placement.** The hub asks a lease's devices in order of their load per slot of the resources
+  that match, held and waiting. Those on its own host come first, as nothing need be moved to
+  them, while their load, with the agent ticks the harness counts running there added, is within
+  a margin of the best other device's (`PLACE_LOCAL_MARGIN`, docs/INSTANCE.md); past it they are
+  ordered by load with the rest. Equal loads are ordered at random, so equal devices share the
+  work; a device that answers `busy` passes the request to the next. Jobs are placed the same way.
 - **Renewal.** `lease_renew` with the lease's token extends it to the device's `ttl_s` from
   fleetd's receipt, and `renewed` says which `ttl_s` that was: the holder fences on it from then
   on, so a TTL lowered across a restart reaches the holder before it matters. A renewal that

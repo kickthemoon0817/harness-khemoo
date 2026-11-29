@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fleet::job::{JobWant, Outcome};
+use fleet::lease::Locality;
 use fleet::registry::{Device, Registry};
 use fleet_proto::{
     CommitRef, Holder, HolderToken, IdempotencyKey, JobId, JobInfo, JobPhase, LabelMatch, Labels,
@@ -35,9 +36,9 @@ const EXIT_CANCELLED: u8 = 130;
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Reads HARNESS_STATE, GH_REPO and TARGET_REPO from harness.env, else the environment, and the
-devices from fleet.toml ($FLEET_CONFIG, else $HARNESS_INSTANCE_DIR/fleet.toml), else this host's
-fleetd. Every subcommand prints one JSON object. `wait` exits with the job's own code, 128 + a
+Reads HARNESS_STATE, GH_REPO and TARGET_REPO from harness.env, else the environment;
+PLACE_LOCAL_MARGIN from the environment, else harness.env; and the devices from fleet.toml
+($FLEET_CONFIG, else $HARNESS_INSTANCE_DIR/fleet.toml), else this host's fleetd. Every subcommand prints one JSON object. `wait` exits with the job's own code, 128 + a
 signal, 124 when it timed out, 130 when it was cancelled and 125 when it failed or fleet did;
 `submit`, `status` and `cancel` exit 0, or 1 on a failure and 2 when run under no tick.")]
 pub struct Args {
@@ -195,6 +196,8 @@ impl JobFile {
             kind: self.kind,
             matches: self.matches.clone(),
             quiet_hosts_max,
+            // A move goes only where a slot is free, whichever host it is on.
+            local: Locality::default(),
         }
     }
 }
@@ -277,6 +280,7 @@ async fn submit(
         kind,
         matches: matches.to_vec(),
         quiet_hosts_max: quiet_cap(lookup),
+        local: lease::locality(lookup, &id.state, id.tick.pid),
     };
     prune_files(&id.state, std::time::SystemTime::now());
     let devices: Vec<&Device> = id.registry.devices.iter().collect();
