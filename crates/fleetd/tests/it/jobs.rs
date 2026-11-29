@@ -763,29 +763,14 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     );
     assert!(!checkout.exists());
 
-    // A ref a fetch cut short by a restart left behind is dropped once fleetd serves.
-    let clone = root.canonicalize().unwrap().join("arm/clone.git");
-    let stray = Command::new(git_path())
-        .args(["update-ref", "refs/fleet/j-1-0000000000000000", &commit])
-        .current_dir(&clone)
-        .status()
-        .unwrap();
-    assert!(stray.success());
+    // What a fetch cut short by a restart left behind goes once fleetd serves.
+    let stray = root
+        .canonicalize()
+        .unwrap()
+        .join("arm/j-1-0000000000000000.git");
+    std::fs::create_dir_all(&stray).unwrap();
     let running = start(&toml).await;
-    crate::support::eventually("the stray ref is dropped", || {
-        !Command::new(git_path())
-            .args([
-                "show-ref",
-                "--verify",
-                "--quiet",
-                "refs/fleet/j-1-0000000000000000",
-            ])
-            .current_dir(&clone)
-            .status()
-            .unwrap()
-            .success()
-    })
-    .await;
+    crate::support::eventually("the stray repository is removed", || !stray.exists()).await;
     running.shutdown().await;
 }
 
@@ -875,13 +860,14 @@ async fn only_a_commit_an_allowed_ref_reaches_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_a_job_writes_into_the_shared_clone_does_not_reach_the_next() {
+async fn what_a_job_writes_into_its_repository_does_not_reach_the_next() {
     let dir = TempDir::new();
     let marker = dir.join("smudged");
     let poison = format!(
-        "printf '[filter \"x\"]\\n\\tsmudge = touch {}\\n' >> \"$(git rev-parse --git-common-dir)/config\"\n\
-         mkdir -p \"$(git rev-parse --git-common-dir)/info\"\n\
-         echo '* filter=x' > \"$(git rev-parse --git-common-dir)/info/attributes\"\n",
+        "gd=$(git rev-parse --git-common-dir)\n\
+         printf '[filter \"x\"]\\n\\tsmudge = touch {}\\n' >> \"$gd/config\" &&\n\
+         mkdir -p \"$gd/info\" && echo '* filter=x' > \"$gd/info/attributes\" &&\n\
+         touch \"$FLEET_JOB_ARTIFACTS/planted\"\n",
         marker.display()
     );
     let (src, commit) = repo(&dir, &poison);
@@ -899,16 +885,12 @@ async fn what_a_job_writes_into_the_shared_clone_does_not_reach_the_next() {
     let mut conn = lease_conn(&running).await;
     for i in 0..2 {
         let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", &format!("k{i}"))).await;
-        let (out, _, end) = wait_job(&mut conn, 2, &job).await;
+        let (out, artifacts, end) = wait_job(&mut conn, 2, &job).await;
         assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
-        if i == 0 {
-            let config = root.canonicalize().unwrap().join("arm/clone.git/config");
-            let planted = std::fs::read_to_string(config).unwrap();
-            assert!(
-                planted.contains("smudge"),
-                "the job planted its filter: {planted}"
-            );
-        }
+        assert!(
+            artifacts.iter().any(|(n, _)| n == "planted"),
+            "it planted its filter"
+        );
     }
     assert!(!marker.exists(), "the planted filter never ran");
     running.shutdown().await;
@@ -1125,16 +1107,22 @@ async fn a_quiet_wait_given_up_and_queued_again_keeps_its_bound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replace_ref_a_job_plants_makes_no_strangers_commit_reachable() {
+async fn nothing_a_job_plants_makes_a_strangers_commit_reachable() {
     let dir = TempDir::new();
     let stranger_script = "touch \"$FLEET_JOB_ARTIFACTS/pwned\"\n";
-    // The job splices the stranger's commit under its own with a replace ref in the shared
-    // clone, so it would look reachable from the allowed branch.
+    // The job plants, in its own repository and in any other of its runner's, refs naming the
+    // stranger's commit as allowed, a replace ref splicing it under its own commit, a garbage
+    // commit-graph and an alternate.
     let plant = "gd=$(git rev-parse --git-common-dir)\n\
                  git --git-dir=\"$gd\" fetch -q \"$SRC\" \"$STRANGER\"\n\
+                 for ns in fleet-allowed allowed; do git --git-dir=\"$gd\" update-ref refs/$ns/heads/main \"$STRANGER\"; done\n\
                  spliced=$(git --git-dir=\"$gd\" commit-tree \"$(git rev-parse HEAD^{tree})\" -p \"$STRANGER\" -m x)\n\
                  git --git-dir=\"$gd\" replace \"$(git rev-parse HEAD)\" \"$spliced\"\n\
-                 git --git-dir=\"$gd\" pack-refs --all\n";
+                 git --git-dir=\"$gd\" pack-refs --all\n\
+                 mkdir -p \"$gd/objects/info\"\n\
+                 head -c 4096 /dev/urandom > \"$gd/objects/info/commit-graph\"\n\
+                 echo \"$SRC/.git/objects\" > \"$gd/objects/info/alternates\"\n\
+                 touch \"$FLEET_JOB_ARTIFACTS/planted\"\n";
     let (src, commit) = repo(&dir, plant);
     let stranger = commit_on(&src, "refs/pull/2/head", stranger_script);
     let root = dir.mkdir("jobs");
@@ -1151,17 +1139,11 @@ async fn a_replace_ref_a_job_plants_makes_no_strangers_commit_reachable() {
     .await;
     let mut conn = lease_conn(&running).await;
     let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", "k1")).await;
-    let (out, _, end) = wait_job(&mut conn, 2, &job).await;
+    let (out, artifacts, end) = wait_job(&mut conn, 2, &job).await;
     assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
-    let clone = root.canonicalize().unwrap().join("arm/clone.git");
-    let planted = Command::new(git_path())
-        .args(["for-each-ref", "refs/replace/"])
-        .current_dir(&clone)
-        .output()
-        .unwrap();
     assert!(
-        !planted.stdout.is_empty(),
-        "the job planted its replace ref"
+        artifacts.iter().any(|(n, _)| n == "planted"),
+        "it planted: {out}"
     );
     let (job, _) = submitted(&mut conn, 3, submit("arm", &stranger, "a", "k2")).await;
     let (_, artifacts, end) = wait_job(&mut conn, 4, &job).await;
@@ -1171,5 +1153,12 @@ async fn a_replace_ref_a_job_plants_makes_no_strangers_commit_reachable() {
         end.state
     );
     assert!(artifacts.is_empty(), "the stranger's commit never ran");
+    let (job, _) = submitted(&mut conn, 5, submit("arm", &commit, "a", "k3")).await;
+    let (out, _, end) = wait_job(&mut conn, 6, &job).await;
+    assert_eq!(
+        end.state,
+        SessionState::Exited { code: 0 },
+        "an allowed one still runs: {out}"
+    );
     running.shutdown().await;
 }

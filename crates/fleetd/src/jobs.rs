@@ -2,9 +2,10 @@
 //! on one of its own resources for it.
 //!
 //! A job waits in the lease queue with the ticks' acquires, in the same order, so a free slot
-//! takes the next job across issues and projects. Once granted it fetches its commit into the
-//! runner's clone, with hooks off and only the repository's own protocol allowed, checks it
-//! out, and runs the runner's argv there in the dispatch sandbox with the resource's
+//! takes the next job across issues and projects. Once granted it fetches the runner's allowed
+//! refs into a bare repository of its own, with hooks off and only the repository's own protocol
+//! allowed, checks its commit out once an allowed tip reaches it, and runs the runner's argv
+//! there, started through fleetd's gate, in the dispatch sandbox with the resource's
 //! `grant_env`. Every change of a job is written to `<state_dir>/jobs/<id>/job.json` before it
 //! is reported.
 
@@ -46,12 +47,6 @@ const MAX_LISTED: usize = 256;
 /// The most of a git command's output the job's log keeps.
 const GIT_OUTPUT: usize = 8 * 1024;
 const RESTARTED: &str = "fleetd restarted while the job ran";
-/// How many checkouts of a runner's clone pass between collections of its garbage.
-const GC_EVERY: u64 = 64;
-/// The config a runner's clone is given back before every checkout: nothing a job wrote into it
-/// carries over to the next.
-const CLONE_CONFIG: &str =
-    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n";
 
 /// fleetd's jobs, queued, running and ended.
 pub struct Jobs {
@@ -62,10 +57,6 @@ pub struct Jobs {
     table: Mutex<HashMap<JobId, Entry>>,
     /// Held across a submit, which takes the leases' lock and syncs without the table's.
     submitting: Mutex<()>,
-    /// Checkouts prepared so far, so each runner's clone is collected now and then.
-    prepared: std::sync::atomic::AtomicU64,
-    /// Per runner, held across a fetch into its clone, which two jobs must not share.
-    fetching: HashMap<RunnerName, Arc<tokio::sync::Mutex<()>>>,
 }
 
 struct Entry {
@@ -135,18 +126,11 @@ impl Jobs {
     /// `[runners]` nothing is read or written.
     pub fn open(cfg: Arc<Config>, leases: Arc<Leases>) -> io::Result<Arc<Self>> {
         let root = cfg.state_dir.join("jobs");
-        let fetching = cfg
-            .runners
-            .iter()
-            .map(|r| (r.name.clone(), Arc::default()))
-            .collect();
         let jobs = Arc::new(Self {
             root,
             hash_key: std::collections::hash_map::RandomState::new(),
             table: Mutex::new(HashMap::new()),
             submitting: Mutex::new(()),
-            prepared: std::sync::atomic::AtomicU64::new(0),
-            fetching,
             leases,
             cfg,
         });
@@ -199,8 +183,8 @@ impl Jobs {
 
     /// Stops, at once for every job, the runners a restart found recorded, where each is
     /// confirmed still a job's ([`stop_stale_group`]); gives back the lease and removes the
-    /// checkout of each that is gone; and drops each clone's refs of jobs that hold nothing and
-    /// collects its garbage. A runner that may still run keeps its lease and its checkout, and
+    /// checkout of each that is gone; and removes the checkouts and repositories of jobs that
+    /// hold nothing. A runner that may still run keeps its lease and its checkout, and
     /// is looked at again by the next start. It blocks, so it runs off the async workers, once
     /// fleetd serves.
     pub fn recover(&self) {
@@ -250,7 +234,7 @@ impl Jobs {
             self.settle(&job);
         }
         for runner in &self.cfg.runners {
-            self.tidy_clone(runner);
+            self.tidy_runner(runner);
         }
     }
 
@@ -271,46 +255,37 @@ impl Jobs {
             let _ = self.leases.release(&lease, &token, Instant::now());
         }
         if let Some(runner) = self.cfg.runner(&runner) {
-            let _ = std::fs::remove_dir_all(checkout_dir(runner, job));
+            let checkout = checkout_dir(runner, job);
+            let _ = std::fs::remove_dir_all(job_repo(&checkout));
+            let _ = std::fs::remove_dir_all(checkout);
         }
         write_rec(&dir, &rec);
     }
 
-    /// Drops a runner's clone's refs of jobs that hold nothing, so a fetch a restart cut short
-    /// leaves no commit kept for ever, and collects its garbage. It holds the runner's fetch
-    /// lock, so no job's fetch runs meanwhile.
-    fn tidy_clone(&self, runner: &Runner) {
-        let clone = runner
-            .workdir_root
-            .join(runner.name.as_str())
-            .join("clone.git");
-        if !clone.join("HEAD").is_file() {
-            return;
-        }
-        let Some(lock) = self.fetching.get(&runner.name) else {
+    /// Removes the checkouts and repositories under a runner's directory of jobs that hold
+    /// nothing, such as those a restart cut short.
+    fn tidy_runner(&self, runner: &Runner) {
+        let base = runner.workdir_root.join(runner.name.as_str());
+        let Ok(entries) = std::fs::read_dir(&base) else {
             return;
         };
-        let _fetching = lock.blocking_lock();
-        let refs = git_blocking(
-            runner,
-            &clone,
-            &["for-each-ref", "--format=%(refname)", "refs/fleet/"],
-        );
-        for name in refs.lines() {
-            let busy = name
-                .strip_prefix("refs/fleet/")
-                .and_then(|id| id.parse::<JobId>().ok())
-                .is_some_and(|id| {
-                    self.table()
-                        .get(&id)
-                        .is_some_and(|e| e.rec.state.is_none() || e.rec.group.is_some())
-                });
+        for entry in entries.take(4096).flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .map(|n| n.strip_suffix(".git").unwrap_or(n))
+                .and_then(|n| n.parse::<JobId>().ok())
+            else {
+                continue;
+            };
+            let busy = self
+                .table()
+                .get(&id)
+                .is_some_and(|e| e.rec.state.is_none() || e.rec.group.is_some());
             if !busy {
-                git_blocking(runner, &clone, &["update-ref", "-d", name]);
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
-        git_blocking(runner, &clone, &["worktree", "prune"]);
-        git_blocking(runner, &clone, &["gc", "-q"]);
     }
 
     /// Whether this fleetd runs jobs: it has runners.
@@ -668,7 +643,8 @@ impl Jobs {
             if let Err(e) = std::fs::remove_dir_all(&dir) {
                 tracing::warn!(dir = %dir.display(), error = %e, "could not delete a job");
             }
-            if let Some(c) = checkout.filter(|c| c.exists()) {
+            if let Some(c) = checkout {
+                let _ = std::fs::remove_dir_all(job_repo(&c));
                 let _ = std::fs::remove_dir_all(c);
             }
         }
@@ -857,7 +833,10 @@ impl Jobs {
         state
     }
 
-    /// Fetches the commit into the runner's clone and checks it out, detached, at `checkout`.
+    /// Checks the commit out, detached, at `checkout`, from a bare repository made for this job
+    /// alone, once it is reachable from a tip one of the runner's `allow_refs` names, as the
+    /// repository itself lists them now. Nothing a job before it could write is consulted: not
+    /// a clone it shared, nor any ref, graft, graph or alternate in one.
     async fn prepare(
         &self,
         runner: &Runner,
@@ -868,20 +847,30 @@ impl Jobs {
         let base = runner.workdir_root.join(runner.name.as_str());
         ensure_private_dir(&base)
             .map_err(|e| Prep::Failed(format!("the runner's directory: {e}")))?;
-        let clone = base.join("clone.git");
-        let lock = self.fetching.get(&runner.name).cloned().unwrap_or_default();
-        let fetching = lock.lock().await;
-        if !clone.join("HEAD").is_file() {
-            git(runner, &base, &["init", "-q", "--bare", "clone.git"], log).await?;
+        let repo = job_repo(checkout);
+        if repo.exists() {
+            let _ = std::fs::remove_dir_all(&repo);
         }
-        reset_clone(&clone)
-            .map_err(|e| Prep::Failed(format!("resetting the runner's clone: {e}")))?;
-        // Only what the repository's allowed refs reach may run: a pull request's head or an
-        // object the server merely holds is no branch a trusted tick pushed.
+        let name = repo.to_string_lossy().into_owned();
+        git(runner, &base, &["init", "-q", "--bare", "--", &name], log).await?;
+        // The allowed tips, as the repository lists them: a pull request's head or an object the
+        // server merely holds is no branch a trusted tick pushed.
+        let mut list = vec!["ls-remote", "--", runner.repo.as_str()];
+        list.extend(runner.allow_refs.iter().map(String::as_str));
+        let listed = git_run(runner, &base, &list)
+            .await
+            .ok_or_else(|| Prep::Failed("could not list the repository's refs".into()))?;
+        let tips: Vec<&str> = listed
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .filter(|(oid, name)| {
+                is_oid(oid) && runner.allow_refs.iter().any(|r| ref_matches(r, name))
+            })
+            .map(|(oid, _)| oid)
+            .collect();
         let mut fetch = vec![
             "fetch".to_owned(),
             "-q".to_owned(),
-            "--prune".to_owned(),
             "--no-tags".to_owned(),
             "--no-recurse-submodules".to_owned(),
             "--".to_owned(),
@@ -891,48 +880,27 @@ impl Jobs {
             runner
                 .allow_refs
                 .iter()
-                .map(|r| format!("+{r}:refs/fleet-allowed/{}", r.trim_start_matches("refs/"))),
+                .map(|r| format!("+{r}:refs/allowed/{}", r.trim_start_matches("refs/"))),
         );
         let fetch: Vec<&str> = fetch.iter().map(String::as_str).collect();
-        git(runner, &clone, &fetch, log).await?;
-        let contains = format!("--contains={commit}");
-        let reached = git_output(
-            runner,
-            &clone,
-            &[
-                "for-each-ref",
-                "--count=1",
-                &contains,
-                "--format=%(refname)",
-                "refs/fleet-allowed/",
-            ],
-        )
-        .await;
-        if reached.trim().is_empty() {
-            return Err(Prep::Failed(
-                "the commit is reachable from none of the runner's allow_refs".into(),
-            ));
+        git(runner, &repo, &fetch, log).await?;
+        let mut reached = false;
+        for tip in tips {
+            let ancestor = ["merge-base", "--is-ancestor", commit.as_str(), tip];
+            if git_run(runner, &repo, &ancestor).await.is_some() {
+                reached = true;
+                break;
+            }
         }
-        let job_ref = format!("refs/fleet/{}", checkout_name(checkout));
-        git(
-            runner,
-            &clone,
-            &["update-ref", &job_ref, commit.as_str()],
-            log,
-        )
-        .await?;
-        if self
-            .prepared
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % GC_EVERY
-            == GC_EVERY - 1
-        {
-            let _ = git_output(runner, &clone, &["gc", "-q"]).await;
+        if !reached {
+            return Err(Prep::Failed(
+                "the commit is reachable from no tip of the runner's allow_refs".into(),
+            ));
         }
         let path = checkout.to_string_lossy().into_owned();
         git(
             runner,
-            &clone,
+            &repo,
             &[
                 "worktree",
                 "add",
@@ -945,7 +913,6 @@ impl Jobs {
             log,
         )
         .await?;
-        drop(fetching);
         if runner.submodules {
             git(
                 runner,
@@ -1078,30 +1045,20 @@ impl Jobs {
         state
     }
 
-    /// Removes a job's checkout and the ref that kept its commit, best effort.
-    async fn remove_checkout(&self, runner: &Runner, id: &JobId, checkout: &Path) {
-        let clone = runner
-            .workdir_root
-            .join(runner.name.as_str())
-            .join("clone.git");
-        let mut sink = None;
-        if clone.is_dir() {
-            let path = checkout.to_string_lossy().into_owned();
-            let _ = git_quiet(
-                runner,
-                &clone,
-                &["worktree", "remove", "--force", "--", &path],
-            )
+    /// Removes a job's checkout and the repository it came from, best effort.
+    async fn remove_checkout(&self, _runner: &Runner, id: &JobId, checkout: &Path) {
+        for dir in [checkout.to_path_buf(), job_repo(checkout)] {
+            let gone = tokio::task::spawn_blocking(move || {
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir)
+                } else {
+                    Ok(())
+                }
+            })
             .await;
-            let job_ref = format!("refs/fleet/{id}");
-            let _ = git_quiet(runner, &clone, &["update-ref", "-d", &job_ref]).await;
-            let _ = git_quiet(runner, &clone, &["worktree", "prune"]).await;
-        }
-        if checkout.exists() {
-            sink = std::fs::remove_dir_all(checkout).err();
-        }
-        if let Some(e) = sink {
-            tracing::warn!(job = %id, error = %e, "could not remove the job's checkout");
+            if let Ok(Err(e)) = gone {
+                tracing::warn!(job = %id, error = %e, "could not remove the job's checkout");
+            }
         }
     }
 }
@@ -1175,6 +1132,11 @@ fn git_config(runner: &Runner) -> Vec<String> {
         "fetch.recurseSubmodules=false".to_owned(),
         "submodule.recurse=false".to_owned(),
         "advice.detachedHead=false".to_owned(),
+        // No derived index stands in for the objects themselves when reachability is checked.
+        "core.commitGraph=false".to_owned(),
+        "core.multiPackIndex=false".to_owned(),
+        "fetch.writeCommitGraph=false".to_owned(),
+        "fetch.fsckObjects=true".to_owned(),
         // Nothing runs on past the command: no automatic gc or maintenance detaches.
         "gc.auto=0".to_owned(),
         "maintenance.auto=false".to_owned(),
@@ -1215,11 +1177,9 @@ fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-/// What a git command printed on stdout, at most [`GIT_OUTPUT`] of it, or nothing if it failed.
-async fn git_output(runner: &Runner, cwd: &Path, args: &[&str]) -> String {
-    let Ok(mut child) = git_command(runner, cwd, args).spawn() else {
-        return String::new();
-    };
+/// What a git command printed on stdout, at most [`GIT_OUTPUT`] of it, or `None` if it failed.
+async fn git_run(runner: &Runner, cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut child = git_command(runner, cwd, args).spawn().ok()?;
     let _guard = GroupGuard(
         child
             .id()
@@ -1231,67 +1191,27 @@ async fn git_output(runner: &Runner, cwd: &Path, args: &[&str]) -> String {
         tail_of(child.stderr.take()),
         child.wait()
     );
-    if status.is_ok_and(|s| s.success()) {
-        String::from_utf8_lossy(&out).into_owned()
-    } else {
-        String::new()
+    status
+        .is_ok_and(|s| s.success())
+        .then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Whether `oid` is a full object id.
+fn is_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether ref `name` is one `pattern` names: itself, or under it for a `refs/.../*` pattern.
+fn ref_matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix) && name.len() > prefix.len(),
+        None => name == pattern,
     }
 }
 
-/// [`git_output`] for a blocking caller, such as recovery at startup.
-fn git_blocking(runner: &Runner, cwd: &Path, args: &[&str]) -> String {
-    tokio::runtime::Handle::try_current().map_or_else(
-        |_| String::new(),
-        |handle| handle.block_on(git_output(runner, cwd, args)),
-    )
-}
-
-/// Gives a runner's clone back the config it was made with, and drops what a job may have
-/// written into it to change what a later one checks out or how: attributes, hooks, grafts,
-/// replace refs and alternates; before every checkout.
-fn reset_clone(clone: &Path) -> io::Result<()> {
-    write_durably(&clone.join("config"), CLONE_CONFIG.as_bytes())?;
-    let packed = clone.join("packed-refs");
-    if let Ok(text) = std::fs::read_to_string(&packed) {
-        // A peeled line (`^…`) follows the ref it peels, and goes with it.
-        let mut kept = String::with_capacity(text.len());
-        let mut dropping = false;
-        for line in text.lines() {
-            if line.starts_with('^') {
-                if !dropping {
-                    kept.push_str(line);
-                    kept.push('\n');
-                }
-                continue;
-            }
-            dropping = line
-                .split_once(' ')
-                .is_some_and(|(_, name)| name.starts_with("refs/replace/"));
-            if !dropping {
-                kept.push_str(line);
-                kept.push('\n');
-            }
-        }
-        if kept != text {
-            write_durably(&packed, kept.as_bytes())?;
-        }
-    }
-    for file in ["objects/info/alternates", "objects/info/http-alternates"] {
-        match std::fs::remove_file(clone.join(file)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    for dir in ["info", "hooks", "refs/replace"] {
-        match std::fs::remove_dir_all(clone.join(dir)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                // A file or a symlink in its place.
-                std::fs::remove_file(clone.join(dir))?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+/// The bare repository a job's checkout comes from, beside it.
+fn job_repo(checkout: &Path) -> PathBuf {
+    checkout.with_extension("git")
 }
 
 /// The flag that runs fleetd as a runner's gate ([`run_gate`]).
@@ -1383,32 +1303,12 @@ async fn git(runner: &Runner, cwd: &Path, args: &[&str], log: &mut LogWriter) ->
     }
 }
 
-async fn git_quiet(runner: &Runner, cwd: &Path, args: &[&str]) -> io::Result<bool> {
-    let mut cmd = git_command(runner, cwd, args);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
-    let _guard = GroupGuard(
-        child
-            .id()
-            .and_then(|p| i32::try_from(p).ok())
-            .and_then(Pid::from_raw),
-    );
-    Ok(child.wait().await?.success())
-}
-
 /// Where a job's checkout lives: beside the runner's clone, named by the job's id.
 fn checkout_dir(runner: &Runner, id: &JobId) -> PathBuf {
     runner
         .workdir_root
         .join(runner.name.as_str())
         .join(id.as_str())
-}
-
-fn checkout_name(checkout: &Path) -> String {
-    checkout
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 fn info_of(r: &Rec, full: bool) -> JobInfo {
