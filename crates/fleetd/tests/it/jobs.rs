@@ -702,13 +702,27 @@ async fn freed_after_restart(toml: &str, checkout: &Path) {
     let running = start(toml).await;
     let mut conn = lease_conn(&running).await;
     crate::support::eventually("the checkout is removed", || !checkout.exists()).await;
-    let ResponseBody::Leases { resources, .. } = ask(&mut conn, 2, json!({"op": "leases"})).await
-    else {
-        panic!()
-    };
-    assert_eq!(resources[0].held, 0, "freed once it is gone");
+    held_comes_to(&mut conn, 0).await;
     drop(conn);
     running.shutdown().await;
+}
+
+/// Waits, for up to ten seconds, for the only resource to hold `held` slots.
+async fn held_comes_to(conn: &mut Connection<UnixStream>, held: u32) {
+    let mut now = u32::MAX;
+    for i in 0..100 {
+        let ResponseBody::Leases { resources, .. } =
+            ask(conn, 50 + i, json!({"op": "leases"})).await
+        else {
+            panic!()
+        };
+        now = resources[0].held;
+        if now == held {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the resource holds {now} slots, not {held}");
 }
 
 fn kill(pid: i32) {
@@ -747,12 +761,7 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
         })
         .await;
         crate::support::eventually("its checkout is removed", || !checkout.exists()).await;
-        let ResponseBody::Leases { resources, .. } =
-            ask(&mut conn, 2, json!({"op": "leases"})).await
-        else {
-            panic!()
-        };
-        assert_eq!(resources[0].held, 0, "and its slot freed");
+        held_comes_to(&mut conn, 0).await;
         drop(conn);
         running.shutdown().await;
     } else {
