@@ -286,7 +286,7 @@ fn query_of(access_token: &str) -> String {
 const VIEWS: [(&str, &str, &[&str]); 13] = [
     ("overview", "Overview", &["header", "attention"]),
     ("ticks", "Ticks", &["ticks"]),
-    ("queue", "Queue", &["queue", "landings"]),
+    ("queue", "Queue", &["queue", "pulls", "landings"]),
     ("projects", "Projects", &["projects"]),
     ("seats", "Seats", &["seats"]),
     (
@@ -321,6 +321,7 @@ pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
         ("fleet_devices".to_owned(), fleet_devices_panel(snapshot)),
         ("fleet_sessions".to_owned(), fleet_sessions_panel(snapshot)),
         ("queue".to_owned(), queue_section(snapshot)),
+        ("pulls".to_owned(), pulls_panel(snapshot)),
         ("landings".to_owned(), landings_panel(snapshot)),
         ("stalls".to_owned(), stalls_panel(snapshot)),
         ("allocator".to_owned(), allocator_panel(snapshot)),
@@ -2048,6 +2049,56 @@ fn landings_panel(snapshot: &Value) -> String {
     format!(
         r#"<article class="panel"><h2 id="landings-h">Landings <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
         landings.len()
+    )
+}
+
+/// The open PRs, most recently updated first: draft or review state, the last commit's checks and
+/// when each last changed.
+fn pulls_panel(snapshot: &Value) -> String {
+    let pulls = list(&snapshot["pulls"]);
+    let mut rows: String = pulls
+        .iter()
+        .map(|pull| {
+            let review = if truthy(&pull["draft"]) {
+                pill("idle", "draft")
+            } else {
+                match s(&pull["review"]) {
+                    "APPROVED" => pill("good", "approved"),
+                    "CHANGES_REQUESTED" => pill("serious", "changes requested"),
+                    "REVIEW_REQUIRED" => pill("idle", "review required"),
+                    _ => r#"<span class="sub">-</span>"#.to_owned(),
+                }
+            };
+            let checks = match s(&pull["checks"]) {
+                "SUCCESS" => pill("good", "passing"),
+                "FAILURE" | "ERROR" => pill("critical", "failing"),
+                "PENDING" | "EXPECTED" => pill("info", "running"),
+                _ => r#"<span class="sub">-</span>"#.to_owned(),
+            };
+            let fork = if pull["fork"] == false {
+                ""
+            } else {
+                r#" <span class="chip">fork</span>"#
+            };
+            format!(
+                r#"<tr><td title="{0}">{1} {0}{fork}</td><td>{review}</td><td>{checks}</td><td class="sub">{2}</td></tr>"#,
+                e(&pull["title"]),
+                issue_link(&pull["number"], &pull["url"]),
+                sample_time(&pull["updated_at"])
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        r#"<tr><td class="empty">no open pull request</td></tr>"#.clone_into(&mut rows);
+    }
+    format!(
+        concat!(
+            r#"<article class="panel"><h2 id="pulls-h">Pull requests <span class="sub">{} open</span></h2>"#,
+            r#"<div class="scroll" role="region" aria-labelledby="pulls-h"><table>"#,
+            r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
+        ),
+        pulls.len(),
+        rows = rows
     )
 }
 
