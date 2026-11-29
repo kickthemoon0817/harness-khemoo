@@ -34,7 +34,7 @@ const TAIL: u64 = 4096;
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Reads harness.env as the dashboard does, the environment winning, and the state directory. Exits
+Reads harness.env as the dashboard does, its path keys from the environment first, and the state directory. Exits
 1 when the snapshot cannot be built.")]
 pub struct Args {
     /// Print the JSON document instead of a summary.

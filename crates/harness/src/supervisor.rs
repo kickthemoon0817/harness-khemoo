@@ -58,22 +58,17 @@ const PLACE_KEYS: [&str; 5] = [
 /// the usage keys among them, from the environment, as `harness usage` reads it. harness.env is
 /// sourced, not exported, so a supervisor tick has none of it in its environment.
 pub fn config_lookup() -> impl Fn(&str) -> Option<String> {
-    let file = harness_home()
-        .map(|home| {
-            crate::config::read_keys(
-                &crate::config::env_path(&home, &crate::config::env_nonempty),
-                |key| RAIL_KEYS.contains(&key) || PLACE_KEYS.contains(&key),
-            )
-        })
-        .unwrap_or_default();
+    // Its own order over the one loader's file: the launcher exports the usage keys a supervisor
+    // command weighs, narrowed as each call needs, so those come from the environment only.
+    let config =
+        crate::config::Config::load(|key| RAIL_KEYS.contains(&key) || PLACE_KEYS.contains(&key))
+            .ok();
     move |key: &str| {
-        let from_file = || file.get(key).cloned().filter(|value| !value.is_empty());
+        let from_file = || config.as_ref().and_then(|config| config.file(key));
         if RAIL_KEYS.contains(&key) {
             return from_file();
         }
-        std::env::var(key)
-            .ok()
-            .filter(|value| !value.is_empty())
+        crate::config::env_nonempty(key)
             .or_else(|| PLACE_KEYS.contains(&key).then(from_file).flatten())
     }
 }

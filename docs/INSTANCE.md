@@ -38,16 +38,21 @@ queue count. `pr-sweep.sh` and
 
 The harness binary reads the same file without sourcing it, through one loader, each tool for the
 keys it needs: the dashboard, the supervisor's commands and a tick's usage check (`harness usage
-check`), so none needs its caller to have sourced or exported anything. A tool's setting is the
-environment's value when it is set and not empty, else the file's, else its default; the
-supervisor's rails (below) come from the file only, and `HARNESS_BIN` from the file first. A
+check`), so none needs its caller to have sourced or exported anything. A setting is read as the
+scripts that source the file read it: the file's value when the file assigns the key, even empty,
+else the environment's, else the default. The supervisor's rails (below) come from the file only,
+and the dashboard's path keys from the environment first, as it reads them. A
 tick's records are the exception: `harness claim`, `merge-lock`, `tick-pid` and the usage check's
 claim lookup keep them under `HARNESS_STATE` from the environment, else `<home>/state`, never a
 value only the file holds, since `tick.sh` gives every tick the state directory it resolved and a
-device's adapter sets one or leaves the home's: every tick's tools then look in one place. `harness usage`'s report, `pick` and `refresh` read only the environment the
-launcher builds for them. `harness config [--json]` prints each key the harness reads, its value
-and where it came from (`env`, `harness.env` or `default`), a credential (`GH_TOKEN`, any key named
-for a token, key, secret or password) only as `set` or `unset`. The file needs nothing from whoever
+device's adapter sets one or leaves the home's: every tick's tools then look in one place.
+`harness usage`'s report, `pick` and `refresh` read only the environment the launcher builds for
+them. `harness config [--json]` prints each key the harness reads, its value and where it came
+from (`env`, `harness.env` or `default`), and an environment value it overrides as
+`(env … ignored)`; a credential (`GH_TOKEN`, any key named for a token, key, secret or password)
+and a command key (`*_CMD`, unless `--show-commands`) only as `set` or `unset`. An empty `GH_REPO`
+is derived from `TARGET_REPO`'s origin with `git remote get-url`, as `lib/instance.sh` derives it,
+without sourcing the file. The file needs nothing from whoever
 sources it either: `templates/instance/harness.env.example` derives `HARNESS_HOME` from its own
 path and `HARNESS_BIN` from that when the caller sets neither, so it sources under `set -u` with
 nothing exported.
@@ -307,8 +312,9 @@ every window is under its stand-down point, 1 at or past one, 2 without a fresh 
 runs it without `--agent`, for the agent its `HARNESS_TICK` names (else `FLEET_ADAPTER`, set by
 fleetd, else `TICK_AGENT`), and first prints each operator's and the supervisor's new note on the
 issue it claimed. The report, `pick` and `refresh` read the keys below from the environment, which
-`tick.sh` exports from `harness.env`; `check` reads them from `harness.env` itself, the environment
-winning, and its fetch command runs with them exported.
+`tick.sh` exports from `harness.env`; `check` reads them from `harness.env` itself, the file's
+winning as when the script sourced it, and its fetch command runs with them exported. A value is
+read, not sourced: only the loader's placeholders expand in it.
 
 `USAGE_SOURCE_<agent>` says where an agent's windows come from:
 

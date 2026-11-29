@@ -7,10 +7,12 @@
 //! `$HARNESS_INSTANCE_DIR`, `$HARNESS_BIN` and `$HOME`, and start with `~/`; no other `$` text is
 //! expanded, so a value can only name what the harness already knows.
 //!
-//! A tool's setting is the environment's value when it is set and not empty, else harness.env's,
-//! else its default. Two kinds of key differ: the supervisor's rails ([`RAIL_KEYS`]) come from
-//! harness.env only, since any process of this user could set the environment to loosen them, and
-//! `HARNESS_BIN` from harness.env first, which lib/instance.sh lets the file replace.
+//! A setting is read as the scripts that source harness.env read it (lib/instance.sh's
+//! `harness_load`): the file's value when the file assigns the key, even empty, else the
+//! environment's, else the default. The supervisor's rails ([`RAIL_KEYS`]) come from harness.env
+//! only, since any process of this user could set the environment to loosen them, and the
+//! dashboard's path keys ([`ENV_FIRST_KEYS`]) from the environment first, as it reads them. A value
+//! the shell would expand further (`$(…)`, `${X:-y}`, another key's `$X`) is read as written.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -62,6 +64,14 @@ pub const RAIL_KEYS: [&str; 22] = [
     "SUPERVISOR_MIN_INTERVAL_S",
     "SUPERVISOR_MAX_DIRECTIVE_S",
     "SUPERVISOR_STOP_GRACE_S",
+];
+
+/// The dashboard's path keys, which it reads from the environment before harness.env.
+pub const ENV_FIRST_KEYS: [&str; 4] = [
+    "HARNESS_STATE",
+    "USAGE_CACHE",
+    "WORKTREE_ROOT",
+    "FLEET_CONFIG",
 ];
 
 /// The wanted keys the file assigns, each to its unquoted value; a missing or unreadable file
@@ -165,15 +175,6 @@ pub fn env_path(harness_home: &Path, lookup: Lookup<'_>) -> PathBuf {
     )
 }
 
-/// The checkout this binary was built in: the parent of the `target` directory above it.
-fn checkout_of_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    exe.ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"))?
-        .parent()
-        .map(Path::to_path_buf)
-}
-
 /// The harness binary as lib/instance.sh resolves it: harness.env's `HARNESS_BIN`, else the
 /// environment's, else this checkout's release build when it is executable, else `harness` from
 /// PATH.
@@ -192,52 +193,104 @@ pub fn harness_bin(harness_home: &Path, from_file: Option<&str>, lookup: Lookup<
     }
 }
 
-/// `GH_REPO` from lib/instance.sh, so an empty one is derived from `TARGET_REPO`'s origin exactly as
-/// the launcher derives it; empty when none is derived or the loader fails. The library is
-/// sourced by bash, with a fixed script.
+/// The `GH_REPO` lib/instance.sh's `harness_load` arrives at: harness.env's when the file assigns
+/// it, else the environment's, and when that is empty, the one derived from `TARGET_REPO`'s origin
+/// ([`repo_from_origin`]); empty when none is. The file is read, never sourced.
 pub fn derived_repo(harness_home: &Path, lookup: Lookup<'_>) -> String {
-    // The checkout holding the binary, else the harness home: an installed binary, or one built
-    // under CARGO_TARGET_DIR, sits in no checkout.
-    let Some(library) = [checkout_of_binary(), Some(harness_home.to_path_buf())]
-        .into_iter()
-        .flatten()
-        .map(|checkout| checkout.join("lib").join("instance.sh"))
-        .find(|library| library.is_file())
-    else {
+    let file = read_keys(&env_path(harness_home, lookup), |key| {
+        key == "GH_REPO" || key == "TARGET_REPO"
+    });
+    let placeholders = [
+        ("HARNESS_HOME", harness_home.display().to_string()),
+        (
+            "HARNESS_INSTANCE_DIR",
+            instance_dir(harness_home, lookup).display().to_string(),
+        ),
+        ("HOME", lookup("HOME").unwrap_or_default()),
+    ];
+    let setting = |key: &str| match file.get(key) {
+        Some(value) => Some(expand(value, &placeholders)).filter(|value| !value.is_empty()),
+        None => lookup(key),
+    };
+    if let Some(repo) = setting("GH_REPO") {
+        return repo;
+    }
+    setting("TARGET_REPO")
+        .map(|target| repo_from_origin(&expand_user(&target, lookup)))
+        .unwrap_or_default()
+}
+
+/// The `[HOST/]OWNER/NAME` that gh takes for the origin remote of checkout `repo`, as
+/// lib/instance.sh's `harness_repo_from_origin` derives it, or empty when it has no origin, the URL
+/// has no owner/name path, or its host is not a real host name. An ssh remote may name a
+/// ~/.ssh/config alias, which `ssh -G` resolves to the host it connects to.
+pub fn repo_from_origin(repo: &Path) -> String {
+    let output = |argv: &[&str]| {
+        let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
+        command::run(
+            &argv,
+            Environment::Inherit(Vec::new()),
+            Duration::from_secs(10),
+            1 << 16,
+        )
+        .ok()
+        .filter(command::Output::success)
+        .map(|output| output.stdout)
+    };
+    let repo = repo.display().to_string();
+    let Some(url) = output(&["git", "-C", &repo, "remote", "get-url", "origin"]) else {
         return String::new();
     };
-    let argv = [
-        "bash".to_owned(),
-        "-c".to_owned(),
-        r#". "$1"; harness_load >/dev/null 2>&1; printf %s "${GH_REPO:-}""#.to_owned(),
-        "_".to_owned(),
-        library.display().to_string(),
-    ];
-    let decisive = [
-        "HARNESS_HOME",
-        "HARNESS_ENV",
-        "HARNESS_INSTANCE_DIR",
-        "GH_REPO",
-        "HARNESS_BIN",
-    ];
-    let mut variables: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| !decisive.contains(&name.as_str()))
-        .collect();
-    variables.extend(
-        decisive[1..]
-            .iter()
-            .filter_map(|name| Some(((*name).to_owned(), lookup(name)?))),
-    );
-    variables.push((
-        "HARNESS_HOME".to_owned(),
-        harness_home.display().to_string(),
-    ));
-    let environment = Environment::Exactly(variables);
-    match command::run(&argv, environment, Duration::from_secs(10), 1024 * 1024) {
-        Ok(output) if output.success() => output.stdout.trim().to_owned(),
-        _ => String::new(),
+    let Some((host, path, ssh)) = split_remote(url.trim()) else {
+        return String::new();
+    };
+    let host = if ssh && !host.is_empty() {
+        output(&["ssh", "-G", &host])
+            .and_then(|config| {
+                config.lines().find_map(|line| {
+                    line.strip_prefix("hostname ")
+                        .map(|name| name.split_whitespace().next().unwrap_or("").to_owned())
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        host
+    };
+    let owner_name = path
+        .split_once('/')
+        .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/'));
+    if !owner_name || !host.contains('.') {
+        return String::new();
     }
+    if host == "github.com" {
+        path
+    } else {
+        format!("{host}/{path}")
+    }
+}
+
+/// A remote URL's host, its `OWNER/NAME` path and whether it is an ssh one, split as
+/// `harness_repo_from_origin` splits it; `None` for a URL of none of its forms.
+fn split_remote(url: &str) -> Option<(String, String, bool)> {
+    let after_user = |rest: &str| {
+        rest.split_once('@')
+            .map_or(rest, |(_, after)| after)
+            .to_owned()
+    };
+    let (rest, ssh, separator) = if let Some(rest) = url.strip_prefix("ssh://") {
+        (after_user(rest), true, '/')
+    } else if let Some((_, rest)) = url.split_once("://") {
+        (after_user(rest), false, '/')
+    } else if url.contains(':') {
+        (after_user(url), true, ':')
+    } else {
+        return None;
+    };
+    let (host, path) = rest.split_once(separator).unwrap_or((rest.as_str(), ""));
+    let host = host.split(':').next().unwrap_or("").to_owned();
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path).to_owned();
+    Some((host, path, ssh))
 }
 
 /// The environment's value of `name`, `None` when it is unset or empty.
@@ -342,28 +395,21 @@ impl Config {
     /// The setting `key` and where it came from, or `None` when neither sets it.
     pub fn sourced(&self, key: &str) -> Option<(String, Source)> {
         let file = || self.file(key).map(|value| (value, Source::File));
-        if RAIL_KEYS.contains(&key) {
-            return file();
-        }
         let env = || (self.env)(key).map(|value| (value, Source::Env));
-        if key == "HARNESS_BIN" {
-            return file().or_else(env);
+        if RAIL_KEYS.contains(&key) {
+            file()
+        } else if ENV_FIRST_KEYS.contains(&key) {
+            env().or_else(file)
+        } else if self.file.contains_key(key) {
+            // Assigned, even empty, it replaced the environment's when the shell sourced it.
+            file()
+        } else {
+            env()
         }
-        env().or_else(file)
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.sourced(key).map(|(value, _)| value)
-    }
-
-    /// `key` as a shell that sourced harness.env reads it: the file's when the file assigns it,
-    /// even empty, else the environment's.
-    pub fn file_first(&self, key: &str) -> Option<String> {
-        if self.file.contains_key(key) {
-            self.file(key)
-        } else {
-            (self.env)(key)
-        }
     }
 
     /// The keys harness.env assigns, of those this was loaded for.
@@ -435,6 +481,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("NET_RETRY_S", "1800"),
     ("NET_BACKOFF_S", "30"),
     ("NET_CHECK", ""),
+    ("LEASE_WAIT_S", "300"),
     ("LOG_RETENTION", "200"),
     ("AGENT_ACCOUNTS_DIR", ""),
     ("SUPERVISOR", ""),
@@ -447,6 +494,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("SUPERVISOR_MAX_PARKS_PER_DAY", "2"),
     ("USAGE_CACHE", "$HOME/.claude/usage-cache.json"),
     ("USAGE_FETCH", ""),
+    ("USAGE_CREDENTIALS_FILE", ""),
     ("USAGE_MAX_AGE", "1800"),
     ("USAGE_REFRESH_AFTER", "120"),
     ("USAGE_CEILING_PCT", "90"),
@@ -492,6 +540,11 @@ const FAMILIES: [&str; 8] = [
     "SUPERVISOR_FLAGS_",
 ];
 
+/// A command line: any argument of it may carry a credential, so its value is shown only on ask.
+fn command(key: &str) -> bool {
+    key.ends_with("_CMD")
+}
+
 /// A key whose value is a credential: only whether it is set is ever shown.
 fn secret(key: &str) -> bool {
     key.split('_').any(|word| {
@@ -514,6 +567,9 @@ struct Entry {
     source: Source,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     secret: bool,
+    /// The environment's value, when it sets one the winning value overrides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overridden_env: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -525,16 +581,21 @@ struct Document {
 #[derive(clap::Args)]
 #[command(after_help = "\
 Prints each key the harness reads, one a line: its name, where its value comes from (env,
-harness.env or default) and the value. A setting is the environment's when set and not empty, else
-harness.env's, else the default; the supervisor's rails come from harness.env only, and HARNESS_BIN
-from harness.env first. A credential (GH_TOKEN and any key named for a token, key, secret or
-password) shows as set or unset, never its value. An empty GH_REPO shows the repository derived
-from TARGET_REPO's origin. Per-agent keys (AGENT_BIN_<agent>, USAGE_SOURCE_<agent>, ...) are listed
-when set.")]
+harness.env or default) and the value, as the scripts that source harness.env read it: the file's
+when it assigns the key, else the environment's, else the default. The supervisor's rails come from
+harness.env only, and the dashboard's path keys (HARNESS_STATE, USAGE_CACHE, WORKTREE_ROOT,
+FLEET_CONFIG) from the environment first. An environment value the winning one overrides follows
+it as `(env … ignored)`. A credential (GH_TOKEN and any key named for a token, key, secret or
+password) shows as set or unset, never its value; so does a command key (*_CMD) without
+--show-commands. An empty GH_REPO shows the repository derived from TARGET_REPO's origin.
+Per-agent keys (AGENT_BIN_<agent>, USAGE_SOURCE_<agent>, ...) are listed when set.")]
 pub struct Args {
     /// Print one JSON document instead of lines.
     #[arg(long)]
     json: bool,
+    /// Show the command keys' values, secret-looking words masked.
+    #[arg(long)]
+    show_commands: bool,
 }
 
 pub fn run(args: &Args) -> ExitCode {
@@ -548,7 +609,7 @@ pub fn run(args: &Args) -> ExitCode {
     let names: Vec<String> = std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
         .collect();
-    let document = report(&config, &names);
+    let document = report(&config, &names, args.show_commands);
     if args.json {
         match serde_json::to_string(&document) {
             Ok(text) => println!("{text}"),
@@ -565,7 +626,7 @@ pub fn run(args: &Args) -> ExitCode {
 
 /// The report of every known key, and of each per-agent key harness.env or the environment
 /// (`env_names`) sets.
-fn report(config: &Config, env_names: &[String]) -> Document {
+fn report(config: &Config, env_names: &[String], show_commands: bool) -> Document {
     let mut names: Vec<String> = KNOWN.iter().map(|(name, _)| (*name).to_owned()).collect();
     let mut family: Vec<String> = config
         .file
@@ -586,16 +647,23 @@ fn report(config: &Config, env_names: &[String]) -> Document {
             let (value, source) = config
                 .sourced(&key)
                 .unwrap_or_else(|| (default_of(config, &key), Source::Default));
-            let hidden = secret(&key);
-            Entry {
-                value: if hidden {
+            let hidden = secret(&key) || (command(&key) && !show_commands);
+            let shown = |value: &str| {
+                if hidden {
                     if value.is_empty() { "unset" } else { "set" }.to_owned()
                 } else {
-                    redact(&value)
-                },
+                    redact(value)
+                }
+            };
+            let overridden_env = (config.env)(&key)
+                .filter(|env| source != Source::Env && *env != value)
+                .map(|env| shown(&env));
+            Entry {
+                value: shown(&value),
                 key,
                 source,
                 secret: hidden,
+                overridden_env,
             }
         })
         .collect();
@@ -624,7 +692,7 @@ fn default_of(config: &Config, key: &str) -> String {
         )
         .to_string(),
         "HARNESS_BIN" => config.harness_bin().to_owned(),
-        "GH_REPO" => derived_repo(&config.home, &|name| config.get(name)),
+        "GH_REPO" => derived_repo(&config.home, &|name| (config.env)(name)),
         "PR_SWEEP_LOG" => config
             .state()
             .join("logs/pr-sweep.log")
@@ -643,9 +711,13 @@ fn default_of(config: &Config, key: &str) -> String {
 fn lines(document: &Document) -> String {
     let mut out = format!("file {}\n", document.file);
     for entry in &document.keys {
+        let ignored = entry
+            .overridden_env
+            .as_ref()
+            .map_or(String::new(), |env| format!(" (env {env} ignored)"));
         let _ = writeln!(
             out,
-            "{:<30} {:<11} {}",
+            "{:<30} {:<11} {}{ignored}",
             entry.key,
             entry.source.as_str(),
             entry.value
@@ -732,6 +804,77 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_is_read_as_the_sourcing_scripts_read_it() {
+        let directory = home_with("MAX_CHAIN=24\nLANE_MODEL=\nHARNESS_STATE=/file/state\n");
+        let env = |name: &str| match name {
+            "MAX_CHAIN" => Some("5".to_owned()),
+            "LANE_MODEL" | "CLAIM_GRACE_S" => Some("x".to_owned()),
+            "HARNESS_STATE" => Some("/env/state".to_owned()),
+            _ => None,
+        };
+        let config = Config::load_in(directory.path(), env, |_| true);
+        assert_eq!(
+            config.sourced("MAX_CHAIN"),
+            Some(("24".to_owned(), Source::File))
+        );
+        assert_eq!(
+            config.sourced("LANE_MODEL"),
+            None,
+            "an empty assignment replaced it"
+        );
+        assert_eq!(
+            config.sourced("CLAIM_GRACE_S"),
+            Some(("x".to_owned(), Source::Env))
+        );
+        assert_eq!(
+            config.sourced("HARNESS_STATE"),
+            Some(("/env/state".to_owned(), Source::Env))
+        );
+        let document = report(&config, &[], false);
+        let chain = document
+            .keys
+            .iter()
+            .find(|entry| entry.key == "MAX_CHAIN")
+            .unwrap();
+        assert_eq!(chain.overridden_env.as_deref(), Some("5"));
+        assert!(lines(&document).contains("(env 5 ignored)"));
+    }
+
+    #[test]
+    fn a_command_key_is_shown_only_on_ask() {
+        let directory = home_with("QUEUE_DEPTH_CMD=\"q --pat abc123\"\n");
+        let config = Config::load_in(directory.path(), |_| None, known);
+        let shown = |show: bool| {
+            report(&config, &[], show)
+                .keys
+                .into_iter()
+                .find(|entry| entry.key == "QUEUE_DEPTH_CMD")
+                .unwrap()
+                .value
+        };
+        assert_eq!(shown(false), "set");
+        assert!(shown(true).starts_with("q "));
+    }
+
+    #[test]
+    fn a_remote_splits_as_the_shell_splits_it() {
+        let split = |url| split_remote(url).map(|(host, path, ssh)| format!("{host} {path} {ssh}"));
+        assert_eq!(
+            split("https://github.com/owner/name.git").as_deref(),
+            Some("github.com owner/name false")
+        );
+        assert_eq!(
+            split("git@github-work:owner/name").as_deref(),
+            Some("github-work owner/name true")
+        );
+        assert_eq!(
+            split("ssh://git@ghe.example.com:22/owner/name/").as_deref(),
+            Some("ghe.example.com owner/name true")
+        );
+        assert_eq!(split("/local/path"), None);
+    }
+
+    #[test]
     fn credentials_are_named_by_their_words() {
         for key in [
             "GH_TOKEN",
@@ -752,7 +895,7 @@ mod tests {
             "GH_TOKEN=ghp_secretvalue\nMAX_SLOTS=3\nAGENT_BIN_codex=/opt/codex\nUNRELATED=x\n",
         );
         let config = Config::load_in(directory.path(), |_| None, known);
-        let document = report(&config, &[]);
+        let document = report(&config, &[], false);
         let entry = |key: &str| document.keys.iter().find(|entry| entry.key == key);
         let token = entry("GH_TOKEN").unwrap();
         assert_eq!((token.value.as_str(), token.secret), ("set", true));

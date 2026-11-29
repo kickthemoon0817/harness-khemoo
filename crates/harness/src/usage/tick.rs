@@ -28,7 +28,7 @@ struct Claim {
     since: String,
 }
 
-/// The keys this reads from harness.env, the environment winning.
+/// The keys this reads from harness.env (`crate::config`).
 fn wanted(key: &str) -> bool {
     key.starts_with("USAGE_")
         || [
@@ -39,6 +39,7 @@ fn wanted(key: &str) -> bool {
             "GH_TOKEN",
             "OPERATOR_LOGINS",
             "SUPERVISOR",
+            "HARNESS_PATH",
         ]
         .contains(&key)
 }
@@ -165,17 +166,9 @@ fn digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The repository the comments are read from, as a shell that sourced harness.env reads it: a value
-/// the file sets wins over the environment's, and an empty one is derived from `TARGET_REPO`'s
-/// origin (lib/instance.sh); the environment's alone is the last resort, where no bash runs that
-/// library.
+/// The repository the comments are read from, as lib/instance.sh's `harness_load` arrives at it.
 fn repository(config: &Config) -> Option<String> {
-    config
-        .file("GH_REPO")
-        .or_else(|| {
-            Some(derived_repo(config.home(), &env_nonempty)).filter(|repo| !repo.is_empty())
-        })
-        .or_else(|| env_nonempty("GH_REPO"))
+    Some(derived_repo(config.home(), &env_nonempty)).filter(|repo| !repo.is_empty())
 }
 
 /// A ruling posted after a tick's claim binds that tick, so this names each operator's Operator
@@ -217,12 +210,18 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     .map(str::to_owned)
     .to_vec();
     // The instance's bin/ first, as the scripts run gh; the token reaches gh alone.
+    // gh gets harness.env's token, so it is found where the launcher's scripts find it: the
+    // instance's bin/, then HARNESS_PATH, never the PATH the tick's shell may have changed.
     let instance_bin = crate::config::instance_dir(config.home(), &env_nonempty).join("bin");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(instance_bin).chain(std::env::split_paths(&path)))
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    let harness_path = config.get("HARNESS_PATH").unwrap_or_else(|| {
+        let home = env_nonempty("HOME").unwrap_or_default();
+        format!("{home}/.local/bin:/usr/local/bin:/usr/bin:/bin")
+    });
+    let path = std::env::join_paths(
+        std::iter::once(instance_bin).chain(std::env::split_paths(&harness_path)),
+    )
+    .map(|path| path.to_string_lossy().into_owned())
+    .unwrap_or_default();
     let environment = Environment::Inherit(vec![
         (
             "GH_TOKEN".to_owned(),
@@ -244,9 +243,9 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
         }
         page.truncate(cut);
     }
-    // Whose comments count is the installation's to say: a value harness.env sets wins over the
-    // environment's, as when lib/instance.sh sourced the file here.
-    let authors = |key: &str| config.file_first(key);
+    // Whose comments count is the installation's to say: OPERATOR_LOGINS, a rail, comes from
+    // harness.env alone.
+    let authors = |key: &str| config.get(key);
     let lines = match crate::operator::notes(&page, &authors, &since) {
         Ok(lines) => lines,
         Err(message) => {

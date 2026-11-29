@@ -14,7 +14,7 @@
 //!
 //! The launcher's commands (the report, `pick` and `refresh`) read their settings from the
 //! environment `bin/tick.sh` builds for them, which narrows the model list and the lane as each
-//! call needs. `check` reads harness.env itself (`crate::config`), the environment winning, as a
+//! call needs. `check` reads harness.env itself (`crate::config`), as the sourcing scripts read it, as a
 //! tick's own shell has none of it.
 
 pub mod sources;
@@ -50,7 +50,7 @@ pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 With no subcommand, prints each agent and account of TICK_MODELS (and LANE_MODEL) with its windows
 and cap, and the pool's cap. Reads TICK_MODELS, TICK_AGENT, LANE_MODEL, MAX_SLOTS, TICK_WIDTH,
 AGENT_ACCOUNTS_DIR and the USAGE_* keys docs/INSTANCE.md gives from the environment; check reads
-them from harness.env too, the environment winning."
+them from harness.env too, a key the file assigns winning."
 )]
 pub struct Args {
     #[command(subcommand)]

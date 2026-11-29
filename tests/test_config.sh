@@ -33,9 +33,17 @@ check "a credential shows as set, never its value" \
 text=$(bare "$HARNESS_BIN" config)
 check "the lines name the file and hide the credential too" \
     'grep -qx "file $H/instance/harness.env" <<<"$text" && grep -qE "^GH_TOKEN +harness.env +set$" <<<"$text" && ! grep -q notreallyasecret <<<"$text"' "$text"
-out=$(bare env USAGE_CEILING_PCT=80 SUPERVISOR_STOP_GRACE_S=1 "$HARNESS_BIN" config --json)
-check "the environment wins over harness.env, and a default derived from it follows" \
-    '[ "$(entry "$out" USAGE_CEILING_PCT)" = "env 80" ] && [ "$(entry "$out" USAGE_TICK_STOP_PCT)" = "default 78" ]' "$(entry "$out" USAGE_CEILING_PCT)"
+out=$(bare env USAGE_CEILING_PCT=80 CLAIM_GRACE_S=7 SUPERVISOR_STOP_GRACE_S=1 "$HARNESS_BIN" config --json)
+check "a key harness.env assigns wins over the environment, as tick.sh reads it, and the override shows" \
+    '[ "$(entry "$out" USAGE_CEILING_PCT)" = "harness.env 85" ] && [ "$(jq -r ".keys[] | select(.key == \"USAGE_CEILING_PCT\") | .overridden_env" <<<"$out")" = 80 ]' "$(entry "$out" USAGE_CEILING_PCT)"
+check "a key it leaves out is the environment's, and a default derived from the file's follows" \
+    '[ "$(entry "$out" CLAIM_GRACE_S)" = "env 7" ] && [ "$(entry "$out" USAGE_TICK_STOP_PCT)" = "default 83" ]' "$(entry "$out" CLAIM_GRACE_S)"
+# What tick.sh itself uses agrees: the file's MAX_CHAIN over the environment's.
+mkdir -p "$H/lib"; cp "$here/lib/instance.sh" "$H/lib/"
+echo "MAX_CHAIN=24" >> "$H/instance/harness.env"
+shell=$(bare env MAX_CHAIN=5 bash -c '. "$1/lib/instance.sh"; harness_load; echo "${MAX_CHAIN:-}"' _ "$H")
+out=$(bare env MAX_CHAIN=5 "$HARNESS_BIN" config --json)
+check "harness config names the value harness_load leaves" '[ "$shell" = 24 ] && [ "$(entry "$out" MAX_CHAIN)" = "harness.env 24" ]' "shell=$shell $(entry "$out" MAX_CHAIN)"
 check "a rail set in the environment is not read" '[ "$(entry "$out" SUPERVISOR_STOP_GRACE_S)" = "harness.env 600" ]' "$out"
 
 # The defaults it reports are the launcher's: each `: "${KEY:=VALUE}"` of bin/tick.sh.

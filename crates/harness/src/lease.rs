@@ -168,17 +168,10 @@ type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// A key from harness.env for the identity keys, else the environment, and the other way
 /// round for the rest; empty counts as unset.
 fn config_lookup() -> impl Fn(&str) -> Option<String> {
-    let file = harness_home()
-        .map(|home| {
-            crate::config::read_keys(
-                &crate::dashboard::env_path(&home, &crate::dashboard::env_nonempty),
-                |key| KEYS.contains(&key),
-            )
-        })
-        .unwrap_or_default();
+    let config = crate::config::Config::load(|key| KEYS.contains(&key)).ok();
     move |key: &str| {
-        let from_env = || std::env::var(key).ok().filter(|v| !v.is_empty());
-        let from_file = || file.get(key).cloned().filter(|v| !v.is_empty());
+        let from_env = || crate::config::env_nonempty(key);
+        let from_file = || config.as_ref().and_then(|config| config.file(key));
         if IDENTITY_KEYS.contains(&key) {
             from_file().or_else(from_env)
         } else {
