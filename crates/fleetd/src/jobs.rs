@@ -958,6 +958,16 @@ impl Jobs {
         lost: &Notify,
     ) -> SessionState {
         let argv = runner.render(&rec.params, checkout, rec.commit.as_str());
+        #[cfg(windows)]
+        if crate::config::is_batch(&runner.exe)
+            && !argv.iter().all(|a| crate::config::batch_safe(a))
+        {
+            return SessionState::Failed {
+                message: "the runner runs a batch file through cmd.exe, and its arguments hold a \
+                          character cmd.exe would read as its own"
+                    .to_owned(),
+            };
+        }
         // Started through the gate, which runs it only once its group is recorded.
         let mut cmd = Command::new(&self.cfg.gate);
         cmd.arg(GATE_FLAG).arg("--").arg(&runner.exe).args(&argv);

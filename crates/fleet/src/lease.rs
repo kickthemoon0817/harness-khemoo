@@ -382,6 +382,10 @@ impl Held<'_> {
                 "could not watch for signals",
             ));
         };
+        // Windows ends a job's processes with exit code 0, so a command a passed-on Ctrl+C ended
+        // is told by this, and reported as Ctrl+C ends a console program.
+        #[cfg(windows)]
+        let mut interrupted = false;
         let lost = 'run: {
             // Until the device has the group, nothing on it keeps the slot for the command.
             loop {
@@ -422,6 +426,14 @@ impl Held<'_> {
                         // group goes with it.
                         stop_group(&mut child, &pgid, grace).await;
                         self.release().await;
+                        #[cfg(windows)]
+                        let status = if interrupted {
+                            use std::os::windows::process::ExitStatusExt as _;
+                            const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+                            Ok(ExitStatus::from_raw(STATUS_CONTROL_C_EXIT))
+                        } else {
+                            status
+                        };
                         return status.map_or_else(
                             |e| Ended::Fenced(WireError::new(ErrorCode::Internal, e.to_string())),
                             Ended::Exited,
@@ -467,7 +479,13 @@ impl Held<'_> {
                             }
                         }
                     }
-                    () = passed.next() => pass_on(&pgid),
+                    () = passed.next() => {
+                        pass_on(&pgid);
+                        #[cfg(windows)]
+                        {
+                            interrupted = true;
+                        }
+                    }
                 }
             }
         };

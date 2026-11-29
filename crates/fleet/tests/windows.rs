@@ -306,3 +306,29 @@ async fn tls_on_loopback_with_keys_pki_made_private() {
         refused.stderr
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pki_writes_no_key_into_a_directory_others_may_use() {
+    let dir = TempDir::new();
+    let pki = dir.join("shared");
+    std::fs::create_dir(&pki).unwrap();
+    let granted = std::process::Command::new(format!(
+        r"{}\System32\icacls.exe",
+        std::env::var("SystemRoot").unwrap()
+    ))
+    .arg(&pki)
+    .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+    .output()
+    .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let run = fleet(
+        &dir,
+        "",
+        &["pki", "init", "--dir", pki.to_str().unwrap()],
+        b"",
+    )
+    .await;
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("S-1-5-32-545"), "{}", run.stderr);
+    assert!(!pki.join("ca.key").exists(), "no key was written");
+}

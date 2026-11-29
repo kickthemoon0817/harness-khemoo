@@ -181,7 +181,9 @@ fn validity_and_serial(params: &mut CertificateParams, days: u32) -> Result<Stri
     }))
 }
 
-/// Creates `dir` 0700 if it is missing: on Windows with a DACL for this user and SYSTEM alone.
+/// Creates `dir` 0700 if it is missing. On Windows a new one gets a DACL for this user and SYSTEM
+/// alone, and an existing one must already admit no one else: the keys made in it inherit its
+/// DACL as they are created.
 fn private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -190,11 +192,14 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if dir.is_dir() {
-            return Ok(());
+        if !dir.exists() {
+            DirBuilder::new().recursive(true).create(dir)?;
+            fleet_win::acl::restrict(dir)?;
         }
-        DirBuilder::new().recursive(true).create(dir)?;
-        fleet_win::acl::restrict(dir)
+        match files::private_dir_problem(dir)? {
+            Some(why) => Err(io::Error::other(why)),
+            None => Ok(()),
+        }
     }
 }
 

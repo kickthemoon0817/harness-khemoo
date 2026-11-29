@@ -40,8 +40,8 @@ impl Tree {
         self.leader
     }
 
-    /// Ends every process in the job at once. Windows has no TERM that every process can catch,
-    /// so there is nothing gentler to send first.
+    /// Ends every process in the job at once, each with exit code 0. Windows has no TERM that
+    /// every process can catch, so there is nothing gentler to send first.
     pub fn end(&self) {
         drop(self.job().take());
     }
@@ -118,8 +118,10 @@ mod tests {
             .unwrap();
         let tree = Tree::adopt(child.as_raw_handle(), child.id()).unwrap();
         drop(tree);
-        let status = child.wait().unwrap();
-        assert!(!status.success());
+        // Ended long before ping's minute; Windows gives what a job ends exit code 0.
+        until("the job's process to end", || {
+            matches!(child.try_wait(), Ok(Some(_)))
+        });
     }
 
     #[test]

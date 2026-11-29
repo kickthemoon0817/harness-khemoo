@@ -66,8 +66,12 @@ pub fn read_private_key(path: &Path) -> io::Result<Vec<u8>> {
     read_open(file, MAX_CONFIG_LEN)
 }
 
-/// Creates `path` with `mode`, failing if anything already exists there. On Windows a mode
-/// without group or other bits gives the file a DACL for this user and SYSTEM alone.
+/// Creates `path` with `mode`, failing if anything already exists there. On Windows, where a
+/// file's access is its DACL, one created without group or other bits must be made in a
+/// directory [`private_dir_problem`] passes: Windows gives a new file its directory's inheritable
+/// entries as it creates it, so the file is private from its first moment, which a DACL set after
+/// the open could not make it, another user having opened it meanwhile. The DACL is checked on the
+/// open handle.
 pub fn create_new(path: &Path, mode: u32) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -75,16 +79,87 @@ pub fn create_new(path: &Path, mode: u32) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode);
+        options.open(path)
     }
-    let file = options.open(path)?;
     #[cfg(windows)]
     {
         let shared = mode & 0o077 != 0;
-        if !shared {
-            fleet_win::acl::restrict(path)?;
+        if shared {
+            return options.open(path);
         }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Some(why) = private_dir_problem(parent)? {
+            return Err(io::Error::other(why));
+        }
+        let file = options.open(path)?;
+        if let Some(why) = fleet_win::acl::not_private(&file)? {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(io::Error::other(format!("it was created shared: it {why}")));
+        }
+        Ok(file)
     }
-    Ok(file)
+}
+
+/// Why `dir` cannot hold a private file, or `None`: on Windows it must be a directory whose owner
+/// and DACL admit only this user, SYSTEM and the Administrators.
+#[cfg(windows)]
+pub fn private_dir_problem(dir: &Path) -> io::Result<Option<String>> {
+    Ok(fleet_win::acl::dir_not_private(dir)?.map(|why| {
+        format!(
+            "{}: {why}; a private file is made only in a directory private to this user: \
+             icacls <dir> /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\"",
+            dir.display()
+        )
+    }))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fleet-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_private_file_is_private_from_its_creation_in_a_private_dir() {
+        let dir = temp("private");
+        fleet_win::acl::create_private_dir(&dir).unwrap();
+        let key = dir.join("hub.key");
+        let file = create_new(&key, 0o600).unwrap();
+        assert_eq!(fleet_win::acl::not_private(&file).unwrap(), None);
+        drop(file);
+        assert!(read_private_key(&key).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_private_file_is_never_made_in_a_dir_others_may_use() {
+        let dir = temp("shared");
+        fleet_win::acl::create_private_dir(&dir).unwrap();
+        let granted = std::process::Command::new(format!(
+            r"{}\System32\icacls.exe",
+            std::env::var("SystemRoot").unwrap()
+        ))
+        .arg(&dir)
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+        .output()
+        .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let key = dir.join("hub.key");
+        let err = create_new(&key, 0o600).unwrap_err().to_string();
+        assert!(err.contains("S-1-5-32-545"), "{err}");
+        assert!(!key.exists(), "nothing was created");
+        // A certificate, which anyone may read, is made there all the same.
+        assert!(create_new(&dir.join("hub.pem"), 0o644).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]
