@@ -402,6 +402,8 @@ pub struct GithubPayload {
     pub landings: Vec<Value>,
     #[serde(default)]
     pub closed_issues: Vec<ClosedNode>,
+    #[serde(default)]
+    pub pulls: Vec<Value>,
 }
 
 pub type Activity = (Vec<RunQueue>, Vec<BuildLane>);
@@ -1162,6 +1164,7 @@ impl Collector {
             }
         }
         let landings = github.fetch_merged_pulls(&iso(started - 86400.0))?;
+        let pulls = github.fetch_open_pulls()?;
         let closed_issues = github.fetch_closed_issues(
             &labels.all_issues,
             &iso(started - self.config.done_window_s),
@@ -1180,6 +1183,7 @@ impl Collector {
             dependency_states,
             landings,
             closed_issues,
+            pulls,
         })
     }
 

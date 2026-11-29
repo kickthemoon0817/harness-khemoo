@@ -442,6 +442,8 @@ if [ -n "$search_issues" ]; then
 elif [[ "$query" == *"issues("* ]]; then
     name=issues.json; [ -n "$first" ] && name=issues_first.json
     jq -c '{{data: {{repository: {{issues: {{totalCount: length, pageInfo: {{hasNextPage: false, endCursor: null}}, nodes: .}}}}}}}}' "$fixtures/$name"
+elif [[ "$query" == *"pullRequests("* ]]; then
+    jq -c '{{data: {{repository: {{pullRequests: {{nodes: .}}}}}}}}' "$fixtures/pulls.json"
 elif [[ "$query" == *"search("* && -n "$closed" ]]; then
     jq -c '{{data: {{search: {{issueCount: length, nodes: .}}}}}}' "$fixtures/closed.json"
 elif [[ "$query" == *"search("* ]]; then
@@ -548,6 +550,27 @@ fn a_refresh_that_panics_is_stored_as_the_failure_and_the_loop_goes_on() {
 fn every_panel_has_data() {
     let loaded = loaded();
     let snapshot = &loaded.snapshot;
+    let pulls: Vec<(Value, Value, Value)> = snapshot["pulls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|pull| {
+            (
+                pull["number"].clone(),
+                pull["draft"].clone(),
+                pull["checks"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pulls,
+        [
+            (json!(2512), json!(false), json!("SUCCESS")),
+            (json!(2511), json!(true), json!("PENDING")),
+            (json!(2509), json!(false), json!("FAILURE")),
+            (json!(2507), json!(false), json!(null)),
+        ]
+    );
     let keys: Vec<&str> = snapshot["machines"]
         .as_array()
         .into_iter()

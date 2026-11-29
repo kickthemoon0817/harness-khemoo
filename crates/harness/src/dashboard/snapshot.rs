@@ -318,6 +318,7 @@ impl Collector {
                 "error": github_meta.as_ref().map_or_else(|| Some("not fetched yet".to_owned()), |meta| meta.error.clone()),
             },
             "landings": github_payload.landings,
+            "pulls": github_payload.pulls,
             "health": {"stalls": stalls, "allocator": allocator_views},
             "fleet": if self.config.fleet_status_command.is_empty() { Value::Null } else { self.fleet_view(&issue_titles, now) },
             "flow": flow,
