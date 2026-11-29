@@ -160,6 +160,69 @@
         });
     }
 
+    // Past two warnings and errors side by side, they fold into their count in the worst one's colour.
+    // Patching puts the server's plain pills back, so this reruns after every patch and reopens the
+    // groups a click left open, known by where they sit in their section.
+    const alertPill = ".pill.warning,.pill.serious,.pill.critical";
+    const pinnedAlerts = new Set();
+
+    function alertKey(parent) {
+        const slot = parent.closest("[data-section]");
+        const path = [];
+        for (let node = parent; node && node !== slot; node = node.parentElement) {
+            path.push(Array.prototype.indexOf.call(node.parentElement.children, node));
+        }
+        return (slot?.dataset.section ?? "") + ":" + path.reverse().join(".");
+    }
+
+    function setAlertsOpen(group, open) {
+        group.classList.toggle("open", open);
+        group.setAttribute("aria-expanded", String(open));
+        if (open) pinnedAlerts.add(group.dataset.key);
+        else pinnedAlerts.delete(group.dataset.key);
+    }
+
+    function foldAlerts() {
+        const parents = new Set();
+        for (const pill of document.querySelectorAll("main :is(" + alertPill + ")")) {
+            if (!pill.closest(".fold")) parents.add(pill.parentElement);
+        }
+        for (const parent of parents) {
+            const pills = [...parent.children].filter(child => child.matches(alertPill));
+            if (pills.length <= 2) continue;
+            const worst = ["critical", "serious", "warning"].find(level => pills.some(pill => pill.classList.contains(level)));
+            const group = document.createElement("span");
+            group.className = "fold";
+            group.dataset.key = alertKey(parent);
+            group.tabIndex = 0;
+            group.setAttribute("role", "button");
+            group.setAttribute("aria-label", pills.length + " warnings and errors");
+            const count = document.createElement("span");
+            count.className = "pill " + worst;
+            count.append(document.createElement("i"), String(pills.length));
+            const list = document.createElement("span");
+            list.className = "fold-list";
+            parent.insertBefore(group, pills[0]);
+            list.append(...pills);
+            group.append(count, list);
+            setAlertsOpen(group, pinnedAlerts.has(group.dataset.key));
+        }
+    }
+
+    document.addEventListener("click", event => {
+        const group = event.target.closest(".fold");
+        for (const open of document.querySelectorAll(".fold.open")) {
+            if (open !== group) setAlertsOpen(open, false);
+        }
+        if (group && !event.target.closest(".fold-list")) setAlertsOpen(group, !group.classList.contains("open"));
+    });
+    document.addEventListener("keydown", event => {
+        const group = event.target.closest?.(".fold");
+        if (!group || (event.key !== "Enter" && event.key !== " ")) return;
+        event.preventDefault();
+        setAlertsOpen(group, !group.classList.contains("open"));
+    });
+
     // A pinned sidebar stays open with the content laid out beside it; the choice is kept per browser.
     const pin = document.querySelector(".pin");
     const pinKey = "harness.dashboard.sidebar";
@@ -278,6 +341,7 @@
             showView(false);
             markScrollers();
             convertClocks();
+            foldAlerts();
             if (!document.hidden) {
                 updateAges();
                 timer = setTimeout(poll, interval);
@@ -298,5 +362,6 @@
     fillPicker();
     fillPin();
     convertClocks();
+    foldAlerts();
     if (!document.hidden) timer = setTimeout(poll, interval);
 })();

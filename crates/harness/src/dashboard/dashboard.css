@@ -96,8 +96,9 @@ background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' wid
 .tz:hover{opacity:1}
 .tz option,.tz optgroup{color:var(--ink);background:var(--raised)}
 /* A hairline sits midway in the gap before each figure; the one before a row's first figure falls
-   outside the box and is clipped, so rules only ever run between neighbours. */
-.figures{display:flex;flex-wrap:wrap;gap:32px 56px;align-items:stretch;overflow:hidden;--rule:-28px}
+   outside the box and is clipped, so rules only ever run between neighbours. Only the sides clip, so
+   a figure's alert list can still open below it. */
+.figures{display:flex;flex-wrap:wrap;gap:32px 56px;align-items:stretch;clip-path:inset(-100vmax 0);--rule:-28px}
 .figure{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;align-content:start;min-width:0}
 .figures>.figure{position:relative}
 .figures>.figure::before{content:"";position:absolute;top:0;bottom:0;left:var(--rule);border-left:1px solid var(--hair)}
@@ -158,6 +159,18 @@ tr.dim td{color:var(--ink2)}
 .pill.serious i{background:var(--serious);border-radius:1px;transform:rotate(45deg) scale(.85)}
 .pill.critical i{background:var(--critical);border-radius:1px}
 .pill.idle i{background:transparent;border:1.5px solid var(--idle)}
+/* Past two warnings and errors in one place, the page script folds them into their count; the list
+   shows on hover, or stays open from a click or tap until one lands elsewhere. */
+.fold{position:relative;display:inline-flex;cursor:pointer;border-radius:6px}
+.fold>.pill{font-weight:600;font-variant-numeric:tabular-nums}
+.fold-list{display:none;position:absolute;z-index:5;top:calc(100% + 6px);left:0;flex-direction:column;gap:6px;
+width:max-content;max-width:min(360px,80vw);padding:8px 10px;border-radius:10px;background:var(--raised);
+box-shadow:0 0 0 1px var(--hair),0 8px 24px rgba(0,0,0,.12);cursor:auto}
+.fold.open .fold-list,.fold:focus-visible .fold-list{display:flex}
+@media (hover:hover){.fold:hover .fold-list{display:flex}}
+.pills .fold-list{left:auto;right:0}
+/* A clipped row paints in a layer of its own, which a later row covers; one with a list open rises. */
+:is(.figures,.panel):has(.fold:hover,.fold.open,.fold:focus-visible){position:relative;z-index:2}
 .chip{display:inline-block;max-width:100%;padding:1px 7px;border-radius:6px;background:var(--fill);font-size:12px;
 line-height:1.4;color:var(--ink2);margin-right:4px}
 .chip.strong{color:var(--ink);font-weight:500}
