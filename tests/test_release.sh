@@ -274,6 +274,9 @@ check "a branch only on origin is its issue's code" 'grep -q "^holds #71: overla
 check "uncommitted edits in an issue's worktree are its code" 'grep -q "^holds #80: overlaps #79 in lib.rs$" <<<"$out"' "$out"
 check "an issue whose code is several branches holds what it would be compared with, and the run goes on" \
     'grep -q "^holds #73: #72.s code cannot be read: #72 has several branches" <<<"$out" && [ "$rc" -eq 0 ] && [ "$(labels_of 74)" = ai ]' "$out"
+check "the firing keeps its decision for the dashboard: the cap and each held issue with why" \
+    'jq -e ".cap >= 1 and (.held | any(.issue == 80 and .reason == \"overlaps #79 in lib.rs\"))" "$S/release/last.json" >/dev/null' \
+    "$(cat "$S/release/last.json" 2>&1)"
 check "nothing the target repository's config or attributes name runs" \
     '[ ! -e "$H/pwned-merge" ] && [ ! -e "$H/pwned-filter" ]' "$(ls "$H")"
 # Whatever another process writes into the release's own repository's config is gone by the next

@@ -900,11 +900,35 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
     if !dry_run {
         memory.seen = keys;
         memory.write(now)?;
+        write_decision(&memory.dir, now, cap, count(&implementing), &held)?;
     }
     if let Some(error) = events.error {
         return Err(format!("an event could not be written: {error}"));
     }
     Ok(out)
+}
+
+/// The file [`write_decision`] keeps in the release's state.
+pub const DECISION_FILE: &str = "last.json";
+
+/// This firing's cap and the issues it left queued, each with why, for the dashboard, which reads
+/// the state and never asks GitHub or git for it.
+fn write_decision(
+    dir: &Path,
+    now: u64,
+    cap: u32,
+    implementing: u32,
+    held: &[(u64, Hold)],
+) -> Result<(), String> {
+    let held: Vec<serde_json::Value> = held
+        .iter()
+        .map(|(issue, hold)| serde_json::json!({"issue": issue, "reason": hold.to_string()}))
+        .collect();
+    let decision = serde_json::json!({
+        "at": now, "cap": cap, "implementing": implementing, "held": held,
+    });
+    files::write_replacing(&dir.join(DECISION_FILE), &format!("{decision}\n"))
+        .map_err(|error| format!("{}: {error}", dir.display()))
 }
 
 fn count(issues: &[u64]) -> u32 {
