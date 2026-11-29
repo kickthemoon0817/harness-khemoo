@@ -102,8 +102,12 @@ ran() { ls "$H/seen" | grep -c "^$1\.[0-9]" ; }
 reset() {
     local n=0
     rm -f "$H/seen/hold"
-    while pgrep -f "$H/fakebin/claude" >/dev/null && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+    while pgrep -f "$H/fakebin/claude" >/dev/null && [ "$n" -lt 400 ]; do sleep 0.05; n=$((n + 1)); done
+    # A slow host can leave an agent running past the wait, and it would record its tick into the
+    # next case's counts after they are cleared.
+    pkill -f "$H/fakebin/claude" 2>/dev/null
     pkill -f "$H/bin/tick.sh" 2>/dev/null; settle
+    while pgrep -f "$H/fakebin/claude" >/dev/null && [ "$n" -lt 500 ]; do sleep 0.05; n=$((n + 1)); done
     rm -f "$H/seen"/[ab].[0-9]* "$H/seen"/work.* "$H/seen"/handoff.* "$H/seen"/once.* "$H/seen"/each.*
     rm -f "$P"/*/state/paused "$P"/*/state/locks/slot*.tick "$P"/*/state/logs/allocator.log "$P/state/logs/host.log"
     rm -rf "$P"/*/state/model-cooldown
