@@ -7,12 +7,18 @@
 #   tick.sh runner <max> <delay>  internal: hold a slot and run exactly one tick
 #   tick.sh runner <max> <delay> landing
 #                                 internal: one tick that claims only a merge slot's ready issue
+#   tick.sh runner <max> <delay> "" <chained>
+#                                 internal: a runner another project's handed over, its count kept
 #   tick.sh supervisor <reason>   internal: one supervisor tick (SUPERVISOR=1)
+#   tick.sh plan [chain|own]      internal: a project's launcher, which tells the host launcher
+#                                 how many ticks it could start instead of starting them
 #
 # The launcher is invoked from cron every couple of minutes. It sizes the pool from
 # each agent's usage windows AND the number of unclaimed issues, then spawns enough
 # runners to fill it. Every step is ordered cheapest-first so the common case (nothing
-# to do) costs no API calls.
+# to do) costs no API calls. With HARNESS_PROJECTS_DIR set, one launcher serves every project
+# of that folder (docs/ARCHITECTURE.md, The host launcher): each project plans its ticks as
+# its own launcher would, and the host splits them.
 set -u
 # Started from inside a tick, the launcher is still no part of it: its runners and their ticks must
 # not inherit that tick's marker.
@@ -20,6 +26,101 @@ unset HARNESS_TICK FLEET_SESSION FLEET_ADAPTER
 
 # shellcheck source=/dev/null
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/instance.sh"
+
+# ---- the host launcher (HARNESS_PROJECTS_DIR) -------------------------------------------------
+# A project's processes start from the environment the host launcher started with, never from
+# another project's: what one harness.env sets must not reach the next project's ticks. Each keeps
+# the environment it started with in host_names/host_values, and host_env puts it back.
+host=""
+# A plan that hangs, on a GitHub call say, must not hold every other project past its firing.
+HOST_PLAN_S=600
+if [ -n "${HARNESS_PROJECTS_DIR:-}" ]; then
+    host=1
+    # Absolute before anything reads it: a relative one names another folder from each project's
+    # directory, whose ticks the seats would then not count.
+    HARNESS_PROJECTS_DIR=$(cd "$HARNESS_PROJECTS_DIR" 2>/dev/null && pwd) \
+        || { echo "tick.sh: HARNESS_PROJECTS_DIR names no directory" >&2; exit 1; }
+    export HARNESS_PROJECTS_DIR
+    TICK_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+    # These name one instance's files; under a projects folder each project's harness.env names its own.
+    [ -z "${HARNESS_INSTANCE_DIR:-}" ] && unset HARNESS_ENV HARNESS_STATE GH_REPO TARGET_REPO WORKTREE_ROOT
+    host_names=(); host_values=()
+    for name in $(compgen -e); do host_names+=("$name"); host_values+=("${!name}"); done
+fi
+host_env() {
+    local name i
+    for name in $(compgen -e); do unset "$name" 2>/dev/null; done
+    for i in "${!host_names[@]}"; do export "${host_names[$i]}=${host_values[$i]}"; done
+}
+
+if [ -n "$host" ] && [ -z "${HARNESS_INSTANCE_DIR:-}" ]; then
+    harness_host_load
+    export PATH="${HARNESS_PATH:-$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin}"
+    # By its path: a project's processes start on the host's own PATH, which may not reach it.
+    hbin=$(type -P -- "$HARNESS_BIN" || printf '%s' "$HARNESS_BIN")
+    HOST_STATE="$HARNESS_PROJECTS_DIR/state"
+    HOST_LOG="$HOST_STATE/logs/host.log"
+    mkdir -p "$HOST_STATE/logs" "$HOST_STATE/locks"
+    host_log() {  # $1 = message; a state that persists is logged once, as log_changed does
+        tail -1 "$HOST_LOG" 2>/dev/null | cut -d' ' -f2- | grep -qxF -- "$1" \
+            || echo "$(date -u +%Y%m%dT%H%M%SZ) $1" >> "$HOST_LOG"
+    }
+    if ! projects=$("$hbin" host projects 2>&1); then
+        [ "${1:-}" = check ] && { printf 'missing: %s\n' "$projects"; exit 1; }
+        host_log "ERROR harness host projects failed ($(printf '%s' "$projects" | tail -n 1 | cut -c1-200)); nothing runs"
+        exit 0
+    fi
+    case "${1:-}" in
+        check)
+            "$hbin" host
+            rc=0
+            while read -r name dir; do
+                [ -n "$name" ] || continue
+                echo "--- project $name"
+                ( host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$TICK_SH" check ) || rc=1
+            done <<<"$projects"
+            exit "$rc" ;;
+        "") ;;
+        *) echo "tick.sh: with HARNESS_PROJECTS_DIR set, $1 runs inside a project: the host launcher starts it" >&2; exit 2 ;;
+    esac
+    platform_load
+    platform_lacks=$(platform_missing bash4)
+    if [ -n "$platform_lacks" ]; then host_log "no tick runs here: $platform_lacks"; exit 0; fi
+    # One host launcher at a time: its firing reads every project's slots, then fills them.
+    exec {hfd}>>"$HOST_STATE/locks/launcher.lock"
+    "$hbin" lock take <&"$hfd" || exit 0
+    if "$hbin" host paused; then host_log "host paused: HOST_PAUSED=1 in host.env; nothing runs"; exit 0; fi
+    # Each project plans as its own launcher would: it releases its queued issues, starts its
+    # supervisor and landing ticks, and prints how many work ticks it could start, on which seats.
+    plans=""
+    while read -r name dir; do
+        [ -n "$name" ] || continue
+        line=$( exec {hfd}>&-; host_env; export HARNESS_INSTANCE_DIR="$dir"
+                exec "$hbin" timeout -k 30 "$HOST_PLAN_S" "$TICK_SH" plan 2>/dev/null ); rc=$?
+        [ "$rc" -eq 0 ] || host_log "the plan of $name failed (exit $rc$([ "$rc" -eq 124 ] && echo ", past ${HOST_PLAN_S}s")); it starts nothing"
+        line=$(printf '%s\n' "$line" | sed -n 's/^plan //p' | tail -n 1)
+        [ -n "$line" ] && plans+="$name $line"$'\n'
+    done <<<"$projects"
+    [ -n "$plans" ] || exit 0
+    err=$(mktemp)
+    grants=$(printf '%s' "$plans" | "$hbin" host split 2>"$err")
+    [ -s "$err" ] && host_log "harness host split: $(tail -n 1 "$err" | cut -c1-200)"
+    rm -f "$err"
+    [ -n "$grants" ] || exit 0
+    stagger=$("$hbin" host setting STAGGER_SECONDS 2>/dev/null)
+    [[ "$stagger" =~ ^[0-9]+$ ]] || stagger=8
+    i=0; given=""
+    while read -r name width seat; do
+        [ -n "$name" ] || continue
+        dir=$(awk -v n="$name" '$1 == n { sub(/^[^ ]+ /, ""); print; exit }' <<<"$projects")
+        ( exec {hfd}>&-; host_env; export HARNESS_INSTANCE_DIR="$dir"
+          exec "$hbin" session "$TICK_SH" runner "$width" $(( i * stagger )) ) >/dev/null 2>&1 &
+        i=$(( i + 1 )); given+=" $name:$seat"
+    done <<<"$grants"
+    echo "$(date -u +%Y%m%dT%H%M%SZ) plans: $(printf '%s' "$plans" | tr '\n' ';' | sed 's/;$//') -> spawning $i:$given" >> "$HOST_LOG"
+    exit 0
+fi
+
 harness_load
 : "${ISSUE_LABEL:=ai}"
 : "${WIP_LABEL:=ai:wip}"
@@ -223,7 +324,7 @@ harness_usage() {
     local sub=usage
     [ "${1:-}" = accounts ] && { sub=accounts; shift; }
     (
-        vars=$(compgen -v USAGE_)
+        vars=$(compgen -v USAGE_; compgen -v SEAT_)
         # shellcheck disable=SC2086,SC2163
         [ -n "$vars" ] && export $vars
         [ -n "${TICK_WIDTH:-}" ] && export TICK_WIDTH
@@ -257,7 +358,7 @@ harness_supervisor() {
     local gh=""
     [ "$1" = --gh ] && { gh=1; shift; }
     (
-        vars=$(compgen -v USAGE_; compgen -v SUPERVISOR_)
+        vars=$(compgen -v USAGE_; compgen -v SEAT_; compgen -v SUPERVISOR_)
         # shellcheck disable=SC2086,SC2163
         [ -n "$vars" ] && export $vars
         [ -n "${TICK_WIDTH:-}" ] && export TICK_WIDTH
@@ -557,15 +658,16 @@ width=${TICK_WIDTH:-$MAX_SLOTS}
 
 # Sets pool_cap, the ticks the agents' usage windows allow at once; room, how many more may start,
 # each agent's cap less its live ticks summed; usage_line, each agent's cap and windows for the log;
-# and unknown, the agents without a fresh reading. A failed reading allows nothing.
+# unknown, the agents without a fresh reading; and pool_seats, `seat=cap` for each seat a tick could
+# run on, in pick order, as the host's split weighs them. A failed reading allows nothing.
 compute_pool() {
     local doc err
-    pool_cap=0; room=0; usage_line="usage=unknown"; unknown=""
+    pool_cap=0; room=0; usage_line="usage=unknown"; unknown=""; pool_seats=""
     # A lane agent with no lane tick to run would size the pool for runners that find no entry.
     pool_lane=""; lane_wanted && pool_lane=$lane_entry
     err=$(mktemp)
     if doc=$(harness_usage --json 2>"$err"); then
-        { read -r pool_cap; read -r room; read -r usage_line; read -r unknown; } < <(jq -r '
+        { read -r pool_cap; read -r room; read -r usage_line; read -r unknown; read -r pool_seats; } < <(jq -r '
             def windows: [.windows[] | "\(.name):\(.used_pct | if . == floor then floor else . end)%"];
             def key: .agent + (if .account then "@" + .account else "" end);
             .pool_cap, .room,
@@ -573,7 +675,8 @@ compute_pool() {
                 | if $s == "fresh" or $s == "unmetered" then windows
                   elif $s == "holding" then ["holding"] + windows
                   else ["unknown"] end | join(",")) + "]"] | join(" ")),
-            ([.agents[] | select(.reading.state == "stale" or .reading.state == "unreadable") | key] | join(" "))' <<<"$doc")
+            ([.agents[] | select(.reading.state == "stale" or .reading.state == "unreadable") | key] | join(" ")),
+            (.cooling as $c | [.agents[] | select(.cap > 0) | key as $k | select($c | index($k) | not) | "\($k)=\(.cap)"] | join(" "))' <<<"$doc")
         [[ "$pool_cap" =~ ^[0-9]+$ ]] || pool_cap=0
         [[ "$room" =~ ^[0-9]+$ ]] || room=0
     else
@@ -636,9 +739,60 @@ pick_model() {
     return "$rc"
 }
 
+# Under a projects folder every project's runners pick from the host's seats: one picks at a time,
+# from its pick until its slot file holds the tick's place, so two never take a seat's last room.
+# A runner that hangs holding it must not stall every other: the wait is bounded (host.env's
+# SEAT_LOCK_WAIT_S, default 120 s), and a runner that gives up starts nothing.
+seat_fd=""
+seat_lock() {
+    local waited=0 most
+    [ -n "$host" ] || return 0
+    most=$("$HARNESS_BIN" host setting SEAT_LOCK_WAIT_S 2>/dev/null)
+    [[ "$most" =~ ^[0-9]+$ ]] || most=120
+    mkdir -p "$HARNESS_PROJECTS_DIR/state/locks"
+    exec {seat_fd}>>"$HARNESS_PROJECTS_DIR/state/locks/seats.lock"
+    until "$HARNESS_BIN" lock take <&"$seat_fd"; do
+        if [ "$waited" -ge $(( most * 5 )) ]; then
+            seat_unlock
+            log_changed "slot$slot starts nothing: the host's seats.lock was held past ${most}s"
+            return 1
+        fi
+        sleep 0.2; waited=$(( waited + 1 ))
+    done
+}
+seat_unlock() {
+    [ -n "$seat_fd" ] || return 0
+    eval "exec $seat_fd>&-"
+    seat_fd=""
+}
+
+# Prints `<width> <project> <dir>` of the project the host's split gives the next tick, or nothing
+# when it gives none: each project plans as at a firing, this runner's own slot counted free.
+host_next() {
+    local projects name dir mode line plans="" grant width bin
+    bin=$(type -P -- "$HARNESS_BIN" || printf '%s' "$HARNESS_BIN")
+    projects=$("$bin" host projects 2>/dev/null) || return 0
+    while read -r name dir; do
+        [ -n "$name" ] || continue
+        mode=chain; [ "$dir" -ef "$HARNESS_INSTANCE_DIR" ] && mode=own
+        line=$( host_env; export HARNESS_INSTANCE_DIR="$dir"; exec "$bin" timeout -k 30 "$HOST_PLAN_S" "$TICK_SH" plan "$mode" 2>/dev/null ); rc=$?
+        [ "$rc" -eq 0 ] || echo "$(date -u +%Y%m%dT%H%M%SZ) the plan of $name at slot$slot's chain boundary failed (exit $rc)" \
+            >>"$HARNESS_PROJECTS_DIR/state/logs/host.log"
+        line=$(printf '%s\n' "$line" | sed -n 's/^plan //p' | tail -n 1)
+        [ -n "$line" ] && plans+="$name $line"$'\n'
+    done <<<"$projects"
+    [ -n "$plans" ] || return 0
+    grant=$(printf '%s' "$plans" | "$bin" host split --limit 1 2>/dev/null | head -n 1)
+    [ -n "$grant" ] || return 0
+    read -r name width _ <<<"$grant"
+    dir=$(awk -v n="$name" '$1 == n { sub(/^[^ ]+ /, ""); print; exit }' <<<"$projects")
+    [ -n "$dir" ] && printf '%s %s %s\n' "$width" "$name" "$dir"
+}
+
 cron_active() { crontab -l 2>/dev/null | grep -qE '^[[:space:]]*[^#[:space:]].*bin/tick\.sh'; }
 
-# The harness is paused when its cron line is commented out or state/paused exists, and held
+# The harness is paused when its cron line is commented out or state/paused exists (or, under a
+# projects folder, host.env sets HOST_PAUSED=1), and held
 # while the instance's hooks/hold says so (exit 0; its first line of output is the reason): an
 # installation holds while something every tick needs is down, so no tick spends its claim
 # finding that out. The launcher starts nothing and a runner chains nothing while paused or held;
@@ -648,6 +802,7 @@ harness_paused() {
     local out
     held=""
     [ -e "$HARNESS_STATE/paused" ] && return 0
+    [ -n "$host" ] && "$HARNESS_BIN" host paused && return 0
     if out=$(HOOK_TIMEOUT_S="$HOLD_TIMEOUT_S" harness_hook hold 2>/dev/null); then
         out=$(printf '%s\n' "$out" | head -1)
         log_changed "held: ${out:-hooks/hold}"
@@ -1108,6 +1263,8 @@ if [ "${1:-}" = "runner" ]; then
     slotmax=${2:-1}
     stagger=${3:-0}
     landing=""; [ "${4:-}" = landing ] && landing=1
+    # A runner a handover started goes on counting the ticks it chained, so MAX_CHAIN bounds it.
+    chained=${5:-0}
     # Stagger keeps concurrent runners from claiming the same issue in the same second.
     [ "$stagger" -gt 0 ] && sleep "$stagger"
     # A pause set while the launcher staggered its runners still stops the ones not yet started.
@@ -1136,7 +1293,7 @@ if [ "${1:-}" = "runner" ]; then
 
     # A slot does not wait for the next cron firing: when a tick ends early and work is
     # still queued, the slot starts the next tick at once, each with a fresh context.
-    chain=0
+    chain=$chained
     while :; do
         ts=$(date -u +%Y%m%dT%H%M%SZ)
         log="$LOGS/tick-$ts-slot$slot.log"
@@ -1149,6 +1306,7 @@ if [ "${1:-}" = "runner" ]; then
         tried=""; entry=""; rc=0
         net_deadline=""; net_tries=0; net_wait=$NET_BACKOFF_S; net_claims=""; net_standin=""; net_gave_up=""; net_again=""; net_budget=""
         while :; do
+            seat_lock || break
             if [ -n "$net_again" ]; then
                 net_again=""
                 lane=$tick_lane
@@ -1181,11 +1339,14 @@ if [ "${1:-}" = "runner" ]; then
                 [ -n "$resumes" ] && lane+=" A hold released the claims on$(issue_refs "$resumes"): among the issues you may claim, resume those first."
             fi
             if [ -z "$entry" ]; then
+                seat_unlock
                 # Logged once, not as a tick log of its own: those would push real ones out.
                 log_changed "no entry of '$(model_list)' can run: each cools down or its agent is at its usage cap; nothing run"
                 break
             fi
             seat=${entry%%:*}; agent=${seat%%@*}; model=${entry#*:}
+            [ -n "$seat_fd" ] && record_tick "$$" "$seat" "$model" "$kind"
+            seat_unlock
             # A tick on an account runs with the agent's variable naming its folder; an entry whose
             # folder is refused is passed over, as one on its usage limit is.
             account_args=()
@@ -1195,6 +1356,7 @@ if [ "${1:-}" = "runner" ]; then
                 else why=$out; fi
                 if [ -n "$why" ]; then
                     log_changed "$entry not run: $why"
+                    [ -n "$host" ] && [ -z "$net_claims" ] && rm -f "$slot_file"
                     tried="$tried $entry"
                     continue
                 fi
@@ -1291,6 +1453,23 @@ if [ "${1:-}" = "runner" ]; then
         [ -n "$d_quiet" ] && break
         # A directive's width only narrows the slots in use.
         [ -n "$d_width" ] && [ "$slot" -gt "$d_width" ] && break
+        if [ -n "$host" ]; then
+            # The host's split decides, across its projects, as at a firing: the next tick may be
+            # another project's, which this runner then becomes, from the host's environment.
+            next=$(host_next)
+            [ -n "$next" ] || break
+            read -r next_width next_name next_dir <<<"$next"
+            if ! [ "$next_dir" -ef "$HARNESS_INSTANCE_DIR" ]; then
+                echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot hands over to project $next_name after ${dur}s" >>"$LOGS/allocator.log"
+                eval "exec $fd>&-"; rm -f "$runner_file"; trap - EXIT
+                host_env; export HARNESS_INSTANCE_DIR="$next_dir"
+                exec "$TICK_SH" runner "$next_width" 0 "" "$chain"
+            fi
+            lane_known=""
+            echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot chains tick $(( chain + 1 )) after ${dur}s: the host's split gives it this project" \
+                >>"$LOGS/allocator.log"
+            continue
+        fi
         usage_refresh; lane_known=""
         compute_pool
         # The slot goes on only while the agent (or account) it ran can still run here: another's
@@ -1369,6 +1548,14 @@ fi
 
 # -------------------------------------------------------------- launcher mode
 
+# `plan` runs this as one project's launcher under the host's: `full` at the host's firing, which
+# it prints its plan for rather than starting ticks; `chain`, or `own` for the runner's own project,
+# at a runner's chain boundary, which only weighs, the runner's slot counted free.
+plan=""; light=""
+if [ "${1:-}" = plan ]; then
+    plan=${2:-full}
+    case $plan in chain|own) light=1 ;; esac
+fi
 if harness_paused; then
     # The supervisor's unpause event is the first firing that no longer finds this.
     [ -n "$supervisor" ] && mkdir -p "$SUP" && touch "$SUP/paused"
@@ -1385,9 +1572,27 @@ if [ -n "$missing" ]; then
     exit 0
 fi
 
+# The issue release (#58): at each firing, the queued issues whose dependencies closed, under the
+# cap, that overlap no work in progress, become the ticks' to claim (`harness release`).
+# It runs only here, from cron's launcher: gh gets the config's token, which no tick may hold. Its
+# own bound keeps a slow GitHub from spending the whole plan's.
+if [ -n "${QUEUED_LABEL:-}" ] && [ -z "$light" ]; then
+    err=$(mktemp)
+    if out=$( [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN; with_timeout -k 10 300 "$HARNESS_BIN" release 2>"$err" ); then
+        printf '%s\n' "$out" | sed -n 's/^note: //p' | while IFS= read -r line; do log_changed "release: $line"; done
+    else
+        log_changed "ERROR harness release failed ($(tail -n 1 "$err" | cut -c1-200)); nothing released"
+    fi
+    rm -f "$err"
+fi
+
 # The supervisor runs outside the slots, so it is weighed before them: a stop whose grace ended is
 # sent, a supervisor tick starts when one is due, and a directive's quiet ends the firing here.
-if [ -n "$supervisor" ]; then
+if [ -n "$supervisor" ] && [ -n "$light" ]; then
+    directive_read
+    [ -n "$d_quiet" ] && exit 0
+    [ -n "$d_width" ] && [ "$width" -gt "$d_width" ] && width=$d_width
+elif [ -n "$supervisor" ]; then
     harness_supervisor directive enforce >/dev/null 2>&1 || log_changed "ERROR harness directive enforce failed"
     err=$(mktemp)
     due=$(harness_supervisor --gh supervisor due 2>"$err"); rc=$?
@@ -1425,6 +1630,7 @@ while [ "$s" -le "$MAX_SLOTS" ]; do
     if "$HARNESS_BIN" lock test "$LOCKS/slot$s.lock"; then free=$(( free + 1 )); else busy=$(( busy + 1 )); fi
     s=$(( s + 1 ))
 done
+[ "$plan" = own ] && { busy=$(( busy - 1 )); free=$(( free + 1 )); }
 [ "$free" -eq 0 ] && exit 0
 # Every entry, the lane's too, cools down on its usage limit: a runner would only log that nothing
 # ran. Anything less goes on, so a reading that allows nothing is logged below.
@@ -1459,7 +1665,7 @@ fi
 compute_want
 # With an empty queue keep one heartbeat/audit tick alive, but rate-limit it — the
 # launcher itself fires every couple of minutes.
-if [ "$busy" -eq 0 ] && [ "$want" -lt 1 ]; then
+if [ -z "$light" ] && [ "$busy" -eq 0 ] && [ "$want" -lt 1 ]; then
     hb="$LOCKS/heartbeat.stamp"
     hb_age=$(( $(date +%s) - $( [ -f "$hb" ] && file_mtime "$hb" || echo 0 ) ))
     if [ "$hb_age" -ge "$HEARTBEAT_INTERVAL" ]; then want=1; touch "$hb"; fi
@@ -1474,7 +1680,7 @@ spawn=$(( width - busy ))
 # room) and no young tick about to claim, one landing tick starts past the width for an issue
 # waiting for the slot.
 # A directive's width 0 starts nothing new, a landing tick included.
-if [ "$spawn" -eq 0 ] && [ "$pool_cap" -gt 0 ] && [ "$d_width" != 0 ] && { [ "$busy" -ge "$width" ] || [ "$room" -eq 0 ]; } && [ "$free" -gt 0 ] \
+if [ -z "$light" ] && [ "$spawn" -eq 0 ] && [ "$pool_cap" -gt 0 ] && [ "$d_width" != 0 ] && { [ "$busy" -ge "$width" ] || [ "$room" -eq 0 ]; } && [ "$free" -gt 0 ] \
     && [ "$young" -eq 0 ] && [ -n "${QUEUE_DEPTH_CMD:-}" ] \
     && ! awk '$6 == "landing" { found = 1 } END { exit !found }' <<<"$ticks"; then
     ready=0
@@ -1491,6 +1697,13 @@ fi
 [ "$spawn" -eq 0 ] && exit 0   # quiet: no log spam on the frequent no-op firings
 
 ts=$(date -u +%Y%m%dT%H%M%SZ)
+if [ -n "$plan" ]; then
+    # The host's split decides which projects' ticks start, and on which seats.
+    [ -z "$light" ] && echo "$ts $usage_line pool=$pool_cap room=$room busy=$busy claimable=$claimable -> asking the host for $spawn" \
+        >>"$LOGS/allocator.log"
+    echo "plan $spawn $width $pool_seats"
+    exit 0
+fi
 echo "$ts $usage_line pool=$pool_cap room=$room busy=$busy claimable=$claimable -> spawning $spawn" \
     >>"$LOGS/allocator.log"
 

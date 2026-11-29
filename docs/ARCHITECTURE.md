@@ -25,7 +25,8 @@ Ordered cheapest-first because it runs every couple of minutes:
 
 1. Exit if the harness is paused (`state/paused`, or no live cron line) or the instance's
    `hooks/hold` says it is held.
-2. Exit if the instance is incomplete (`docs/INSTANCE.md`), logging it at most hourly.
+2. Exit if the instance is incomplete (`docs/INSTANCE.md`), logging it at most hourly. With
+   `QUEUED_LABEL` set, release the queued issues whose time has come (`harness release`).
    With `SUPERVISOR=1`, send TERM to a stopped tick whose grace ended, start a supervisor tick
    when one is due, and exit inside the directive's pause or before its `wake_at`.
 3. Count held slot locks. If none are free, exit — no API calls at all.
@@ -35,6 +36,30 @@ Ordered cheapest-first because it runs every couple of minutes:
 6. Ask GitHub how many labeled issues are unclaimed (`QUEUE_DEPTH_CMD`, e.g. `$HARNESS_BIN claimable`).
 7. `spawn = clamp(allowed − busy, 0, unclaimed)`, plus a rate-limited heartbeat when the queue
    is empty.
+
+### Host launcher (`tick.sh`, with `HARNESS_PROJECTS_DIR`)
+
+One launcher serves every project of a host, each an instance of its own in the folder
+`HARNESS_PROJECTS_DIR` names. It reads no instance itself. Under its lock, each firing:
+
+1. Exits if `host.env` pauses the host.
+2. Runs each project's launcher (`tick.sh plan`) from the host's own environment, which goes as far
+   as the steps above go, then prints how many work ticks it could start, its width and the cap of
+   each seat it could run on, instead of starting them. Each project's pause, hold, supervisor,
+   issue release and landing tick stay its own.
+3. Splits the ticks (`harness host split`): one at a time, to the project with the lowest
+   `running / weight` that still offers one and lists a seat with room, a tie broken at random.
+   A seat's room is the project's cap for it less the host's ticks on it, every project's, scanned
+   from their slot files.
+4. Starts each project's runners from the host's environment, so no project's settings reach another.
+
+Fairness comes from the live ticks alone: there are no counters, so a missed firing costs nothing.
+Weights are the operator's, in `host.env`. A runner's chain boundary asks the split again and may
+hand the runner to another project. The supervisor stays one per project: its directive narrows
+one instance's model list and width, and it acts on one repository's issues, so a host-wide one
+would need a directive across projects, which the weights the operator sets stand in for. With
+`HARNESS_PROJECTS_DIR` unset, none of this runs: the launcher is the instance's own, and its state
+the instance's.
 
 ### Runner (`tick.sh runner <max> <delay>`)
 
@@ -52,7 +77,8 @@ live ticks from these files, and `harness tick-pid` gives a claim to the first a
 file records; on a device, to the process fleetd started. Both read only a process's start time
 (`/proc/<pid>/stat` on Linux), which stays readable for an agent CLI that marks itself
 non-dumpable, as the release Codex CLI does. Two
-installations on one host, and an operator's own agent sessions, stay out of each other's counts.
+installations on one host, and an operator's own agent sessions, stay out of each other's counts;
+the projects of one projects folder count each other's ticks toward the seats they share.
 
 With `FLEET_DISPATCH=1` the runner hands the same prompt to `fleet dispatch --wait` on stdin
 instead ([`docs/FLEET.md`](FLEET.md)). The slot, the model order, the cooldown and chaining stay
@@ -64,6 +90,8 @@ the next tick at once on a fresh context, so work finished early is followed imm
 than at the next cron firing. It stops when the queue is empty, usage no longer allows its slot, a
 tick ended in under `CHAIN_MIN_TICK_S` (nothing claimable, or an error), after `MAX_CHAIN` ticks,
 or when the harness is paused (cron line commented out, or `state/paused`) or held by `hooks/hold`.
+Under a projects folder the boundary asks the host's split instead of its own queue and usage, and
+the runner goes on in its project, becomes another project's runner, or stops.
 
 Each tick runs on the best entry of the priority list (`state/tick-model`, else `TICK_MODELS`),
 whose entries are `agent:model` across vendors, that is not cooling down and whose agent runs
