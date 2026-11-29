@@ -85,8 +85,8 @@ header{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .masthead>*{min-width:0}
 .state{position:relative;padding:6px;margin:-6px}
 .state::after{content:attr(data-label);position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);
-padding:3px 8px;border-radius:6px;background:var(--raised);color:var(--ink);font-size:12px;white-space:nowrap;
-box-shadow:0 0 0 1px var(--hair),0 4px 12px rgba(0,0,0,.08);opacity:0;pointer-events:none;
+padding:3px 8px;border-radius:6px;background:var(--bg);color:var(--ink);font-size:12px;white-space:nowrap;
+box-shadow:0 0 0 1px var(--hair);opacity:0;pointer-events:none;
 transition:opacity 150ms var(--ease)}
 .state:hover::after,.state:focus-visible::after{opacity:1}
 /* Only the chevron shows; the zone's name is in the open list and the tooltip. WebKit still lays the
@@ -165,8 +165,8 @@ tr.dim td{color:var(--ink2)}
 .fold{position:relative;display:inline-flex;cursor:pointer;border-radius:6px}
 .fold>.pill{font-weight:600;font-variant-numeric:tabular-nums}
 .fold-list{display:none;position:absolute;z-index:5;top:calc(100% + 6px);left:0;flex-direction:column;gap:6px;
-width:max-content;max-width:min(360px,80vw);padding:8px 10px;border-radius:10px;background:var(--raised);
-box-shadow:0 0 0 1px var(--hair),0 8px 24px rgba(0,0,0,.12);cursor:auto}
+width:max-content;max-width:min(360px,80vw);padding:8px 10px;border-radius:10px;background:var(--bg);
+box-shadow:0 0 0 1px var(--hair);cursor:auto}
 .fold.open .fold-list,.fold:focus-visible .fold-list{display:flex}
 @media (hover:hover){.fold:hover .fold-list{display:flex}}
 .pills .fold-list{left:auto;right:0}
