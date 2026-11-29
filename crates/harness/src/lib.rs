@@ -10,7 +10,8 @@ pub mod directive;
 mod gh;
 pub mod health;
 mod home;
-// The hub's library they lease and queue jobs through builds on Unix only.
+// The hub's library they lease and queue jobs through is a dependency on Unix only: its lease
+// holder is, and the harness's ticks run on Unix.
 #[cfg(unix)]
 pub mod job;
 #[cfg(unix)]

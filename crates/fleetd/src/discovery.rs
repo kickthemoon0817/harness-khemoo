@@ -5,10 +5,10 @@ use std::ffi::OsStr;
 use std::sync::{Mutex, PoisonError};
 
 use fleet_proto::{AdapterName, Labels, ModelName, Origin, Session, SessionState};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, Uid, UpdateKind};
 
 use crate::config::Config;
-use crate::{own_uid, report_path, report_str};
+use crate::{report_path, report_str};
 
 const SUMMARY_MAX_FLAGS: usize = 8;
 const SUMMARY_MAX_LEN: usize = 120;
@@ -47,21 +47,21 @@ impl Discovery {
                 .with_user(UpdateKind::OnlyIfNotSet),
         );
         let me = std::process::id();
-        let uid = own_uid();
+        let mine = own_user();
         let matched: Vec<(Pid, usize)> = sys
             .processes()
             .iter()
             .filter(|(pid, p)| {
                 pid.as_u32() != me
                     && p.thread_kind().is_none()
-                    && (self.all_users || p.user_id().is_some_and(|u| **u == uid))
+                    && (self.all_users || p.user_id().is_some_and(&mine))
             })
             .filter_map(|(pid, p)| {
                 let exe_name = p.exe().and_then(|e| e.file_name());
                 let adapter = self.adapters.iter().position(|(_, names)| {
                     names
                         .iter()
-                        .any(|n| p.name() == n.as_str() || exe_name == Some(OsStr::new(n)))
+                        .any(|n| named(p.name(), n) || exe_name.is_some_and(|e| named(e, n)))
                 })?;
                 Some((*pid, adapter))
             })
@@ -106,6 +106,42 @@ impl Discovery {
     }
 }
 
+/// Whether a process's user is fleetd's.
+#[cfg(unix)]
+fn own_user() -> impl Fn(&Uid) -> bool {
+    let uid = crate::os::own_uid();
+    move |u| **u == uid
+}
+
+#[cfg(windows)]
+fn own_user() -> impl Fn(&Uid) -> bool {
+    let me: Option<Uid> = fleet_win::identity::me().ok().and_then(|s| s.parse().ok());
+    move |u| me.as_ref() == Some(u)
+}
+
+/// Whether a process or executable name is `n`: on Windows without its `.exe`, and in any case,
+/// as Windows compares file names.
+fn named(name: &OsStr, n: &str) -> bool {
+    #[cfg(unix)]
+    {
+        name == OsStr::new(n)
+    }
+    #[cfg(windows)]
+    {
+        name.to_str().is_some_and(|name| {
+            let stem = name
+                .len()
+                .checked_sub(4)
+                .filter(|&i| name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".exe"))
+                .map_or(name, |i| &name[..i]);
+            stem.eq_ignore_ascii_case(n) || name.eq_ignore_ascii_case(n)
+        })
+    }
+}
+
+/// Whether `pid` is in `groups`: by its process group on Unix, and on Windows by its own id,
+/// `groups` there holding each process of the sessions' jobs.
+#[cfg(unix)]
 fn in_groups(pid: Pid, groups: &HashSet<i32>) -> bool {
     if groups.is_empty() {
         return false;
@@ -115,6 +151,11 @@ fn in_groups(pid: Pid, groups: &HashSet<i32>) -> bool {
         .and_then(rustix::process::Pid::from_raw)
         .and_then(|p| rustix::process::getpgid(Some(p)).ok())
         .is_some_and(|g| groups.contains(&g.as_raw_nonzero().get()))
+}
+
+#[cfg(windows)]
+fn in_groups(pid: Pid, groups: &HashSet<i32>) -> bool {
+    i32::try_from(pid.as_u32()).is_ok_and(|p| groups.contains(&p))
 }
 
 /// The executable's base name followed by the flag names in `args` (elements starting with
@@ -191,6 +232,16 @@ mod tests {
         assert_eq!(s, "x");
         let s = summarize(OsStr::new(&"é".repeat(100)), std::iter::empty());
         assert!(s.len() <= SUMMARY_MAX_LEN);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_process_name_matches_without_its_exe() {
+        assert!(named(OsStr::new("claude.exe"), "claude"));
+        assert!(named(OsStr::new("Claude.EXE"), "claude"));
+        assert!(named(OsStr::new("codex.exe"), "codex.exe"));
+        assert!(!named(OsStr::new("claude-helper.exe"), "claude"));
+        assert!(!named(OsStr::new("exe"), "claude"));
     }
 
     #[test]

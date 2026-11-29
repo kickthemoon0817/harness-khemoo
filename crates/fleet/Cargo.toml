@@ -13,7 +13,6 @@ fleet-proto.workspace = true
 futures-util.workspace = true
 # x509-parser: issuing a leaf reads the CA's subject and key identifier back from ca.pem.
 rcgen = { workspace = true, features = ["x509-parser"] }
-rustix.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +22,12 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "ne
 tokio-rustls.workspace = true
 # preserve_order: devices keep their file order, which is the registry order everywhere.
 toml = { workspace = true, features = ["preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fleet-win.workspace = true
 
 [dev-dependencies]
 x509-parser.workspace = true

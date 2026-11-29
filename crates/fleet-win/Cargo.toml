@@ -1,0 +1,25 @@
+[package]
+name = "fleet-win"
+description = "What fleetd and the fleet hub need of Windows: named pipes, Job Objects, ACLs and process identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Empty elsewhere: Unix has these in the standard library and rustix.
+[target.'cfg(windows)'.dependencies]
+# Named pipes with a security descriptor, and each end's process id, which tokio does not expose.
+interprocess = { version = "2.4.10", features = ["tokio"] }
+sysinfo.workspace = true
+tokio = { workspace = true, features = ["net", "rt"] }
+widestring = "1.2"
+win32job = "2.1.0"
+# Reading and setting a file's owner and DACL.
+windows-permissions = "0.2.4"
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
+
+[lints]
+workspace = true

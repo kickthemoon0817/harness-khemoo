@@ -635,6 +635,60 @@ environment or arguments instead of `cd`-ing to them.
 | `FLEET_BIN` | `fleet` | the fleet CLI |
 | `FLEET_CONFIG` | `$HARNESS_INSTANCE_DIR/fleet.toml` | the device registry (`templates/instance/fleet.toml.example`) |
 
+### A Windows device
+
+A Windows machine takes dispatches and jobs as a device; harness ticks, which need `procfs`, are
+never placed on it ([`docs/FLEET.md`](FLEET.md#windows-devices) says what differs there).
+
+1. Build fleetd on the machine, with Rust's MSVC toolchain and nothing else (`cargo build
+   --release -p fleetd`), and put `target\release\fleetd.exe` where only an administrator can
+   write, such as `C:\Program Files\fleetd\`.
+2. Write `%APPDATA%\fleetd\fleetd.toml`, the place fleetd reads without `--config`. TOML's single
+   quotes keep backslashes as they are:
+
+   ```toml
+   device = "win-a"
+
+   [tls]
+   listen = "192.0.2.20:7443"          # the machine's LAN address
+   allow_cidrs = ["192.0.2.0/24"]
+   ca = 'C:\Users\dev\AppData\Roaming\fleetd\ca.pem'
+   cert = 'C:\Users\dev\AppData\Roaming\fleetd\win-a.pem'
+   key = 'C:\Users\dev\AppData\Roaming\fleetd\win-a.key'
+
+   [adapters.claude]
+   preset = "claude"
+   exe = 'C:\Users\dev\.local\bin\claude.exe'
+   workdir_roots = ['D:\work']
+   env_allow = ["ANTHROPIC_API_KEY", "APPDATA", "LOCALAPPDATA", "TEMP"]
+   ```
+
+   An npm-installed CLI is a `.cmd` shim that runs `node`: point `exe` at `node.exe` itself and
+   put the CLI's script first in `args`, so neither cmd.exe nor its search for `node` is in the
+   way; fleetd refuses a shim any argument cmd.exe would read as its own.
+
+   Keep the key under the user's profile, whose DACL admits only the user, SYSTEM and the
+   Administrators: fleetd refuses a key, and a `state_dir`, whose DACL admits anyone else, and
+   `C:\ProgramData` admits every user. `icacls <key> /inheritance:r /grant:r "%USERNAME%:F"`
+   makes one private. The roots of `workdir_roots` should be writable only by the user.
+   fleetd refuses a workdir that passes through a symlink or junction, which Windows would
+   follow to a share as readily as to a local directory. As a second layer, an administrator can
+   turn off links from local paths to remote ones for the whole machine:
+   `fsutil behavior set SymlinkEvaluation L2R:0`.
+3. `fleetd.exe --check` validates the config, its files' DACLs among them. Then start fleetd as
+   the user whose agents it runs, at logon or at boot whether the user is logged on or not, with
+   the Task Scheduler. It stops cleanly on Ctrl+C, Ctrl+Break, a closed console and a system
+   shutdown, and its sessions and jobs end with it.
+4. Admit 7443 in Windows' firewall from the hub's subnet only, and register the device on the hub
+   with `transport = "tls"` and `address = "192.0.2.20:7443"`, as [Recipes](FLEET.md#recipes)
+   shows. For ssh instead, run Windows' OpenSSH server and pin the key to
+   `command="\"C:\Program Files\fleetd\fleetd.exe\" --stdio --role dispatch",restrict` in the
+   user's `.ssh\authorized_keys`, or `C:\ProgramData\ssh\administrators_authorized_keys` for an
+   administrator.
+
+The `fleet` CLI on the machine itself reaches its fleetd over the named pipe: a `local` device
+needs no `socket`.
+
 ## Leases
 
 A tick takes a card, a docker daemon or another resource a fleetd lends ([`docs/FLEET.md`](FLEET.md),

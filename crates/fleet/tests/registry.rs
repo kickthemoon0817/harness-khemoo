@@ -1,3 +1,6 @@
+// Unix sockets, file modes and /bin/sh fakes throughout; tests/windows.rs covers Windows.
+#![cfg(unix)]
+
 mod common;
 
 use std::collections::HashMap;

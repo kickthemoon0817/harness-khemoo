@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write as _};
 use std::net::IpAddr;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -182,6 +181,28 @@ fn validity_and_serial(params: &mut CertificateParams, days: u32) -> Result<Stri
     }))
 }
 
+/// Creates `dir` 0700 if it is missing. On Windows a new one gets a DACL for this user and SYSTEM
+/// alone, and an existing one must already admit no one else: the keys made in it inherit its
+/// DACL as they are created.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(windows)]
+    {
+        if !dir.exists() {
+            DirBuilder::new().recursive(true).create(dir)?;
+            fleet_win::acl::restrict(dir)?;
+        }
+        match files::private_dir_problem(dir)? {
+            Some(why) => Err(io::Error::other(why)),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Writes `<stem>.pem` (0644) and `<stem>.key` (0600) into `dir`, creating it 0700. Nothing
 /// existing is overwritten: either file already present fails the whole command.
 fn write_pair(
@@ -191,11 +212,7 @@ fn write_pair(
     key_pem: &str,
     serial: String,
 ) -> Result<Issued, PkiError> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
+    private_dir(dir).map_err(|e| fail(format!("{}: {e}", dir.display())))?;
     let cert = dir.join(format!("{stem}.pem"));
     let key = dir.join(format!("{stem}.key"));
     for p in [&cert, &key] {

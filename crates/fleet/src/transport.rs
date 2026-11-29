@@ -13,7 +13,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -49,9 +49,15 @@ const SSH_HARDENING: &[&str] = &[
     "ControlMaster=no",
 ];
 
+/// fleetd's local transport: its unix socket, or on Windows its named pipe.
+#[cfg(unix)]
+pub type LocalStream = tokio::net::UnixStream;
+#[cfg(windows)]
+pub type LocalStream = fleet_win::pipe::Stream;
+
 /// The byte stream under a [`Connection`], whichever transport opened it.
 pub enum Stream {
-    Unix(UnixStream),
+    Unix(LocalStream),
     Tls(Box<TlsStream<TcpStream>>),
     Ssh(Box<SshStream>),
 }
@@ -83,6 +89,20 @@ pub async fn connect(
         .unwrap_or_else(|_| Err(no_answer(timeouts.connect)))
 }
 
+#[cfg(unix)]
+async fn connect_local(socket: &Path) -> io::Result<LocalStream> {
+    tokio::net::UnixStream::connect(socket).await
+}
+
+/// A pipe whose server is not this user's is refused: any user may make a pipe of any free name.
+#[cfg(windows)]
+async fn connect_local(socket: &Path) -> io::Result<LocalStream> {
+    let name = socket
+        .to_str()
+        .ok_or_else(|| io::Error::other("the pipe's name is not text"))?;
+    fleet_win::pipe::connect(name).await
+}
+
 pub fn no_answer(after: Duration) -> WireError {
     WireError::new(
         ErrorCode::Timeout,
@@ -96,7 +116,7 @@ fn unreachable(msg: impl Into<String>) -> WireError {
 
 async fn open(transport: &Transport) -> Result<Stream, WireError> {
     match transport {
-        Transport::Local { socket } => UnixStream::connect(socket)
+        Transport::Local { socket } => connect_local(socket)
             .await
             .map(Stream::Unix)
             .map_err(|e| unreachable(format!("connect {}: {e}", socket.display()))),
