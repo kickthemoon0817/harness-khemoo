@@ -253,3 +253,44 @@ fn a_missing_file_is_a_read_error() {
     let err = Config::load(std::path::Path::new("/nonexistent/fleetd.toml")).unwrap_err();
     assert!(matches!(err, ConfigError::Read { .. }), "{err}");
 }
+
+#[test]
+fn a_runner_may_not_outlast_its_resources_hold_and_excludes_name_real_resources() {
+    let f = Fixture::new();
+    let git = [
+        "/usr/bin/git",
+        "/usr/local/bin/git",
+        "/opt/homebrew/bin/git",
+    ]
+    .into_iter()
+    .find(|g| std::path::Path::new(g).is_file())
+    .unwrap();
+    let base = format!(
+        "[resources.gpu0]\nkind = \"gpu\"\nmax_hold_s = 600\n\n[runners.arm]\nkind = \"gpu\"\n\
+         exe = \"{{dir}}/agent\"\nrepo = \"/srv/repo\"\nworkdir_root = \"{{dir}}/root\"\ngit = \"{git}\"\n"
+    );
+    let e = f
+        .parse(&format!("{base}timeout_s = 3600\n"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("runners.arm.timeout_s"), "{e}");
+    assert!(f.parse(&format!("{base}timeout_s = 600\n")).is_ok());
+    let e = f
+        .parse(&format!(
+            "{base}timeout_s = 60\nallow_refs = [\"refs/*/x\"]\n"
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("allow_refs"), "{e}");
+    let quiet = "[resources.q]\nkind = \"quiet\"\nexcludes = [\"build\", \"gpu9\"]\n";
+    let e = f.parse(quiet).err().unwrap().to_string();
+    assert!(e.contains("gpu9"), "{e}");
+    let e = f
+        .parse("[resources.q]\nkind = \"quiet\"\nmax_hold_s = 60\nquiet_max_hold_s = 600\n")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("quiet_max_hold_s"), "{e}");
+}

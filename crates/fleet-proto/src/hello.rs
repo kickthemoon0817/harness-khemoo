@@ -147,9 +147,10 @@ impl Op {
             | Op::Leases
             | Op::Jobs
             | Op::JobStatus
-            | Op::JobWait
             | Op::Records => Role::Monitor,
-            Op::LeaseAcquire
+            // A job's log and artifacts are its submitter's, unlike a session's log.
+            Op::JobWait
+            | Op::LeaseAcquire
             | Op::LeaseRenew
             | Op::LeaseRelease
             | Op::JobSubmit

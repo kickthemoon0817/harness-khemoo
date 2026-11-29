@@ -117,6 +117,11 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     let (shutdown, rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     tasks.spawn(Arc::clone(&daemon).unix_loop(unix, rx.clone()));
+    // Once fleetd serves: stopping what an earlier run left can take each runner's kill grace.
+    drop(tokio::task::spawn_blocking({
+        let jobs = Arc::clone(&jobs);
+        move || jobs.recover()
+    }));
     if let (Some(tcp), Some(server_config), Some(t)) = (tcp, tls, &cfg.tls) {
         let policy = TlsPolicy {
             acceptor: TlsAcceptor::from(server_config),

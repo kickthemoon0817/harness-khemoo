@@ -46,6 +46,12 @@ const MAX_LISTED: usize = 256;
 /// The most of a git command's output the job's log keeps.
 const GIT_OUTPUT: usize = 8 * 1024;
 const RESTARTED: &str = "fleetd restarted while the job ran";
+/// How many checkouts of a runner's clone pass between collections of its garbage.
+const GC_EVERY: u64 = 64;
+/// The config a runner's clone is given back before every checkout: nothing a job wrote into it
+/// carries over to the next.
+const CLONE_CONFIG: &str =
+    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n";
 
 /// fleetd's jobs, queued, running and ended.
 pub struct Jobs {
@@ -54,6 +60,10 @@ pub struct Jobs {
     root: PathBuf,
     hash_key: std::collections::hash_map::RandomState,
     table: Mutex<HashMap<JobId, Entry>>,
+    /// Held across a submit, which takes the leases' lock and syncs without the table's.
+    submitting: Mutex<()>,
+    /// Checkouts prepared so far, so each runner's clone is collected now and then.
+    prepared: std::sync::atomic::AtomicU64,
     /// Per runner, held across a fetch into its clone, which two jobs must not share.
     fetching: HashMap<RunnerName, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -94,7 +104,6 @@ struct Rec {
     /// restart can stop it.
     group: Option<(u32, Option<u64>)>,
     /// The boot that start time counts from.
-    #[serde(default)]
     boot: Option<String>,
 }
 
@@ -122,8 +131,8 @@ fn err(code: ErrorCode, message: impl Into<String>) -> WireError {
 
 impl Jobs {
     /// Loads the jobs recorded under `state_dir`. A job recorded as queued or running cannot be
-    /// taken up again: its runner's group, if it still runs, is stopped, its lease given back,
-    /// and it becomes `failed`. Without `[runners]` nothing is read or written.
+    /// taken up again, and becomes `failed`; [`Jobs::recover`] then stops what it left. Without
+    /// `[runners]` nothing is read or written.
     pub fn open(cfg: Arc<Config>, leases: Arc<Leases>) -> io::Result<Arc<Self>> {
         let root = cfg.state_dir.join("jobs");
         let fetching = cfg
@@ -135,6 +144,8 @@ impl Jobs {
             root,
             hash_key: std::collections::hash_map::RandomState::new(),
             table: Mutex::new(HashMap::new()),
+            submitting: Mutex::new(()),
+            prepared: std::sync::atomic::AtomicU64::new(0),
             fetching,
             leases,
             cfg,
@@ -161,28 +172,13 @@ impl Jobs {
                     continue;
                 }
             };
-            // A runner an earlier restart could not confirm gone is looked at again.
-            if rec.state.is_none() || rec.group.is_some() {
-                let gone = rec.group.is_none_or(|(pgid, start)| {
-                    stop_stale_group(pgid, start, rec.boot.as_deref(), jobs.cfg.kill_grace)
+            // Its runner, if it left one, is looked at by `recover` once fleetd serves; until then
+            // the job keeps its lease, its slot and its checkout.
+            if rec.state.is_none() {
+                rec.state = Some(SessionState::Failed {
+                    message: RESTARTED.to_owned(),
                 });
-                // A runner that may still run keeps its lease, whose recorded group holds the
-                // slot while it runs, and its checkout.
-                if gone {
-                    if let Some((lease, token)) = rec.lease.take() {
-                        let _ = jobs.leases.release(&lease, &token, Instant::now());
-                    }
-                    if let Some(runner) = jobs.cfg.runner(&rec.runner) {
-                        let _ = std::fs::remove_dir_all(checkout_dir(runner, &rec.job));
-                    }
-                    rec.group = None;
-                }
-                if rec.state.is_none() {
-                    rec.state = Some(SessionState::Failed {
-                        message: RESTARTED.to_owned(),
-                    });
-                    rec.ended_at = Some(now);
-                }
+                rec.ended_at = Some(now);
                 write_rec(&dir, &rec);
             }
             table.insert(
@@ -199,6 +195,122 @@ impl Jobs {
         *jobs.table() = table;
         jobs.prune(now);
         Ok(jobs)
+    }
+
+    /// Stops, at once for every job, the runners a restart found recorded, where each is
+    /// confirmed still a job's ([`stop_stale_group`]); gives back the lease and removes the
+    /// checkout of each that is gone; and drops each clone's refs of jobs that hold nothing and
+    /// collects its garbage. A runner that may still run keeps its lease and its checkout, and
+    /// is looked at again by the next start. It blocks, so it runs off the async workers, once
+    /// fleetd serves.
+    pub fn recover(&self) {
+        let left: Vec<(JobId, u32, Option<u64>, Option<String>)> = self
+            .table()
+            .values()
+            .filter(|e| e.rec.state.is_some())
+            .filter_map(|e| {
+                let (pgid, start) = e.rec.group?;
+                Some((e.rec.job.clone(), pgid, start, e.rec.boot.clone()))
+            })
+            .collect();
+        let grace = self.cfg.kill_grace;
+        let gone: Vec<bool> = std::thread::scope(|scope| {
+            let stops: Vec<_> = left
+                .iter()
+                .map(|(job, pgid, start, boot)| {
+                    scope
+                        .spawn(move || stop_stale_group(job, *pgid, *start, boot.as_deref(), grace))
+                })
+                .collect();
+            stops
+                .into_iter()
+                .map(|t| t.join().unwrap_or(false))
+                .collect()
+        });
+        // Ended with nothing left running but a lease, or a checkout a restart cut short.
+        let ended: Vec<JobId> = self
+            .table()
+            .values()
+            .filter(|e| e.rec.state.is_some() && e.rec.group.is_none())
+            .filter(|e| {
+                e.rec.lease.is_some()
+                    || self
+                        .cfg
+                        .runner(&e.rec.runner)
+                        .is_some_and(|r| checkout_dir(r, &e.rec.job).exists())
+            })
+            .map(|e| e.rec.job.clone())
+            .collect();
+        for ((job, ..), gone) in left.iter().zip(gone) {
+            if gone {
+                self.settle(job);
+            }
+        }
+        for job in ended {
+            self.settle(&job);
+        }
+        for runner in &self.cfg.runners {
+            self.tidy_clone(runner);
+        }
+    }
+
+    /// Gives back an ended job's lease and removes its checkout, once nothing of it runs.
+    fn settle(&self, job: &JobId) {
+        let parts = {
+            let mut table = self.table();
+            table.get_mut(job).map(|e| {
+                let lease = e.rec.lease.take();
+                e.rec.group = None;
+                (lease, e.rec.runner.clone(), e.dir.clone(), e.rec.clone())
+            })
+        };
+        let Some((lease, runner, dir, rec)) = parts else {
+            return;
+        };
+        if let Some((lease, token)) = lease {
+            let _ = self.leases.release(&lease, &token, Instant::now());
+        }
+        if let Some(runner) = self.cfg.runner(&runner) {
+            let _ = std::fs::remove_dir_all(checkout_dir(runner, job));
+        }
+        write_rec(&dir, &rec);
+    }
+
+    /// Drops a runner's clone's refs of jobs that hold nothing, so a fetch a restart cut short
+    /// leaves no commit kept for ever, and collects its garbage. It holds the runner's fetch
+    /// lock, so no job's fetch runs meanwhile.
+    fn tidy_clone(&self, runner: &Runner) {
+        let clone = runner
+            .workdir_root
+            .join(runner.name.as_str())
+            .join("clone.git");
+        if !clone.join("HEAD").is_file() {
+            return;
+        }
+        let Some(lock) = self.fetching.get(&runner.name) else {
+            return;
+        };
+        let _fetching = lock.blocking_lock();
+        let refs = git_blocking(
+            runner,
+            &clone,
+            &["for-each-ref", "--format=%(refname)", "refs/fleet/"],
+        );
+        for name in refs.lines() {
+            let busy = name
+                .strip_prefix("refs/fleet/")
+                .and_then(|id| id.parse::<JobId>().ok())
+                .is_some_and(|id| {
+                    self.table()
+                        .get(&id)
+                        .is_some_and(|e| e.rec.state.is_none() || e.rec.group.is_some())
+                });
+            if !busy {
+                git_blocking(runner, &clone, &["update-ref", "-d", name]);
+            }
+        }
+        git_blocking(runner, &clone, &["worktree", "prune"]);
+        git_blocking(runner, &clone, &["gc", "-q"]);
     }
 
     /// Whether this fleetd runs jobs: it has runners.
@@ -227,7 +339,20 @@ impl Jobs {
         if spec.deadline <= now {
             return Err(err(ErrorCode::BadRequest, "the deadline has passed"));
         }
-        let mut table = self.table();
+        let max_deadline = self.cfg.jobs.max_deadline.as_secs();
+        if spec.deadline > now.saturating_add(max_deadline) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                format!("the deadline is past jobs.max_deadline_s ({max_deadline}) from now"),
+            ));
+        }
+        // One submit at a time, so the checks below hold until its job is in the table, which is
+        // not locked across the lease's sync to disk.
+        let _serial = self
+            .submitting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let table = self.table();
         if let Some(e) = table.values().find(|e| e.rec.key == spec.key) {
             // A key alone must not hand out another request's token.
             if e.rec.client != client
@@ -254,6 +379,34 @@ impl Jobs {
                 ),
             ));
         }
+        let limits = &self.cfg.jobs;
+        let tick = spec.holder.tick();
+        let open = table.values().filter(|e| e.rec.state.is_none());
+        let (of_client, of_holder) = open.fold((0, 0), |(c, h), e| {
+            (
+                c + usize::from(e.rec.client == client),
+                h + usize::from(e.rec.holder.tick() == tick),
+            )
+        });
+        if of_client >= limits.max_per_client {
+            return Err(err(
+                ErrorCode::Forbidden,
+                format!(
+                    "the client has jobs.max_per_client ({}) jobs queued or running",
+                    limits.max_per_client
+                ),
+            ));
+        }
+        if of_holder >= limits.max_per_holder {
+            return Err(err(
+                ErrorCode::Forbidden,
+                format!(
+                    "the holder has jobs.max_per_holder ({}) jobs queued or running",
+                    limits.max_per_holder
+                ),
+            ));
+        }
+        drop(table);
         let minted = |what: &str| err(ErrorCode::Internal, format!("could not mint a {what}"));
         let id: JobId = random_hex(8)
             .and_then(|r| format!("j-{now}-{r}").parse().ok())
@@ -324,7 +477,7 @@ impl Jobs {
         };
         write_rec(&dir, &rec);
         let stop = Arc::new(Notify::new());
-        table.insert(
+        self.table().insert(
             id.clone(),
             Entry {
                 rec,
@@ -334,7 +487,6 @@ impl Jobs {
                 cancelled: false,
             },
         );
-        drop(table);
         tracing::info!(job = %id, runner = %runner.name, client, "job queued");
         let this = Arc::clone(self);
         let job = id.clone();
@@ -490,7 +642,7 @@ impl Jobs {
     /// Deletes ended jobs past `session_retention_s`, and the oldest beyond [`MAX_RETAINED`].
     pub fn prune(&self, now: u64) {
         let retention = self.cfg.session_retention.as_secs();
-        let doomed: Vec<PathBuf> = {
+        let doomed: Vec<(PathBuf, Option<PathBuf>)> = {
             let mut table = self.table();
             let mut ended: Vec<(u64, JobId)> = table
                 .iter()
@@ -502,12 +654,22 @@ impl Jobs {
                 .enumerate()
                 .filter(|(i, (at, _))| *i >= MAX_RETAINED || at.saturating_add(retention) <= now)
                 .filter_map(|(_, (_, id))| table.remove(&id))
-                .map(|e| e.dir)
+                .map(|e| {
+                    // A checkout kept for a runner that might have run on goes with its job.
+                    let checkout = self
+                        .cfg
+                        .runner(&e.rec.runner)
+                        .map(|r| checkout_dir(r, &e.rec.job));
+                    (e.dir, checkout)
+                })
                 .collect()
         };
-        for dir in doomed {
+        for (dir, checkout) in doomed {
             if let Err(e) = std::fs::remove_dir_all(&dir) {
                 tracing::warn!(dir = %dir.display(), error = %e, "could not delete a job");
+            }
+            if let Some(c) = checkout.filter(|c| c.exists()) {
+                let _ = std::fs::remove_dir_all(c);
             }
         }
     }
@@ -522,13 +684,18 @@ impl Jobs {
         let this = Arc::clone(self);
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
-            let mut table = this.table();
-            let Some(e) = table.get_mut(&id) else {
-                return false;
+            // Written off the table's lock, which `info`, `list` and `cancel` take on the async
+            // workers; a job's own task is the only one that changes it, one change at a time.
+            let (rec, dir, progress) = {
+                let mut table = this.table();
+                let Some(e) = table.get_mut(&id) else {
+                    return false;
+                };
+                f(&mut e.rec);
+                (e.rec.clone(), e.dir.clone(), Arc::clone(&e.progress))
             };
-            f(&mut e.rec);
-            let written = write_rec(&e.dir, &e.rec);
-            e.progress.send_modify(|g| *g = g.wrapping_add(1));
+            let written = write_rec(&dir, &rec);
+            progress.send_modify(|g| *g = g.wrapping_add(1));
             written
         })
         .await
@@ -707,36 +874,61 @@ impl Jobs {
         if !clone.join("HEAD").is_file() {
             git(runner, &base, &["init", "-q", "--bare", "clone.git"], log).await?;
         }
-        let job_ref = format!("refs/fleet/{}", checkout_name(checkout));
-        let by_commit = format!("+{commit}:{job_ref}");
-        let fetch = [
-            "fetch",
-            "-q",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-            &runner.repo,
+        reset_clone(&clone)
+            .map_err(|e| Prep::Failed(format!("resetting the runner's clone: {e}")))?;
+        // Only what the repository's allowed refs reach may run: a pull request's head or an
+        // object the server merely holds is no branch a trusted tick pushed.
+        let mut fetch = vec![
+            "fetch".to_owned(),
+            "-q".to_owned(),
+            "--prune".to_owned(),
+            "--no-tags".to_owned(),
+            "--no-recurse-submodules".to_owned(),
+            "--".to_owned(),
+            runner.repo.clone(),
         ];
-        let fetched = git(runner, &clone, &[&fetch[..], &[&by_commit]].concat(), log).await;
-        if fetched.is_err() {
-            // A server that refuses a want by commit still serves its branches.
-            git(
-                runner,
-                &clone,
-                &[&fetch[..], &["+refs/heads/*:refs/fleet-heads/*"]].concat(),
-                log,
-            )
-            .await?;
-            git(
-                runner,
-                &clone,
-                &["update-ref", &job_ref, commit.as_str()],
-                log,
-            )
-            .await
-            .map_err(|_| Prep::Failed("the commit is on no branch of the repository".into()))?;
+        fetch.extend(
+            runner
+                .allow_refs
+                .iter()
+                .map(|r| format!("+{r}:refs/fleet-allowed/{}", r.trim_start_matches("refs/"))),
+        );
+        let fetch: Vec<&str> = fetch.iter().map(String::as_str).collect();
+        git(runner, &clone, &fetch, log).await?;
+        let contains = format!("--contains={commit}");
+        let reached = git_output(
+            runner,
+            &clone,
+            &[
+                "for-each-ref",
+                "--count=1",
+                &contains,
+                "--format=%(refname)",
+                "refs/fleet-allowed/",
+            ],
+        )
+        .await;
+        if reached.trim().is_empty() {
+            return Err(Prep::Failed(
+                "the commit is reachable from none of the runner's allow_refs".into(),
+            ));
         }
-        drop(fetching);
+        let job_ref = format!("refs/fleet/{}", checkout_name(checkout));
+        git(
+            runner,
+            &clone,
+            &["update-ref", &job_ref, commit.as_str()],
+            log,
+        )
+        .await?;
+        if self
+            .prepared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % GC_EVERY
+            == GC_EVERY - 1
+        {
+            let _ = git_output(runner, &clone, &["gc", "-q"]).await;
+        }
         let path = checkout.to_string_lossy().into_owned();
         git(
             runner,
@@ -753,6 +945,7 @@ impl Jobs {
             log,
         )
         .await?;
+        drop(fetching);
         if runner.submodules {
             git(
                 runner,
@@ -780,11 +973,15 @@ impl Jobs {
         lost: &Notify,
     ) -> SessionState {
         let argv = runner.render(&rec.params, checkout, rec.commit.as_str());
-        let mut cmd = Command::new(&runner.exe);
-        cmd.args(&argv)
+        // Started through the gate, which runs it only once its group is recorded.
+        let mut cmd = Command::new(&self.cfg.gate);
+        cmd.arg(GATE_FLAG)
+            .arg("--")
+            .arg(&runner.exe)
+            .args(&argv)
             .current_dir(checkout)
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -842,6 +1039,10 @@ impl Jobs {
             leases.set_job_group(&lease, &token, leader, start.unwrap_or(0), Instant::now())
         })
         .await;
+        if let Some(mut gate) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = gate.write_all(GATE_GO).await;
+        }
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let mut drain = tokio::spawn(dispatch::drain(stdout, stderr, log));
         let kill_grace = self.cfg.kill_grace;
@@ -1000,10 +1201,91 @@ fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
         .process_group(0)
         .kill_on_drop(true);
     sandbox_env(&mut cmd, runner);
+    // Neither the system's nor the user's git config applies: a filter or a hook defined there
+    // could be set off by what a commit holds.
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PROTOCOL_FROM_USER", "0")
-        .env("GIT_LFS_SKIP_SMUDGE", "1");
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd
+}
+
+/// What a git command printed on stdout, at most [`GIT_OUTPUT`] of it, or nothing if it failed.
+async fn git_output(runner: &Runner, cwd: &Path, args: &[&str]) -> String {
+    let Ok(mut child) = git_command(runner, cwd, args).spawn() else {
+        return String::new();
+    };
+    let _guard = GroupGuard(
+        child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .and_then(Pid::from_raw),
+    );
+    let (out, _, status) = tokio::join!(
+        tail_of(child.stdout.take()),
+        tail_of(child.stderr.take()),
+        child.wait()
+    );
+    if status.is_ok_and(|s| s.success()) {
+        String::from_utf8_lossy(&out).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// [`git_output`] for a blocking caller, such as recovery at startup.
+fn git_blocking(runner: &Runner, cwd: &Path, args: &[&str]) -> String {
+    tokio::runtime::Handle::try_current().map_or_else(
+        |_| String::new(),
+        |handle| handle.block_on(git_output(runner, cwd, args)),
+    )
+}
+
+/// Gives a runner's clone back the config it was made with, and drops the attributes and hooks a
+/// job may have written into it, before every checkout.
+fn reset_clone(clone: &Path) -> io::Result<()> {
+    write_durably(&clone.join("config"), CLONE_CONFIG.as_bytes())?;
+    for dir in ["info", "hooks"] {
+        match std::fs::remove_dir_all(clone.join(dir)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                // A file or a symlink in its place.
+                std::fs::remove_file(clone.join(dir))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The flag that runs fleetd as a runner's gate ([`run_gate`]).
+pub const GATE_FLAG: &str = "--exec-gated";
+/// What fleetd writes to a gate once its runner's group is recorded.
+const GATE_GO: &[u8] = b"go\n";
+
+/// `fleetd --exec-gated -- EXE ARG...`: waits for fleetd to write `go` on stdin, once the
+/// runner's process group, which this process leads, is recorded; then becomes EXE with stdin
+/// from `/dev/null`. Anything else, fleetd dying first among them, exits without running it, so
+/// no runner ever runs unrecorded.
+pub fn run_gate(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    let Some((exe, rest)) = args.split_first() else {
+        return std::process::ExitCode::from(2);
+    };
+    let mut got = Vec::new();
+    let _ = std::io::stdin()
+        .take(GATE_GO.len() as u64)
+        .read_to_end(&mut got);
+    if got != GATE_GO {
+        return std::process::ExitCode::from(125);
+    }
+    let e = std::process::Command::new(exe)
+        .args(rest)
+        .stdin(Stdio::null())
+        .exec();
+    eprintln!("fleetd: could not start the runner: {e}");
+    std::process::ExitCode::from(126)
 }
 
 /// Kills a git command's whole process group when dropped, as a cancel or a timeout drops it:
@@ -1187,21 +1469,25 @@ fn still_the_runners(
     boot: Option<&str>,
     leader_start: Option<u64>,
 ) -> bool {
-    let (Some(start), Some(boot)) = (start, boot) else {
+    let (Some(start), Some(recorded), Some(boot)) = (start, recorded_boot, boot) else {
         return false;
     };
-    match recorded_boot {
-        Some(recorded) => recorded == boot && leader_start.is_none_or(|found| found == start),
-        // A record from before the boot was kept: the leader running with its start time is the
-        // runner, though a leader gone could be from another boot.
-        None => leader_start == Some(start),
-    }
+    recorded == boot && leader_start.is_none_or(|found| found == start)
+}
+
+/// Whether process `pid` was started for job `job`: `FLEET_JOB=<job>` in its environment, which
+/// its gate set; `None` where `/proc` does not say.
+fn started_for(pid: u32, job: &JobId) -> Option<bool> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let want = format!("FLEET_JOB={job}");
+    Some(environ.split(|&b| b == 0).any(|v| v == want.as_bytes()))
 }
 
 /// Stops what a restart found of a job's runner, once [`still_the_runners`] confirms the group
 /// is its: TERM, then KILL after `grace`. `true` once no group of that id is left, or the one
 /// left is confirmed another's; `false` while one that may be the runner's still runs.
 fn stop_stale_group(
+    job: &JobId,
     pgid: u32,
     start: Option<u64>,
     recorded_boot: Option<&str>,
@@ -1215,9 +1501,14 @@ fn stop_stale_group(
     }
     let boot = dispatch::boot_id();
     let leader = dispatch::start_ticks(pid);
-    if !still_the_runners(start, recorded_boot, boot.as_deref(), leader) {
-        // A leader running with another start time on the same boot is a reused id.
-        let reused = start.is_some() && leader.is_some() && recorded_boot == boot.as_deref();
+    let named = started_for(pgid, job);
+    let confirmed =
+        named == Some(true) || still_the_runners(start, recorded_boot, boot.as_deref(), leader);
+    if !confirmed {
+        // A leader started for no such job, or with another start time on the same boot, is
+        // a reused id, and the runner's group is gone.
+        let reused = named == Some(false)
+            || start.is_some() && leader.is_some() && recorded_boot == boot.as_deref();
         if !reused {
             tracing::warn!(
                 pgid,
@@ -1319,12 +1610,8 @@ mod tests {
         );
         assert!(!still_the_runners(None, b, b, Some(7)), "no start time");
         assert!(
-            still_the_runners(Some(7), None, b, Some(7)),
-            "a record from before the boot"
-        );
-        assert!(
-            !still_the_runners(Some(7), None, b, None),
-            "an older record's leader gone"
+            !still_the_runners(Some(7), None, b, Some(7)),
+            "no recorded boot"
         );
         assert!(
             !still_the_runners(Some(7), b, None, Some(7)),

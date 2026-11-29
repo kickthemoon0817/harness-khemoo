@@ -1,6 +1,7 @@
 //! Jobs: a runner's fixed work in a checkout of the job's commit, under a lease fleetd takes
 //! for it; and the quiet role, which keeps excluded work off a device for a bounded while.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -468,7 +469,7 @@ async fn a_checkout_neither_recurses_into_submodules_nor_survives_a_missing_comm
     let (job, _) = submitted(&mut conn, 3, submit("arm", missing, "a", "k2")).await;
     let (_, _, end) = wait_job(&mut conn, 4, &job).await;
     assert!(
-        matches!(&end.state, SessionState::Failed { message } if message.contains("no branch")),
+        matches!(&end.state, SessionState::Failed { message } if message.contains("allow_refs")),
         "{:?}",
         end.state
     );
@@ -761,4 +762,335 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
         "freed once it is gone"
     );
     assert!(!checkout.exists());
+
+    // A ref a fetch cut short by a restart left behind is dropped once fleetd serves.
+    let clone = root.canonicalize().unwrap().join("arm/clone.git");
+    let stray = Command::new(git_path())
+        .args(["update-ref", "refs/fleet/j-1-0000000000000000", &commit])
+        .current_dir(&clone)
+        .status()
+        .unwrap();
+    assert!(stray.success());
+    let running = start(&toml).await;
+    crate::support::eventually("the stray ref is dropped", || {
+        !Command::new(git_path())
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/fleet/j-1-0000000000000000",
+            ])
+            .current_dir(&clone)
+            .status()
+            .unwrap()
+            .success()
+    })
+    .await;
+    running.shutdown().await;
+}
+
+// ---- review fixes ----
+
+/// The commit `script` makes on a branch of its own, apart from the branch [`repo`] made, in
+/// the same repository.
+fn commit_on(src: &Path, refname: &str, script: &str) -> String {
+    let git = |args: &[&str]| {
+        let out = Command::new(git_path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(src)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(src.join("run.sh"), script).unwrap();
+    let blob = git(&["hash-object", "-w", "run.sh"]);
+    let tree = {
+        let mut child = Command::new(git_path())
+            .args(["mktree"])
+            .current_dir(src)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "100644 blob {blob}\trun.sh").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let commit = git(&["commit-tree", &tree, "-m", "elsewhere"]);
+    if !refname.is_empty() {
+        git(&["update-ref", refname, &commit]);
+    }
+    git(&["checkout", "-q", "--", "run.sh"]);
+    commit
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_commit_an_allowed_ref_reaches_runs() {
+    let dir = TempDir::new();
+    let (src, _) = repo(&dir, "echo ran\n");
+    let pull = commit_on(
+        &src,
+        "refs/pull/1/head",
+        "touch \"$FLEET_JOB_ARTIFACTS/pwned\"\n",
+    );
+    let dangling = commit_on(&src, "", "touch \"$FLEET_JOB_ARTIFACTS/pwned\"\n");
+    let review = commit_on(&src, "refs/review/7", "echo reviewed\n");
+    let root = dir.mkdir("jobs");
+    let toml = format!(
+        "{GPU}{}{}",
+        runner("arm", "gpu", &src, &root, ""),
+        runner(
+            "rev",
+            "gpu",
+            &src,
+            &root,
+            "allow_refs = [\"refs/review/*\"]"
+        )
+    );
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    for (i, commit) in [&pull, &dangling].into_iter().enumerate() {
+        let (job, _) = submitted(&mut conn, 1, submit("arm", commit, "a", &format!("k{i}"))).await;
+        let (_, artifacts, end) = wait_job(&mut conn, 2, &job).await;
+        assert!(
+            matches!(&end.state, SessionState::Failed { message } if message.contains("allow_refs")),
+            "{:?}",
+            end.state
+        );
+        assert!(artifacts.is_empty(), "it never ran");
+    }
+    let (job, _) = submitted(&mut conn, 3, submit("rev", &review, "a", "k9")).await;
+    let (out, _, end) = wait_job(&mut conn, 4, &job).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    assert!(out.contains("reviewed"), "{out}");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_job_writes_into_the_shared_clone_does_not_reach_the_next() {
+    let dir = TempDir::new();
+    let marker = dir.join("smudged");
+    let poison = format!(
+        "printf '[filter \"x\"]\\n\\tsmudge = touch {}\\n' >> \"$(git rev-parse --git-common-dir)/config\"\n\
+         mkdir -p \"$(git rev-parse --git-common-dir)/info\"\n\
+         echo '* filter=x' > \"$(git rev-parse --git-common-dir)/info/attributes\"\n",
+        marker.display()
+    );
+    let (src, commit) = repo(&dir, &poison);
+    let root = dir.mkdir("jobs");
+    let path = std::env::var("PATH").unwrap();
+    let extra = format!(
+        "env = {{ PATH = \"{}:{path}\" }}",
+        git_path().parent().unwrap().display()
+    );
+    let running = start(&config(
+        &dir,
+        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, &extra)),
+    ))
+    .await;
+    let mut conn = lease_conn(&running).await;
+    for i in 0..2 {
+        let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", &format!("k{i}"))).await;
+        let (out, _, end) = wait_job(&mut conn, 2, &job).await;
+        assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+        if i == 0 {
+            let config = root.canonicalize().unwrap().join("arm/clone.git/config");
+            let planted = std::fs::read_to_string(config).unwrap();
+            assert!(
+                planted.contains("smudge"),
+                "the job planted its filter: {planted}"
+            );
+        }
+    }
+    assert!(!marker.exists(), "the planted filter never ran");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_are_bounded_per_client_and_holder_and_their_deadline_is_capped() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "sleep 5\n");
+    let root = dir.mkdir("jobs");
+    let toml = format!(
+        "{GPU}{}\n[jobs]\nmax_per_holder = 2\nmax_per_client = 3\nmax_deadline_s = 3600\n",
+        runner("arm", "gpu", &src, &root, "")
+    );
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    let mut far = submit("arm", &commit, "a", "far");
+    far["deadline"] = json!(u64::MAX / 2);
+    assert_eq!(error_code(&ask(&mut conn, 1, far).await), "bad_request");
+    for i in 0..2 {
+        submitted(&mut conn, 2, submit("arm", &commit, "a", &format!("h{i}"))).await;
+    }
+    let third = ask(&mut conn, 3, submit("arm", &commit, "a", "h2")).await;
+    assert_eq!(error_code(&third), "forbidden", "max_per_holder");
+    let mut other = submit("arm", &commit, "a", "o1");
+    other["holder"]["pid"] = json!(200);
+    submitted(&mut conn, 4, other.clone()).await;
+    other["key"] = json!("o2");
+    other["holder"]["pid"] = json!(201);
+    assert_eq!(
+        error_code(&ask(&mut conn, 5, other).await),
+        "forbidden",
+        "max_per_client"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_wait_behind_another_quiet_lease_is_not_cut_short() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "sleep 3\necho timed\n");
+    let root = dir.mkdir("jobs");
+    let toml = format!("{QUIET}{}", runner("time", "quiet", &src, &root, "")).replace(
+        "quiet_wait_s = 2",
+        "quiet_wait_s = 2\nquiet_max_per_client = 4",
+    );
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    let (a, _) = submitted(&mut conn, 1, submit("time", &commit, "a", "qa")).await;
+    let (b, _) = submitted(&mut conn, 2, submit("time", &commit, "b", "qb")).await;
+    let (_, _, end_a) = wait_job(&mut conn, 3, &a).await;
+    let (_, _, end_b) = wait_job(&mut conn, 4, &b).await;
+    assert_eq!(end_a.state, SessionState::Exited { code: 0 });
+    assert_eq!(
+        end_b.state,
+        SessionState::Exited { code: 0 },
+        "B waited past quiet_wait_s for A"
+    );
+    // A tick's quiet lease behind another's waits as long as it asked, no build in sight.
+    conn.send(&json!({"id": 5, "body": acquire("quiet", 100, "t1", 0)}))
+        .await
+        .unwrap();
+    let first = granted(&mut conn, 5).await.unwrap();
+    let mut tick = lease_conn(&running).await;
+    tick.send(&json!({"id": 1, "body": acquire("quiet", 101, "t2", 30)}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let release =
+        json!({"op": "lease_release", "lease": first.lease, "token": first.token.as_str()});
+    conn.send(&json!({"id": 6, "body": release})).await.unwrap();
+    assert!(
+        granted(&mut tick, 1).await.is_ok(),
+        "granted once the first quiet lease ended"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_lease_is_budgeted_and_rested_per_client_whatever_holder_it_names() {
+    let dir = TempDir::new();
+    let toml = QUIET.replace(
+        "quiet_wait_s = 2",
+        "quiet_wait_s = 2\nquiet_max_hold_s = 60",
+    );
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire("build", 100, "b1", 0)}))
+        .await
+        .unwrap();
+    let _build = granted(&mut conn, 1).await.unwrap();
+    let mut tick = lease_conn(&running).await;
+    tick.send(&json!({"id": 1, "body": acquire("quiet", 101, "q1", 600)}))
+        .await
+        .unwrap();
+    // One quiet lease a client at once, by default.
+    tick.send(&json!({"id": 2, "body": acquire("quiet", 102, "q2", 600)}))
+        .await
+        .unwrap();
+    assert_eq!(granted(&mut tick, 2).await.unwrap_err(), "forbidden");
+    assert_eq!(granted(&mut tick, 1).await.unwrap_err(), "busy");
+    // Another holder of the same client is rested too.
+    tick.send(&json!({"id": 3, "body": acquire("quiet", 103, "q3", 600)}))
+        .await
+        .unwrap();
+    assert_eq!(granted(&mut tick, 3).await.unwrap_err(), "busy");
+    let listed = ask(&mut conn, 9, json!({"op": "leases"})).await;
+    let ResponseBody::Leases { resources, .. } = listed else {
+        panic!()
+    };
+    assert_eq!(
+        resources
+            .iter()
+            .find(|r| r.name.as_str() == "quiet")
+            .unwrap()
+            .max_hold_s,
+        60
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_lease_that_names_a_card_keeps_it_and_carries_it() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "echo card=$CUDA_VISIBLE_DEVICES\nsleep 2\n");
+    let root = dir.mkdir("jobs");
+    let toml = format!(
+        "{GPU}\n[resources.timing]\nkind = \"quiet\"\nexcludes = [\"build\", \"gpu0\"]\n\
+         grant_env = {{ CUDA_VISIBLE_DEVICES = \"0\" }}\n{}{}",
+        runner("time", "quiet", &src, &root, ""),
+        runner("arm", "gpu", &src, &root, "")
+    );
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    let (timing, _) = submitted(&mut conn, 1, submit("time", &commit, "a", "t")).await;
+    crate::support::eventually("the timing job runs", || {
+        root.canonicalize()
+            .unwrap()
+            .join("time")
+            .join(&timing)
+            .exists()
+    })
+    .await;
+    let (arm, _) = submitted(&mut conn, 2, submit("arm", &commit, "b", "g")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        status(&mut conn, 3, &arm).await.phase,
+        JobPhase::Queued,
+        "the card is kept"
+    );
+    let (out, _, end) = wait_job(&mut conn, 4, &timing).await;
+    assert!(out.contains("card=0"), "{out}");
+    assert_eq!(end.state, SessionState::Exited { code: 0 });
+    let (_, _, end) = wait_job(&mut conn, 5, &arm).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 });
+    running.shutdown().await;
+}
+
+#[test]
+fn a_gate_runs_its_runner_only_once_told_to() {
+    let dir = TempDir::new();
+    let ran = dir.join("ran");
+    let run = |go: &[u8]| {
+        let mut gate = Command::new(env!("CARGO_BIN_EXE_fleetd"))
+            .args([
+                "--exec-gated",
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("touch {}", ran.display()),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = gate.stdin.take().unwrap();
+        stdin.write_all(go).unwrap();
+        drop(stdin);
+        gate.wait().unwrap()
+    };
+    // fleetd gone before it said go: the pipe just closes.
+    assert!(!run(b"").success());
+    assert!(!ran.exists());
+    assert!(run(b"go\n").success());
+    assert!(ran.exists());
 }

@@ -67,9 +67,9 @@ struct State {
     /// Per client, when each request first queued: a holder that gives up a wait and queues
     /// the same request again, as the hub does to place it again, keeps its age.
     first_seen: HashMap<String, HashMap<Request, Seen>>,
-    /// Holders whose quiet wait was turned away, until when they may wait for a quiet lease
-    /// again: a holder asking anew at once would otherwise keep builds off the device for as
-    /// long as it liked, `quiet_wait_s` at a time.
+    /// Clients whose quiet wait was turned away, until when they may wait for a quiet lease
+    /// again: one asking anew at once, as any holder it names, would otherwise keep builds off
+    /// the device for as long as it liked, `quiet_wait_s` at a time.
     quiet_rest: HashMap<String, Instant>,
 }
 
@@ -147,9 +147,10 @@ struct Waiter {
     /// A job's, which holds no connection and is bounded by its runner's queue instead of the
     /// lease limits.
     job: bool,
-    /// For a quiet acquire, when it is turned away: the work it keeps off the device waits for
-    /// it at most its resources' `quiet_wait_s`, whatever its own `wait_s`.
-    until: Option<Instant>,
+    /// For a quiet acquire, since when a lease it excludes has held it up: the work it keeps
+    /// off the device waits for it at most its resources' `quiet_wait_s` of that, whatever its
+    /// own `wait_s`. `None` while it waits for nothing but another quiet lease.
+    blocked_since: Option<Instant>,
 }
 
 /// What an acquire got.
@@ -542,8 +543,43 @@ impl Leases {
                 ),
             ));
         }
-        // A tick's build goes to another host at once; a job waits here for the quiet to end.
-        if !job && self.quiet_blocks(&st, spec.kind) {
+        let quiet = spec.kind == fleet_proto::ResourceKind::Quiet;
+        if quiet {
+            let budget = admitted
+                .iter()
+                .map(|&i| self.resource(i).quiet_max_per_client)
+                .max()
+                .unwrap_or(1);
+            let is_quiet = |i: usize| self.resource(i).kind == fleet_proto::ResourceKind::Quiet;
+            let held = st
+                .leases
+                .values()
+                .filter(|l| l.client == client && is_quiet(l.resource))
+                .count()
+                + st.waiters
+                    .iter()
+                    .filter(|w| w.client == client && w.spec.kind == spec.kind)
+                    .count();
+            if held >= budget {
+                return Err(err(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "the client holds or waits for quiet_max_per_client ({budget}) quiet leases"
+                    ),
+                ));
+            }
+        }
+        // A tick's work kept off the device goes to another host at once; a job waits here.
+        let open: Vec<usize> = if job {
+            admitted.clone()
+        } else {
+            admitted
+                .iter()
+                .copied()
+                .filter(|&i| !self.quiet_blocks(&st, i))
+                .collect()
+        };
+        if open.is_empty() {
             return Err(err(
                 ErrorCode::Busy,
                 format!(
@@ -552,9 +588,9 @@ impl Leases {
                 ),
             ));
         }
-        if let Some(i) = admitted.iter().copied().find(|&i| self.can_grant(&st, i)) {
+        if let Some(i) = open.iter().copied().find(|&i| self.can_grant(&st, i)) {
             let grant = self.grant(&mut st, i, &spec, client, now, job)?;
-            if spec.kind == fleet_proto::ResourceKind::Quiet {
+            if quiet {
                 self.turn_away(&mut st, i);
             }
             return Ok(Acquired::Granted(grant));
@@ -565,47 +601,32 @@ impl Leases {
         if !job && st.waiters.iter().filter(|w| !w.job).count() >= limits.max_waiters {
             return Err(err(ErrorCode::Busy, "the device is at max_waiters"));
         }
-        let quiet = spec.kind == fleet_proto::ResourceKind::Quiet;
         if quiet {
             st.quiet_rest.retain(|_, until| *until > now);
-            if st.quiet_rest.contains_key(&tick) {
+            if st.quiet_rest.contains_key(client) {
                 return Err(err(
                     ErrorCode::Busy,
-                    "this holder's quiet wait was turned away within quiet_wait_s",
+                    "this client's quiet wait was turned away within quiet_wait_s",
                 ));
             }
         }
         let since = remember(&mut st, client, &spec, now);
-        let quiet_wait = admitted
-            .iter()
-            .map(|&i| self.resource(i).quiet_wait)
-            .max()
-            .unwrap_or_default();
-        // Counted from the request's first queueing, so a wait placed again keeps its bound.
-        let until = quiet.then(|| since + quiet_wait);
-        if until.is_some_and(|t| t <= now) {
-            // Forgotten, as a request served is: the rest keeps the holder off meanwhile.
-            if let Some(of) = st.first_seen.get_mut(client) {
-                of.remove(&Request::of(&spec));
-            }
-            rest(&mut st, tick, now + quiet_wait);
-            return Err(err(
-                ErrorCode::Busy,
-                "the work a quiet lease excludes did not end within quiet_wait_s",
-            ));
-        }
         let (tx, rx) = oneshot::channel();
         st.next_waiter += 1;
         let id = st.next_waiter;
-        st.waiters.push(Waiter {
+        let mut waiter = Waiter {
             id,
             spec,
             client: client.to_owned(),
             since,
             tx,
             job,
-            until,
-        });
+            blocked_since: None,
+        };
+        if self.held_up(&st, &waiter) {
+            waiter.blocked_since = Some(now);
+        }
+        st.waiters.push(waiter);
         if quiet {
             for &i in &admitted {
                 self.turn_away(&mut st, i);
@@ -660,37 +681,50 @@ impl Leases {
             .collect()
     }
 
-    /// Whether a quiet resource keeps `kind` off the device: one that excludes it is held, or
-    /// has an acquire waiting for it.
-    fn quiet_blocks(&self, st: &State, kind: fleet_proto::ResourceKind) -> bool {
+    /// Whether a quiet resource keeps resource `i` off the device: one that excludes it, by
+    /// kind or by name, is held or has an acquire waiting for it.
+    fn quiet_blocks(&self, st: &State, i: usize) -> bool {
         (0..self.cfg.resources.len()).any(|q| {
-            self.resource(q).excludes.contains(&kind)
+            self.resource(q).excludes(self.resource(i))
                 && (st.slots[q].iter().any(Option::is_some)
                     || st.waiters.iter().any(|w| self.matches(q, &w.spec)))
         })
     }
 
-    /// Whether resource `i` can take a lease now: it has a free slot, no quiet lease keeps its
-    /// kind off the device, and, for a quiet resource, no lease of a kind it excludes is still
-    /// held.
-    fn can_grant(&self, st: &State, i: usize) -> bool {
-        let r = self.resource(i);
-        free_slot(st, i).is_some()
-            && !self.quiet_blocks(st, r.kind)
-            && (0..self.cfg.resources.len()).all(|j| {
-                !r.excludes.contains(&self.resource(j).kind)
-                    || st.slots[j].iter().all(Option::is_none)
+    /// Whether a lease that quiet resource `q` excludes is held, which it waits for to end.
+    fn excluded_held(&self, st: &State, q: usize) -> bool {
+        (0..self.cfg.resources.len()).any(|j| {
+            self.resource(q).excludes(self.resource(j)) && st.slots[j].iter().any(Option::is_some)
+        })
+    }
+
+    /// Whether a quiet waiter is held up by work it excludes: a resource it matches has a free
+    /// slot it may not take while that work runs. One waiting only behind another quiet lease
+    /// is not.
+    fn held_up(&self, st: &State, w: &Waiter) -> bool {
+        w.spec.kind == fleet_proto::ResourceKind::Quiet
+            && (0..self.cfg.resources.len()).any(|q| {
+                self.matches(q, &w.spec) && free_slot(st, q).is_some() && self.excluded_held(st, q)
             })
     }
 
-    /// Answers `busy` to the ticks waiting for a kind quiet resource `q` now keeps off the
-    /// device, so they are placed on another; jobs wait on.
+    /// Whether resource `i` can take a lease now: it has a free slot, no quiet lease keeps it
+    /// off the device, and, for a quiet resource, no lease it excludes is still held.
+    fn can_grant(&self, st: &State, i: usize) -> bool {
+        free_slot(st, i).is_some() && !self.quiet_blocks(st, i) && !self.excluded_held(st, i)
+    }
+
+    /// Answers `busy` to the ticks waiting only for resources quiet resource `q` now keeps off
+    /// the device, so they are placed on another; jobs wait on.
     fn turn_away(&self, st: &mut State, q: usize) {
-        let excludes = &self.resource(q).excludes;
         let mut kept = Vec::with_capacity(st.waiters.len());
         let now = Instant::now();
         for w in std::mem::take(&mut st.waiters) {
-            if !w.job && excludes.contains(&w.spec.kind) {
+            let kept_off = !w.job
+                && (0..self.cfg.resources.len())
+                    .filter(|&j| self.matches(j, &w.spec))
+                    .all(|j| self.resource(q).excludes(self.resource(j)));
+            if kept_off {
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(&w.client)
@@ -858,18 +892,29 @@ impl Leases {
             tracing::info!(lease = %id, "lease ended: it ran out");
             self.end(st, &id, now);
         }
-        let (late, kept): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut st.waiters)
+        // A quiet waiter's bound runs only while work it excludes holds it up.
+        let mut waiters = std::mem::take(&mut st.waiters);
+        for w in &mut waiters {
+            w.blocked_since = if self.held_up(st, w) {
+                Some(w.blocked_since.unwrap_or(now))
+            } else {
+                None
+            };
+        }
+        let quiet_wait = |w: &Waiter| {
+            (0..self.cfg.resources.len())
+                .filter(|&i| self.matches(i, &w.spec))
+                .map(|i| self.resource(i).quiet_wait)
+                .max()
+                .unwrap_or_default()
+        };
+        let (late, kept): (Vec<Waiter>, Vec<Waiter>) = waiters
             .into_iter()
-            .partition(|w| w.until.is_some_and(|t| t <= now));
+            .partition(|w| w.blocked_since.is_some_and(|t| now >= t + quiet_wait(w)));
         st.waiters = kept;
         if !late.is_empty() {
             for w in late {
-                let quiet_wait = (0..self.cfg.resources.len())
-                    .filter(|&i| self.matches(i, &w.spec))
-                    .map(|i| self.resource(i).quiet_wait)
-                    .max()
-                    .unwrap_or_default();
-                rest(st, w.spec.holder.tick(), now + quiet_wait);
+                rest(st, w.client.clone(), now + quiet_wait(&w));
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(&w.client)
@@ -1203,9 +1248,9 @@ fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> I
     since
 }
 
-/// Keeps `tick` from waiting for a quiet lease again until `until`; the oldest is forgotten
-/// first past 256 holders.
-fn rest(st: &mut State, tick: String, until: Instant) {
+/// Keeps `client` from waiting for a quiet lease again until `until`; the oldest is forgotten
+/// first past 256 clients.
+fn rest(st: &mut State, client: String, until: Instant) {
     if st.quiet_rest.len() >= FIRST_SEEN_CLIENTS
         && let Some(oldest) = st
             .quiet_rest
@@ -1215,7 +1260,7 @@ fn rest(st: &mut State, tick: String, until: Instant) {
     {
         st.quiet_rest.remove(&oldest);
     }
-    st.quiet_rest.insert(tick, until);
+    st.quiet_rest.insert(client, until);
 }
 
 fn count<T>(it: impl Iterator<Item = T>) -> u32 {

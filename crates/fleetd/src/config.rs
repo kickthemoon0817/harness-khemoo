@@ -60,10 +60,25 @@ pub struct Config {
     pub resources: Vec<Resource>,
     /// In name order; empty without `[runners]`, and then no job is ever run.
     pub runners: Vec<Runner>,
+    pub jobs: JobLimits,
+    /// The program a job's runner is started through, which holds it until its process group
+    /// is recorded: fleetd itself, in its `--exec-gated` mode.
+    pub gate: PathBuf,
+}
+
+/// What bounds the jobs of one client and one holder, whose queue holds no connection.
+#[derive(Debug, Clone)]
+pub struct JobLimits {
+    pub max_per_client: usize,
+    pub max_per_holder: usize,
+    /// The furthest ahead a job's deadline may be.
+    pub max_deadline: Duration,
 }
 
 /// As `fleetd --check` prints it. The lease settings and `max_streams` show only with
 /// `[resources]`, so a device that leases nothing prints what it always did.
+// The gate is fleetd's own path, not the operator's policy, and `--check` never printed it.
+#[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("Config");
@@ -87,7 +102,7 @@ impl std::fmt::Debug for Config {
                 .field("resources", &self.resources);
         }
         if !self.runners.is_empty() {
-            d.field("runners", &self.runners);
+            d.field("jobs", &self.jobs).field("runners", &self.runners);
         }
         d.finish()
     }
@@ -121,14 +136,34 @@ pub struct Resource {
     pub grant_env: BTreeMap<String, EnvTemplate>,
     /// Empty admits every client.
     pub allow_clients: Vec<String>,
-    /// For a `quiet` resource, the kinds its leases keep off the device, empty for any other.
-    pub excludes: Vec<ResourceKind>,
+    /// For a `quiet` resource, the kinds and the resources its leases keep off the device, empty
+    /// for any other.
+    pub excludes: Vec<Exclude>,
     /// For a `quiet` resource, how long an acquire waits for the excluded leases already held
     /// to end.
     pub quiet_wait: Duration,
+    /// For a `quiet` resource, how many of its leases one client holds or waits for at once.
+    pub quiet_max_per_client: usize,
     /// For a `gpu` resource, the index of its card in the GPU probe's lines, which its records
     /// read the card's use from.
     pub gpu: Option<u32>,
+}
+
+/// What a quiet resource keeps off the device: every resource of a kind, or one resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exclude {
+    Kind(ResourceKind),
+    Resource(ResourceName),
+}
+
+impl Resource {
+    /// Whether this quiet resource keeps `other` off the device.
+    pub fn excludes(&self, other: &Resource) -> bool {
+        self.excludes.iter().any(|e| match e {
+            Exclude::Kind(k) => *k == other.kind,
+            Exclude::Resource(n) => *n == other.name,
+        })
+    }
 }
 
 /// A job runner: the fixed work a job names, run in a checkout of the job's commit under a
@@ -144,6 +179,8 @@ pub struct Runner {
     pub params: Vec<String>,
     /// Where the commit is fetched from, as git names it.
     pub repo: String,
+    /// The refs of `repo` a job's commit must be reachable from, as fetch refspec sources.
+    pub allow_refs: Vec<String>,
     /// The one protocol a fetch may use, the repository's own.
     pub protocol: &'static str,
     /// Canonical. The runner's clone and every job's checkout live in `<workdir_root>/<name>`.
@@ -521,6 +558,18 @@ struct Raw {
     resources: BTreeMap<String, RawResource>,
     #[serde(default)]
     runners: BTreeMap<String, RawRunner>,
+    #[serde(default)]
+    jobs: RawJobs,
+}
+
+// The operator's TOML keys.
+#[allow(clippy::struct_field_names)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJobs {
+    max_per_client: Option<u64>,
+    max_per_holder: Option<u64>,
+    max_deadline_s: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -548,8 +597,10 @@ struct RawResource {
     grant_env: BTreeMap<String, String>,
     #[serde(default)]
     allow_clients: Vec<String>,
-    excludes: Option<Vec<ResourceKind>>,
+    excludes: Option<Vec<String>>,
     quiet_wait_s: Option<u64>,
+    quiet_max_hold_s: Option<u64>,
+    quiet_max_per_client: Option<u64>,
     gpu: Option<u64>,
 }
 
@@ -565,6 +616,7 @@ struct RawRunner {
     #[serde(default)]
     params: Vec<String>,
     repo: String,
+    allow_refs: Option<Vec<String>>,
     workdir_root: PathBuf,
     git: Option<PathBuf>,
     #[serde(default)]
@@ -783,6 +835,18 @@ impl Config {
             .into_iter()
             .map(|(name, r)| parse_resource(&name, r))
             .collect::<Result<_, _>>()?;
+        for r in &resources {
+            for e in &r.excludes {
+                if let Exclude::Resource(n) = e
+                    && (n == &r.name || !resources.iter().any(|o| &o.name == n))
+                {
+                    return Err(invalid(
+                        format!("resources.{}.excludes", r.name),
+                        format!("{n} is neither a kind nor another resource"),
+                    ));
+                }
+            }
+        }
         let runners = raw
             .runners
             .into_iter()
@@ -819,6 +883,31 @@ impl Config {
             leases,
             resources,
             runners,
+            jobs: JobLimits {
+                max_per_client: usize_of(ranged(
+                    "jobs.max_per_client",
+                    raw.jobs.max_per_client,
+                    64,
+                    1,
+                    4096,
+                )?),
+                max_per_holder: usize_of(ranged(
+                    "jobs.max_per_holder",
+                    raw.jobs.max_per_holder,
+                    16,
+                    1,
+                    4096,
+                )?),
+                max_deadline: secs(
+                    "jobs.max_deadline_s",
+                    raw.jobs.max_deadline_s,
+                    604_800,
+                    60,
+                    30 * 86_400,
+                )?,
+            },
+            gate: std::env::current_exe()
+                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/fleetd")),
         })
     }
 
@@ -1182,24 +1271,64 @@ fn parse_resource(name: &str, raw: RawResource) -> Result<Resource, ConfigError>
         ));
     }
     let quiet = raw.kind == ResourceKind::Quiet;
-    if !quiet && (raw.excludes.is_some() || raw.quiet_wait_s.is_some()) {
+    if !quiet
+        && (raw.excludes.is_some()
+            || raw.quiet_wait_s.is_some()
+            || raw.quiet_max_hold_s.is_some()
+            || raw.quiet_max_per_client.is_some())
+    {
         return Err(invalid(
             key("excludes"),
-            "excludes and quiet_wait_s are for a quiet resource",
+            "excludes and the quiet_* keys are for a quiet resource",
         ));
     }
-    let excludes = if quiet {
+    // Names that are no kind are resources, checked once every resource is known.
+    let excludes: Vec<Exclude> = if quiet {
         raw.excludes
-            .unwrap_or_else(|| vec![ResourceKind::Build, ResourceKind::Docker])
+            .unwrap_or_else(|| vec!["build".to_owned(), "docker".to_owned()])
+            .iter()
+            .map(|e| {
+                if let Ok(k) = e.parse::<ResourceKind>() {
+                    if k == ResourceKind::Quiet {
+                        return Err(invalid(
+                            key("excludes"),
+                            "a quiet resource cannot exclude quiet",
+                        ));
+                    }
+                    Ok(Exclude::Kind(k))
+                } else {
+                    e.parse().map(Exclude::Resource).map_err(|_| {
+                        invalid(
+                            key("excludes"),
+                            format!("{e:?} is neither a kind nor a resource name"),
+                        )
+                    })
+                }
+            })
+            .collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
-    if excludes.contains(&ResourceKind::Quiet) {
-        return Err(invalid(
-            key("excludes"),
-            "a quiet resource cannot exclude quiet",
-        ));
-    }
+    let max_hold = secs(&key("max_hold_s"), raw.max_hold_s, 86_400, 1, 30 * 86_400)?;
+    // A quiet lease keeps work off the whole device, so it is held far shorter than other leases.
+    let max_hold = if quiet {
+        let q = secs(
+            &key("quiet_max_hold_s"),
+            raw.quiet_max_hold_s,
+            3600,
+            1,
+            30 * 86_400,
+        )?;
+        if q > max_hold {
+            return Err(invalid(
+                key("quiet_max_hold_s"),
+                "must not exceed max_hold_s",
+            ));
+        }
+        q
+    } else {
+        max_hold
+    };
     if raw.gpu.is_some() && raw.kind != ResourceKind::Gpu {
         return Err(invalid(key("gpu"), "is for a gpu resource"));
     }
@@ -1215,11 +1344,18 @@ fn parse_resource(name: &str, raw: RawResource) -> Result<Resource, ConfigError>
         kind: raw.kind,
         slots,
         labels,
-        max_hold: secs(&key("max_hold_s"), raw.max_hold_s, 86_400, 1, 30 * 86_400)?,
+        max_hold,
         grant_env,
         allow_clients: raw.allow_clients,
         excludes,
         quiet_wait: secs(&key("quiet_wait_s"), raw.quiet_wait_s, 600, 1, 86_400)?,
+        quiet_max_per_client: usize_of(ranged(
+            &key("quiet_max_per_client"),
+            raw.quiet_max_per_client,
+            1,
+            1,
+            64,
+        )?),
         gpu,
     })
 }
@@ -1280,6 +1416,27 @@ fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Ru
         return Err(invalid(
             key("kind"),
             format!("no {} resource meets the runner's match", raw.kind),
+        ));
+    }
+    let timeout = secs(&key("timeout_s"), raw.timeout_s, 3600, 1, 604_800)?;
+    // A job whose lease would stop being renewed before its timeout would be stopped early.
+    if let Some(r) = resources
+        .iter()
+        .filter(|r| serves(r))
+        .find(|r| r.max_hold < timeout)
+    {
+        return Err(invalid(
+            key("timeout_s"),
+            format!("exceeds the max_hold_s of resource {}", r.name),
+        ));
+    }
+    let allow_refs = raw
+        .allow_refs
+        .unwrap_or_else(|| vec!["refs/heads/*".to_owned()]);
+    if allow_refs.is_empty() || allow_refs.iter().any(|r| !allow_ref_ok(r)) {
+        return Err(invalid(
+            key("allow_refs"),
+            "must be refs/... of [A-Za-z0-9._/-], a * only as the last component",
         ));
     }
     let mut seen = HashSet::new();
@@ -1368,13 +1525,14 @@ fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Ru
         args,
         params: raw.params,
         repo: raw.repo,
+        allow_refs,
         protocol,
         workdir_root,
         git,
         submodules: raw.submodules,
         env_allow: raw.env_allow,
         env: raw.env,
-        timeout: secs(&key("timeout_s"), raw.timeout_s, 3600, 1, 604_800)?,
+        timeout,
         log_max_bytes: ranged(
             &key("log_max_bytes"),
             raw.log_max_bytes,
@@ -1392,6 +1550,22 @@ fn parse_runner(name: &str, raw: RawRunner, resources: &[Resource]) -> Result<Ru
         )?,
         max_queued: usize_of(ranged(&key("max_queued"), raw.max_queued, 64, 1, 4096)?),
         rlimit_nofile: ranged(&key("rlimit_nofile"), raw.rlimit_nofile, 4096, 64, u64::MAX)?,
+    })
+}
+
+/// A ref pattern a runner's jobs may come from: under `refs/`, with no `..` and no character a
+/// refspec gives meaning to but a `*` that is the whole last component.
+fn allow_ref_ok(r: &str) -> bool {
+    let Some(rest) = r.strip_prefix("refs/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.iter().enumerate().all(|(i, p)| {
+        !p.is_empty()
+            && *p != ".."
+            && (*p == "*" && i + 1 == parts.len()
+                || p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
     })
 }
 

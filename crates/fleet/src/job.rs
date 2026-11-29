@@ -190,7 +190,7 @@ pub async fn status(
 /// Follows a job to its end, keeping the last [`MAX_TAIL`] bytes of its output and at most
 /// [`MAX_ARTIFACTS`] artifacts. A device silent for `stream_idle` is taken for dead.
 pub async fn wait(device: &Device, timeouts: Timeouts, job: &JobId) -> Result<Outcome, WireError> {
-    let mux = Mux::connect(device, timeouts, Role::Monitor).await?;
+    let mux = Mux::connect(device, timeouts, Role::Lease).await?;
     let mut frames = mux.start(RequestBody::JobWait { job: job.clone() }).await?;
     let (mut tail, mut cut, mut artifacts) = (String::new(), false, Vec::new());
     loop {
