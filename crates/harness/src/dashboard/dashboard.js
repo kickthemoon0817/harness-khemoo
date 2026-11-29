@@ -160,6 +160,27 @@
         });
     }
 
+    // A pinned sidebar stays open with the content laid out beside it; the choice is kept per browser.
+    const pin = document.querySelector(".pin");
+    const pinKey = "harness.dashboard.sidebar";
+
+    function setPinned(pinned) {
+        document.documentElement.classList.toggle("pinned", pinned);
+        pin.setAttribute("aria-pressed", String(pinned));
+    }
+
+    function fillPin() {
+        if (!pin) return;
+        setPinned(localStorage.getItem(pinKey) === "pinned");
+        pin.hidden = false;
+        pin.addEventListener("click", () => {
+            const pinned = !document.documentElement.classList.contains("pinned");
+            if (pinned) localStorage.setItem(pinKey, "pinned");
+            else localStorage.removeItem(pinKey);
+            setPinned(pinned);
+        });
+    }
+
     // A scroll area takes the keyboard only while it overflows; a tab stop on one that cannot
     // scroll would be an empty stop. Patching restores the markup's attributes, so this reruns.
     function markScrollers() {
@@ -275,6 +296,7 @@
     markScrollers();
     updateAges();
     fillPicker();
+    fillPin();
     convertClocks();
     if (!document.hidden) timer = setTimeout(poll, interval);
 })();

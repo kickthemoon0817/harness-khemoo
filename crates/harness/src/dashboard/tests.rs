@@ -883,6 +883,7 @@ fn page_renders_every_panel_and_escapes() {
     let mut expected = vec![
         "Harness status",
         "<meta http-equiv=\"refresh\" content=\"30;url=/",
+        r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
         "ci@worker-a.local",
         "moved last (3 bad probes)",
         "Resource slots and leases",

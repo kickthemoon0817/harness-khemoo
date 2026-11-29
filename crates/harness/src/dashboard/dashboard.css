@@ -35,6 +35,7 @@ border-radius:8px;color:var(--ink2);font-size:14px;text-decoration:none;transiti
 .side .count{min-width:20px;padding:0 6px;border-radius:10px;background:var(--accent);color:var(--bg);font-size:12px;
 font-weight:600;line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
 main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
+.pin{display:none}
 /* With a pointer that can hover, the content takes the whole width and the full-height sidebar waits off
    screen, a clear 12px of it left at the window's edge; reaching that slides it in, and the content
    slides aside on the same curve, so their edges keep one gap as they move. The content moves whole
@@ -42,21 +43,35 @@ main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
    side passes the window's edge until the panel closes, clipped so no scrollbar shows. The curve slows
    into place without passing it. The panel must stretch: WebKit applies the grid item's
    align-self:start to a fixed box too, shrinking it to its content's height and leaving most of the
-   edge dead. Touch screens keep the sidebar in place. */
+   edge dead. Pinned, the panel stays open and the content is laid out beside it, re-wrapping once when
+   pinned rather than on every reveal. Keyboard focus inside also holds it open, but not the focus a
+   mouse click leaves on a link or the pin, or it would stay open after the pointer goes. Touch screens
+   keep the sidebar in place. */
 @media (min-width:900px) and (hover:hover) and (pointer:fine){
 .shell{grid-template-columns:minmax(0,1fr);max-width:none;overflow-x:clip}
 main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
 .side{position:fixed;z-index:4;top:0;bottom:0;left:0;width:232px;max-height:none;overflow:visible;
-align-self:stretch;padding:24px 12px;background-color:transparent;box-shadow:none;
+align-self:stretch;padding:56px 12px 24px;background-color:transparent;box-shadow:none;
 transform:translateX(-220px);
 transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,background-color 0s linear 440ms,box-shadow 0s linear 440ms}
 .side ul{max-height:100%;overflow:auto}
-.side:hover,.side:focus-within{transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);
+.side:hover,.side:has(:focus-visible){transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);
 transition:transform 420ms cubic-bezier(.22,1,.36,1)}
-.side:hover~main,.side:focus-within~main{transform:translateX(calc(232px + 32px - var(--gut)));
-transition:transform 420ms cubic-bezier(.22,1,.36,1)}}
+.side:hover~main,.side:has(:focus-visible)~main{transform:translateX(calc(232px + 32px - var(--gut)));
+transition:transform 420ms cubic-bezier(.22,1,.36,1)}
+.pin{position:absolute;top:14px;right:12px;display:grid;place-items:center;width:28px;height:28px;padding:0;
+border:0;border-radius:8px;background:none;color:var(--ink2);cursor:pointer;
+transition:background-color 150ms var(--ease),color 150ms var(--ease)}
+.pin[hidden]{display:none}
+.pin:hover{background:var(--fill);color:var(--ink)}
+.pin svg{transform:rotate(45deg);transition:transform 200ms var(--ease)}
+.pin[aria-pressed=true]{color:var(--accent)}
+.pin[aria-pressed=true] svg{transform:none}
+.pin[aria-pressed=true] .head{fill:currentColor}
+html.pinned .side{transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);transition:none}
+html.pinned .side~main{padding-left:calc(232px + 32px);transform:none;transition:none}}
 @media (min-width:900px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:reduce){
-.side,.side:hover,.side:focus-within,main,.side:hover~main,.side:focus-within~main{transition:none}}
+.side,.side:hover,.side:has(:focus-visible),main,.side:hover~main,.side:has(:focus-visible)~main{transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
 .view+.view{margin-top:72px}
 html.views .view:not(.current){display:none}

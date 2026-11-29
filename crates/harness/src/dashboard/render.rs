@@ -421,7 +421,11 @@ pub fn document(
             "<title>{title}</title>",
             r#"<style>{style}</style><script defer src="/dashboard.js{query}"></script></head>"#,
             r##"<body data-refresh="{refresh}"><a class="skip" href="#main">Skip to content</a>"##,
-            r#"<div class="shell"><nav class="side" aria-label="Views">{nav}</nav>"#,
+            r#"<div class="shell"><nav class="side" aria-label="Views">"#,
+            // Shown by the page script, which keeps the choice; without it the sidebar opens on hover.
+            r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
+            r#"<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">"#,
+            r#"<path class="head" d="M10 3v6l-3 4h10l-3-4V3z"/><path d="M8 3h8M12 13v8"/></svg></button>{nav}</nav>"#,
             r#"<main id="main" tabindex="-1">{views}</main></div></body></html>"#
         ),
         refresh = refresh_s,
