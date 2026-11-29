@@ -611,7 +611,10 @@ fn usage_block(usage: &Value) -> String {
             .ok();
             continue;
         }
-        for (index, window) in windows.iter().enumerate() {
+        let mut windows: Vec<&Value> = windows.iter().collect();
+        windows.sort_by_key(|window| window["window_minutes"].as_u64().unwrap_or(u64::MAX));
+        let mut uses = String::new();
+        for window in windows {
             let steps: Vec<f64> = list(&window["steps"])
                 .iter()
                 .filter_map(Value::as_f64)
@@ -633,20 +636,19 @@ fn usage_block(usage: &Value) -> String {
             } else {
                 format!(" &middot; resets {}", reset_text(&window["resets_at"]))
             };
-            let tail = if index == 0 {
-                format!(" &middot; {}{cooling}", freshness_pill(agent))
-            } else {
-                String::new()
+            let label = match window["window_minutes"].as_u64() {
+                Some(300) => "5-hour".to_owned(),
+                Some(10_080) => "Weekly".to_owned(),
+                _ => s(&window["name"]).replace('_', " "),
             };
             write!(
-                rows,
+                uses,
                 concat!(
-                    r#"<div class="figure"><span class="k">{name} {window}</span><span class="v num">{percent}</span>"#,
+                    r#"<div><span class="w">{label}</span><span class="v num">{percent}</span>"#,
                     r#"<span class="meter" title="steps {steps} %"><b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
-                    r#"<span class="note num">cap {cap}{resets}{tail}</span></div>"#
+                    r#"<span class="note num">cap {cap}{resets}</span></div>"#
                 ),
-                name = name,
-                window = e(&window["name"]),
+                label = escape(&label),
                 steps = step_text.join(", "),
                 severity = severity,
                 width = used.clamp(0.0, 100.0),
@@ -654,10 +656,17 @@ fn usage_block(usage: &Value) -> String {
                 percent = percent(&window["used_pct"]),
                 cap = t(&window["cap"]),
                 resets = resets,
-                tail = tail,
             )
             .ok();
         }
+        // An account's windows sit together, shortest first; a plan without a five-hour limit
+        // reports only its weekly window, and only that shows.
+        write!(
+            rows,
+            r#"<div class="figure usage"><span class="k">{name}</span><div class="uses">{uses}</div><span class="note num">{}{cooling}</span></div>"#,
+            freshness_pill(agent)
+        )
+        .ok();
     }
     let pool = pill(
         if usage["pool_cap"].as_u64().is_some_and(|cap| cap > 0) {

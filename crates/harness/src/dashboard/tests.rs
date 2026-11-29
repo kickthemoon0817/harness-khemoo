@@ -3159,10 +3159,24 @@ fn every_agents_windows_are_weighed_into_the_pool() {
         json!(["claude:claude-opus-5-5", "codex:gpt-5.5", "agy:model-flash"])
     );
     let rendered = page(&snapshot);
+    let figure_of = |agent: &str| {
+        rendered
+            .split(&format!(r#"<span class="k">{agent}</span>"#))
+            .nth(1)
+            .and_then(|rest| rest.split(r#"<div class="figure"#).next())
+            .unwrap_or_default()
+    };
+    let windows = |figure: &str| {
+        figure
+            .split(r#"<span class="w">"#)
+            .skip(1)
+            .filter_map(|rest| rest.split('<').next())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(windows(figure_of("claude")), ["5-hour", "Weekly"]);
+    assert_eq!(windows(figure_of("codex")), ["Weekly"]);
     for text in [
-        "claude five_hour",
-        "claude weekly",
-        "codex primary",
         "unmetered",
         "pool at most 6 of 6, room for 6",
         "codex gpt-5.5",
@@ -3493,7 +3507,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
     );
     let rendered = page(&snapshot);
     for text in [
-        "claude@work five_hour",
+        r#"<span class="k">claude@work</span><div class="uses"><div><span class="w">5-hour</span>"#,
         "Accounts",
         "signed in (claude.ai)",
         "under 3 days",
