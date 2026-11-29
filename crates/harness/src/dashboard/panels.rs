@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, list, model_order, percent,
-    pill, reset_text, s, sample_time, t, truthy,
+    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, lines, list, model_order,
+    percent, pill, reset_text, s, sample_time, t, truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -426,7 +426,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
         let limits = if limits.is_empty() {
             r#"<span class="sub">-</span>"#.to_owned()
         } else {
-            limits.join(" &middot; ")
+            lines(limits)
         };
         let windows: String = list(&seat["windows"])
             .iter()
@@ -435,12 +435,18 @@ pub fn seats_panel(snapshot: &Value) -> String {
                 let resets = if window["resets_at"].is_null() {
                     String::new()
                 } else {
-                    format!(" &middot; resets {}", reset_text(&window["resets_at"]))
+                    format!("resets {}", reset_text(&window["resets_at"]))
                 };
                 format!(
-                    r#"<div class="window"><span>{} <b class="num">{}</b>{resets}</span><span class="meter"><b style="width:{:.0}%"></b></span></div>"#,
-                    e(&window["name"]),
-                    percent(&window["used_pct"]),
+                    r#"<div class="window">{}<span class="meter"><b style="width:{:.0}%"></b></span></div>"#,
+                    lines([
+                        format!(
+                            r#"{} <b class="num">{}</b>"#,
+                            e(&window["name"]),
+                            percent(&window["used_pct"])
+                        ),
+                        resets
+                    ]),
                     used.clamp(0.0, 100.0)
                 )
             })
@@ -879,8 +885,8 @@ mod tests {
             "Seats <span class=\"sub\">pool at most 3 of 4, room for 1</span>",
             "<p class=\"flag sub\"><span>Model order: default</span></p>",
             "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
-            "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td>share 0.5 &middot; SEAT_CAP 2</td>",
-            "five_hour <b class=\"num\">42 %</b> &middot; resets",
+            "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td><span class=\"lines\"><span>share 0.5</span><span>SEAT_CAP 2</span></span></td>",
+            "<div class=\"window\"><span class=\"lines\"><span>five_hour <b class=\"num\">42 %</b></span><span>resets ",
             "<b style=\"width:42%\"></b>",
             "<span class=\"pill good\"><i></i>signed in</span>",
             "<b>codex</b></td><td class=\"num\">0 <span class=\"sub\">of cap 1</span></td><td><span class=\"sub\">-</span>",

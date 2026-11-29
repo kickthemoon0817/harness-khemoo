@@ -147,7 +147,7 @@
         const others = document.createElement("optgroup");
         others.label = "All zones";
         others.append(...Intl.supportedValuesOf("timeZone").map(name => option(name, name.replaceAll("_", " "))));
-        picker.append(option(localZone, `Local · ${localZone.replaceAll("_", " ")}`), option("UTC", "UTC"), others);
+        picker.append(option(localZone, `Local (${localZone.replaceAll("_", " ")})`), option("UTC", "UTC"), others);
         const name = () => { picker.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`; };
         picker.value = zone();
         name();

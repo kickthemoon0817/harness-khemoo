@@ -149,6 +149,16 @@ pub(super) fn pill(level: &str, text: &str) -> String {
     )
 }
 
+/// Each non-empty part on a line of its own. Callers escape the parts: they are inserted as HTML.
+pub(super) fn lines(parts: impl IntoIterator<Item = String>) -> String {
+    let parts: String = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| format!("<span>{part}</span>"))
+        .collect();
+    format!(r#"<span class="lines">{parts}</span>"#)
+}
+
 /// An issue's or PR's number, linked, after GitHub's mark for it: a PR's URL holds `/pull/`.
 pub(super) fn issue_link(number: &Value, url: &Value) -> String {
     let kind = if url.as_str().is_some_and(|url| url.contains("/pull/")) {
@@ -678,9 +688,11 @@ fn usage_block(usage: &Value) -> (String, String) {
         if windows.is_empty() {
             write!(
                 rows,
-                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">cap {} &middot; {}{cooling}</span></div>"#,
-                t(&agent["cap"]),
-                freshness_pill(agent)
+                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">{}</span></div>"#,
+                lines([
+                    format!("cap {}", t(&agent["cap"])),
+                    format!("{}{cooling}", freshness_pill(agent))
+                ])
             )
             .ok();
             continue;
@@ -920,7 +932,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     }
     sparks.push_str(&spark_row(
         "CPU",
-        &format!("{cores} cores &middot; {window_text}"),
+        &format!("{cores} cores<br>{window_text}"),
         &points(&history["load_per_core"]),
         right_edge,
         hours,
@@ -931,7 +943,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     ));
     sparks.push_str(&spark_row(
         "Memory",
-        &format!("{} GB &middot; {window_text}", gb(&machine["mem_total_mb"])),
+        &format!("{} GB<br>{window_text}", gb(&machine["mem_total_mb"])),
         &points(&history["mem_pct"]),
         right_edge,
         hours,
@@ -1031,7 +1043,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     let facts = if facts.is_empty() {
         "&nbsp;".to_owned()
     } else {
-        facts.join(" &middot; ")
+        lines(facts)
     };
     let slots = if slot_chips.is_empty() {
         String::new()
@@ -1566,9 +1578,14 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             (
                 pill("good", "reachable"),
                 format!(
-                    r#"<td class="num">{} &middot; load {} / {cpus}</td><td class="num">{} / {} GB</td><td>{gpus}</td><td>{adapters}</td>"#,
-                    percent(&device["cpu_percent"]),
-                    number(load.first().unwrap_or(&Value::Null), 2),
+                    r#"<td class="num">{}</td><td class="num">{} / {} GB</td><td>{gpus}</td><td>{adapters}</td>"#,
+                    lines([
+                        percent(&device["cpu_percent"]),
+                        format!(
+                            "load {} / {cpus}",
+                            number(load.first().unwrap_or(&Value::Null), 2)
+                        )
+                    ]),
                     bytes_gb(&device["mem_used_bytes"]),
                     bytes_gb(&device["mem_total_bytes"])
                 ),
@@ -1589,7 +1606,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             rows,
             r#"<tr><td title="{0}"><b>{0}</b><div class="note">{1}</div></td><td>{2}</td><td>{state}</td>{reading}</tr>"#,
             e(&device["name"]),
-            host.join(" &middot; "),
+            lines(host),
             e(&device["transport"])
         )
         .ok();
@@ -1752,9 +1769,8 @@ fn records_panel(snapshot: &Value) -> String {
                 .map(|(seconds, span)| (seconds / span * 100.0).clamp(0.0, 100.0))
         };
         let held = share("held_s");
-        let used = share("used_s").map_or_else(String::new, |used| {
-            format!(" &middot; card in use {used:.0} %")
-        });
+        let used =
+            share("used_s").map_or_else(String::new, |used| format!("card in use {used:.0} %"));
         let of = span.map_or_else(String::new, |span| {
             let hours = span / 3600.0;
             if hours.fract() == 0.0 {
@@ -1766,16 +1782,17 @@ fn records_panel(snapshot: &Value) -> String {
         // A device that started inside the window covers less of it than the share implies.
         let short = match (window, sampled) {
             (Some(window), Some(sampled)) if sampled < window => {
-                format!(" &middot; {} sampled", duration(&Value::from(sampled)))
+                format!("{} sampled", duration(&Value::from(sampled)))
             }
             _ => String::new(),
         };
         figures.push_str(&figure(
-            &format!("{} &middot; {}", e(&resource["device"]), e(&resource["resource"])),
+            &lines([e(&resource["device"]), e(&resource["resource"])]),
             &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0} %")),
             &format!(
-                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">slot held{of}{used}{short}</span>"#,
-                held.unwrap_or(0.0)
+                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
+                held.unwrap_or(0.0),
+                lines([format!("slot held{of}"), used, short])
             ),
         ));
     }
@@ -1929,9 +1946,9 @@ fn queue_section(snapshot: &Value) -> String {
         if rows.is_empty() {
             r#"<tr><td class="empty" colspan="2">none</td></tr>"#.clone_into(&mut rows);
         }
-        let mut extra = String::new();
+        let mut sub = issues.len().to_string();
         if name == "claimable" {
-            extra = claimable_counts(queue, s(&snapshot["harness"]["queue_label"]));
+            sub = claimable_counts(queue, s(&snapshot["harness"]["queue_label"]), issues.len());
             let held = list(&groups["held"]);
             if !held.is_empty() {
                 write!(rows, r#"<tr><td colspan="2" class="note"><b>held back by the first-before-low gate: {}</b></td></tr>"#, held.len()).ok();
@@ -1941,8 +1958,7 @@ fn queue_section(snapshot: &Value) -> String {
         panels.push((
             name,
             format!(
-                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{}{extra}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
-                issues.len()
+                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{sub}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#
             ),
         ));
     }
@@ -1965,7 +1981,8 @@ fn queue_section(snapshot: &Value) -> String {
     };
     let github = github_mark("gh-github");
     format!(
-        r#"<section><div class="note lede">{github}Issue queue &middot; {age}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        r#"<section><div class="note lede">{}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        lines([format!("{github}Issue queue"), age]),
         panel("running"),
         panel("claimable"),
         panel("signoff"),
@@ -1977,14 +1994,13 @@ fn queue_section(snapshot: &Value) -> String {
 /// The queue count's and the allocator's counts beside the dashboard's own, each marked
 /// unverified when the dashboard's own GitHub read was failing as it was taken: the queue count
 /// prints 1 when its own read fails.
-fn claimable_counts(queue: &Value, queue_label: &str) -> String {
+fn claimable_counts(queue: &Value, queue_label: &str, count: usize) -> String {
     let unverified = pill("warning", "unverified");
-    let mut text = format!(" from this read ({})", escape(queue_label));
+    let mut parts = vec![format!("{count} from this read ({})", escape(queue_label))];
     let claimable = &queue["claimable_sh"];
     if !claimable["value"].is_null() {
-        write!(
-            text,
-            " &middot; queue count {}, {}{}",
+        parts.push(format!(
+            "queue count {}, {}{}",
             t(&claimable["value"]),
             sample_time(&claimable["fetched_at"]),
             if truthy(&claimable["unverified"]) {
@@ -1992,21 +2008,17 @@ fn claimable_counts(queue: &Value, queue_label: &str) -> String {
             } else {
                 String::new()
             }
-        )
-        .ok();
+        ));
     } else if truthy(&claimable["error"]) {
-        write!(
-            text,
-            r#" &middot; <span class="err">queue count: {}</span>"#,
+        parts.push(format!(
+            r#"<span class="err">queue count: {}</span>"#,
             e(&claimable["error"])
-        )
-        .ok();
+        ));
     }
     let allocator = &queue["allocator_claimable"];
     if truthy(allocator) {
-        write!(
-            text,
-            " &middot; allocator {} at {}{}",
+        parts.push(format!(
+            "allocator {} at {}{}",
             e(&allocator["value"]),
             clock(&allocator["at"], false),
             if truthy(&allocator["unverified"]) {
@@ -2014,10 +2026,9 @@ fn claimable_counts(queue: &Value, queue_label: &str) -> String {
             } else {
                 String::new()
             }
-        )
-        .ok();
+        ));
     }
-    text
+    lines(parts)
 }
 
 /// One issue: number and title, then its labels other than the queue's own and why it is in its
@@ -2533,9 +2544,10 @@ fn flow_device(device: &Value) -> String {
     } else {
         "?".to_owned()
     };
-    let mut load = format!("{} / {cores} cores", number(&device["load1"], 1));
+    let load = format!("{} / {cores} cores", number(&device["load1"], 1));
     let probed = !util.is_null() || truthy(&device["gpu_name"]);
     let mut usage = String::new();
+    let mut memory = String::new();
     if probed {
         let width = util.as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
         let name = if truthy(&device["gpu_name"]) {
@@ -2548,13 +2560,11 @@ fn flow_device(device: &Value) -> String {
             percent(util)
         );
         if !device["gpu_mem_total_mb"].is_null() {
-            write!(
-                load,
-                " &middot; device memory {} / {} GB",
+            memory = format!(
+                r#"<div class="sub num">device memory {} / {} GB</div>"#,
                 gb(&device["gpu_mem_used_mb"]),
                 gb(&device["gpu_mem_total_mb"])
-            )
-            .ok();
+            );
         }
     }
     let device_width = device["w"].as_f64().unwrap_or(0.0);
@@ -2589,7 +2599,7 @@ fn flow_device(device: &Value) -> String {
         concat!(
             r#"<div class="fdev{flagged}" data-key="device-{key}" style="left:{x}px;top:{y}px;width:{w}px;height:{h}px">"#,
             r#"<div class="top"><span><b>{tag}</b> <span class="sub">{name}</span></span><span class="pills">{flag}{status}</span></div>"#,
-            r#"{usage}<div class="sub num">load {load}</div>{holders}{compile}<div class="anchors">{anchors}</div></div>"#
+            r#"{usage}<div class="sub num">load {load}</div>{memory}{holders}{compile}<div class="anchors">{anchors}</div></div>"#
         ),
         flagged = if flagged { " flagged" } else { "" },
         key = e(&device["key"]),
@@ -2603,6 +2613,7 @@ fn flow_device(device: &Value) -> String {
         status = status,
         usage = usage,
         load = load,
+        memory = memory,
         holders = holders,
         compile = compile_line,
         anchors = anchors,
@@ -2729,8 +2740,8 @@ mod tests {
             "history": {"load_per_core": [[3600, 0.5], [7200, 0.25]], "mem_pct": [[3600, 40.0], [7200, 62.5]]},
         }]});
         let page = render(&snapshot, 30, "");
-        assert!(page.contains(r#"<span class="k">CPU<br>8 cores &middot; "#));
-        assert!(page.contains(r#"<span class="k">Memory<br>32.0 GB &middot; "#));
+        assert!(page.contains(r#"<span class="k">CPU<br>8 cores<br>"#));
+        assert!(page.contains(r#"<span class="k">Memory<br>32.0 GB<br>"#));
         assert!(page.contains("<b>0.25</b><br>peak 0.50"));
         assert!(page.contains("<b>62%</b><br>peak 62%"));
         assert!(!page.contains(r#"<div class="meters">"#));
@@ -2828,9 +2839,9 @@ mod tests {
         let snapshot = records_snapshot("dev-a", "gpu0", &json!(9720));
         let panel = records_section(&snapshot).expect("a records section");
         for text in [
-            r#"<span class="k">dev-a &middot; gpu0</span><span class="v num">60 %</span>"#,
+            r#"<span class="k"><span class="lines"><span>dev-a</span><span>gpu0</span></span></span><span class="v num">60 %</span>"#,
             r#"<b style="width:60%"></b>"#,
-            "slot held of 6 h &middot; card in use 45 %</span>",
+            "<span>slot held of 6 h</span><span>card in use 45 %</span></span>",
             r#"<div class="kv">dev-a: not_supported: this fleetd keeps no records</div>"#,
             r#"<h3>Today <span class="sub">2026-11-29</span></h3>"#,
             "<span>busy by issue</span><span>repo#7 <b>50m</b></span><span>repo#42 <b>10m</b></span>",
@@ -2865,7 +2876,9 @@ mod tests {
         snapshot["records"]["resources"][0]["sampled_s"] = json!(7200);
         let panel = records_section(&snapshot).expect("a records section");
         assert!(
-            panel.contains("slot held of 6 h &middot; card in use 0 % &middot; 2h00m sampled"),
+            panel.contains(
+                "<span>slot held of 6 h</span><span>card in use 0 %</span><span>2h00m sampled</span>"
+            ),
             "{panel}"
         );
     }
@@ -2891,7 +2904,7 @@ mod tests {
             assert!(!panel.contains(raw), "{raw}\n{panel}");
         }
         for escaped in [
-            "&lt;script&gt;x&lt;/script&gt; &middot; &lt;img src=y&gt;",
+            "<span>&lt;script&gt;x&lt;/script&gt;</span><span>&lt;img src=y&gt;</span>",
             "<td>&lt;script&gt;x&lt;/script&gt;</td>",
             "<span>&lt;img src=y&gt; <b>1m</b></span>",
             "&lt;script&gt;x&lt;/script&gt;: not_supported",

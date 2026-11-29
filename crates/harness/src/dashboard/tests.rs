@@ -915,7 +915,7 @@ fn page_renders_every_panel_and_escapes() {
         "Running ticks",
         "Claimable",
         "from this read (ai:plan)",
-        "queue count 2",
+        "from this read (ai:plan)</span><span>queue count 2",
         "held back by the first-before-low gate: 2",
         "#2503",
         "Waiting on the operator",
@@ -2235,7 +2235,9 @@ fn each_device_shows_its_family_and_arch() {
     let mut document = status_document();
     // dev-a's fleetd predates the platform record: only its arch is known.
     let rendered = page(&fleet.read(Some(&document.to_string()), 0));
-    assert!(rendered.contains("dev-a.example.com &middot; Ubuntu 24.04 &middot; x86_64</div>"));
+    assert!(rendered.contains(
+        "<span>dev-a.example.com</span><span>Ubuntu 24.04</span><span>x86_64</span></span></div>"
+    ));
     document["devices"][0]["status"]["device"]["arch"] = json!("aarch64");
     document["devices"][0]["status"]["device"]["platform"] = json!({
         "family": "macos", "arch": "aarch64", "capabilities": {"procfs": false, "flock": false,
@@ -2243,7 +2245,10 @@ fn each_device_shows_its_family_and_arch() {
         "timeout": "gtimeout", "pgrep": true}});
     let snapshot = fleet.read(Some(&document.to_string()), 0);
     assert_eq!(snapshot["fleet"]["devices"][0]["family"], "macos");
-    assert!(page(&snapshot).contains("Ubuntu 24.04 &middot; macos aarch64</div>"));
+    assert!(
+        page(&snapshot)
+            .contains("<span>Ubuntu 24.04</span><span>macos aarch64</span></span></div>")
+    );
 
     document["devices"][0]["status"]["device"]["platform"] = json!({"family": 7});
     let error = fleet.read(Some(&document.to_string()), 0)["fleet"]["error"]

@@ -22,6 +22,7 @@ a:hover{text-decoration-color:currentColor}
 summary{cursor:pointer}
 .sub,.note{color:var(--ink2)}.num{font-variant-numeric:tabular-nums}
 .mono{font-family:var(--mono);font-size:.93em}
+.lines{display:inline-grid;gap:2px}
 .sprite{position:absolute;width:0;height:0;overflow:hidden}
 /* An agent's mark takes its text's colour and size, sitting on the line like a capital. */
 .mark{width:1em;height:1em;vertical-align:-.125em;margin-right:.55em;fill:currentColor}
