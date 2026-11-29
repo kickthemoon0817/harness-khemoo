@@ -390,12 +390,15 @@ without `[resources]` answers `records` so, as a fleetd before them does.
   resource and slot that ran it. Ended jobs are kept for `session_retention_s`, and at most the
   newest 1024.
 - **Restarts.** A job fleetd finds queued or running when it starts becomes `failed`, `fleetd
-  restarted while the job ran`, and its lease is given back. Its runner's process group, recorded
-  and synced with its leader's start time and the boot it counts from before the runner can do
-  anything under the lease, is stopped first when `/proc` confirms it is still the runner's: the
-  same boot, and its leader running with that start time or gone. A group that cannot be
-  confirmed, as on a device without `/proc`, is not signalled. A runner whose group cannot be
-  recorded is stopped at once.
+  restarted while the job ran`. Its runner's process group, recorded and synced with its leader's
+  start time and the boot it counts from before the runner can do anything under the lease, is
+  stopped when `/proc` confirms it is still the runner's: the same boot, and its leader running
+  with that start time or gone (for a record that names no boot, the leader running with that
+  start time). Once the group is gone, or confirmed another's, the job's lease is given back and
+  its checkout removed. A live group that cannot be confirmed, as on a device without `/proc`, is
+  not signalled, and keeps the job's lease, whose recorded group holds the slot while it runs for
+  at most one TTL past its expiry, and its checkout; each later start looks at it again. A runner
+  whose group cannot be recorded is stopped at once.
 
 `records` with `since` (Unix seconds) answers the samples taken at `since` or later, in time
 order, as many as fit one frame, ending only between two sampling times, so a reader asks again
@@ -893,9 +896,10 @@ A lease must never have two holders, nor outlive its holder.
   shape and its commit from running anything during the fetch and checkout, not the code from
   doing what fleetd's user may. Grant `job_submit`, the `lease` role, as such, give runners only
   repositories whose branches trusted ticks push, and keep `workdir_root` to fleetd's user.
-- A job's runner after fleetd restarted on a device without `/proc`, such as macOS: with nothing
-  to confirm its group is still the runner's, it is not signalled, though its slot is freed, so it
-  can run beside the slot's next holder until it ends.
+- A job's runner after fleetd restarted on a device without `/proc`, such as macOS, or after a
+  record from another boot: with nothing to confirm its group is still the runner's, it is not
+  signalled, and its slot is held only one TTL past the lease's expiry, so a runner that goes on
+  longer can run beside the slot's next holder.
 - Two hubs placing quiet leases at once: `QUIET_HOSTS_MAX` is checked by each hub before it asks,
   so two asking together can pass it briefly.
 - Certificate revocation beyond `revoked_serials`, which fleetd checks against the client's leaf

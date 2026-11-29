@@ -161,21 +161,28 @@ impl Jobs {
                     continue;
                 }
             };
-            if rec.state.is_none() {
-                if let Some((pgid, start)) = rec.group {
-                    stop_stale_group(pgid, start, rec.boot.as_deref(), jobs.cfg.kill_grace);
-                }
-                if let Some((lease, token)) = rec.lease.take() {
-                    let _ = jobs.leases.release(&lease, &token, Instant::now());
-                }
-                if let Some(runner) = jobs.cfg.runner(&rec.runner) {
-                    let _ = std::fs::remove_dir_all(checkout_dir(runner, &rec.job));
-                }
-                rec.state = Some(SessionState::Failed {
-                    message: RESTARTED.to_owned(),
+            // A runner an earlier restart could not confirm gone is looked at again.
+            if rec.state.is_none() || rec.group.is_some() {
+                let gone = rec.group.is_none_or(|(pgid, start)| {
+                    stop_stale_group(pgid, start, rec.boot.as_deref(), jobs.cfg.kill_grace)
                 });
-                rec.ended_at = Some(now);
-                rec.group = None;
+                // A runner that may still run keeps its lease, whose recorded group holds the
+                // slot while it runs, and its checkout.
+                if gone {
+                    if let Some((lease, token)) = rec.lease.take() {
+                        let _ = jobs.leases.release(&lease, &token, Instant::now());
+                    }
+                    if let Some(runner) = jobs.cfg.runner(&rec.runner) {
+                        let _ = std::fs::remove_dir_all(checkout_dir(runner, &rec.job));
+                    }
+                    rec.group = None;
+                }
+                if rec.state.is_none() {
+                    rec.state = Some(SessionState::Failed {
+                        message: RESTARTED.to_owned(),
+                    });
+                    rec.ended_at = Some(now);
+                }
                 write_rec(&dir, &rec);
             }
             table.insert(
@@ -1180,34 +1187,48 @@ fn still_the_runners(
     boot: Option<&str>,
     leader_start: Option<u64>,
 ) -> bool {
-    let (Some(start), Some(recorded), Some(boot)) = (start, recorded_boot, boot) else {
+    let (Some(start), Some(boot)) = (start, boot) else {
         return false;
     };
-    recorded == boot && leader_start.is_none_or(|found| found == start)
+    match recorded_boot {
+        Some(recorded) => recorded == boot && leader_start.is_none_or(|found| found == start),
+        // A record from before the boot was kept: the leader running with its start time is the
+        // runner, though a leader gone could be from another boot.
+        None => leader_start == Some(start),
+    }
 }
 
 /// Stops what a restart found of a job's runner, once [`still_the_runners`] confirms the group
-/// is its: TERM, then KILL after `grace`.
-fn stop_stale_group(pgid: u32, start: Option<u64>, recorded_boot: Option<&str>, grace: Duration) {
+/// is its: TERM, then KILL after `grace`. `true` once no group of that id is left, or the one
+/// left is confirmed another's; `false` while one that may be the runner's still runs.
+fn stop_stale_group(
+    pgid: u32,
+    start: Option<u64>,
+    recorded_boot: Option<&str>,
+    grace: Duration,
+) -> bool {
     let Some(pid) = i32::try_from(pgid).ok().and_then(Pid::from_raw) else {
-        return;
+        return true;
     };
+    if !dispatch::group_alive(pid) {
+        return true;
+    }
     let boot = dispatch::boot_id();
-    if !still_the_runners(
-        start,
-        recorded_boot,
-        boot.as_deref(),
-        dispatch::start_ticks(pid),
-    ) {
-        tracing::warn!(
-            pgid,
-            "a job's runner group cannot be confirmed after the restart; it is not signalled"
-        );
-        return;
+    let leader = dispatch::start_ticks(pid);
+    if !still_the_runners(start, recorded_boot, boot.as_deref(), leader) {
+        // A leader running with another start time on the same boot is a reused id.
+        let reused = start.is_some() && leader.is_some() && recorded_boot == boot.as_deref();
+        if !reused {
+            tracing::warn!(
+                pgid,
+                "a job's runner group cannot be confirmed after the restart; it is not signalled and keeps its slot"
+            );
+        }
+        return reused;
     }
     for signal in [Signal::TERM, Signal::KILL] {
         if !dispatch::group_alive(pid) {
-            return;
+            return true;
         }
         let _ = rustix::process::kill_process_group(pid, signal);
         let until = Instant::now() + grace;
@@ -1215,6 +1236,7 @@ fn stop_stale_group(pgid: u32, start: Option<u64>, recorded_boot: Option<&str>, 
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    !dispatch::group_alive(pid)
 }
 
 fn create_log(dir: &Path) -> io::Result<std::fs::File> {
@@ -1297,8 +1319,12 @@ mod tests {
         );
         assert!(!still_the_runners(None, b, b, Some(7)), "no start time");
         assert!(
-            !still_the_runners(Some(7), None, b, Some(7)),
-            "no recorded boot"
+            still_the_runners(Some(7), None, b, Some(7)),
+            "a record from before the boot"
+        );
+        assert!(
+            !still_the_runners(Some(7), None, b, None),
+            "an older record's leader gone"
         );
         assert!(
             !still_the_runners(Some(7), b, None, Some(7)),

@@ -656,6 +656,51 @@ async fn records_sample_each_resource_with_its_card_and_the_runner_holding_it() 
     running.shutdown().await;
 }
 
+/// Starts a slow job, then stops fleetd under it: the job's checkout and its runner's pid.
+async fn left_running(
+    toml: &str,
+    dir: &TempDir,
+    root: &Path,
+    commit: &str,
+    key: &str,
+) -> (PathBuf, i32) {
+    let running = start(toml).await;
+    let mut conn = lease_conn(&running).await;
+    let (job, _) = submitted(&mut conn, 1, submit("arm", commit, "a", key)).await;
+    let pid_file = dir.join(&format!("state/jobs/{job}/artifacts/pid"));
+    crate::support::eventually("the job runs", || pid_file.exists()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(conn);
+    running.shutdown().await;
+    (root.canonicalize().unwrap().join("arm").join(job), pid)
+}
+
+/// The held slots of the only resource, and the state of `job`, after a start of `toml`.
+async fn after_restart(toml: &str, job: &str) -> (u32, Option<SessionState>) {
+    let running = start(toml).await;
+    let mut conn = lease_conn(&running).await;
+    let info = status(&mut conn, 1, job).await;
+    let ResponseBody::Leases { resources, .. } = ask(&mut conn, 2, json!({"op": "leases"})).await
+    else {
+        panic!()
+    };
+    drop(conn);
+    running.shutdown().await;
+    (resources[0].held, info.state)
+}
+
+fn kill(pid: i32) {
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid).unwrap(),
+        rustix::process::Signal::KILL,
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     let dir = TempDir::new();
@@ -668,74 +713,52 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
         &dir,
         &format!("{GPU}{}", runner("arm", "gpu", &src, &root, "")),
     );
-    let first = start(&toml).await;
-    let mut conn = lease_conn(&first).await;
-    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", "k1")).await;
-    let pid_file = dir.join(&format!("state/jobs/{job}/artifacts/pid"));
-    crate::support::eventually("the job runs", || pid_file.exists()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    drop(conn);
-    first.shutdown().await;
-
-    let second = start(&toml).await;
-    // Without /proc nothing confirms the group is the runner's, so it is not signalled.
+    let (checkout, pid) = left_running(&toml, &dir, &root, &commit, "k1").await;
+    let job = checkout.file_name().unwrap().to_str().unwrap().to_owned();
+    let (held, state) = after_restart(&toml, &job).await;
+    assert!(
+        matches!(&state, Some(SessionState::Failed { message }) if message.contains("restarted")),
+        "{state:?}"
+    );
     if cfg!(target_os = "linux") {
         assert!(!crate::support::alive(pid), "the job's runner was stopped");
+        assert_eq!(held, 0, "and its slot freed");
+        assert!(!checkout.exists(), "and its checkout removed");
     } else {
+        // Without /proc nothing confirms the group is the runner's: it is not signalled, and
+        // keeps its slot and its checkout until a later start finds it gone.
         assert!(
             crate::support::alive(pid),
             "an unconfirmed group is left alone"
         );
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid).unwrap(),
-            rustix::process::Signal::KILL,
-        );
+        assert_eq!(held, 1);
+        assert!(checkout.exists());
+        kill(pid);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(after_restart(&toml, &job).await.0, 0);
+        assert!(!checkout.exists());
     }
-    let mut conn = lease_conn(&second).await;
-    let info = status(&mut conn, 1, &job).await;
-    assert!(
-        matches!(&info.state, Some(SessionState::Failed { message }) if message.contains("restarted")),
-        "{:?}",
-        info.state
-    );
-    let ResponseBody::Leases { resources, .. } = ask(&mut conn, 2, json!({"op": "leases"})).await
-    else {
-        panic!()
-    };
-    assert_eq!(resources[0].held, 0);
-    second.shutdown().await;
 
-    // A record from another boot names a group that is no longer the runner's.
-    let third = start(&toml).await;
-    let mut conn = lease_conn(&third).await;
-    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "b", "k2")).await;
-    let pid_file = dir.join(&format!("state/jobs/{job}/artifacts/pid"));
-    crate::support::eventually("the job runs", || pid_file.exists()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    drop(conn);
-    third.shutdown().await;
+    // A record from another boot names a group that may no longer be the runner's.
+    let (checkout, pid) = left_running(&toml, &dir, &root, &commit, "k2").await;
+    let job = checkout.file_name().unwrap().to_str().unwrap().to_owned();
     let record = dir.join(&format!("state/jobs/{job}/job.json"));
     let mut rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     rec["boot"] = json!("another-boot");
     std::fs::write(&record, serde_json::to_vec(&rec).unwrap()).unwrap();
-    let fourth = start(&toml).await;
+    let (held, _) = after_restart(&toml, &job).await;
     assert!(
         crate::support::alive(pid),
         "a group from another boot is not signalled"
     );
-    let _ = rustix::process::kill_process(
-        rustix::process::Pid::from_raw(pid).unwrap(),
-        rustix::process::Signal::KILL,
+    assert_eq!(held, 1, "an unconfirmed live group keeps its slot");
+    assert!(checkout.exists(), "and its checkout");
+    kill(pid);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        after_restart(&toml, &job).await.0,
+        0,
+        "freed once it is gone"
     );
-    fourth.shutdown().await;
+    assert!(!checkout.exists());
 }
