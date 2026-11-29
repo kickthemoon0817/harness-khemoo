@@ -183,12 +183,13 @@ line-height:1.4;color:var(--ink2);margin-right:4px}
 .meters{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px 12px;align-items:baseline;margin:16px 0}
 .meters .meter{top:-1px}
 .meters span.k{color:var(--ink2);font-size:13px}
-/* A meter is an axis: a hairline with marks at its ends and steps, the usage a bold line along it. */
+/* A meter is an axis: a hairline with marks at its ends and steps, the usage a bold line along it.
+   Both sit on whole pixels around row 3 of the 7, so no engine rounds one off the other's centre. */
 .meter{display:block;height:7px;position:relative;
-background:linear-gradient(var(--hair),var(--hair)) 0 50%/100% 1px no-repeat,
+background:linear-gradient(var(--hair),var(--hair)) 0 3px/100% 1px no-repeat,
 linear-gradient(var(--hair),var(--hair)) 0 0/1px 100% no-repeat,
 linear-gradient(var(--hair),var(--hair)) 100% 0/1px 100% no-repeat}
-.meter b{position:absolute;left:0;top:50%;height:3px;transform:translateY(-50%);background:var(--ink)}
+.meter b{position:absolute;left:0;top:2px;height:3px;background:var(--ink)}
 .meter b.none{width:0}
 .meter .tick{position:absolute;top:0;bottom:0;width:1px;background:var(--ink2);opacity:.6}
 .meters em{font-style:normal;font-size:13px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -222,7 +223,7 @@ padding:12px 0;border-top:1px solid var(--hair);font-size:14px}
 @media (max-width:639px){.alerts li{grid-template-columns:minmax(0,1fr) auto}.alerts .what{grid-column:1/-1;grid-row:2}}
 .calm{font-size:15px}
 .window{display:grid;gap:4px;margin:0 0 8px;font-size:12px;color:var(--ink2)}
-.window b{color:var(--ink);font-weight:600}.window .meter{height:4px;max-width:320px}
+.window b{color:var(--ink);font-weight:600}.window .meter{max-width:320px}
 .note{font-size:13px}.lede{margin:0 0 16px}
 .empty{color:var(--ink2);padding:4px 0}
 .hscroll{overflow-x:auto}.hscroll table{min-width:500px}
@@ -245,7 +246,6 @@ display:flex;flex-direction:column;gap:2px}
 .fdev .pill{display:block;min-width:0;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fdev .pill i{display:inline-block;margin:0 8px 0 0;vertical-align:0}
 .fdev .use{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center}
-.fdev .meter{height:4px}
 .fdev .anchors{position:absolute;left:0;right:0;bottom:2px;height:14px;font-size:11px;color:var(--ink2)}
 .fdev .anchors span{position:absolute;transform:translateX(-50%)}
 .fdev.flagged{box-shadow:inset 0 0 0 1.5px var(--warning)}
