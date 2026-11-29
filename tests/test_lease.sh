@@ -171,8 +171,11 @@ mkdir -p "$H/state/leases/tick-1-2"
 printf '{"device":"dev-a","lease":"l-1-00","token":"%s","pid":%s,"start_ticks":%s,"renewer":999999,"renewer_start":1}' \
     "$(printf '0%.0s' $(seq 32))" "$orphan" "${of[19]}" > "$H/state/leases/tick-1-2/l-1-00.json"
 "$HARNESS_BIN" lease release --gone 2>"$H/err8"
+# The orphan is this shell's own child, so until the shell reaps it, a stopped one is a zombie that
+# `kill -0` still finds.
+stopped() { local st; st=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null); [ -z "$st" ] || [ "$st" = Z ]; }
 check "release --gone stops a command whose renewer is gone, on a device's record too" \
-    '! kill -0 "$orphan" 2>/dev/null && [ ! -d "$H/state/leases/tick-1-2" ]' "$(cat "$H/err8")"
+    'stopped "$orphan" && [ ! -d "$H/state/leases/tick-1-2" ]' "$(cat "$H/err8")"
 
 touch "$H/usage-over"
 "$H/tick" 1 work "$HARNESS_BIN" lease run -- touch "$H/ran" 2>"$H/err5"; rc=$?
