@@ -400,7 +400,9 @@ impl Sessions {
             drain.abort();
         }
         // `stop` records why before it signals, so the signal's own exit, which the wait may see
-        // before the stop's wake-up, still ends as the stop it was.
+        // before the stop's wake-up, still ends as the stop it was. A stop that lands after a
+        // natural exit but before the run is taken above labels that exit too: a window of a few
+        // instructions, where the stop's caller could not tell the two apart anyway.
         let state = match ending {
             Some(Ending::Cancelled) => SessionState::Cancelled {},
             Some(Ending::TimedOut) => SessionState::TimedOut {},

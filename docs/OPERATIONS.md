@@ -171,9 +171,9 @@ and `usage-ok.sh` exec them. Before a launcher host or a fleet device runs ticks
 - **Build the binary** (`cargo build --release --bin harness`): `tick.sh check` names a
   `HARNESS_BIN` without `harness identity` as missing, and the launcher starts nothing with one.
 - **Name it on each fleet device.** fleetd gives a dispatched agent only its adapter's `env`, so
-  add `HARNESS_BIN` there, beside `HARNESS_HOME` (templates/instance/fleetd.toml.example). The
-  prompt tells a tick without it to use `$HARNESS_HOME/target/release/harness`, but a device
-  should not rely on that. `fleet status` does not show an adapter's `env`, so `check` cannot see
+  add `HARNESS_BIN` there, beside `HARNESS_HOME` (templates/instance/fleetd.toml.example). Each
+  of the prompt's commands falls back to `$HARNESS_HOME/target/release/harness` without it, but a
+  device should not rely on that. `fleet status` does not show an adapter's `env`, so `check` cannot see
   a missing one.
 
 The tools keep the scripts' output, exit codes and record formats, with these deliberate changes:
@@ -192,11 +192,15 @@ The tools keep the scripts' output, exit codes and record formats, with these de
 - `harness usage check` reads harness.env itself, as the sourcing script did: a key the file
   assigns wins over the environment's. Its values are read, not sourced, so only `$HARNESS_HOME`,
   `$HARNESS_INSTANCE_DIR`, `$HARNESS_BIN`, `$HOME` and a leading `~/` expand in them.
-  `OPERATOR_LOGINS` comes from harness.env only. The `gh` that gets harness.env's `GH_TOKEN` is
-  the first on the `bin/` of the instance that harness.env is in, then harness.env's own
-  `HARNESS_PATH` (an entry naming `$HOME` or another variable is passed over), else
-  `/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin`; it must be a regular file of this user or root
-  that no one else may write to. Nothing in the tick's environment picks it.
+  `OPERATOR_LOGINS` comes from harness.env only, and `TICK_AGENT` as the script read it (the
+  file's when it assigns it, else the environment's). The `gh` that gets harness.env's
+  `GH_TOKEN` is the first on the `bin/` beside the real path of that harness.env, then
+  harness.env's own `HARNESS_PATH` (`$HOME` and `~` read from the password database, never the
+  environment; an entry naming any other variable is passed over), else
+  `/usr/local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/snap/bin:/usr/bin:/bin`. It
+  must be a regular file of this user or root that no one else may write to, and harness.env
+  must be no symlink and have no other hard link. Without one, the check prints
+  `operator notes off: …` and reads no notes.
 - Error messages on stderr are worded for the subcommands (`ERROR: no tick … call harness claim
   from the tick's own shell`).
 

@@ -62,7 +62,7 @@ pub fn check() -> ExitCode {
         env_nonempty("HARNESS_TICK").as_deref(),
         &state.display().to_string(),
         env_nonempty("FLEET_ADAPTER")
-            .or_else(|| config.get("TICK_AGENT"))
+            .or_else(|| config.as_sourced("TICK_AGENT"))
             .as_deref(),
     );
     // The test itself runs as `--agent` would, with the usage keys in its environment, so the
@@ -210,8 +210,12 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
     .map(str::to_owned)
     .to_vec();
     // The instance's bin/ first, as the scripts run gh; the token reaches gh alone.
-    let Some(gh) = trusted_gh(config) else {
-        return;
+    let gh = match trusted_gh(config) {
+        Ok(gh) => gh,
+        Err(why) => {
+            println!("operator notes off: {why}");
+            return;
+        }
     };
     let mut argv = argv;
     argv[0] = gh.display().to_string();
@@ -260,24 +264,87 @@ fn operator_notes(config: &Config, state: &Path, claim: &Claim) {
 }
 
 /// Where none is set, the directories a system's own gh is installed in.
-const SYSTEM_PATH: &str = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin";
+const SYSTEM_PATH: &str =
+    "/usr/local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/snap/bin:/usr/bin:/bin";
 
-/// The gh that may be handed harness.env's token: the first on the `bin/` of the instance that
-/// harness.env lives in, then harness.env's `HARNESS_PATH`, else [`SYSTEM_PATH`]. Nothing of the
-/// tick's environment picks it: neither its `PATH`, its `HARNESS_PATH` nor its `HOME`, so a
-/// `HARNESS_PATH` entry that names `$HOME` or any other variable is passed over. It must be a
-/// regular file of this user or root that no one else may write to.
-fn trusted_gh(config: &Config) -> Option<PathBuf> {
-    let instance_bin = config.path().parent()?.join("bin");
+/// The gh that may be handed harness.env's token: the first on the `bin/` beside the harness.env
+/// it came from, then harness.env's own `HARNESS_PATH`, else [`SYSTEM_PATH`]. Nothing of the
+/// tick's environment picks it: harness.env must be no symlink and have no other hard link, so a
+/// tick cannot put the real file beside a `bin/` of its own, and the `bin/` is found from the file's
+/// real path; `$HOME` and `~` in `HARNESS_PATH` are this user's home from the password database,
+/// never the environment's, and an entry naming any other variable is passed over. The gh must be
+/// a regular file of this user or root that no one else may write to. Else why none is used.
+fn trusted_gh(config: &Config) -> Result<PathBuf, String> {
+    let env_file = config.path();
+    let instance_bin = match std::fs::symlink_metadata(env_file) {
+        Ok(meta) if meta.file_type().is_symlink() || links(&meta) > 1 => {
+            return Err(format!(
+                "{} is a symlink or has another hard link",
+                env_file.display()
+            ));
+        }
+        Ok(_) => env_file
+            .canonicalize()
+            .ok()
+            .and_then(|real| real.parent().map(|dir| dir.join("bin"))),
+        Err(_) => env_file.parent().map(|dir| dir.join("bin")),
+    };
     let path = config.file_raw("HARNESS_PATH").unwrap_or(SYSTEM_PATH);
-    std::iter::once(instance_bin)
-        .chain(
-            path.split(':')
-                .filter(|entry| entry.starts_with('/') && !entry.contains('$'))
-                .map(PathBuf::from),
-        )
+    let dirs: Vec<PathBuf> = instance_bin
+        .into_iter()
+        .chain(path_dirs(path, password_home().as_deref()))
+        .collect();
+    dirs.iter()
         .map(|dir| dir.join("gh"))
-        .find(|gh| gh.is_absolute() && std::fs::metadata(gh).is_ok_and(|meta| trusted(&meta)))
+        .find(|gh| std::fs::metadata(gh).is_ok_and(|meta| trusted(&meta)))
+        .ok_or_else(|| {
+            let searched: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
+            format!("no trusted gh in {}", searched.join(":"))
+        })
+}
+
+/// The absolute directories of `path`, a leading `$HOME`, `${HOME}` or `~` read as `home`; an entry
+/// that names any other variable, or `$HOME` with no home known, is passed over.
+fn path_dirs(path: &str, home: Option<&str>) -> Vec<PathBuf> {
+    path.split(':')
+        .filter_map(|entry| {
+            let entry = home
+                .and_then(|home| {
+                    ["${HOME}", "$HOME", "~"].iter().find_map(|name| {
+                        entry
+                            .strip_prefix(name)
+                            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                            .map(|rest| format!("{home}{rest}"))
+                    })
+                })
+                .unwrap_or_else(|| entry.to_owned());
+            (entry.starts_with('/') && !entry.contains('$')).then(|| PathBuf::from(entry))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn links(meta: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+#[cfg(not(unix))]
+fn links(_meta: &std::fs::Metadata) -> u64 {
+    1
+}
+
+/// This user's home directory from the password database.
+#[cfg(unix)]
+fn password_home() -> Option<String> {
+    nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .ok()
+        .flatten()
+        .map(|user| user.dir.display().to_string())
+}
+
+#[cfg(not(unix))]
+fn password_home() -> Option<String> {
+    None
 }
 
 #[cfg(unix)]
@@ -308,6 +375,21 @@ fn supervisor_notes(config: &Config, claim: &Claim) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_path_names_this_users_home_and_no_other_variable() {
+        assert_eq!(
+            path_dirs(
+                "$HOME/.local/bin:~/bin:${HOME}:/usr/bin:$GOPATH/bin:rel",
+                Some("/home/u")
+            ),
+            ["/home/u/.local/bin", "/home/u/bin", "/home/u", "/usr/bin"].map(PathBuf::from)
+        );
+        assert_eq!(
+            path_dirs("$HOME/.local/bin:/bin", None),
+            [PathBuf::from("/bin")]
+        );
+    }
 
     #[test]
     fn the_marker_names_the_agent_for_its_own_state() {

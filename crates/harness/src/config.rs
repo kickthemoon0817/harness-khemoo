@@ -10,8 +10,9 @@
 //! A setting is read as the scripts that source harness.env read it (lib/instance.sh's
 //! `harness_load`): the file's value when the file assigns the key, even empty, else the
 //! environment's, else the default. The supervisor's rails ([`RAIL_KEYS`]) come from harness.env
-//! only, since any process of this user could set the environment to loosen them, and the
-//! dashboard's path keys ([`ENV_FIRST_KEYS`]) from the environment first, as it reads them. A value
+//! only, since any process of this user could set the environment to loosen them. The dashboard
+//! reads its path keys ([`ENV_FIRST_KEYS`]) from the environment first; `harness config` notes
+//! where that differs. A value
 //! the shell would expand further (`$(…)`, `${X:-y}`, another key's `$X`) is read as written.
 
 use std::collections::HashMap;
@@ -66,7 +67,8 @@ pub const RAIL_KEYS: [&str; 22] = [
     "SUPERVISOR_STOP_GRACE_S",
 ];
 
-/// The dashboard's path keys, which it reads from the environment before harness.env.
+/// The dashboard's path keys, which it reads from the environment before harness.env, where the
+/// scripts let a value the file assigns win.
 pub const ENV_FIRST_KEYS: [&str; 4] = [
     "HARNESS_STATE",
     "USAGE_CACHE",
@@ -408,8 +410,6 @@ impl Config {
         let env = || (self.env)(key).map(|value| (value, Source::Env));
         if RAIL_KEYS.contains(&key) {
             file()
-        } else if ENV_FIRST_KEYS.contains(&key) {
-            env().or_else(file)
         } else if self.file.contains_key(key) {
             // Assigned, even empty, it replaced the environment's when the shell sourced it.
             file()
@@ -420,6 +420,16 @@ impl Config {
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.sourced(key).map(|(value, _)| value)
+    }
+
+    /// `key` as a script that sourced harness.env reads it, a rail too: the file's when the file
+    /// assigns it, even empty, else the environment's.
+    pub fn as_sourced(&self, key: &str) -> Option<String> {
+        if self.file.contains_key(key) {
+            self.file(key)
+        } else {
+            (self.env)(key)
+        }
     }
 
     /// The keys harness.env assigns, of those this was loaded for.
@@ -552,7 +562,18 @@ const FAMILIES: [&str; 8] = [
 
 /// A command line: any argument of it may carry a credential, so its value is shown only on ask.
 fn command(key: &str) -> bool {
-    key.ends_with("_CMD")
+    [
+        "QUEUE_DEPTH_CMD",
+        "RESOURCE_STATUS_CMD",
+        "DEVICE_PROBE_CMD",
+        "FLEET_STATUS_CMD",
+        "USAGE_FETCH",
+    ]
+    .contains(&key)
+        || key.ends_with("_CMD")
+        || ["USAGE_FETCH_", "AGENT_FLAGS_", "SUPERVISOR_FLAGS_"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 /// A key whose value is a credential: only whether it is set is ever shown.
@@ -580,6 +601,9 @@ struct Entry {
     /// The environment's value, when it sets one the winning value overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     overridden_env: Option<String>,
+    /// The dashboard reads that environment value instead ([`ENV_FIRST_KEYS`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dashboard_reads_env: bool,
 }
 
 #[derive(Serialize)]
@@ -670,6 +694,8 @@ fn report(config: &Config, env_names: &[String], show_commands: bool) -> Documen
                 .map(|env| shown(&env));
             Entry {
                 value: shown(&value),
+                dashboard_reads_env: overridden_env.is_some()
+                    && ENV_FIRST_KEYS.contains(&key.as_str()),
                 key,
                 source,
                 secret: hidden,
@@ -721,10 +747,13 @@ fn default_of(config: &Config, key: &str) -> String {
 fn lines(document: &Document) -> String {
     let mut out = format!("file {}\n", document.file);
     for entry in &document.keys {
-        let ignored = entry
-            .overridden_env
-            .as_ref()
-            .map_or(String::new(), |env| format!(" (env {env} ignored)"));
+        let ignored = entry.overridden_env.as_ref().map_or(String::new(), |env| {
+            if entry.dashboard_reads_env {
+                format!(" (env {env} ignored; the dashboard reads it)")
+            } else {
+                format!(" (env {env} ignored)")
+            }
+        });
         let _ = writeln!(
             out,
             "{:<30} {:<11} {}{ignored}",
@@ -838,7 +867,7 @@ mod tests {
         );
         assert_eq!(
             config.sourced("HARNESS_STATE"),
-            Some(("/env/state".to_owned(), Source::Env))
+            Some(("/file/state".to_owned(), Source::File))
         );
         let document = report(&config, &[], false);
         let chain = document
@@ -848,6 +877,7 @@ mod tests {
             .unwrap();
         assert_eq!(chain.overridden_env.as_deref(), Some("5"));
         assert!(lines(&document).contains("(env 5 ignored)"));
+        assert!(lines(&document).contains("(env /env/state ignored; the dashboard reads it)"));
     }
 
     #[test]
@@ -864,6 +894,14 @@ mod tests {
         };
         assert_eq!(shown(false), "set");
         assert!(shown(true).starts_with("q "));
+        for key in [
+            "USAGE_FETCH",
+            "USAGE_FETCH_claude_work",
+            "AGENT_FLAGS_codex",
+            "SUPERVISOR_FLAGS_claude",
+        ] {
+            assert!(command(key), "{key}");
+        }
     }
 
     #[test]

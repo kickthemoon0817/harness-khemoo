@@ -148,9 +148,15 @@ pub fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
 
 /// Appends text to a file of the dashboard's own, created owner-only.
 pub fn append(path: &Path, text: &str) -> io::Result<()> {
-    os::private(OpenOptions::new().append(true).create(true))
-        .open(path)?
-        .write_all(text.as_bytes())
+    let mut file =
+        os::nonblocking(os::private(OpenOptions::new().append(true).create(true))).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    file.write_all(text.as_bytes())
 }
 
 #[cfg(all(test, unix))]

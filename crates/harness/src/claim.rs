@@ -256,9 +256,18 @@ fn take_guard(path: &Path) -> Result<File, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
-    let file = crate::os::private(OpenOptions::new().create(true).write(true).truncate(false))
-        .open(path)
-        .map_err(fail)?;
+    // A FIFO planted in its place would hang the open, and every claim behind it.
+    let file = crate::os::nonblocking(crate::os::private(
+        OpenOptions::new().create(true).write(true).truncate(false),
+    ))
+    .open(path)
+    .map_err(fail)?;
+    if !file.metadata().map_err(fail)?.is_file() {
+        return Err(format!(
+            "could not lock {}: not a regular file",
+            path.display()
+        ));
+    }
     file.lock().map_err(fail)?;
     Ok(file)
 }
@@ -309,7 +318,7 @@ fn slot_holds(locks: &Path, holder: &str) -> bool {
     // `pid start boot`, the first line of a file of this user's that names this boot.
     let fields = |path: &Path| {
         let owned = std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && crate::ticks::owned(&meta, false));
+            .is_ok_and(|meta| meta.is_file() && crate::os::owned_by_me(&meta));
         let line = read_record(path).filter(|_| owned)?;
         let mut words = line.lines().next()?.split_whitespace();
         let (pid, start, file_boot) = (words.next()?, words.next()?, words.next()?);

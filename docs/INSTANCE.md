@@ -40,8 +40,10 @@ The harness binary reads the same file without sourcing it, through one loader, 
 keys it needs: the dashboard, the supervisor's commands and a tick's usage check (`harness usage
 check`), so none needs its caller to have sourced or exported anything. A setting is read as the
 scripts that source the file read it: the file's value when the file assigns the key, even empty,
-else the environment's, else the default. The supervisor's rails (below) come from the file only,
-and the dashboard's path keys from the environment first, as it reads them. A
+else the environment's, else the default. The supervisor's rails (below) come from the file only.
+The dashboard alone reads its path keys (`HARNESS_STATE`, `USAGE_CACHE`, `WORKTREE_ROOT`,
+`FLEET_CONFIG`) from the environment first; `harness config` shows tick.sh's value and notes the
+dashboard's. A
 tick's records are the exception: `harness claim`, `merge-lock`, `tick-pid` and the usage check's
 claim lookup keep them under `HARNESS_STATE` from the environment, else `<home>/state`, never a
 value only the file holds, since `tick.sh` gives every tick the state directory it resolved and a

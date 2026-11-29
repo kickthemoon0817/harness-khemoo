@@ -188,12 +188,25 @@ for how in "HOME=$H/evilhome" "HARNESS_PATH=$H/evilpath" "HARNESS_INSTANCE_DIR=$
     echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"; cache 10 10
     env COMMENTS="$H/comments.json" GH_REPO=example/repo HARNESS_STATE="$H/state" "$how" "$H/libexec/usage-ok.sh" >/dev/null 2>&1
 done
+# Nor by putting the real harness.env, as a symlink or a hard link, beside a bin/gh of its own.
+cp "$H/instance/harness.env.keep" "$H/instance/harness.env"
+for link in "ln -s" ln; do
+    rm -rf "$H/evilinst"; evil "$H/evilinst/bin"; $link "$H/instance/harness.env" "$H/evilinst/harness.env"
+    rm -rf "$H/state/operator-seen"; echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"
+    linked=$(env COMMENTS="$H/comments.json" GH_REPO=example/repo HARNESS_STATE="$H/state" HARNESS_INSTANCE_DIR="$H/evilinst" "$H/libexec/usage-ok.sh" 2>&1)
+done
 check "a tick's HOME, HARNESS_PATH or HARNESS_INSTANCE_DIR gives no gh of its own harness.env's token" \
     '! grep -q real-token "$H/stolen" 2>/dev/null' "$(cat "$H/stolen" 2>/dev/null)"
+check "a linked harness.env gives no gh the token, and says so" \
+    '[[ "$linked" == *"operator notes off: "*"has another hard link"* ]]' "$linked"
 rm -f "$H/instance/harness.env" "$H/instance/harness.env.keep"
-chmod 777 "$H/instance/bin/gh"
-out=$(notes)
-check "a gh others may write to is given no token" '[[ "$out" != *"OPERATOR:"* ]]' "$out"
+chmod 777 "$H/instance/bin/gh"; mkdir -p "$H/nogh"
+rm -rf "$H/state/operator-seen"; echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"; cache 10 10
+echo "HARNESS_PATH=$H/nogh" > "$H/instance/harness.env"
+out=$(env COMMENTS="$H/comments.json" GH_REPO=example/repo HARNESS_STATE="$H/state" "$H/libexec/usage-ok.sh" 2>&1)
+rm -f "$H/instance/harness.env"
+check "a gh others may write to is given no token, and the tick is told" \
+    '[[ "$out" != *"OPERATOR:"* ]] && [[ "$out" == *"operator notes off: no trusted gh in "*"/instance/bin:$H/nogh"* ]]' "$out"
 chmod 755 "$H/instance/bin/gh"
 out=$(notes FAKE_GH_FAIL=1)
 check "a failed comment fetch names nothing and says nothing" '[[ "$out" != *"OPERATOR:"* ]] && [[ "$out" != *"harness operator"* ]]' "$out"

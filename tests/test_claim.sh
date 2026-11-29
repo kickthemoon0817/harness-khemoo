@@ -69,6 +69,14 @@ mkfifo "$L/claim.21"
 "$HARNESS_BIN" timeout 5 "$CLAIM" status 21 > "$H/fifo.out" 2>&1; rc=$?
 check "a FIFO in place of a claim is no record and hangs nothing" '[ "$rc" -eq 0 ] && grep -qx free "$H/fifo.out"' "rc=$rc $(cat "$H/fifo.out")"
 rm -f "$L/claim.21"
+mv "$L/claim.guard" "$H/guard.away"; mkfifo "$L/claim.guard"
+"$HARNESS_BIN" timeout 5 "$CLAIM" status 7 > "$H/fifo.out" 2>&1; rc=$?
+check "a FIFO in place of the guard refuses the claim and hangs nothing" '[ "$rc" -eq 2 ] && grep -q "^ERROR: could not lock" "$H/fifo.out"' "rc=$rc $(cat "$H/fifo.out")"
+rm -f "$L/claim.guard"; mv "$H/guard.away" "$L/claim.guard"
+mkfifo "$H/state/claims.log.fifo"; mv "$H/state/claims.log" "$H/claims.away" 2>/dev/null; mv "$H/state/claims.log.fifo" "$H/state/claims.log"
+HARNESS_SUPERVISOR=1 "$HARNESS_BIN" timeout 5 "$CLAIM" acquire 23 > "$H/fifo.out" 2>&1; rc=$?
+check "a FIFO in place of claims.log hangs nothing" '[ "$rc" -ne 124 ]' "rc=$rc $(cat "$H/fifo.out")"
+rm -f "$H/state/claims.log"; mv "$H/claims.away" "$H/state/claims.log" 2>/dev/null
 echo keep > "$H/elsewhere"; ln -s "$H/elsewhere" "$L/claim.22"
 out=$("$CLAIM" acquire 22)
 check "a symlink in place of a claim is replaced, never written through" \
