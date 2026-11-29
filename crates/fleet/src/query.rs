@@ -141,7 +141,9 @@ pub async fn leases(devices: &[&Device], timeouts: Timeouts, now: u64, role: Rol
 
 /// The most pages of samples read from one device for one window: far more than a day at a
 /// second's interval for a few resources, so a device that keeps answering cannot hold the hub.
-const MAX_RECORD_PAGES: usize = 256;
+const MAX_RECORD_PAGES: usize = 128;
+/// How far past the hub's clock a sample may be dated, for devices whose clocks drift.
+const CLOCK_SLACK_S: u64 = 300;
 
 /// `fleet records`: how busy each resource of every device was over the last `window_s`.
 pub async fn records(
@@ -152,7 +154,7 @@ pub async fn records(
 ) -> RecordsOutput {
     let since = now.saturating_sub(window_s);
     let reports = each(devices, |device| async move {
-        match samples(device, timeouts, since).await {
+        match samples(device, timeouts, since, now).await {
             Ok(samples) => DeviceRecords {
                 name: device.name.clone(),
                 ok: true,
@@ -182,6 +184,7 @@ async fn samples(
     device: &Device,
     timeouts: Timeouts,
     since: u64,
+    now: u64,
 ) -> Result<Vec<ResourceSample>, WireError> {
     let mux = crate::mux::Mux::connect(device, timeouts, Role::Monitor).await?;
     let mut all: Vec<ResourceSample> = Vec::new();
@@ -197,14 +200,21 @@ async fn samples(
         let Some(last) = page.last().map(|s| s.at) else {
             break;
         };
-        if page.iter().any(|s| s.at < from) {
+        if page
+            .iter()
+            .any(|s| s.at < from || s.at > now.saturating_add(CLOCK_SLACK_S))
+        {
             return Err(WireError::new(
                 ErrorCode::Protocol,
-                "the device sent samples from before the time asked",
+                "the device sent samples from outside the time asked",
             ));
         }
-        all.extend(page);
-        from = last + 1;
+        // The holders are not reported, and would hold the most memory.
+        all.extend(page.into_iter().map(|s| ResourceSample {
+            holders: Vec::new(),
+            ..s
+        }));
+        from = last.saturating_add(1);
     }
     Ok(all)
 }
@@ -222,7 +232,12 @@ pub fn busy(samples: &[ResourceSample], now: u64) -> Vec<ResourceBusy> {
             list.sort_by_key(|s| s.at);
             let mut gaps: Vec<u64> = list.windows(2).map(|w| w[1].at - w[0].at).collect();
             gaps.sort_unstable();
-            let cap = 2 * gaps.get(gaps.len() / 2).copied().unwrap_or(1).max(1);
+            let cap = gaps
+                .get(gaps.len() / 2)
+                .copied()
+                .unwrap_or(1)
+                .max(1)
+                .saturating_mul(2);
             let mut out = ResourceBusy {
                 resource: resource.clone(),
                 samples: list.len() as u64,
@@ -234,17 +249,18 @@ pub fn busy(samples: &[ResourceSample], now: u64) -> Vec<ResourceBusy> {
             for (i, s) in list.iter().enumerate() {
                 let next = list.get(i + 1).map_or(now, |n| n.at);
                 let span = next.saturating_sub(s.at).min(cap);
-                out.sampled_s += span;
+                out.sampled_s = out.sampled_s.saturating_add(span);
                 if s.busy_slots > 0 {
-                    out.held_s += span;
+                    out.held_s = out.held_s.saturating_add(span);
                 }
                 if let (Some(used), Some(u)) = (out.used_s.as_mut(), s.util_percent)
                     && u >= USED_PERCENT
                 {
-                    *used += span;
+                    *used = used.saturating_add(span);
                 }
                 for r in &s.runners {
-                    *out.runners.entry(r.clone()).or_default() += span;
+                    let t = out.runners.entry(r.clone()).or_default();
+                    *t = t.saturating_add(span);
                 }
             }
             out

@@ -90,8 +90,9 @@ struct Rec {
     record: Option<JobRecord>,
     /// The job's lease while it runs, so a restart can give it back.
     lease: Option<(LeaseId, HolderToken)>,
-    /// The runner's process group and its leader's start time, so a restart can stop it.
-    group: Option<(u32, u64)>,
+    /// The runner's process group and its leader's start time where `/proc` gives one, so a
+    /// restart can stop it.
+    group: Option<(u32, Option<u64>)>,
 }
 
 impl Rec {
@@ -429,7 +430,12 @@ impl Jobs {
         };
         let runner = self.cfg.runner(&rec.runner);
         let (max_n, max_bytes) = runner.map_or((0, 0), |r| (r.max_artifacts, r.artifact_max_bytes));
-        for (name, data) in read_artifacts(&dir.join(ARTIFACTS), max_n, max_bytes) {
+        let found = tokio::task::spawn_blocking(move || {
+            read_artifacts(&dir.join(ARTIFACTS), max_n, max_bytes)
+        })
+        .await
+        .unwrap_or_default();
+        for (name, data) in found {
             let artifact = Artifact {
                 name,
                 size_bytes: data.len() as u64,
@@ -495,14 +501,27 @@ impl Jobs {
         }
     }
 
-    /// Changes a job's record, writes it, and wakes its streams.
-    fn update(&self, id: &JobId, f: impl FnOnce(&mut Rec)) {
-        let mut table = self.table();
-        if let Some(e) = table.get_mut(id) {
+    /// Changes a job's record, writes it, and wakes its streams; `false` if it was not written.
+    /// The write syncs, so it runs off the async workers.
+    async fn update(
+        self: &Arc<Self>,
+        id: &JobId,
+        f: impl FnOnce(&mut Rec) + Send + 'static,
+    ) -> bool {
+        let this = Arc::clone(self);
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut table = this.table();
+            let Some(e) = table.get_mut(&id) else {
+                return false;
+            };
             f(&mut e.rec);
-            write_rec(&e.dir, &e.rec);
+            let written = write_rec(&e.dir, &e.rec);
             e.progress.send_modify(|g| *g = g.wrapping_add(1));
-        }
+            written
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn entry_parts(&self, id: &JobId) -> Option<(Rec, PathBuf, Arc<watch::Sender<u64>>)> {
@@ -511,10 +530,10 @@ impl Jobs {
             .map(|e| (e.rec.clone(), e.dir.clone(), Arc::clone(&e.progress)))
     }
 
-    fn end(&self, id: &JobId, state: SessionState) {
+    async fn end(self: &Arc<Self>, id: &JobId, state: SessionState) {
         tracing::info!(job = %id, state = ?state, "job ended");
         let now = unix_now();
-        self.update(id, |r| {
+        self.update(id, move |r| {
             if let (Some(rec), Some(started)) = (r.record.as_mut(), r.started_at) {
                 rec.run_s = now.saturating_sub(started);
             }
@@ -522,8 +541,10 @@ impl Jobs {
             r.ended_at = Some(now);
             r.lease = None;
             r.group = None;
-        });
-        self.prune(now);
+        })
+        .await;
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.prune(now)).await;
     }
 
     /// The job's life: its wait for a slot, its checkout, its run, and its end.
@@ -538,22 +559,25 @@ impl Jobs {
             Acquired::Granted(g) | Acquired::Again(g) => g,
             Acquired::Waiting(wait) => match self.await_grant(wait, &rec, &stop).await {
                 Ok(g) => g,
-                Err(state) => return self.end(&id, state),
+                Err(state) => return self.end(&id, state).await,
             },
         };
         let started = unix_now();
         let resource = grant.resource.clone();
         let slot = grant.slot;
-        self.update(&id, |r| {
+        let (lease_id, lease_token, on) =
+            (grant.lease.clone(), grant.token.clone(), resource.clone());
+        self.update(&id, move |r| {
             r.started_at = Some(started);
-            r.lease = Some((grant.lease.clone(), grant.token.clone()));
+            r.lease = Some((lease_id, lease_token));
             r.record = Some(JobRecord {
                 wait_s: started.saturating_sub(r.submitted_at),
                 run_s: 0,
-                resource: resource.clone(),
+                resource: on,
                 slot,
             });
-        });
+        })
+        .await;
         tracing::info!(job = %id, resource = %resource, slot, "job started");
         let lost = Arc::new(Notify::new());
         let renewer = tokio::spawn(renew(
@@ -569,7 +593,7 @@ impl Jobs {
         let (lease, token) = (grant.lease.clone(), grant.token.clone());
         let _ = tokio::task::spawn_blocking(move || leases.release(&lease, &token, Instant::now()))
             .await;
-        self.end(&id, state);
+        self.end(&id, state).await;
     }
 
     /// Waits in the queue until a slot is granted, the deadline passes, or the job is
@@ -615,7 +639,7 @@ impl Jobs {
     /// removes the checkout.
     #[allow(clippy::too_many_arguments)]
     async fn work(
-        &self,
+        self: &Arc<Self>,
         id: &JobId,
         rec: &Rec,
         runner: &Runner,
@@ -732,7 +756,7 @@ impl Jobs {
 
     #[allow(clippy::too_many_arguments)]
     async fn execute(
-        &self,
+        self: &Arc<Self>,
         id: &JobId,
         rec: &Rec,
         runner: &Runner,
@@ -782,8 +806,26 @@ impl Jobs {
         }
         dispatch::apply_rlimits(pgid, runner.rlimit_nofile);
         let leader = u32::try_from(pgid.as_raw_nonzero().get()).unwrap_or(0);
-        if let Some(start) = dispatch::start_ticks(pgid) {
-            self.update(id, |r| r.group = Some((leader, start)));
+        let start = dispatch::start_ticks(pgid);
+        // Without a record of its group a restart could not stop the runner, and would free its
+        // slot under it.
+        if !self
+            .update(id, move |r| r.group = Some((leader, start)))
+            .await
+        {
+            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+            let _ = child.wait().await;
+            return SessionState::Failed {
+                message: "could not record the runner's process group".to_owned(),
+            };
+        }
+        if let Some(start) = start {
+            let leases = Arc::clone(&self.leases);
+            let (lease, token) = (grant.lease.clone(), grant.token.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                leases.set_job_group(&lease, &token, leader, start, Instant::now())
+            })
+            .await;
         }
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let mut drain = tokio::spawn(dispatch::drain(stdout, stderr, log));
@@ -917,6 +959,13 @@ fn git_config(runner: &Runner) -> Vec<String> {
         "fetch.recurseSubmodules=false".to_owned(),
         "submodule.recurse=false".to_owned(),
         "advice.detachedHead=false".to_owned(),
+        // Nothing runs on past the command: no automatic gc or maintenance detaches.
+        "gc.auto=0".to_owned(),
+        "maintenance.auto=false".to_owned(),
+        // A commit's attributes could otherwise send LFS to fetch from where it names.
+        "filter.lfs.smudge=".to_owned(),
+        "filter.lfs.process=".to_owned(),
+        "filter.lfs.required=false".to_owned(),
     ];
     if runner.submodules {
         c.retain(|s| !s.starts_with("submodule.recurse") && !s.starts_with("fetch.recurse"));
@@ -931,28 +980,68 @@ fn git_command(runner: &Runner, cwd: &Path, args: &[&str]) -> Command {
         .current_dir(cwd)
         .env_clear()
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
     sandbox_env(&mut cmd, runner);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PROTOCOL_FROM_USER", "0");
+        .env("GIT_PROTOCOL_FROM_USER", "0")
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
     cmd
 }
 
-/// Runs one git command of a job, its output (at most [`GIT_OUTPUT`] of it) going to the job's
-/// log. Never through a shell: the commit and the paths are whole arguments.
-async fn git(runner: &Runner, cwd: &Path, args: &[&str], log: &mut LogWriter) -> Result<(), Prep> {
-    let output = git_command(runner, cwd, args)
-        .output()
-        .await
-        .map_err(|e| Prep::Failed(format!("could not run git: {e}")))?;
-    let mut said = output.stdout;
-    said.extend_from_slice(&output.stderr);
-    if said.len() > GIT_OUTPUT {
-        said.drain(..said.len() - GIT_OUTPUT);
+/// Kills a git command's whole process group when dropped, as a cancel or a timeout drops it:
+/// git's helpers (a remote helper, ssh, index-pack) run in its group, not as its children only.
+struct GroupGuard(Option<Pid>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        }
     }
+}
+
+/// The last [`GIT_OUTPUT`] bytes `r` gives, the rest read and dropped.
+async fn tail_of(r: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut r) = r else { return Vec::new() };
+    let mut keep = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    while let Ok(n) = r.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        keep.extend_from_slice(&buf[..n]);
+        if keep.len() > GIT_OUTPUT {
+            keep.drain(..keep.len() - GIT_OUTPUT);
+        }
+    }
+    keep
+}
+
+/// Runs one git command of a job, the end of its output going to the job's log. Never through a
+/// shell: the commit and the paths are whole arguments.
+async fn git(runner: &Runner, cwd: &Path, args: &[&str], log: &mut LogWriter) -> Result<(), Prep> {
+    let mut child = git_command(runner, cwd, args)
+        .spawn()
+        .map_err(|e| Prep::Failed(format!("could not run git: {e}")))?;
+    let _guard = GroupGuard(
+        child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .and_then(Pid::from_raw),
+    );
+    let (out, err, status) = tokio::join!(
+        tail_of(child.stdout.take()),
+        tail_of(child.stderr.take()),
+        child.wait()
+    );
+    let mut said = out;
+    said.extend_from_slice(&err);
     log.write(&said).await;
-    if output.status.success() {
+    if status.is_ok_and(|s| s.success()) {
         Ok(())
     } else {
         let line = format!("[fleetd: git {} failed]\n", args[0]);
@@ -964,7 +1053,14 @@ async fn git(runner: &Runner, cwd: &Path, args: &[&str], log: &mut LogWriter) ->
 async fn git_quiet(runner: &Runner, cwd: &Path, args: &[&str]) -> io::Result<bool> {
     let mut cmd = git_command(runner, cwd, args);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    Ok(cmd.status().await?.success())
+    let mut child = cmd.spawn()?;
+    let _guard = GroupGuard(
+        child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .and_then(Pid::from_raw),
+    );
+    Ok(child.wait().await?.success())
 }
 
 /// Where a job's checkout lives: beside the runner's clone, named by the job's id.
@@ -1002,13 +1098,19 @@ fn info_of(r: &Rec, full: bool) -> JobInfo {
 /// name order, at most `max_n` of them and each at most `max_bytes`. Each is opened without
 /// following a symlink, so a job cannot make fleetd read a file outside its directory.
 fn read_artifacts(dir: &Path, max_n: usize, max_bytes: u64) -> Vec<(ArtifactName, Vec<u8>)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    use rustix::fs::{Mode, OFlags};
+    // The directory itself is opened without following a symlink, and every file through it.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(dirfd) = rustix::fs::open(dir, flags | OFlags::DIRECTORY, Mode::empty()) else {
         return Vec::new();
     };
-    let mut names: Vec<ArtifactName> = entries
+    let Ok(listing) = rustix::fs::Dir::read_from(&dirfd) else {
+        return Vec::new();
+    };
+    let mut names: Vec<ArtifactName> = listing
         .take(4096)
         .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter_map(|e| e.file_name().to_str().ok()?.parse().ok())
         .collect();
     names.sort();
     let mut out = Vec::new();
@@ -1016,11 +1118,15 @@ fn read_artifacts(dir: &Path, max_n: usize, max_bytes: u64) -> Vec<(ArtifactName
         if out.len() >= max_n {
             break;
         }
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nofollow() | rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-            .open(dir.join(name.as_str()));
-        let Ok(file) = opened else { continue };
+        let opened = rustix::fs::openat(
+            &dirfd,
+            name.as_str(),
+            flags | OFlags::NONBLOCK,
+            Mode::empty(),
+        );
+        let Ok(file) = opened.map(std::fs::File::from) else {
+            continue;
+        };
         let Ok(meta) = file.metadata() else { continue };
         if !meta.is_file() || meta.len() > max_bytes {
             continue;
@@ -1058,11 +1164,15 @@ fn base64(data: &[u8]) -> String {
 
 /// Stops what a restart found of a job's runner: its group, when its leader still runs with
 /// the start time recorded, or, once the leader is gone, any member left.
-fn stop_stale_group(pgid: u32, start: u64, grace: Duration) {
+fn stop_stale_group(pgid: u32, start: Option<u64>, grace: Duration) {
     let Some(pid) = i32::try_from(pgid).ok().and_then(Pid::from_raw) else {
         return;
     };
-    if dispatch::start_ticks(pid).is_some_and(|s| s != start) {
+    // A leader running with another start time is a reused pid; without `/proc` there is
+    // nothing to compare, and the group is taken for the runner's.
+    if let (Some(want), Some(found)) = (start, dispatch::start_ticks(pid))
+        && want != found
+    {
         return;
     }
     for signal in [Signal::TERM, Signal::KILL] {
@@ -1110,13 +1220,14 @@ fn read_rec(dir: &Path) -> io::Result<Rec> {
     serde_json::from_slice(&buf).map_err(io::Error::other)
 }
 
-fn write_rec(dir: &Path, rec: &Rec) {
+fn write_rec(dir: &Path, rec: &Rec) -> bool {
     let written = serde_json::to_vec(rec)
         .map_err(io::Error::other)
         .and_then(|bytes| write_durably(&dir.join(JOB_FILE), &bytes));
-    if let Err(e) = written {
+    if let Err(e) = &written {
         tracing::warn!(job = %rec.job, error = %e, "could not write the job record");
     }
+    written.is_ok()
 }
 
 async fn send(tx: &mpsc::Sender<ResponseBody>, body: ResponseBody) -> Result<(), WireError> {
@@ -1170,6 +1281,12 @@ mod tests {
             .collect();
         assert_eq!(got, ["a.txt", "b.json"]);
         assert_eq!(read_artifacts(&dir, 1, 10).len(), 1);
+        // A job that swaps its artifact directory for a symlink gets nothing read through it.
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(read_artifacts(&link, 16, 10).is_empty());
+        std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

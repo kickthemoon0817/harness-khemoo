@@ -109,35 +109,61 @@ pub async fn submit<'a>(
         priority: want.priority,
         key: want.key.clone(),
     };
-    for i in order {
+    'devices: for i in order {
         let device = probes[i].device;
-        let asked = async {
-            let mux = Mux::connect(device, timeouts, Role::Lease).await?;
-            mux.call(RequestBody::JobSubmit(spec.clone()), timeouts.request)
+        // Once a submit has been sent the device may have queued it, so a lost answer is asked
+        // again of the same device with the same key, which names the same job, never of the
+        // next one, where it would run twice.
+        for attempt in 0..SUBMIT_TRIES {
+            let mux = match Mux::connect(device, timeouts, Role::Lease).await {
+                Ok(m) => m,
+                Err(e) if attempt == 0 => {
+                    why = e;
+                    continue 'devices;
+                }
+                Err(e) => return Err(lost_answer(device, &e)),
+            };
+            match mux
+                .call(RequestBody::JobSubmit(spec.clone()), timeouts.request)
                 .await
-        };
-        match asked.await {
-            Ok(ResponseBody::Submitted { job, token }) => {
-                return Ok(Submitted { device, job, token });
+            {
+                Ok(ResponseBody::Submitted { job, token }) => {
+                    return Ok(Submitted { device, job, token });
+                }
+                Ok(other) => return Err(unexpected(&other)),
+                Err(e) if refused(&e) => {
+                    why = e;
+                    continue 'devices;
+                }
+                Err(e) if matches!(e.code, ErrorCode::Unreachable | ErrorCode::Timeout) => {
+                    why = e;
+                }
+                Err(e) => return Err(e),
             }
-            Ok(other) => why = unexpected(&other),
-            Err(e) if passes_on(&e) => why = e,
-            Err(e) => return Err(e),
         }
+        return Err(lost_answer(device, &why));
     }
     Err(why)
 }
 
-/// Whether a device's refusal sends the job to the next one rather than failing it.
-fn passes_on(e: &WireError) -> bool {
+/// How many times a submit whose answer was lost is sent to its device.
+const SUBMIT_TRIES: usize = 3;
+
+fn lost_answer(device: &Device, e: &WireError) -> WireError {
+    WireError::new(
+        e.code,
+        format!(
+            "{}: no answer to the submit, which it may have queued: {}",
+            device.name, e.message
+        ),
+    )
+}
+
+/// Whether a device's refusal sends the job to the next one: it queued nothing.
+fn refused(e: &WireError) -> bool {
     matches!(
         e.code,
-        ErrorCode::NotFound
-            | ErrorCode::Busy
-            | ErrorCode::Forbidden
-            | ErrorCode::NotSupported
-            | ErrorCode::Unreachable
-            | ErrorCode::Timeout
+        ErrorCode::NotFound | ErrorCode::Busy | ErrorCode::Forbidden | ErrorCode::NotSupported
     )
 }
 

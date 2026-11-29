@@ -59,9 +59,12 @@ impl Records {
             tokio::select! {
                 () = stopped(&mut shutdown) => return,
                 _ = tick.tick() => {
-                    let samples = self.sample(&inventory, &leases, &jobs);
                     let this = Arc::clone(&self);
+                    let (inventory, leases, jobs) =
+                        (Arc::clone(&inventory), Arc::clone(&leases), Arc::clone(&jobs));
+                    // The leases' lock can be held across a sync to disk.
                     let _ = tokio::task::spawn_blocking(move || {
+                        let samples = this.sample(&inventory, &leases, &jobs);
                         if let Err(e) = this.append(&samples) {
                             tracing::warn!(error = %e, "could not write the resource records");
                         }

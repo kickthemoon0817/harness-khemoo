@@ -53,7 +53,7 @@ pub struct Want {
 pub fn quiet_busy(resources: &[ResourceInfo]) -> bool {
     resources
         .iter()
-        .any(|r| r.kind == ResourceKind::Quiet && r.held + r.waiting > 0)
+        .any(|r| r.kind == ResourceKind::Quiet && (r.held > 0 || r.waiting > 0))
 }
 
 /// Whether work of `kind` stays off a device that is quiet: the kinds a quiet resource
@@ -115,14 +115,18 @@ pub fn rank(probes: &[Probe<'_>], want: &Want) -> Vec<usize> {
                 .iter()
                 .filter(|r| r.kind == want.kind && r.accepts(&want.matches))
                 .collect();
-            let slots: u32 = matching.iter().map(|r| r.slots).sum();
-            if slots == 0 {
+            // In floats: a device's counts can be anything, and must not overflow the hub.
+            let slots: f64 = matching.iter().map(|r| f64::from(r.slots)).sum();
+            if slots == 0.0 {
                 return None;
             }
-            let load: u32 = matching.iter().map(|r| r.held + r.waiting).sum();
+            let load: f64 = matching
+                .iter()
+                .map(|r| f64::from(r.held) + f64::from(r.waiting))
+                .sum();
             let mut h = random.build_hasher();
             h.write_usize(i);
-            Some((!p.local, f64::from(load) / f64::from(slots), h.finish(), i))
+            Some((!p.local, load / slots, h.finish(), i))
         })
         .collect();
     scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));

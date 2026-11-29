@@ -289,7 +289,9 @@ async fn follow(lookup: Lookup<'_>, job: &JobId, artifacts: Option<&Path>, wait:
         records::append(
             &state,
             &records::Record {
-                at: info.ended_at.unwrap_or_else(records::now),
+                // This host's clock: a device's could put the record, and the days it keeps,
+                // anywhere.
+                at: records::now(),
                 of: Of::Job,
                 kind: "job".to_owned(),
                 device: Some(file.device.clone()),

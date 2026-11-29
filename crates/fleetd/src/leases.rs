@@ -67,6 +67,10 @@ struct State {
     /// Per client, when each request first queued: a holder that gives up a wait and queues
     /// the same request again, as the hub does to place it again, keeps its age.
     first_seen: HashMap<String, HashMap<Request, Seen>>,
+    /// Holders whose quiet wait was turned away, until when they may wait for a quiet lease
+    /// again: a holder asking anew at once would otherwise keep builds off the device for as
+    /// long as it liked, `quiet_wait_s` at a time.
+    quiet_rest: HashMap<String, Instant>,
 }
 
 /// What makes a queued request the same one again: its key and everything it asks for, so
@@ -298,6 +302,7 @@ impl Leases {
                     next_waiter: 0,
                     gone: VecDeque::new(),
                     first_seen: HashMap::new(),
+                    quiet_rest: HashMap::new(),
                 }),
             }));
         }
@@ -321,6 +326,7 @@ impl Leases {
             next_waiter: 0,
             gone: VecDeque::new(),
             first_seen: HashMap::new(),
+            quiet_rest: HashMap::new(),
         };
         let index = |name: &ResourceName| cfg.resources.iter().position(|r| &r.name == name);
         for (name, generation) in &saved.generations {
@@ -559,18 +565,34 @@ impl Leases {
         if !job && st.waiters.iter().filter(|w| !w.job).count() >= limits.max_waiters {
             return Err(err(ErrorCode::Busy, "the device is at max_waiters"));
         }
+        let quiet = spec.kind == fleet_proto::ResourceKind::Quiet;
+        if quiet {
+            st.quiet_rest.retain(|_, until| *until > now);
+            if st.quiet_rest.contains_key(&tick) {
+                return Err(err(
+                    ErrorCode::Busy,
+                    "this holder's quiet wait was turned away within quiet_wait_s",
+                ));
+            }
+        }
+        let since = remember(&mut st, client, &spec, now);
+        let quiet_wait = admitted
+            .iter()
+            .map(|&i| self.resource(i).quiet_wait)
+            .max()
+            .unwrap_or_default();
+        // Counted from the request's first queueing, so a wait placed again keeps its bound.
+        let until = quiet.then(|| since + quiet_wait);
+        if until.is_some_and(|t| t <= now) {
+            rest(&mut st, tick, now + quiet_wait);
+            return Err(err(
+                ErrorCode::Busy,
+                "the work a quiet lease excludes did not end within quiet_wait_s",
+            ));
+        }
         let (tx, rx) = oneshot::channel();
         st.next_waiter += 1;
         let id = st.next_waiter;
-        let since = remember(&mut st, client, &spec, now);
-        let quiet = spec.kind == fleet_proto::ResourceKind::Quiet;
-        let until = quiet.then(|| {
-            now + admitted
-                .iter()
-                .map(|&i| self.resource(i).quiet_wait)
-                .max()
-                .unwrap_or_default()
-        });
         st.waiters.push(Waiter {
             id,
             spec,
@@ -662,8 +684,16 @@ impl Leases {
     fn turn_away(&self, st: &mut State, q: usize) {
         let excludes = &self.resource(q).excludes;
         let mut kept = Vec::with_capacity(st.waiters.len());
+        let now = Instant::now();
         for w in std::mem::take(&mut st.waiters) {
             if !w.job && excludes.contains(&w.spec.kind) {
+                if let Some(seen) = st
+                    .first_seen
+                    .get_mut(&w.client)
+                    .and_then(|of| of.get_mut(&Request::of(&w.spec)))
+                {
+                    seen.left = Some(now);
+                }
                 let _ = w.tx.send(Err(err(
                     ErrorCode::Busy,
                     format!(
@@ -760,10 +790,28 @@ impl Leases {
     /// while that command could still use it. Bounded all the same: never past `max_hold_s`,
     /// nor longer than one TTL past the lease's expiry.
     fn keeps_slot(&self, lease: &Lease, now: Instant) -> bool {
-        self.is_local(&lease.holder)
+        (lease.job || self.is_local(&lease.holder))
             && now < lease.hold_until
             && now < lease.expires + lease.ttl
             && lease.group.is_some_and(group_runs)
+    }
+
+    /// Records the process group a job's runner leads, so the job's slot stays held while it
+    /// runs, as a tick's command's does, even past a renewal that came too late.
+    pub fn set_job_group(
+        &self,
+        id: &LeaseId,
+        token: &HolderToken,
+        pgid: u32,
+        leader_start: u64,
+        now: Instant,
+    ) -> Result<(), WireError> {
+        let mut st = self.state();
+        held(&st, id, token)?;
+        if let Some(l) = st.leases.get_mut(id).filter(|l| l.job) {
+            l.group = Some(Group { pgid, leader_start });
+        }
+        self.save(&st, now).map_err(|e| internal(&e))
     }
 
     pub fn release(
@@ -812,8 +860,18 @@ impl Leases {
         st.waiters = kept;
         if !late.is_empty() {
             for w in late {
-                if let Some(of) = st.first_seen.get_mut(&w.client) {
-                    of.remove(&Request::of(&w.spec));
+                let quiet_wait = (0..self.cfg.resources.len())
+                    .filter(|&i| self.matches(i, &w.spec))
+                    .map(|i| self.resource(i).quiet_wait)
+                    .max()
+                    .unwrap_or_default();
+                rest(st, w.spec.holder.tick(), now + quiet_wait);
+                if let Some(seen) = st
+                    .first_seen
+                    .get_mut(&w.client)
+                    .and_then(|of| of.get_mut(&Request::of(&w.spec)))
+                {
+                    seen.left = Some(now);
                 }
                 let _ = w.tx.send(Err(err(
                     ErrorCode::Busy,
@@ -1139,6 +1197,21 @@ fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> I
         st.first_seen.remove(client);
     }
     since
+}
+
+/// Keeps `tick` from waiting for a quiet lease again until `until`; the oldest is forgotten
+/// first past 256 holders.
+fn rest(st: &mut State, tick: String, until: Instant) {
+    if st.quiet_rest.len() >= FIRST_SEEN_CLIENTS
+        && let Some(oldest) = st
+            .quiet_rest
+            .iter()
+            .min_by_key(|(_, t)| **t)
+            .map(|(k, _)| k.clone())
+    {
+        st.quiet_rest.remove(&oldest);
+    }
+    st.quiet_rest.insert(tick, until);
 }
 
 fn count<T>(it: impl Iterator<Item = T>) -> u32 {

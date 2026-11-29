@@ -581,6 +581,19 @@ async fn a_quiet_waiter_is_turned_away_at_quiet_wait_s_and_the_build_it_held_bac
     );
     let (out, _, end) = wait_job(&mut conn, 4, &job).await;
     assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    // Asked again at once, as the hub places a wait again, it neither waits nor holds builds
+    // back: the bound is the holder's, not the request's.
+    tick.send(&json!({"id": 2, "body": acquire("quiet", 101, "q2", 600)}))
+        .await
+        .unwrap();
+    assert_eq!(granted(&mut tick, 2).await.unwrap_err(), "busy");
+    conn.send(&json!({"id": 5, "body": acquire("build", 103, "b2", 0)}))
+        .await
+        .unwrap();
+    assert!(
+        granted(&mut conn, 5).await.is_ok(),
+        "a build still gets its slot"
+    );
     running.shutdown().await;
 }
 
@@ -670,15 +683,7 @@ async fn a_restart_stops_a_running_job_gives_its_slot_back_and_fails_it() {
     first.shutdown().await;
 
     let second = start(&toml).await;
-    // Without /proc there is no start time to tell the runner's group from a reused id.
-    if cfg!(target_os = "linux") {
-        assert!(!crate::support::alive(pid), "the job's runner was stopped");
-    } else {
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid).unwrap(),
-            rustix::process::Signal::KILL,
-        );
-    }
+    assert!(!crate::support::alive(pid), "the job's runner was stopped");
     let mut conn = lease_conn(&second).await;
     let info = status(&mut conn, 1, &job).await;
     assert!(

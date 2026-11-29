@@ -95,7 +95,7 @@ fn try_append(state: &Path, record: &Record) -> std::io::Result<()> {
     if file.metadata()?.len() < MAX_DAY_FILE {
         file.write_all(&line)?;
     }
-    let oldest = date(record.at.saturating_sub((KEEP_DAYS - 1) * DAY));
+    let oldest = date(now().saturating_sub((KEEP_DAYS - 1) * DAY));
     for entry in std::fs::read_dir(&dir)?.flatten() {
         let name = entry.file_name();
         let Some(day) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else {
