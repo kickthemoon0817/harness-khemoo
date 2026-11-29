@@ -559,10 +559,11 @@ const SLOW: &str = "@echo started> \"%FLEET_JOB_ARTIFACTS%\\started\"\r\n\
                     @ping -n 120 127.0.0.1 >NUL\r\n";
 
 /// A gpu resource and a runner `arm` of `src`'s `run.cmd` under `root`; `extra` adds to the runner.
+/// The script is named by its path: a child finds no program in its working directory by name.
 fn runner(src: &Path, root: &Path, extra: &str) -> String {
     format!(
         "\n[leases]\nttl_s = 20\n\n[resources.gpu0]\nkind = \"gpu\"\ngrant_env = {{ CUDA_VISIBLE_DEVICES = \"{{slot}}\" }}\n\n\
-         [runners.arm]\nkind = \"gpu\"\nexe = '{}'\nargs = [\"/d\", \"/c\", \"run.cmd\", \"{{arm}}\"]\n\
+         [runners.arm]\nkind = \"gpu\"\nexe = '{}'\nargs = [\"/d\", \"/c\", '.\\run.cmd', \"{{arm}}\"]\n\
          params = [\"arm\"]\nrepo = '{}'\nworkdir_root = '{}'\ngit = '{}'\n{extra}\n",
         system32("cmd.exe"),
         src.display(),

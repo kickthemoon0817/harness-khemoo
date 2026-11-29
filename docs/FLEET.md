@@ -1094,7 +1094,8 @@ working-directory check after the spawn and the rlimits are Linux's only.
 - The sandbox copies `USERPROFILE`, Windows' `HOME`, and `SystemRoot`, without which Windows' own
   libraries fail to load, besides `HOME` and `PATH`, and sets `NoDefaultCurrentDirectoryInExePath`
   for every child, so cmd.exe finds no program in the working directory before `PATH`: an npm
-  `.cmd` shim runs `node`, which a workdir could otherwise hold.
+  `.cmd` shim runs `node`, which a workdir could otherwise hold. A runner names a script of its
+  checkout by its path, `.\run.cmd`, not `run.cmd`.
 - An agent CLI's `exe` may be its `.exe` or a `.cmd` shim, as npm installs one. A batch file runs
   through cmd.exe, which reads its arguments again, so fleetd refuses one an argument holding `%`,
   `!`, `^`, `&`, `|`, `<`, `>`, `(`, `)`, `"` or a control character: a fixed one at load, a
