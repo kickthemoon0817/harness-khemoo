@@ -40,6 +40,7 @@ const GH_PASSED: [&str; 5] = [
 /// The keys this reads from harness.env (`crate::config`).
 fn wanted(key: &str) -> bool {
     key.starts_with("USAGE_")
+        || key.starts_with("SEAT_")
         || GH_PASSED.contains(&key)
         || [
             "AGENT_ACCOUNTS_DIR",
@@ -81,10 +82,9 @@ pub fn check() -> ExitCode {
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from(config.harness_bin())),
     );
     command.args(["usage", "check", "--agent", &agent]);
-    for key in config
-        .keys()
-        .filter(|key| key.starts_with("USAGE_") || *key == "AGENT_ACCOUNTS_DIR")
-    {
+    for key in config.keys().filter(|key| {
+        key.starts_with("USAGE_") || key.starts_with("SEAT_") || *key == "AGENT_ACCOUNTS_DIR"
+    }) {
         if let Some(value) = config.get(key) {
             command.env(key, value);
         }

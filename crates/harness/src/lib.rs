@@ -10,6 +10,7 @@ pub mod directive;
 mod gh;
 pub mod health;
 mod home;
+pub mod host;
 // The hub's library they lease and queue jobs through is a dependency on Unix only: its lease
 // holder is, and the harness's ticks run on Unix.
 #[cfg(unix)]
@@ -27,6 +28,7 @@ pub mod platform;
 pub mod process;
 pub mod records;
 mod regular;
+pub mod release;
 #[cfg(unix)]
 pub mod session;
 pub mod supervisor;

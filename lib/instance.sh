@@ -21,7 +21,9 @@ harness_load() {
     fi
     # shellcheck source=/dev/null
     [ -r "$HARNESS_ENV_FILE" ] && . "$HARNESS_ENV_FILE"
-    : "${HARNESS_STATE:=$HARNESS_HOME/state}"
+    # Every project of a projects folder shares the one harness home, so each keeps its own state.
+    if [ -n "${HARNESS_PROJECTS_DIR:-}" ]; then : "${HARNESS_STATE:=$HARNESS_INSTANCE_DIR/state}"
+    else : "${HARNESS_STATE:=$HARNESS_HOME/state}"; fi
     if [ -z "${GH_REPO:-}" ] && [ -n "${TARGET_REPO:-}" ]; then
         GH_REPO=$(harness_repo_from_origin "$TARGET_REPO")
     fi
@@ -32,6 +34,17 @@ harness_load() {
         if [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then export "${name?}"
         else echo "lib/instance.sh: TICK_EXPORTS: '$name' is not a variable name" >&2; fi
     done
+}
+
+# Sets and exports HARNESS_HOME and HARNESS_BIN as harness_load does, for the host launcher, which
+# serves the projects of HARNESS_PROJECTS_DIR and reads no instance of its own.
+harness_host_load() {
+    HARNESS_HOME="${HARNESS_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+    if [ -z "${HARNESS_BIN:-}" ]; then
+        if [ -x "$HARNESS_HOME/target/release/harness" ]; then HARNESS_BIN=$HARNESS_HOME/target/release/harness
+        else HARNESS_BIN=harness; fi
+    fi
+    export HARNESS_HOME HARNESS_BIN
 }
 
 # Prints the [HOST/]OWNER/NAME that gh takes for the origin remote of checkout $1, or nothing

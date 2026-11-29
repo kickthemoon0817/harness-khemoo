@@ -98,7 +98,10 @@ pub fn run(args: &Args) -> ExitCode {
         Some(Sub::Check { agent: None }) => return tick::check(),
         Some(Sub::Check { agent: Some(agent) }) => {
             let config = match crate::config::Config::load(|key| {
-                key.starts_with("USAGE_") || key == "AGENT_ACCOUNTS_DIR" || key == "HARNESS_STATE"
+                key.starts_with("USAGE_")
+                    || key.starts_with("SEAT_")
+                    || key == "AGENT_ACCOUNTS_DIR"
+                    || key == "HARNESS_STATE"
             }) {
                 Ok(config) => config,
                 Err(message) => {
@@ -511,6 +514,13 @@ pub struct AgentUsage {
     pub cap: u32,
     /// Its live ticks, which [`pool`] counts; 0 elsewhere.
     pub running: u32,
+    /// The host's share of a seat other hosts use too (`SEAT_SHARE_<seat>`), which `cap` is
+    /// floored to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
+    /// The most ticks the host's projects run on it together (`SEAT_CAP_<seat>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_cap: Option<u32>,
 }
 
 impl AgentUsage {
@@ -563,6 +573,8 @@ pub fn assess(
         windows: Vec::new(),
         cap: settings.width,
         running: 0,
+        share: None,
+        seat_cap: None,
     };
     if source.source == Source::None {
         return Ok(usage);
@@ -688,8 +700,35 @@ fn run_fetch(fetch: &Path, source: &AgentSource) {
 
 /// One agent's or account's windows now, refreshed first through its fetch command when `refresh`
 /// is set. An account whose folder is refused allows nothing, and neither does one its last check
-/// found signed out.
+/// found signed out. The host's share and cap of the seat bound its cap, and a seat other hosts
+/// share reads as stale sooner (`crate::host`).
 pub fn agent_usage(
+    env: Lookup,
+    settings: &Settings,
+    agent: &str,
+    account: Option<&str>,
+    refresh: bool,
+) -> Result<AgentUsage, String> {
+    let limits = crate::host::seat_limits(env, agent, account)?;
+    let shared;
+    let settings = match limits.max_age_s {
+        Some(age) => {
+            shared = Settings {
+                max_age_s: settings.max_age_s.min(age),
+                ..settings.clone()
+            };
+            &shared
+        }
+        None => settings,
+    };
+    let mut usage = seat_usage(env, settings, agent, account, refresh)?;
+    usage.cap = limits.bound(usage.cap);
+    usage.share = limits.share.map(|share| share.to_string());
+    usage.seat_cap = limits.cap;
+    Ok(usage)
+}
+
+fn seat_usage(
     env: Lookup,
     settings: &Settings,
     agent: &str,
@@ -772,9 +811,11 @@ pub fn pool(env: Lookup) -> Result<Pool, String> {
     let entries: Vec<Entry> = entries.into_iter().chain(lane).collect();
     shared_sources(env, entries.iter().chain(supervisor_seat(env)?.iter()))?;
     let cooldown = Duration::from_secs(number(env, "MODEL_COOLDOWN_S", 1800)?);
-    let state = state_dir(env);
-    let running = match &state {
-        Some(state) => running_by_key(state)?,
+    let states = state_dir(env)
+        .map(|state| crate::host::states(env, &state))
+        .transpose()?;
+    let running = match &states {
+        Some(states) => running_by_key(states)?,
         None => HashMap::new(),
     };
     let agents = seats_of(&entries)
@@ -789,11 +830,11 @@ pub fn pool(env: Lookup) -> Result<Pool, String> {
         .iter()
         .map(AgentUsage::key)
         .filter(|key| {
-            state.as_ref().is_some_and(|state| {
+            states.as_ref().is_some_and(|states| {
                 entries
                     .iter()
                     .filter(|entry| &entry.key() == key)
-                    .all(|entry| cooling(state, entry, cooldown))
+                    .all(|entry| cooling_in(states, entry, cooldown))
             })
         })
         .collect();
@@ -814,22 +855,25 @@ pub fn pool(env: Lookup) -> Result<Pool, String> {
     })
 }
 
-/// How many live ticks of each agent and account the state directory records.
-fn running_by_key(state: &Path) -> Result<HashMap<String, u32>, String> {
+/// How many live ticks of each agent and account the state directories record: the host's
+/// (`crate::host::states`), so projects sharing a seat count each other's.
+fn running_by_key(states: &[PathBuf]) -> Result<HashMap<String, u32>, String> {
     let mut running: HashMap<String, u32> = HashMap::new();
-    for tick in crate::ticks::scan(&state.to_string_lossy())
-        .map_err(|error| format!("cannot count the running ticks: {error}"))?
-    {
-        *running.entry(tick.key()).or_default() += 1;
+    for state in states {
+        for tick in crate::ticks::scan(&state.to_string_lossy())
+            .map_err(|error| format!("cannot count the running ticks: {error}"))?
+        {
+            *running.entry(tick.key()).or_default() += 1;
+        }
     }
     Ok(running)
 }
 
-/// `HARNESS_STATE`, else the checkout's `state/`.
+/// `HARNESS_STATE`, else the checkout's `state/` (a project's own, under a projects folder).
 pub fn state_dir(env: Lookup) -> Option<PathBuf> {
     env("HARNESS_STATE")
         .map(PathBuf::from)
-        .or_else(|| harness_home().map(|home| home.join("state")))
+        .or_else(|| harness_home().map(|home| crate::config::default_state(&home, env)))
 }
 
 /// Also runs the fetch command of the supervisor's account with `SUPERVISOR=1`, and checks again
@@ -966,8 +1010,15 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         } else {
             ""
         };
+        let share = agent
+            .share
+            .as_ref()
+            .map_or_else(String::new, |share| format!(", host share {share}"));
+        let seat_cap = agent
+            .seat_cap
+            .map_or_else(String::new, |cap| format!(", host cap {cap}"));
         println!(
-            "{}: cap {} of {}, {} running{cooling}{signed_out}, {}{state}",
+            "{}: cap {} of {}, {} running{cooling}{signed_out}{share}{seat_cap}, {}{state}",
             agent.key(),
             agent.cap,
             report.width,
@@ -1094,6 +1145,12 @@ pub fn cooling(state: &Path, entry: &Entry, cooldown: Duration) -> bool {
         .is_ok_and(|at| at.elapsed().unwrap_or_default() < cooldown)
 }
 
+/// Whether `entry` cools down in any of `states`: a usage limit one project of the host found is
+/// the host's, so no other spends a start finding it again.
+fn cooling_in(states: &[PathBuf], entry: &Entry, cooldown: Duration) -> bool {
+    states.iter().any(|state| cooling(state, entry, cooldown))
+}
+
 struct PickArgs<'a> {
     agent: Option<&'a str>,
     tried: &'a str,
@@ -1120,8 +1177,9 @@ fn pick_command(env: Lookup, args: &PickArgs) -> Result<ExitCode, String> {
     let tried =
         Entry::list(args.tried, &default_agent).map_err(|message| format!("--tried: {message}"))?;
     let state = state_dir(env).ok_or("no state directory: set HARNESS_STATE")?;
+    let states = crate::host::states(env, &state)?;
     let cooldown = Duration::from_secs(number(env, "MODEL_COOLDOWN_S", 1800)?);
-    let running = running_by_key(&state)?;
+    let running = running_by_key(&states)?;
     let mut caps = BTreeMap::new();
     for (agent, account) in seats_of(&entries) {
         caps.insert(
@@ -1132,7 +1190,7 @@ fn pick_command(env: Lookup, args: &PickArgs) -> Result<ExitCode, String> {
     let candidates: Vec<Candidate> = entries
         .into_iter()
         .map(|entry| Candidate {
-            cooling: cooling(&state, &entry, cooldown),
+            cooling: cooling_in(&states, &entry, cooldown),
             cap: caps.get(&entry.key()).copied().unwrap_or(0),
             running: running.get(&entry.key()).copied().unwrap_or(0),
             entry,

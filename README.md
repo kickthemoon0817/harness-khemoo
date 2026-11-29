@@ -90,8 +90,9 @@ elsewhere, and `0 * * * * ~/harness/bin/worktree-gc.sh --apply` removes worktree
 | `hooks/worktree-busy` | prints worktree directories in use, so `worktree-gc.sh` keeps them |
 | `hooks/worktree-remove` | removes what `git worktree remove` left behind |
 
-`HARNESS_INSTANCE_DIR` points the core at another instance directory. [`docs/INSTANCE.md`](docs/INSTANCE.md)
-gives each contract.
+`HARNESS_INSTANCE_DIR` points the core at another instance directory. One host serves several
+projects from one checkout when `HARNESS_PROJECTS_DIR` names a folder of instances, with one cron
+line for all of them. [`docs/INSTANCE.md`](docs/INSTANCE.md) gives each contract.
 
 ## Dashboard
 

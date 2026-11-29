@@ -62,6 +62,10 @@ enum Command {
     Net(harness::net::Args),
     /// Commit a paused issue's edits as a WIP commit on its own branch, never to the stash.
     PauseEdits(harness::pause::Args),
+    /// Release queued issues whose dependencies closed, under the cap, that overlap no work.
+    Release(harness::release::Args),
+    /// Show the projects this host serves, its pause, and split the next ticks among them.
+    Host(harness::host::Args),
 }
 
 fn main() -> ExitCode {
@@ -105,5 +109,7 @@ fn main() -> ExitCode {
         Command::Timeout(args) => harness::timeout::run(&args),
         Command::Net(args) => harness::net::run(&args),
         Command::PauseEdits(args) => harness::pause::run(&args),
+        Command::Host(args) => harness::host::run(&args),
+        Command::Release(args) => harness::release::run(&args),
     }
 }
