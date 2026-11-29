@@ -108,7 +108,7 @@ background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' wid
 /* A bar on the baseline sits like an empty icon; lifted 1px, its middle meets its label's. */
 .figure .uses .meter{width:100%;margin:0;top:-1px}
 .figure .uses .v{font-size:17px;line-height:1.2;letter-spacing:-.01em;text-align:right}
-.figure .uses .note{font-size:12px;white-space:nowrap}
+.figure .uses .note{display:grid;font-size:12px;line-height:1.3;white-space:nowrap}
 .figure .note{font-size:13px}
 header>.flag{gap:4px 12px;font-size:13px}
 .grid{display:grid;gap:56px 48px}

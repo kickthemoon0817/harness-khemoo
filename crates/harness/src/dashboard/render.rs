@@ -636,7 +636,7 @@ fn usage_block(usage: &Value) -> String {
             let resets = if window["resets_at"].is_null() {
                 String::new()
             } else {
-                format!(" &middot; resets {}", reset_text(&window["resets_at"]))
+                format!("<span>resets {}</span>", reset_text(&window["resets_at"]))
             };
             let label = match window["window_minutes"].as_u64() {
                 Some(300) => "5-hour".to_owned(),
@@ -648,7 +648,7 @@ fn usage_block(usage: &Value) -> String {
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
                     r#"<span class="meter" title="steps {steps} %"><b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
-                    r#"<span class="v num">{percent}</span><span class="note num">cap {cap}{resets}</span></div>"#
+                    r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
                 label = escape(&label),
                 steps = step_text.join(", "),
