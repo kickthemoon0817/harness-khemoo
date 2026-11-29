@@ -1364,3 +1364,31 @@ async fn a_record_whose_runner_may_still_run_outlives_its_retention() {
     running.shutdown().await;
     kill(pid);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tick_rested_from_quiet_waits_leaves_its_hosts_quiet_jobs_queueing() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "echo timed\n");
+    let root = dir.mkdir("jobs");
+    let toml = format!("{QUIET}{}", runner("time", "quiet", &src, &root, ""));
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire("build", 100, "b1", 0)}))
+        .await
+        .unwrap();
+    let build = granted(&mut conn, 1).await.unwrap();
+    let mut tick = lease_conn(&running).await;
+    tick.send(&json!({"id": 1, "body": acquire("quiet", 101, "q1", 600)}))
+        .await
+        .unwrap();
+    assert_eq!(granted(&mut tick, 1).await.unwrap_err(), "busy");
+    // The client is rested; its quiet job queues all the same, and runs once the build ends.
+    let (job, _) = submitted(&mut conn, 2, submit("time", &commit, "a", "j1")).await;
+    assert_eq!(status(&mut conn, 3, &job).await.phase, JobPhase::Queued);
+    let release =
+        json!({"op": "lease_release", "lease": build.lease, "token": build.token.as_str()});
+    conn.send(&json!({"id": 4, "body": release})).await.unwrap();
+    let (out, _, end) = wait_job(&mut conn, 5, &job).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    running.shutdown().await;
+}

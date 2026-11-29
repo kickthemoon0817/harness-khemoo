@@ -189,8 +189,9 @@ pub async fn submit<'a>(
 /// submitted there first, with the same key, so a submit retried after a lost answer names the
 /// same job; a device without the runner, or one that refuses it, leaves the job where it is,
 /// untouched. Only then is it cancelled on `current`; if it started there meanwhile, the copy is
-/// cancelled instead and the job stays. Both may run for the instant between the two, and the
-/// one cancelled is stopped. `None` when it stays.
+/// cancelled instead and the job stays. A job that starts in the instant between that last look
+/// and the cancel is stopped where it was and runs on in its copy, so it is never stopped in both
+/// places. `None` when it stays.
 pub async fn replace<'a>(
     devices: &[&'a Device],
     timeouts: Timeouts,
@@ -198,7 +199,7 @@ pub async fn replace<'a>(
     job: &JobId,
     token: &HolderToken,
     want: &JobWant,
-) -> Result<Option<Submitted<'a>>, WireError> {
+) -> Result<Option<Moved<'a>>, WireError> {
     let info = status(current, timeouts, job, Role::Lease).await?;
     if info.phase != fleet_proto::JobPhase::Queued {
         return Ok(None);
@@ -223,17 +224,32 @@ pub async fn replace<'a>(
             Err(e) if refused(&e) => continue,
             Err(e) => return Err(e),
         };
-        cancel(current, timeouts, job, token).await?;
-        let left = status(current, timeouts, job, Role::Lease).await?;
-        if left.started_at.is_some() && left.state != Some(fleet_proto::SessionState::Cancelled {})
-        {
-            // It started where it was and ran on: the copy goes.
-            cancel(copy.device, timeouts, &copy.job, &copy.token).await?;
+        // Looked at again just before the cancel, which would stop it as well were it running:
+        // once it has started where it was, the copy goes. A status that fails says nothing, and
+        // the cancel is tried.
+        let started = status(current, timeouts, job, Role::Lease)
+            .await
+            .is_ok_and(|i| i.phase != fleet_proto::JobPhase::Queued);
+        if started {
+            let _ = cancel(copy.device, timeouts, &copy.job, &copy.token).await;
             return Ok(None);
         }
-        return Ok(Some(copy));
+        // From here the copy is kept whatever the cancel does: one that started in the instant
+        // before it is stopped there and runs on here, so the job is never stopped in both places.
+        let original_cancelled = cancel(current, timeouts, job, token).await.is_ok();
+        return Ok(Some(Moved {
+            copy,
+            original_cancelled,
+        }));
     }
     Ok(None)
+}
+
+/// Where [`replace`] moved a job: its copy, which is the job from now on, and whether the
+/// original was cancelled; one that was not may still be queued, and is to be cancelled again.
+pub struct Moved<'a> {
+    pub copy: Submitted<'a>,
+    pub original_cancelled: bool,
 }
 
 /// Submits `spec` to `device`, asking again on a lost answer with the same key.

@@ -1359,6 +1359,8 @@ async fn a_queued_job_moves_to_a_card_that_frees_elsewhere() {
     .await
     .unwrap()
     .expect("moved to the free card");
+    assert!(moved.original_cancelled);
+    let moved = moved.copy;
     assert_eq!(moved.device.name.as_str(), "b");
     let outcome = fleet::job::wait(moved.device, reg.timeouts, &moved.job)
         .await

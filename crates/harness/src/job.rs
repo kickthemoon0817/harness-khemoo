@@ -168,6 +168,18 @@ struct JobFile {
     matches: Vec<LabelMatch>,
     /// This host's clock when it was submitted, which bounds the times its device reports.
     submitted_at: u64,
+    /// Where a move left the job queued because the cancel there failed: cancelled again each
+    /// time the job is looked at, until it goes, so only the copy runs.
+    #[serde(default)]
+    leftovers: Vec<Leftover>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Leftover {
+    device: String,
+    job: JobId,
+    token: HolderToken,
 }
 
 impl JobFile {
@@ -287,6 +299,7 @@ async fn submit(
         kind: want.kind,
         matches: want.matches,
         submitted_at: records::now(),
+        leftovers: Vec::new(),
     };
     if let Err(e) = write_file(&id.state, &file) {
         let _ = fleet::job::cancel(
@@ -352,14 +365,44 @@ async fn place_again(
     if let Some(m) = moved {
         eprintln!(
             "harness job: {} moved from {} to {}, where a slot was free",
-            file.id, file.device, m.device.name
+            file.id, file.device, m.copy.device.name
         );
-        file.device = m.device.name.to_string();
-        file.job = m.job;
-        file.token = m.token;
+        let left = Leftover {
+            device: std::mem::replace(&mut file.device, m.copy.device.name.to_string()),
+            job: std::mem::replace(&mut file.job, m.copy.job),
+            token: std::mem::replace(&mut file.token, m.copy.token),
+        };
+        if !m.original_cancelled {
+            file.leftovers.push(left);
+        }
         write_file(state, file).map_err(|e| format!("recording the move: {e}"))?;
     }
     Ok(())
+}
+
+/// Cancels again what a move left queued, and forgets each once its cancel is answered.
+async fn cancel_leftovers(registry: &Registry, state: &Path, file: &mut JobFile) {
+    if file.leftovers.is_empty() {
+        return;
+    }
+    let mut kept = Vec::new();
+    for left in std::mem::take(&mut file.leftovers) {
+        let device = registry
+            .devices
+            .iter()
+            .find(|d| d.name.as_str() == left.device);
+        let gone = match device {
+            Some(d) => fleet::job::cancel(d, registry.timeouts, &left.job, &left.token)
+                .await
+                .is_ok(),
+            None => true,
+        };
+        if !gone {
+            kept.push(left);
+        }
+    }
+    file.leftovers = kept;
+    let _ = write_file(state, file);
 }
 
 async fn follow(lookup: Lookup<'_>, id: &JobId, artifacts: Option<&Path>, wait: bool) -> u8 {
@@ -371,6 +414,8 @@ async fn follow(lookup: Lookup<'_>, id: &JobId, artifacts: Option<&Path>, wait: 
         Ok(k) => k,
         Err((code, message)) => return fail(code, message),
     };
+    prune_files(&state, std::time::SystemTime::now());
+    cancel_leftovers(&registry, &state, &mut file).await;
     let timeouts = registry.timeouts;
     let info = loop {
         let device = match device_of(&registry, &file) {
@@ -387,6 +432,7 @@ async fn follow(lookup: Lookup<'_>, id: &JobId, artifacts: Option<&Path>, wait: 
         if let Err(e) = place_again(lookup, &registry, &state, &mut file).await {
             eprintln!("harness job: placing {id} again: {e}");
         }
+        cancel_leftovers(&registry, &state, &mut file).await;
         if !wait {
             let device = match device_of(&registry, &file) {
                 Ok(d) => d,
@@ -577,6 +623,7 @@ mod tests {
             kind: ResourceKind::Gpu,
             matches: Vec::new(),
             submitted_at: now - 100,
+            leftovers: Vec::new(),
         };
         let outcome = Outcome {
             tail: String::new(),
@@ -616,6 +663,63 @@ mod tests {
             "no longer than this host saw: {}",
             jobs[0].busy_s
         );
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_original_a_move_could_not_cancel_is_cancelled_again_until_it_goes() {
+        let state = std::env::temp_dir().join(format!("harness-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let timeouts = fleet::registry::Timeouts {
+            connect: std::time::Duration::from_secs(1),
+            request: std::time::Duration::from_secs(1),
+            stream_idle: std::time::Duration::from_secs(60),
+        };
+        let registry = Registry {
+            path: state.join("fleet.toml"),
+            timeouts,
+            devices: vec![Device {
+                name: "dev-down".parse().unwrap(),
+                auto: true,
+                transport: fleet::registry::Transport::Local {
+                    socket: state.join("nothing.sock"),
+                },
+            }],
+        };
+        let left = |device: &str| Leftover {
+            device: device.into(),
+            job: "j-1-00".parse().unwrap(),
+            token: "0".repeat(32).parse().unwrap(),
+        };
+        let mut file = JobFile {
+            id: "h-1-00".parse().unwrap(),
+            device: "dev-a".into(),
+            job: "j-2-00".parse().unwrap(),
+            token: "0".repeat(32).parse().unwrap(),
+            runner: "arm".parse().unwrap(),
+            params: Labels::default(),
+            commit: "a".repeat(40).parse().unwrap(),
+            deadline: 0,
+            holder: Holder {
+                boot_id: "b".parse().unwrap(),
+                pid: 1,
+                start_ticks: 1,
+                project: "repo".parse().unwrap(),
+                issue: None,
+            },
+            priority: Priority::Work,
+            key: "k".parse().unwrap(),
+            kind: ResourceKind::Gpu,
+            matches: Vec::new(),
+            submitted_at: 0,
+            leftovers: vec![left("dev-gone"), left("dev-down")],
+        };
+        cancel_leftovers(&registry, &state, &mut file).await;
+        // A device no longer in the registry has nothing left to cancel; one that did not answer
+        // is asked again next time.
+        let kept: Vec<&str> = file.leftovers.iter().map(|l| l.device.as_str()).collect();
+        assert_eq!(kept, ["dev-down"]);
+        assert_eq!(read_file(&state, &file.id).unwrap().leftovers.len(), 1);
         std::fs::remove_dir_all(&state).unwrap();
     }
 

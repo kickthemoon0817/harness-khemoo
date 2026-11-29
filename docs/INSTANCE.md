@@ -737,10 +737,12 @@ harness job cancel JOB
   that has a matching slot free: it submits it there first, with the same key, so a retried
   submit names the same job, and only then cancels it where it waited; `wait` looks every 5
   seconds. A device without the runner, or one that refuses it, leaves the job where it was,
-  untouched. If the job started where it was in the meantime, the copy is cancelled instead. For
-  the instant between the submit and the cancel both may start, and the one cancelled is stopped,
-  so a very short job can run once in full and once in part. A job nothing polls stays where it
-  was queued.
+  untouched. It looks at the job once more just before the cancel: if it has started where it
+  was, the copy is cancelled instead. One that starts in the instant between that look and the
+  cancel is stopped where it was and runs on in its copy, so the job is never stopped in both
+  places, though it may have run there in part. A cancel that fails leaves the original noted in
+  the job's file, and each later `status` or `wait` cancels it again until it goes. A job nothing
+  polls stays where it was queued. `status` and `wait` prune old job files too.
 - **Host state.** Job files and their records' markers untouched for the fourteen days records
   are kept are deleted at the next `submit`. Each job gets this host's own id, `h-<unix>-<16 hex>`, which `submit` prints
   as `job`, and is recorded in `$HARNESS_STATE/jobs/<id>.json`, mode 0600: what it asked for, so it

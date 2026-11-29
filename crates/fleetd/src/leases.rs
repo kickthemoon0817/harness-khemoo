@@ -603,7 +603,9 @@ impl Leases {
         if !job && st.waiters.iter().filter(|w| !w.job).count() >= limits.max_waiters {
             return Err(err(ErrorCode::Busy, "the device is at max_waiters"));
         }
-        if quiet {
+        // The rest keeps a client's ticks from waiting again; its jobs, bounded by the jobs'
+        // limits, queue as ever.
+        if quiet && !job {
             st.quiet_rest.retain(|_, until| *until > now);
             if st.quiet_rest.contains_key(client) {
                 return Err(err(
@@ -629,7 +631,7 @@ impl Leases {
             // From the request's first queueing, so one given up and queued again keeps its
             // bound rather than starting a fresh one.
             let quiet_wait = self.quiet_wait_of(&waiter.spec);
-            if since + quiet_wait <= now {
+            if !job && since + quiet_wait <= now {
                 rest(&mut st, client.to_owned(), now + quiet_wait);
                 return Err(err(
                     ErrorCode::Busy,
@@ -670,7 +672,7 @@ impl Leases {
         // while that work held it up rests, as one turned away does, so giving up and queueing
         // again cannot keep the work off for longer.
         if waiter.spec.kind == fleet_proto::ResourceKind::Quiet {
-            if waiter.blocked_since.is_some() {
+            if waiter.blocked_since.is_some() && !waiter.job {
                 let quiet_wait = self.quiet_wait_of(&waiter.spec);
                 rest(&mut st, waiter.client.clone(), now + quiet_wait);
             }
@@ -935,7 +937,9 @@ impl Leases {
         st.waiters = kept;
         if !late.is_empty() {
             for w in late {
-                rest(st, w.client.clone(), now + quiet_wait(&w));
+                if !w.job {
+                    rest(st, w.client.clone(), now + quiet_wait(&w));
+                }
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(&w.client)
