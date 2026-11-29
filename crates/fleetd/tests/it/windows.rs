@@ -244,42 +244,56 @@ async fn the_agent_gets_the_sandbox_environment_only() {
     running.shutdown().await;
 }
 
-/// An agent that starts a child of its own, writes the child's pid to `child.pid` in its
-/// workdir, and waits for it.
+/// An agent, cmd, that starts a child of its own, ping, which runs for two minutes.
 fn spawner(root: &Path, extra: &str) -> String {
     adapter(
         "spawner",
-        &system32(r"WindowsPowerShell\v1.0\powershell.exe"),
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1' \
-             -PassThru -WindowStyle Hidden; Set-Content -Path child.pid -Value $p.Id; \
-             Wait-Process -Id $p.Id",
-        ],
+        &system32("cmd.exe"),
+        &["/d", "/c", "ping -n 120 127.0.0.1 >NUL"],
         root,
         extra,
     )
 }
 
-async fn child_of(root: &Path) -> u32 {
-    let pid_file = root.join("child.pid");
-    eventually("the agent's child", || pid_file.is_file()).await;
-    let mut pid = None;
-    eventually("the child's pid", || {
-        pid = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        pid.is_some()
+/// The session's pid, its gate's.
+async fn pid_of<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut Connection<T>, session: &str) -> u32 {
+    let ResponseBody::Sessions { sessions, .. } = ask(conn, 3, json!({"op": "sessions"})).await
+    else {
+        panic!("expected sessions");
+    };
+    sessions
+        .iter()
+        .find(|s| s.id.as_str() == session)
+        .and_then(|s| s.pid)
+        .expect("the session runs")
+}
+
+/// A process `gate` started, two generations down: the agent's own child, with its creation
+/// time.
+async fn grandchild_of(gate: u32) -> (u32, u64) {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut found = None;
+    eventually("the agent's child", || {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let parent_of = |pid: &sysinfo::Pid| sys.process(*pid).and_then(sysinfo::Process::parent);
+        found = sys
+            .processes()
+            .iter()
+            .find(|(pid, _)| {
+                parent_of(pid)
+                    .and_then(|agent| parent_of(&agent))
+                    .is_some_and(|g| g.as_u32() == gate)
+            })
+            .map(|(pid, p)| (pid.as_u32(), p.start_time()));
+        found.is_some()
     })
     .await;
-    let pid = pid.unwrap();
-    assert!(
-        fleet_win::identity::start_time(pid).is_some(),
-        "the child runs"
-    );
-    pid
+    found.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -294,8 +308,11 @@ async fn a_cancel_ends_everything_the_agent_started() {
     )
     .await
     .unwrap();
-    let child = child_of(&root).await;
-    let start = fleet_win::identity::start_time(child).unwrap();
+    let (child, start) = grandchild_of(pid_of(&mut conn, &session).await).await;
+    assert!(
+        fleet_win::identity::alive(child, start),
+        "the agent's child runs"
+    );
     let body = ask(&mut conn, 2, json!({"op": "cancel", "session": session})).await;
     assert!(matches!(body, ResponseBody::Cancelled { .. }), "{body:?}");
     let (_, state) = wait(&mut conn, &session).await;
@@ -311,7 +328,7 @@ async fn a_cancel_ends_everything_the_agent_started() {
 async fn a_timeout_ends_the_job() {
     let dir = TempDir::new();
     let root = dir.mkdir("work");
-    let running = start(&config(&dir, &spawner(&root, "timeout_s = 15"))).await;
+    let running = start(&config(&dir, &spawner(&root, "timeout_s = 5"))).await;
     let mut conn = connect(&running, Role::Dispatch).await;
     let session = dispatch(
         &mut conn,
@@ -319,8 +336,7 @@ async fn a_timeout_ends_the_job() {
     )
     .await
     .unwrap();
-    let child = child_of(&root).await;
-    let start = fleet_win::identity::start_time(child).unwrap();
+    let (child, start) = grandchild_of(pid_of(&mut conn, &session).await).await;
     let (_, state) = wait(&mut conn, &session).await;
     assert_eq!(state, SessionState::TimedOut {});
     eventually("the agent's child to end with its job", || {
