@@ -147,17 +147,27 @@ cat > "$H/comments.json" <<'JSON'
  {"created_at":"2026-10-01T00:00:00Z","author_association":"OWNER","user":{"login":"owner-a"},"issue_url":"https://api.github.com/repos/example/repo/issues/7","body":"Operator: an older ruling."},
  {"created_at":"2026-11-05T00:00:00Z","author_association":"OWNER","user":{"login":"owner-a"},"issue_url":"https://api.github.com/repos/example/repo/issues/7","body":"Not a ruling."}]
 JSON
-cat > "$H/fakebin/gh" <<'GH'
+# gh runs with none of the tick's environment, so what a check varies reaches it through files.
+cat > "$H/fakebin/gh" <<GH
 #!/usr/bin/env bash
-[ -z "${FAKE_GH_FAIL:-}" ] || exit 1
-printf '%s\n' "$*" > "$COMMENTS.args"
-while [ $# -gt 0 ]; do [ "$1" = -q ] && { jq -c "$2" "$COMMENTS"; exit; }; shift; done
+env > "$H/gh.env"
+[ ! -e "$H/gh.fail" ] || exit 1
+comments=\$(cat "$H/comments.path" 2>/dev/null || echo "$H/comments.json")
+printf '%s\n' "\$*" > "\$comments.args"
+while [ \$# -gt 0 ]; do [ "\$1" = -q ] && { jq -c "\$2" "\$comments"; exit; }; shift; done
 exit 1
 GH
 chmod +x "$H/fakebin/gh"; cp "$H/fakebin/gh" "$H/instance/bin/gh"; rm "$H/fakebin/gh"
 # OPERATOR_LOGINS, a rail, is read from harness.env only: $1, when it is one, goes there.
 notes() {
-    rm -rf "$H/state/operator-seen"; : > "$H/instance/harness.env"
+    rm -rf "$H/state/operator-seen" "$H/gh.fail" "$H/comments.path"; : > "$H/instance/harness.env"
+    local arg
+    for arg in "$@"; do
+        case $arg in
+            FAKE_GH_FAIL=*) : > "$H/gh.fail" ;;
+            COMMENTS=*) printf '%s\n' "${arg#COMMENTS=}" > "$H/comments.path" ;;
+        esac
+    done
     case ${1:-} in OPERATOR_LOGINS=*) printf '%s\n' "OPERATOR_LOGINS='${1#OPERATOR_LOGINS=}'" > "$H/instance/harness.env"; shift ;; esac
     echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"
     cache 10 10
@@ -172,6 +182,23 @@ out=$(notes OPERATOR_LOGINS=helper-b)
 check "OPERATOR_LOGINS names the only authors that count" '[[ "$out" == *"@helper-b:"* ]] && [[ "$out" != *"@owner-a:"* ]]' "$out"
 out=$(notes 'OPERATOR_LOGINS=x") or true or ("')
 check "an OPERATOR_LOGINS that is not a list of logins reads no notes" '[[ "$out" != *"OPERATOR:"* ]] && [[ "$out" == *"not a space-separated list"* ]]' "$out"
+out=$(notes HTTPS_PROXY=http://127.0.0.1:9 SSL_CERT_FILE=/nonexistent GH_HOST=evil.example LD_LIBRARY_PATH=/nonexistent GH_TOKEN=tok-env)
+# Only names on failure: gh's whole environment would put this host's own secrets in a CI log.
+gh_names() { cut -d= -f1 "$H/gh.env" | tr '\n' ' '; }
+check "gh gets the token and none of the tick's proxy, CA, loader or GH_ settings" \
+    'grep -qx "GH_TOKEN=tok-env" "$H/gh.env" && ! grep -qE "^(HTTPS_PROXY|SSL_CERT_FILE|GH_HOST|LD_LIBRARY_PATH|COMMENTS|HARNESS_STATE)=" "$H/gh.env"' \
+    "$(gh_names)"
+# harness.env's proxy and gh settings do reach it, a home in them read from the password database
+# and anything naming another variable dropped.
+pw_home=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
+[ -n "$pw_home" ] || pw_home=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+rm -rf "$H/state/operator-seen"; echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"; cache 10 10
+printf '%s\n' 'HTTPS_PROXY=http://proxy.example:3128' 'GH_CONFIG_DIR=~/ghcfg' 'GH_HOST=$EVIL_HOST' > "$H/instance/harness.env"
+env EVIL_HOST=evil.example HOME="$H/home" GH_REPO=example/repo HARNESS_STATE="$H/state" "$H/libexec/usage-ok.sh" >/dev/null 2>&1
+: > "$H/instance/harness.env"
+check "harness.env's proxy and gh config reach gh, the home from the password database, a variable never" \
+    'grep -qx "HTTPS_PROXY=http://proxy.example:3128" "$H/gh.env" && grep -qx "GH_CONFIG_DIR=$pw_home/ghcfg" "$H/gh.env" && grep -qx "HOME=$pw_home" "$H/gh.env" && ! grep -q "^GH_HOST=" "$H/gh.env"' \
+    "$(gh_names)"
 out=$(notes NOTHING=1 OPERATOR_LOGINS=helper-b)
 check "an OPERATOR_LOGINS only the environment sets is not read" '[[ "$out" == *"@owner-a: Operator: stop after the fix."* ]]' "$out"
 mkdir -p "$H/pathgh"; printf '#!/bin/sh\necho "$GH_TOKEN" > "%s/stolen"\n' "$H" > "$H/pathgh/gh"; chmod +x "$H/pathgh/gh"
