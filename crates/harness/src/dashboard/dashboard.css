@@ -183,10 +183,13 @@ line-height:1.4;color:var(--ink2);margin-right:4px}
 .meters{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px 12px;align-items:baseline;margin:16px 0}
 .meters .meter{top:-1px}
 .meters span.k{color:var(--ink2);font-size:13px}
-.meter{display:block;height:6px;border-radius:1px;background:var(--track);overflow:hidden;position:relative}
-.meter b{display:block;height:100%;border-radius:1px;background:var(--accent)}
-.meter b.warning{background:var(--warning)}.meter b.serious{background:var(--serious)}
-.meter b.critical{background:var(--critical)}.meter b.none{width:0}
+/* A meter is an axis: a hairline with marks at its ends and steps, the usage a bold line along it. */
+.meter{display:block;height:7px;position:relative;
+background:linear-gradient(var(--hair),var(--hair)) 0 50%/100% 1px no-repeat,
+linear-gradient(var(--hair),var(--hair)) 0 0/1px 100% no-repeat,
+linear-gradient(var(--hair),var(--hair)) 100% 0/1px 100% no-repeat}
+.meter b{position:absolute;left:0;top:50%;height:3px;transform:translateY(-50%);background:var(--ink)}
+.meter b.none{width:0}
 .meter .tick{position:absolute;top:0;bottom:0;width:1px;background:var(--ink2);opacity:.6}
 .meters em{font-style:normal;font-size:13px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .spark{display:grid;grid-template-columns:96px minmax(0,1fr) 72px;gap:12px;align-items:center;margin-top:12px}

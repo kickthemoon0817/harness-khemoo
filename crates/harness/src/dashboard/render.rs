@@ -706,12 +706,6 @@ fn usage_block(usage: &Value) -> (String, String) {
                 .filter_map(Value::as_f64)
                 .collect();
             let used = window["used_pct"].as_f64().unwrap_or(0.0);
-            let severity = match steps.as_slice() {
-                [_, _, none] if used >= *none => "critical",
-                [_, one, _] if used >= *one => "serious",
-                [half, _, _] if used >= *half => "warning",
-                _ => "",
-            };
             let ticks: String = steps
                 .iter()
                 .map(|step| format!(r#"<span class="tick" style="left:{step:.0}%"></span>"#))
@@ -731,12 +725,11 @@ fn usage_block(usage: &Value) -> (String, String) {
                 uses,
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter" title="steps {steps} %"><b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="meter" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
                 label = escape(&label),
                 steps = step_text.join(", "),
-                severity = severity,
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
@@ -779,33 +772,16 @@ fn usage_block(usage: &Value) -> (String, String) {
     )
 }
 
-pub(super) fn meter_row(
-    label: &str,
-    value: &Value,
-    total: &Value,
-    text: &str,
-    severity_at: (f64, f64, f64),
-) -> String {
+pub(super) fn meter_row(label: &str, value: &Value, total: &Value, text: &str) -> String {
     let fraction = match (value.as_f64(), total.as_f64().filter(|total| *total != 0.0)) {
         (Some(value), Some(total)) => Some(value / total),
         _ => None,
     };
     let bar = match fraction {
-        Some(fraction) => {
-            let severity = if fraction >= severity_at.2 {
-                "critical"
-            } else if fraction >= severity_at.1 {
-                "serious"
-            } else if fraction >= severity_at.0 {
-                "warning"
-            } else {
-                ""
-            };
-            format!(
-                r#"<b class="{severity}" style="width:{:.1}%"></b>"#,
-                (fraction * 100.0).clamp(0.0, 100.0)
-            )
-        }
+        Some(fraction) => format!(
+            r#"<b style="width:{:.1}%"></b>"#,
+            (fraction * 100.0).clamp(0.0, 100.0)
+        ),
         None => r#"<b class="none"></b>"#.to_owned(),
     };
     format!(r#"<span class="k">{label}</span><span class="meter">{bar}</span><em>{text}</em>"#)
@@ -865,7 +841,6 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
             &gpu["util_pct"],
             &Value::from(100.0),
             &percent(&gpu["util_pct"]),
-            (2.0, 2.0, 2.0),
         ));
         meters.push_str(&meter_row(
             "Dev mem",
@@ -876,7 +851,6 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
                 gb(&gpu["mem_used_mb"]),
                 gb(&gpu["mem_total_mb"])
             ),
-            (0.85, 0.93, 0.98),
         ));
     }
     let meters = if meters.is_empty() {
@@ -1830,7 +1804,6 @@ fn records_panel(snapshot: &Value) -> String {
                 &busy,
                 &Value::from(most),
                 &duration(&busy),
-                (f64::INFINITY, f64::INFINITY, f64::INFINITY),
             )
         })
         .collect();
@@ -2848,9 +2821,9 @@ mod tests {
             r#"<tr><td>arm</td><td class="num">2</td><td>30s</td><td>10m</td></tr>"#,
             "<span><b>2</b> asked</span><span>mean wait <b>5m</b></span><span><b>1</b> got none</span>",
             "<h3>Last 7 days ",
-            r#"<span class="k">11-29</span><span class="meter"><b class="" style="width:100.0%"></b></span><em>1h00m</em>"#,
-            r#"<span class="k">11-28</span><span class="meter"><b class="" style="width:50.0%"></b></span><em>30m</em>"#,
-            r#"<span class="k">11-23</span><span class="meter"><b class="" style="width:0.0%"></b></span><em>0s</em>"#,
+            r#"<span class="k">11-29</span><span class="meter"><b style="width:100.0%"></b></span><em>1h00m</em>"#,
+            r#"<span class="k">11-28</span><span class="meter"><b style="width:50.0%"></b></span><em>30m</em>"#,
+            r#"<span class="k">11-23</span><span class="meter"><b style="width:0.0%"></b></span><em>0s</em>"#,
         ] {
             assert!(panel.contains(text), "{text}\n{panel}");
         }
