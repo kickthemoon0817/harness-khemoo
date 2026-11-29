@@ -62,10 +62,9 @@ main,.side:hover~main,.side:focus-within~main{transform:none;transition:none}}
 html.views .view:not(.current){display:none}
 html.views .view+.view{margin-top:0}
 header{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
-.masthead{display:flex;justify-content:flex-end;align-items:center;gap:12px;min-height:24px;font-size:13px}
+.masthead{display:flex;justify-content:flex-end;align-items:baseline;gap:12px;min-height:24px;font-size:13px}
 .masthead>*{min-width:0}
 .state{position:relative;padding:6px;margin:-6px}
-.state i{margin:0;align-self:center}
 .state::after{content:attr(data-label);position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);
 padding:3px 8px;border-radius:6px;background:var(--raised);color:var(--ink);font-size:12px;white-space:nowrap;
 box-shadow:0 0 0 1px var(--hair),0 4px 12px rgba(0,0,0,.08);opacity:0;pointer-events:none;
@@ -87,10 +86,11 @@ background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' wid
 .figure .v{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
 .figure .meter{width:168px;max-width:100%;margin-top:4px}
 /* One row per window; the rows share columns, so an account's bars line up under each other. */
-.figure .uses{display:grid;grid-template-columns:auto 140px auto auto;gap:10px 12px;align-items:center;margin-top:4px}
+.figure .uses{display:grid;grid-template-columns:auto 140px auto auto;gap:10px 12px;align-items:baseline;margin-top:4px}
 .figure .uses>div{display:contents}
 .figure .uses .w{font-size:12px;color:var(--ink2)}
-.figure .uses .meter{width:100%;margin:0}
+/* A bar on the baseline sits like an empty icon; lifted 1px, its middle meets its label's. */
+.figure .uses .meter{width:100%;margin:0;top:-1px}
 .figure .uses .v{font-size:17px;line-height:1.2;letter-spacing:-.01em;text-align:right}
 .figure .uses .note{font-size:12px;white-space:nowrap}
 .figure .note{font-size:13px}
@@ -130,7 +130,9 @@ th:first-child,td:first-child{padding-left:0}
 tr:last-child td{border-bottom:0}
 tr.dim td{color:var(--ink2)}
 .pill{display:inline-flex;align-items:baseline;gap:6px;font-size:13px;line-height:1.3;color:var(--ink);max-width:100%}
-.pill i{width:8px;height:8px;border-radius:50%;background:var(--idle);flex:none;align-self:flex-start;margin-top:.3em}
+/* An empty icon's baseline is its bottom edge, so baseline alignment centres an 8px icon 4px above the
+   text's baseline, between its x-height and cap height, where the eye reads the middle of a line. */
+.pill i{width:8px;height:8px;border-radius:50%;background:var(--idle);flex:none}
 .pill.good i{background:var(--good)}.pill.info i{background:var(--accent)}
 .pill.warning i{background:var(--warning);border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
 .pill.serious i{background:var(--serious);border-radius:1px;transform:rotate(45deg) scale(.85)}
@@ -142,7 +144,8 @@ line-height:1.4;color:var(--ink2);margin-right:4px}
 .card-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-bottom:4px}
 .card-head b{font-size:17px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pills{display:flex;gap:4px 12px;flex-wrap:wrap;justify-content:flex-end}
-.meters{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px 12px;align-items:center;margin:16px 0}
+.meters{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px 12px;align-items:baseline;margin:16px 0}
+.meters .meter{top:-1px}
 .meters span.k{color:var(--ink2);font-size:13px}
 .meter{display:block;height:6px;border-radius:3px;background:var(--track);overflow:hidden;position:relative}
 .meter b{display:block;height:100%;border-radius:3px;background:var(--accent)}
