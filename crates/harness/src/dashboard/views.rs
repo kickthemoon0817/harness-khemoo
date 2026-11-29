@@ -89,12 +89,14 @@ fn stamp_iso(stamp: &str) -> Option<String> {
 }
 
 /// A tick log's trailer, `[tick.sh] exit=<rc> duration=<n>s agent=<seat> model=<model>`, as its
-/// fields; none while the tick runs.
+/// fields; none while the tick runs. A retry appends its attempt to the same log after the failed
+/// one's trailer, so only a trailer that ends the log ends the tick.
 fn trailer(text: &str) -> Option<HashMap<&str, &str>> {
     let line = text
         .lines()
         .rev()
-        .find(|line| line.starts_with("[tick.sh] exit="))?;
+        .find(|line| !line.trim().is_empty())
+        .filter(|line| line.starts_with("[tick.sh] exit="))?;
     Some(
         line.trim_start_matches("[tick.sh] ")
             .split_whitespace()
@@ -106,7 +108,7 @@ fn trailer(text: &str) -> Option<HashMap<&str, &str>> {
 impl Collector {
     /// The slots whose newest tick ended with a non-zero exit within the history window: a slot
     /// that ran a good tick since, or runs one now, needs nothing.
-    pub fn failed_ticks(&self, now: f64) -> Vec<Value> {
+    pub fn failed_ticks(&self, now: f64, live_slots: &[i64]) -> Vec<Value> {
         let logs = self.config.state_dir().join("logs");
         let Ok(entries) = std::fs::read_dir(&logs) else {
             return Vec::new();
@@ -131,7 +133,11 @@ impl Collector {
             else {
                 continue;
             };
-            if seen.iter().any(|known| known == slot) {
+            if seen.iter().any(|known| known == slot)
+                || slot
+                    .parse()
+                    .is_ok_and(|slot: i64| live_slots.contains(&slot))
+            {
                 continue;
             }
             seen.push(slot.to_owned());

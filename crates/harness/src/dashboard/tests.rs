@@ -3722,3 +3722,32 @@ fn fleet_leases_and_jobs_come_from_their_commands_and_the_job_files_without_thei
     }
     assert!(!rendered.contains("<img src=x>") && !rendered.contains("<b>disk"));
 }
+
+#[test]
+fn a_slot_retrying_after_a_failed_attempt_or_running_a_tick_is_no_failed_tick() {
+    let directory = TempDir::new();
+    let home = directory.path();
+    let logs = home.join("state/logs");
+    std::fs::create_dir_all(&logs).ok();
+    std::fs::write(
+        logs.join("tick-20261126T010000Z-slot1.log"),
+        "limit hit\n[tick.sh] exit=1 duration=20s agent=claude model=opus\nretry on codex: working...\n",
+    )
+    .ok();
+    std::fs::write(
+        logs.join("tick-20261126T010000Z-slot2.log"),
+        "[tick.sh] exit=1 duration=20s agent=claude model=opus\n\n",
+    )
+    .ok();
+    let collector = bare_collector(home, |_| {});
+    assert_eq!(collector.snapshot()["failed_ticks"][0]["slot"], "2");
+    let slots = |live: &[i64]| -> Vec<Value> {
+        collector
+            .failed_ticks(PINNED_EPOCH, live)
+            .iter()
+            .map(|tick| tick["slot"].clone())
+            .collect()
+    };
+    assert_eq!(slots(&[]), [json!("2")], "a retry runs on slot 1");
+    assert!(slots(&[2]).is_empty(), "slot 2 runs a tick again");
+}

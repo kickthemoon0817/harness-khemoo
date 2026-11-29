@@ -341,7 +341,8 @@ impl Collector {
         if let Some(hold) = super::views::hold_of(&state_dir) {
             snapshot["hold"] = Value::String(hold);
         }
-        let failed_ticks = self.failed_ticks(now);
+        let live_slots: Vec<i64> = ticks.iter().filter_map(|tick| tick.slot).collect();
+        let failed_ticks = self.failed_ticks(now, &live_slots);
         if !failed_ticks.is_empty() {
             snapshot["failed_ticks"] = Value::Array(failed_ticks);
         }
