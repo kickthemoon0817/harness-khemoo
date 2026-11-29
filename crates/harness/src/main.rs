@@ -34,6 +34,9 @@ enum Command {
     /// Run a command under a lease on a fleet resource, for the tick this runs under.
     #[cfg(unix)]
     Lease(harness::lease::Args),
+    /// Queue fixed work on a fleet device's runner for the tick this runs under, and follow it.
+    #[cfg(unix)]
+    Job(harness::job::Args),
     /// Print this host's OS family, architecture and the capabilities the harness relies on.
     Platform(harness::platform::Args),
     /// Claim an issue for the caller's tick, give it up, or say who holds it.
@@ -86,6 +89,8 @@ fn main() -> ExitCode {
         Command::Operator(args) => harness::operator::run(&args),
         #[cfg(unix)]
         Command::Lease(args) => harness::lease::run(&args),
+        #[cfg(unix)]
+        Command::Job(args) => harness::job::run(&args),
         Command::Platform(args) => harness::platform::run(&args),
         Command::Claim(args) => harness::claim::claim(&args),
         Command::MergeLock(args) => harness::claim::merge_lock(&args),

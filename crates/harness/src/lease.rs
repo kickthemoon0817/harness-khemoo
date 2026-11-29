@@ -47,13 +47,15 @@ const KEEP_POLL: Duration = Duration::from_millis(200);
 /// How long the keeper waits to be told the device has its group, past any renewal's time.
 const KEEP_GO_WAIT: Duration = Duration::from_secs(120);
 
-/// What the holder's identity comes from: harness.env first, so a tick cannot pick its state
-/// directory or repository, and with it its slot record and project, from its environment.
-const IDENTITY_KEYS: [&str; 3] = ["HARNESS_STATE", "GH_REPO", "TARGET_REPO"];
+/// What the holder's identity and the fleet's caps come from: harness.env first, so a tick
+/// cannot pick its state directory or repository, and with them its slot record and project,
+/// nor lift `QUIET_HOSTS_MAX`, from its environment.
+pub(crate) const IDENTITY_KEYS: [&str; 4] =
+    ["HARNESS_STATE", "GH_REPO", "TARGET_REPO", "QUIET_HOSTS_MAX"];
 
 /// The keys read, the identity keys from harness.env first, the rest from the environment
 /// first.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 9] = [
     "HARNESS_STATE",
     "GH_REPO",
     "TARGET_REPO",
@@ -62,6 +64,7 @@ const KEYS: [&str; 8] = [
     "LONG_LABEL",
     "FLEET_CONFIG",
     "LEASE_WAIT_S",
+    "QUIET_HOSTS_MAX",
 ];
 
 #[derive(clap::Args)]
@@ -163,11 +166,11 @@ pub fn run(args: &Args) -> ExitCode {
     ExitCode::from(code)
 }
 
-type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// A key from harness.env for the identity keys, else the environment, and the other way
 /// round for the rest; empty counts as unset.
-fn config_lookup() -> impl Fn(&str) -> Option<String> {
+pub(crate) fn config_lookup() -> impl Fn(&str) -> Option<String> {
     let config = crate::config::Config::load(|key| KEYS.contains(&key)).ok();
     move |key: &str| {
         let from_env = || crate::config::env_nonempty(key);
@@ -180,7 +183,7 @@ fn config_lookup() -> impl Fn(&str) -> Option<String> {
     }
 }
 
-fn state_dir(lookup: Lookup<'_>) -> Option<PathBuf> {
+pub(crate) fn state_dir(lookup: Lookup<'_>) -> Option<PathBuf> {
     lookup("HARNESS_STATE")
         .map(PathBuf::from)
         .or_else(|| harness_home().map(|h| h.join("state")))
@@ -203,7 +206,7 @@ fn os_env(k: &str) -> Option<OsString> {
 }
 
 /// The devices: fleet.toml when there is one, else this host's fleetd.
-fn registry(lookup: Lookup<'_>) -> Result<Registry, String> {
+pub(crate) fn registry(lookup: Lookup<'_>) -> Result<Registry, String> {
     let env = |k: &str| match k {
         "FLEET_CONFIG" => lookup(k).map(OsString::from),
         _ => os_env(k),
@@ -214,58 +217,92 @@ fn registry(lookup: Lookup<'_>) -> Result<Registry, String> {
     }
 }
 
-async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
+/// The tick a lease or job is for, from its own record: never what the tick says.
+pub(crate) struct Identity {
+    pub state: PathBuf,
+    pub tick: Enclosing,
+    pub registry: Registry,
+    pub holder: Holder,
+    pub priority: Priority,
+    pub issue: Option<u64>,
+    pub key: fleet_proto::IdempotencyKey,
+}
+
+/// The identity of the tick this runs under, or the exit code and message that refuse it.
+pub(crate) async fn identity(lookup: Lookup<'_>) -> Result<Identity, (u8, String)> {
     let Some(state) = state_dir(lookup) else {
-        return fail(EXIT_USAGE, "no state directory: set HARNESS_STATE");
+        return Err((EXIT_USAGE, "no state directory: set HARNESS_STATE".into()));
     };
-    // What earlier commands left under leases whose renewer died goes first.
-    release_gone(&state, registry(lookup).ok().as_ref()).await;
     let session_tick = os_env("FLEET_SESSION_TICK").map(PathBuf::from);
     let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get().unsigned_abs());
     let tick = match ticks::enclosing(&state, session_tick.as_deref(), parent) {
         Ok(Some(tick)) => tick,
         Ok(None) => {
-            return fail(
+            return Err((
                 EXIT_USAGE,
-                "no tick above this shell: a slot file or FLEET_SESSION_TICK records none; leases are taken for a tick only",
-            );
+                "no tick above this shell: a slot file or FLEET_SESSION_TICK records none; leases and jobs are taken for a tick only".into(),
+            ));
         }
-        Err(e) => return fail(EXIT_USAGE, format!("reading the tick's record: {e}")),
+        Err(e) => return Err((EXIT_USAGE, format!("reading the tick's record: {e}"))),
     };
-    let registry = match registry(lookup) {
-        Ok(r) => r,
-        Err(e) => return fail(EXIT_USAGE, e),
-    };
+    let registry = registry(lookup).map_err(|e| (EXIT_USAGE, e))?;
     let Some(project) = project(lookup) else {
-        return fail(
+        return Err((
             EXIT_USAGE,
-            "no project: neither GH_REPO nor TARGET_REPO names one",
-        );
+            "no project: neither GH_REPO nor TARGET_REPO names one".into(),
+        ));
     };
     let priority = match tick.kind {
         Some(Kind::Landing) => Priority::Landing,
         Some(Kind::Lane) => Priority::Lane,
         Some(Kind::Work) => Priority::Work,
-        Some(Kind::Supervisor) => return fail(EXIT_USAGE, "the supervisor takes no leases"),
+        Some(Kind::Supervisor) => {
+            return Err((EXIT_USAGE, "the supervisor takes no leases nor jobs".into()));
+        }
         None => session_priority(&registry, &tick).await,
     };
     let issue = claimed_issue(&state, tick.pid);
     let holder = Holder {
-        boot_id: match tick.boot_id.parse() {
-            Ok(b) => b,
-            Err(e) => return fail(EXIT_USAGE, format!("the tick's boot id: {e}")),
-        },
+        boot_id: tick
+            .boot_id
+            .parse()
+            .map_err(|e| (EXIT_USAGE, format!("the tick's boot id: {e}")))?,
         pid: tick.pid,
         start_ticks: tick.start_ticks,
         project,
         issue,
     };
-    let Some(random) = random_hex() else {
-        return fail(EXIT_FAILED, "the OS random source failed");
-    };
-    let key = match format!("{}:{random}", holder.tick()).parse() {
-        Ok(k) => k,
-        Err(e) => return fail(EXIT_FAILED, format!("the request key: {e}")),
+    let random = random_hex().ok_or((EXIT_FAILED, "the OS random source failed".to_owned()))?;
+    let key = format!("{}:{random}", holder.tick())
+        .parse()
+        .map_err(|e| (EXIT_FAILED, format!("the request key: {e}")))?;
+    Ok(Identity {
+        state,
+        tick,
+        registry,
+        holder,
+        priority,
+        issue,
+        key,
+    })
+}
+
+async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
+    if let Some(state) = state_dir(lookup) {
+        // What earlier commands left under leases whose renewer died goes first.
+        release_gone(&state, registry(lookup).ok().as_ref()).await;
+    }
+    let Identity {
+        state,
+        tick,
+        registry,
+        holder,
+        priority,
+        issue,
+        key,
+    } = match identity(lookup).await {
+        Ok(id) => id,
+        Err((code, message)) => return fail(code, message),
     };
     let want = Want {
         kind: ask.kind,
@@ -274,11 +311,28 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         priority,
         key,
         wait: ask.wait,
+        quiet_hosts_max: lookup("QUIET_HOSTS_MAX").and_then(|v| v.trim().parse().ok()),
     };
     let devices: Vec<&fleet::registry::Device> = registry.devices.iter().collect();
+    let asked = std::time::Instant::now();
+    let kept = |of, held: Option<&Held<'_>>, busy_s| crate::records::Record {
+        at: crate::records::now(),
+        of,
+        kind: ask.kind.to_string(),
+        device: held.map(|h| h.device.name.to_string()),
+        resource: held.map(|h| h.grant.resource.to_string()),
+        runner: None,
+        project: want.holder.project.to_string(),
+        issue,
+        wait_s: 0,
+        busy_s,
+    };
     let held = match fleet::lease::acquire(&devices, registry.timeouts, &want).await {
         Ok(held) => held,
         Err(e) if e.code == ErrorCode::Busy => {
+            let mut unserved = kept(crate::records::Of::Unserved, None, 0);
+            unserved.wait_s = asked.elapsed().as_secs();
+            crate::records::append(&state, &unserved);
             let noted = match (lookup("GH_REPO"), issue) {
                 (Some(repo), Some(n)) => note_waiting(&repo, n, tick.pid, ask.kind),
                 _ => false,
@@ -341,7 +395,14 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
             ),
         );
     }
-    run_held(held, registry.timeouts, cmd, &holder_dir, record).await
+    let mut lease = kept(crate::records::Of::Lease, Some(&held), 0);
+    lease.wait_s = asked.elapsed().as_secs();
+    let started = std::time::Instant::now();
+    let code = run_held(held, registry.timeouts, cmd, &holder_dir, record).await;
+    lease.at = crate::records::now();
+    lease.busy_s = started.elapsed().as_secs();
+    crate::records::append(&state, &lease);
+    code
 }
 
 async fn run_held(
@@ -873,7 +934,7 @@ fn has_label(repo: &str, issue: u64, label: &str) -> bool {
 
 /// Eight bytes from the OS's random source, as hex; `None` when it fails, since a key of
 /// zeros would name every other failed request's lease too.
-fn random_hex() -> Option<String> {
+pub(crate) fn random_hex() -> Option<String> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).ok()?;
     Some(bytes.iter().fold(String::new(), |mut out, b| {

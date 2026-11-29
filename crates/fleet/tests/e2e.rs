@@ -631,6 +631,7 @@ fn want(pid: u32, key: &str, wait: Duration) -> fleet::lease::Want {
         priority: fleet_proto::Priority::Work,
         key: key.parse().unwrap(),
         wait,
+        quiet_hosts_max: None,
     }
 }
 
@@ -874,12 +875,31 @@ async fn a_revision_2_hub_works_with_revision_0_and_1_devices() {
         );
     }
 
+    let records = json(&run_fleet(&config, &["records", "--json"], b"", &[]).await);
+    for d in 0..2 {
+        assert_eq!(
+            records["devices"][d]["error"]["code"], "not_supported",
+            "{records}"
+        );
+    }
+    assert_eq!(records["devices"][2]["ok"], true, "{records}");
+
     let reg = registry(&config);
     let devices: Vec<_> = reg.devices.iter().collect();
     let held = fleet::lease::acquire(&devices, reg.timeouts, &want(100, "k1", Duration::ZERO))
         .await
         .unwrap();
     assert_eq!(held.device.name.as_str(), "new");
+    // A job passes over the devices that have none, and fails cleanly with none to go to.
+    let refused = fleet::job::submit(
+        &devices,
+        reg.timeouts,
+        &job_want("arm", &"a".repeat(40), "j1"),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refused.code.as_str(), "not_supported", "{refused:?}");
     drop(daemons);
 }
 
@@ -1107,4 +1127,372 @@ async fn hold_each<'a>(
         );
     }
     held
+}
+
+// ---- jobs and records ----
+
+fn job_want(runner: &str, commit: &str, key: &str) -> fleet::job::JobWant {
+    let w = want(100, key, Duration::ZERO);
+    fleet::job::JobWant {
+        runner: runner.parse().unwrap(),
+        params: fleet_proto::Labels::try_from(std::collections::BTreeMap::from([(
+            "arm".to_owned(),
+            "identity-1".to_owned(),
+        )]))
+        .unwrap(),
+        commit: commit.parse().unwrap(),
+        deadline: now() + 600,
+        holder: w.holder,
+        priority: w.priority,
+        key: w.key,
+        kind: fleet_proto::ResourceKind::Gpu,
+        matches: Vec::new(),
+        quiet_hosts_max: None,
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A repository whose one commit holds `run.sh`, which holds its slot a while, prints its
+/// argument and the card it was given, and leaves an artifact.
+fn job_repo(dir: &Path) -> (PathBuf, String) {
+    let repo = dir.join("src");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("run.sh"),
+        "[ \"$1\" = slow ] && sleep 20\nsleep 2\necho \"ran $1 on card $CUDA_VISIBLE_DEVICES\"\nprintf ok > \"$FLEET_JOB_ARTIFACTS/out.txt\"\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "run.sh"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    (repo, commit)
+}
+
+fn git_path() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|g| g.is_file())
+        .unwrap()
+}
+
+fn card_and_runner(repo: &Path, root: &Path) -> String {
+    format!(
+        "\n[metrics]\nsample_interval_s = 1\n\n[resources.gpu0]\nkind = \"gpu\"\n\
+         grant_env = {{ CUDA_VISIBLE_DEVICES = \"{{slot}}\" }}\n\n[runners.arm]\nkind = \"gpu\"\n\
+         exe = \"/bin/sh\"\nargs = [\"run.sh\", \"{{arm}}\"]\nparams = [\"arm\"]\nrepo = \"{}\"\n\
+         workdir_root = \"{}\"\ngit = \"{}\"\n",
+        repo.display(),
+        root.display(),
+        git_path().display()
+    )
+}
+
+/// Two issues' jobs run on two cards at once, each placed where a slot was free, and each
+/// comes back with its output, its artifact and its record.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_jobs_go_to_two_free_cards_and_come_back_with_their_results() {
+    let dir = TempDir::new();
+    let (repo, commit) = job_repo(dir.path());
+    let mut daemons = Vec::new();
+    let mut text = String::new();
+    for name in ["a", "b"] {
+        let root = dir.join(format!("jobs-{name}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let d = Daemon::start_with(
+            &dir.join(name),
+            &format!("dev-{name}"),
+            1,
+            None,
+            &card_and_runner(&repo, &root),
+            fleetd_bin(),
+        )
+        .await;
+        text += &local(name, &d);
+        daemons.push(d);
+    }
+    let config = write_config(dir.path(), &text);
+    let reg = registry(&config);
+    let devices: Vec<_> = reg.devices.iter().collect();
+    let started = std::time::Instant::now();
+    let first = fleet::job::submit(&devices, reg.timeouts, &job_want("arm", &commit, "k1"))
+        .await
+        .unwrap();
+    // The first is queued and holds its card, so the second goes to the other.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut second_want = job_want("arm", &commit, "k2");
+    second_want.holder.issue = Some(8);
+    let second = fleet::job::submit(&devices, reg.timeouts, &second_want)
+        .await
+        .unwrap();
+    assert_ne!(first.device.name, second.device.name);
+    let (one, two) = tokio::join!(
+        fleet::job::wait(first.device, reg.timeouts, &first.job),
+        fleet::job::wait(second.device, reg.timeouts, &second.job)
+    );
+    let elapsed = started.elapsed();
+    for outcome in [one.unwrap(), two.unwrap()] {
+        assert!(
+            outcome.tail.contains("ran identity-1 on card 0"),
+            "{}",
+            outcome.tail
+        );
+        assert_eq!(
+            outcome.end.state,
+            fleet_proto::SessionState::Exited { code: 0 }
+        );
+        assert_eq!(outcome.end.record.resource.as_str(), "gpu0");
+        assert_eq!(outcome.artifacts.len(), 1);
+        assert_eq!(outcome.artifacts[0].1, b"ok");
+    }
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "they ran at once: {elapsed:?}"
+    );
+    let info = fleet::job::status(
+        first.device,
+        reg.timeouts,
+        &first.job,
+        fleet_proto::Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(info.issue, Some(7));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let run = run_fleet(&config, &["records", "--json", "--hours", "1"], b"", &[]).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let doc = json(&run);
+    assert_eq!(doc["window_s"], 3600);
+    for d in 0..2 {
+        let gpu = &doc["devices"][d]["resources"][0];
+        assert_eq!(gpu["resource"], "gpu0", "{doc}");
+        assert!(gpu["held_s"].as_u64().unwrap() >= 1, "{doc}");
+        assert!(gpu["runners"]["arm"].as_u64().unwrap() >= 1, "{doc}");
+        assert!(gpu["used_s"].is_null(), "no probe, no card use: {doc}");
+    }
+    let table = run_fleet(&config, &["records"], b"", &[]).await;
+    assert!(table.stdout.contains("gpu0  held"), "{}", table.stdout);
+    drop(daemons);
+}
+
+/// Two devices with a card and the runner each.
+async fn two_cards(dir: &TempDir) -> (Vec<Daemon>, PathBuf, String) {
+    let (repo, commit) = job_repo(dir.path());
+    let mut daemons = Vec::new();
+    let mut text = String::new();
+    for name in ["a", "b"] {
+        let root = dir.join(format!("jobs-{name}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let d = Daemon::start_with(
+            &dir.join(name),
+            &format!("dev-{name}"),
+            1,
+            None,
+            &card_and_runner(&repo, &root),
+            fleetd_bin(),
+        )
+        .await;
+        text += &local(name, &d);
+        daemons.push(d);
+    }
+    (daemons, write_config(dir.path(), &text), commit)
+}
+
+/// A job queued behind a long one on one device moves to a card that is free on another, and
+/// never runs where it was queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_job_moves_to_a_card_that_frees_elsewhere() {
+    let dir = TempDir::new();
+    let (daemons, config, commit) = two_cards(&dir).await;
+    let reg = registry(&config);
+    let all: Vec<_> = reg.devices.iter().collect();
+    let only_a: Vec<_> = reg
+        .devices
+        .iter()
+        .filter(|d| d.name.as_str() == "a")
+        .collect();
+    let mut slow = job_want("arm", &commit, "slow");
+    slow.params = fleet_proto::Labels::try_from(std::collections::BTreeMap::from([(
+        "arm".to_owned(),
+        "slow".to_owned(),
+    )]))
+    .unwrap();
+    let long = fleet::job::submit(&only_a, reg.timeouts, &slow)
+        .await
+        .unwrap();
+    let mut queued_want = job_want("arm", &commit, "queued");
+    queued_want.holder.issue = Some(8);
+    let queued = fleet::job::submit(&only_a, reg.timeouts, &queued_want)
+        .await
+        .unwrap();
+    assert_eq!(queued.device.name.as_str(), "a");
+    let started = std::time::Instant::now();
+    let moved = fleet::job::replace(
+        &all,
+        reg.timeouts,
+        queued.device,
+        &queued.job,
+        &queued.token,
+        &queued_want,
+    )
+    .await
+    .unwrap()
+    .expect("moved to the free card");
+    assert!(moved.original_cancelled);
+    let moved = moved.copy;
+    assert_eq!(moved.device.name.as_str(), "b");
+    let outcome = fleet::job::wait(moved.device, reg.timeouts, &moved.job)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.end.state,
+        fleet_proto::SessionState::Exited { code: 0 }
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it did not wait for the long job"
+    );
+    let left = fleet::job::status(
+        queued.device,
+        reg.timeouts,
+        &queued.job,
+        fleet_proto::Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(left.state, Some(fleet_proto::SessionState::Cancelled {}));
+    assert_eq!(left.started_at, None, "it never ran where it was queued");
+    // A running job stays where it is.
+    assert!(
+        fleet::job::replace(
+            &all,
+            reg.timeouts,
+            long.device,
+            &long.job,
+            &long.token,
+            &slow
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    drop(daemons);
+}
+
+/// A quiet runner's job keeps to `QUIET_HOSTS_MAX` as a quiet lease does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_job_keeps_to_the_quiet_hosts_cap() {
+    let dir = TempDir::new();
+    let (daemons, config, commit) = two_cards(&dir).await;
+    let reg = registry(&config);
+    let all: Vec<_> = reg.devices.iter().collect();
+    let mut want = job_want("arm", &commit, "q");
+    want.kind = fleet_proto::ResourceKind::Quiet;
+    want.quiet_hosts_max = Some(0);
+    let refused = fleet::job::submit(&all, reg.timeouts, &want)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code.as_str(), "busy", "{refused:?}");
+    assert!(
+        refused.message.contains("QUIET_HOSTS_MAX"),
+        "{}",
+        refused.message
+    );
+    drop(daemons);
+}
+
+/// A device with a free card but no runner for the job leaves it where it is, queued and
+/// untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_job_stays_where_it_is_when_the_free_card_has_no_runner() {
+    let dir = TempDir::new();
+    let (repo, commit) = job_repo(dir.path());
+    let root = dir.join("jobs-a");
+    std::fs::create_dir_all(&root).unwrap();
+    let a = Daemon::start_with(
+        &dir.join("a"),
+        "dev-a",
+        1,
+        None,
+        &card_and_runner(&repo, &root),
+        fleetd_bin(),
+    )
+    .await;
+    let b = Daemon::start_with(
+        &dir.join("b"),
+        "dev-b",
+        1,
+        None,
+        "\n[resources.gpu0]\nkind = \"gpu\"\n",
+        fleetd_bin(),
+    )
+    .await;
+    let config = write_config(dir.path(), &(local("a", &a) + &local("b", &b)));
+    let reg = registry(&config);
+    let all: Vec<_> = reg.devices.iter().collect();
+    let only_a: Vec<_> = reg
+        .devices
+        .iter()
+        .filter(|d| d.name.as_str() == "a")
+        .collect();
+    let mut slow = job_want("arm", &commit, "slow");
+    slow.params = fleet_proto::Labels::try_from(std::collections::BTreeMap::from([(
+        "arm".to_owned(),
+        "slow".to_owned(),
+    )]))
+    .unwrap();
+    let _long = fleet::job::submit(&only_a, reg.timeouts, &slow)
+        .await
+        .unwrap();
+    let want = job_want("arm", &commit, "queued");
+    let queued = fleet::job::submit(&only_a, reg.timeouts, &want)
+        .await
+        .unwrap();
+    let moved = fleet::job::replace(
+        &all,
+        reg.timeouts,
+        queued.device,
+        &queued.job,
+        &queued.token,
+        &want,
+    )
+    .await
+    .unwrap();
+    assert!(moved.is_none(), "nowhere to go");
+    let info = fleet::job::status(
+        queued.device,
+        reg.timeouts,
+        &queued.job,
+        fleet_proto::Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        info.phase,
+        fleet_proto::JobPhase::Queued,
+        "still queued, never cancelled"
+    );
+    drop((a, b));
 }

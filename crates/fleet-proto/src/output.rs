@@ -1,4 +1,5 @@
-//! The documents `fleet status --json` and `fleet sessions --json` print. They are the hub's
+//! The documents `fleet status --json`, `fleet sessions --json`, `fleet leases --json` and
+//! `fleet records --json` print. They are the hub's
 //! contract with scripts and the dashboard, versioned by [`OUTPUT_VERSION`] apart from the
 //! wire protocol.
 
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::WireError;
 use crate::lease::{LeaseInfo, ResourceInfo};
 use crate::model::{Session, StatusReport};
-use crate::valid::DeviceName;
+use crate::valid::{DeviceName, ResourceName, RunnerName};
 
 /// Bumped when a field is removed or changes meaning. Added fields do not bump it, so
 /// scripts reading these documents ignore fields they do not know. The nested wire types
@@ -93,3 +94,46 @@ pub struct DeviceLeases {
     pub resources: Vec<ResourceInfo>,
     pub leases: Vec<LeaseInfo>,
 }
+
+/// `fleet records --json`: how busy each resource was over the last `window_s`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordsOutput {
+    pub version: u32,
+    /// Unix seconds.
+    pub generated_at: u64,
+    pub window_s: u64,
+    /// In registry order.
+    pub devices: Vec<DeviceRecords>,
+}
+
+/// One device in `fleet records`. `error` is set when the device could not be asked, one that
+/// keeps no records among them (`not_supported`); `resources` is then empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceRecords {
+    pub name: DeviceName,
+    pub ok: bool,
+    pub error: Option<WireError>,
+    /// In name order.
+    pub resources: Vec<ResourceBusy>,
+}
+
+/// One resource's busy time over the window, from its samples: each counts until the next, or
+/// for at most twice the usual gap between them, so time the device was down counts as
+/// neither busy nor idle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceBusy {
+    pub resource: ResourceName,
+    pub samples: u64,
+    /// The time the samples cover.
+    pub sampled_s: u64,
+    /// The time a slot was held.
+    pub held_s: u64,
+    /// The time its card was in use, at [`USED_PERCENT`] or more; `None` for a resource whose
+    /// samples carry no card use.
+    pub used_s: Option<u64>,
+    /// The time each runner's jobs held it.
+    pub runners: std::collections::BTreeMap<RunnerName, u64>,
+}
+
+/// The card use at which a sample counts as in use.
+pub const USED_PERCENT: f32 = 50.0;

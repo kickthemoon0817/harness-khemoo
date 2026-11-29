@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod client;
 mod files;
+pub mod job;
 pub mod lease;
 mod mux;
 pub mod pki;

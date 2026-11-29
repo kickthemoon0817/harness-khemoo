@@ -44,6 +44,22 @@ pub struct Want {
     pub key: IdempotencyKey,
     /// How long to wait, in all, for a slot.
     pub wait: Duration,
+    /// For a quiet lease, the most hosts that may hold or wait for one at once among the
+    /// devices placed on, this host included; `None` for no cap.
+    pub quiet_hosts_max: Option<usize>,
+}
+
+/// Whether a device holds a quiet lease or has one waiting, which keeps builds off it.
+pub fn quiet_busy(resources: &[ResourceInfo]) -> bool {
+    resources
+        .iter()
+        .any(|r| r.kind == ResourceKind::Quiet && (r.held > 0 || r.waiting > 0))
+}
+
+/// Whether work of `kind` stays off a device that is quiet: the kinds a quiet resource
+/// excludes by default. fleetd refuses whatever its own config excludes as well.
+pub fn kept_off_by_quiet(kind: ResourceKind) -> bool {
+    matches!(kind, ResourceKind::Build | ResourceKind::Docker)
 }
 
 /// A granted lease and the connection it is renewed over.
@@ -77,28 +93,56 @@ pub async fn list(
     }
 }
 
+/// Whether a quiet request is at its `quiet_hosts_max`: as many of the devices placed on hold or
+/// wait for a quiet lease, this host's own counted with the rest.
+pub fn quiet_capped(probes: &[Probe<'_>], want: &Want) -> bool {
+    want.kind == ResourceKind::Quiet
+        && want
+            .quiet_hosts_max
+            .is_some_and(|max| probes.iter().filter(|p| quiet_busy(&p.resources)).count() >= max)
+}
+
+/// Whether `want` may go to the device `probe` answered for: not build or docker work to a quiet
+/// device, nor a quiet request at its cap to a device not quiet already.
+pub fn may_place(probe: &Probe<'_>, want: &Want, capped: bool) -> bool {
+    let quiet = quiet_busy(&probe.resources);
+    if quiet {
+        !kept_off_by_quiet(want.kind)
+    } else {
+        !capped
+    }
+}
+
 /// The order devices are asked in: those on this host first, then the least loaded per slot
 /// of the resources that match, ties broken at random so equal devices share the load. A
-/// device with no matching resource is left out.
+/// device with no matching resource is left out, as is, for build and docker work, one that is
+/// quiet ([`quiet_busy`]). For a quiet lease at its `quiet_hosts_max`, only the devices
+/// already quiet are kept.
 pub fn rank(probes: &[Probe<'_>], want: &Want) -> Vec<usize> {
     let random = std::collections::hash_map::RandomState::new();
+    let capped = quiet_capped(probes, want);
     let mut scored: Vec<(bool, f64, u64, usize)> = probes
         .iter()
         .enumerate()
+        .filter(|(_, p)| may_place(p, want, capped))
         .filter_map(|(i, p)| {
             let matching: Vec<&ResourceInfo> = p
                 .resources
                 .iter()
                 .filter(|r| r.kind == want.kind && r.accepts(&want.matches))
                 .collect();
-            let slots: u32 = matching.iter().map(|r| r.slots).sum();
-            if slots == 0 {
+            // In floats: a device's counts can be anything, and must not overflow the hub.
+            let slots: f64 = matching.iter().map(|r| f64::from(r.slots)).sum();
+            if slots == 0.0 {
                 return None;
             }
-            let load: u32 = matching.iter().map(|r| r.held + r.waiting).sum();
+            let load: f64 = matching
+                .iter()
+                .map(|r| f64::from(r.held) + f64::from(r.waiting))
+                .sum();
             let mut h = random.build_hasher();
             h.write_usize(i);
-            Some((!p.local, f64::from(load) / f64::from(slots), h.finish(), i))
+            Some((!p.local, load / slots, h.finish(), i))
         })
         .collect();
     scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -146,6 +190,16 @@ pub async fn acquire<'a>(
             }
         }
         let order = rank(&probes, want);
+        if order.is_empty()
+            && want.kind == ResourceKind::Quiet
+            && let Some(max) = want.quiet_hosts_max
+            && probes.iter().filter(|p| quiet_busy(&p.resources)).count() >= max
+        {
+            why = WireError::new(
+                ErrorCode::Busy,
+                format!("{max} hosts are quiet already, QUIET_HOSTS_MAX"),
+            );
+        }
         for &i in &order {
             match ask(probes[i].device, timeouts, want, Duration::ZERO).await {
                 Ok(held) => return Ok(held),
@@ -173,7 +227,15 @@ pub async fn acquire<'a>(
         let slice = (want.wait / 4).clamp(Duration::from_secs(1), WAIT_SLICE);
         match ask(device, timeouts, want, left.min(slice)).await {
             Ok(held) => return Ok(held),
-            Err(e) if e.code == ErrorCode::Busy => why = e,
+            Err(e) if e.code == ErrorCode::Busy => {
+                // A device that is busy at once, such as one resting a quiet requester, is not
+                // asked again in a tight loop.
+                why = e;
+                if started.elapsed() < RETRY {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(RETRY.min(left)).await;
+                }
+            }
             Err(e) => {
                 // Another device may serve it; a device that fails at once is not retried in
                 // a tight loop.
@@ -599,7 +661,61 @@ mod tests {
             priority: Priority::Work,
             key: "k".parse().unwrap(),
             wait: Duration::ZERO,
+            quiet_hosts_max: None,
         }
+    }
+
+    fn of_kind(kind: ResourceKind, held: u32, waiting: u32) -> ResourceInfo {
+        ResourceInfo {
+            name: kind.as_str().parse().unwrap(),
+            kind,
+            ..gpu(1, held, waiting, "0")
+        }
+    }
+
+    #[test]
+    fn builds_skip_a_quiet_host_and_a_quiet_lease_keeps_to_its_cap() {
+        let (here, a, b) = (device("here", true), device("a", false), device("b", false));
+        let build = |kind| {
+            let mut w = want(&[]);
+            w.kind = kind;
+            w
+        };
+        let probes = [
+            probe(
+                &here,
+                vec![
+                    of_kind(ResourceKind::Build, 0, 0),
+                    of_kind(ResourceKind::Quiet, 1, 0),
+                ],
+            ),
+            probe(
+                &a,
+                vec![
+                    of_kind(ResourceKind::Build, 0, 0),
+                    of_kind(ResourceKind::Quiet, 0, 1),
+                ],
+            ),
+            probe(
+                &b,
+                vec![
+                    of_kind(ResourceKind::Build, 1, 0),
+                    of_kind(ResourceKind::Quiet, 0, 0),
+                ],
+            ),
+        ];
+        assert_eq!(rank(&probes, &build(ResourceKind::Build)), vec![2]);
+        assert_eq!(
+            rank(&probes, &build(ResourceKind::Docker)),
+            Vec::<usize>::new()
+        );
+        let mut quiet = build(ResourceKind::Quiet);
+        assert_eq!(rank(&probes, &quiet), vec![0, 2, 1]);
+        quiet.quiet_hosts_max = Some(3);
+        assert_eq!(rank(&probes, &quiet), vec![0, 2, 1]);
+        // This host's own quiet lease counts: two hosts are quiet, so a third is refused.
+        quiet.quiet_hosts_max = Some(2);
+        assert_eq!(rank(&probes, &quiet), vec![0, 1]);
     }
 
     fn probe(d: &Device, resources: Vec<ResourceInfo>) -> Probe<'_> {

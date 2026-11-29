@@ -193,8 +193,11 @@ pub struct Config {
     pub build_lock_remote: String,
     pub done_window_s: f64,
     pub fleet_status_command: Vec<String>,
+    /// An argv printing `fleet records --json` (docs/FLEET.md), run with `fleet_environment`.
+    pub fleet_records_command: Vec<String>,
     pub fleet_environment: Vec<(String, String)>,
     pub fleet_interval_s: f64,
+    pub records_interval_s: f64,
     pub fleet_timeout_s: f64,
     pub net_command: Vec<String>,
     pub net_environment: Vec<(String, String)>,
@@ -255,8 +258,10 @@ impl Config {
             build_lock_remote: String::new(),
             done_window_s: 21_600.0,
             fleet_status_command: Vec::new(),
+            fleet_records_command: Vec::new(),
             fleet_environment: Vec::new(),
             fleet_interval_s: 30.0,
+            records_interval_s: 300.0,
             fleet_timeout_s: 45.0,
             net_command: Vec::new(),
             net_environment: Vec::new(),
@@ -341,6 +346,7 @@ pub enum Source {
     Github,
     ClaimableSh,
     Fleet,
+    Records,
     Activity,
     LocalHistory,
     GithubCache,
@@ -357,6 +363,7 @@ impl Source {
             Self::Github => "github",
             Self::ClaimableSh => "claimable_sh",
             Self::Fleet => "fleet",
+            Self::Records => "records",
             Self::Activity => "activity",
             Self::LocalHistory => "local_history",
             Self::GithubCache => "github_cache",
@@ -398,6 +405,7 @@ pub struct Results {
     pub github: Option<Slot<GithubPayload>>,
     pub claimable_sh: Option<Slot<i64>>,
     pub fleet: Option<Slot<FleetReport>>,
+    pub records: Option<Slot<fleet_proto::output::RecordsOutput>>,
     pub activity: Option<Slot<Activity>>,
     local_history: Option<Slot<()>>,
     github_cache: Option<Slot<()>>,
@@ -414,6 +422,7 @@ impl Results {
             Source::Github => fail_slot(&mut self.github, error, attempted_at),
             Source::ClaimableSh => fail_slot(&mut self.claimable_sh, error, attempted_at),
             Source::Fleet => fail_slot(&mut self.fleet, error, attempted_at),
+            Source::Records => fail_slot(&mut self.records, error, attempted_at),
             Source::Activity => fail_slot(&mut self.activity, error, attempted_at),
             Source::LocalHistory => fail_slot(&mut self.local_history, error, attempted_at),
             Source::GithubCache => fail_slot(&mut self.github_cache, error, attempted_at),
@@ -430,6 +439,7 @@ impl Results {
             Source::Github => meta_of(self.github.as_ref()),
             Source::ClaimableSh => meta_of(self.claimable_sh.as_ref()),
             Source::Fleet => meta_of(self.fleet.as_ref()),
+            Source::Records => meta_of(self.records.as_ref()),
             Source::Activity => meta_of(self.activity.as_ref()),
             Source::LocalHistory => meta_of(self.local_history.as_ref()),
             Source::GithubCache => meta_of(self.github_cache.as_ref()),
@@ -631,6 +641,13 @@ impl Collector {
                 Source::Fleet,
                 self.config.fleet_interval_s,
                 Self::refresh_fleet_in_place,
+            ));
+        }
+        if !self.config.fleet_records_command.is_empty() {
+            sources.push((
+                Source::Records,
+                self.config.records_interval_s,
+                Self::refresh_records_in_place,
             ));
         }
         let mut threads = lock(&self.threads);
@@ -1208,6 +1225,44 @@ impl Collector {
                 lock(&self.results).fleet = Some(Slot::fresh(report, started, Some(duration)));
             }
             Err(error) => self.store_failure(Source::Fleet, self.describe(&error), started),
+        }
+    }
+
+    /// Runs the fleet records command, keeping the last good read on failure. As with status,
+    /// fleet exits 1 when any device failed, and the document decides whether the read worked.
+    pub fn refresh_records_in_place(&self) {
+        let started = self.now();
+        let mut environment: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(name, value)| !secret_variable(name, value))
+            .collect();
+        for (name, value) in &self.config.fleet_environment {
+            environment.retain(|(existing, _)| existing != name);
+            environment.push((name.clone(), value.clone()));
+        }
+        let outcome = self
+            .run(
+                &self.config.fleet_records_command,
+                Environment::Exactly(environment),
+                seconds(self.config.fleet_timeout_s),
+                FLEET_OUTPUT_MAX_BYTES,
+            )
+            .map_err(|error: RunError| error.to_string())
+            .and_then(|output| {
+                fleet::parse_records(&output.stdout).map_err(|error| {
+                    self.describe(&format!(
+                        "RuntimeError: fleet exit {}: {error}; {}",
+                        output.status,
+                        self.output_tail(&output.stderr, 200)
+                    ))
+                })
+            });
+        match outcome {
+            Ok(report) => {
+                let duration = self.now() - started;
+                lock(&self.results).records = Some(Slot::fresh(report, started, Some(duration)));
+            }
+            Err(error) => self.store_failure(Source::Records, self.describe(&error), started),
         }
     }
 

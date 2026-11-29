@@ -301,6 +301,59 @@ fn print_data_dir_names_the_state_directory_the_config_names() {
 }
 
 #[test]
+fn once_reports_each_cards_busy_time_and_the_daily_summaries() {
+    let home = Home::new();
+    let bare = json_of(&home.once(&["--claimable-interval", "0"]));
+    assert!(bare.get("records").is_none(), "no records, no panel");
+    write_script(
+        &home.home.join("bin/records"),
+        &format!(
+            "#!/usr/bin/env bash\ncat \"{}\"\n",
+            repo_root()
+                .join("tests/fixtures/fleet/records.json")
+                .display()
+        ),
+    );
+    let env_file = home.home.join("instance/harness.env");
+    let text = std::fs::read_to_string(&env_file).unwrap_or_default();
+    std::fs::write(
+        &env_file,
+        format!("{text}FLEET_RECORDS_CMD=$HARNESS_HOME/bin/records\n"),
+    )
+    .ok();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::create_dir_all(home.home.join("state/records")).unwrap();
+    std::fs::write(
+        home.home.join(format!("state/records/{}.jsonl", harness::records::date(now))),
+        format!(
+            "{{\"at\":{now},\"of\":\"job\",\"kind\":\"job\",\"device\":\"dev-a\",\"resource\":\"gpu0\",\
+             \"runner\":\"arm\",\"project\":\"repo\",\"issue\":42,\"wait_s\":30,\"busy_s\":600}}\nnot a record\n"
+        ),
+    )
+    .unwrap();
+    let state = json_of(&home.once(&["--claimable-interval", "0"]));
+    let records = &state["records"];
+    assert_eq!(records["window_s"], 21600);
+    assert_eq!(records["resources"][0]["device"], "dev-a");
+    assert_eq!(records["resources"][0]["held_s"], 12960);
+    assert_eq!(records["resources"][0]["used_s"], 9720);
+    assert_eq!(records["resources"][2]["used_s"], Value::Null);
+    assert_eq!(
+        records["errors"][0],
+        "dev-b: not_supported: this fleetd keeps no records"
+    );
+    let days = records["days"].as_array().unwrap();
+    assert_eq!(days.len(), 7);
+    let today = &days[6];
+    assert_eq!(today["issues"]["repo#42"], 600);
+    assert_eq!(today["runners"]["arm"]["jobs"], 1);
+    assert_eq!(today["runners"]["arm"]["wait_s"], 30);
+}
+
+#[test]
 fn fleet_runs_without_the_dashboards_tokens() {
     let home = Home::new();
     let seen = home.home.join("environment");

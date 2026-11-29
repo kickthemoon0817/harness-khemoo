@@ -327,11 +327,69 @@ impl Collector {
         if self.usage_setting("SUPERVISOR").as_deref() == Some("1") {
             snapshot["supervisor"] = self.supervisor_view(now);
         }
+        // Left out, as the supervisor is, until there is a record to show.
+        if !self.config.fleet_records_command.is_empty()
+            || crate::records::any(&self.config.state_dir())
+        {
+            snapshot["records"] = self.records_view(now);
+        }
         // Left out, as the supervisor is, while accounts are off.
         if self.usage_setting("AGENT_ACCOUNTS_DIR").is_some() {
             snapshot["accounts"] = self.accounts_view(now);
         }
         snapshot
+    }
+
+    /// Each resource's busy time over the window `fleet records` read, and the last week's
+    /// daily summaries of this host's leases and jobs. Device-sourced strings pass through the
+    /// snapshot's redaction like every other.
+    fn records_view(&self, now: f64) -> Value {
+        let slot = lock(&self.results).records.clone();
+        let resources: Vec<Value> =
+            slot.as_ref()
+                .and_then(|s| s.data.as_ref())
+                .map_or_else(Vec::new, |doc| {
+                    doc.devices
+                        .iter()
+                        .flat_map(|d| {
+                            d.resources.iter().map(move |r| {
+                                json!({
+                                    "device": d.name,
+                                    "resource": r.resource,
+                                    "sampled_s": r.sampled_s,
+                                    "held_s": r.held_s,
+                                    "used_s": r.used_s,
+                                    "runners": r.runners,
+                                })
+                            })
+                        })
+                        .collect()
+                });
+        let errors: Vec<String> =
+            slot.as_ref()
+                .and_then(|s| s.data.as_ref())
+                .map_or_else(Vec::new, |doc| {
+                    doc.devices
+                        .iter()
+                        .filter_map(|d| {
+                            let e = d.error.as_ref()?;
+                            Some(format!("{}: {}: {}", d.name, e.code, e.message))
+                        })
+                        .collect()
+                });
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let today = now.max(0.0) as u64;
+        let days: Vec<Value> = crate::records::read(&self.config.state_dir(), today, 7)
+            .into_iter()
+            .map(|(date, records)| json!(crate::records::summarize(date, &records)))
+            .collect();
+        json!({
+            "window_s": slot.as_ref().and_then(|s| s.data.as_ref()).map(|doc| doc.window_s),
+            "resources": resources,
+            "errors": errors,
+            "error": slot.as_ref().and_then(|s| s.error.clone()),
+            "days": days,
+        })
     }
 
     /// Each account folder with its last sign-in check and its usage, never checked again here:

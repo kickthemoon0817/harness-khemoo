@@ -774,14 +774,27 @@ async fn without_resources_no_lease_is_granted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jobs_and_records_are_not_supported_yet() {
+async fn without_runners_jobs_are_not_supported_and_without_resources_records_are_not() {
+    let dir = TempDir::new();
+    let bare = start(&base_config(&dir)).await;
+    let (mut conn, _) = connect_rev(&bare, Role::Monitor, fleet_proto::PROTOCOL_REVISION).await;
+    let resp = ask(&mut conn, 1, json!({"op": "records", "since": 0})).await;
+    assert_eq!(error_code(&resp.body), "not_supported");
+    bare.shutdown().await;
+    assert!(!dir.join("state/records").exists() && !dir.join("state/jobs").exists());
+
     let dir = TempDir::new();
     let running = start(&config(&dir, "", DOCKER)).await;
     let mut conn = lease_conn(&running).await;
+    let resp = ask(&mut conn, 3, json!({"op": "records", "since": 0})).await;
+    assert!(
+        matches!(resp.body, ResponseBody::Records { .. }),
+        "{:?}",
+        resp.body
+    );
     for (id, body) in [
         (1, json!({"op": "jobs"})),
         (2, json!({"op": "job_status", "job": "j-1-00"})),
-        (3, json!({"op": "records", "since": 0})),
         (
             4,
             json!({"op": "job_submit", "runner": "train", "params": {"steps": "10"},

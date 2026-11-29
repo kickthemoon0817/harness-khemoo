@@ -1,4 +1,4 @@
-//! The `logs` and `wait` streams: a session log read as `event` frames, then followed.
+//! The `logs`, `wait` and `job_wait` streams: a log read as `event` frames, then followed.
 
 use std::io::SeekFrom;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 
-use crate::dispatch::Sessions;
+use crate::dispatch::{LogHandle, Sessions};
 
 /// Lossy decoding turns each invalid byte into the 3-byte U+FFFD, so a read this size, plus
 /// a carried partial character, always fits in one event.
@@ -32,21 +32,38 @@ pub(crate) async fn produce(
     follow: bool,
     tx: mpsc::Sender<ResponseBody>,
 ) {
-    if let Err(e) = run(&sessions, &id, start, follow, &tx).await {
+    let gone = || WireError::new(ErrorCode::NotFound, "no such session");
+    let streamed = match sessions.log(&id).ok_or_else(gone) {
+        Ok(handle) => stream(handle, || sessions.state(&id), start, follow, &tx).await,
+        Err(e) => Err(e),
+    };
+    let sent = match streamed {
+        Ok(Some(state)) => emit(&tx, ResponseBody::End { state }).await,
+        Ok(None) => {
+            let state = SessionState::Failed {
+                message: "the session was deleted".to_owned(),
+            };
+            emit(&tx, ResponseBody::End { state }).await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = sent {
         let _ = tx.send(ResponseBody::Error(e)).await;
     }
 }
 
-async fn run(
-    sessions: &Sessions,
-    id: &SessionId,
+/// Sends the log behind `handle` as `event` frames from `start`, following it while `state`
+/// says it runs when `follow` is set, and returns the state it ended in: `None` once `state`
+/// has nothing to say, the log's owner deleted.
+pub(crate) async fn stream(
+    mut handle: LogHandle,
+    state_of: impl Fn() -> Option<SessionState>,
     start: Start,
     follow: bool,
     tx: &mpsc::Sender<ResponseBody>,
-) -> Result<(), WireError> {
+) -> Result<Option<SessionState>, WireError> {
     let gone = || WireError::new(ErrorCode::NotFound, "no such session");
-    let unreadable = |_| WireError::new(ErrorCode::Internal, "could not read the session log");
-    let mut handle = sessions.log(id).ok_or_else(gone)?;
+    let unreadable = |_| WireError::new(ErrorCode::Internal, "could not read the log");
     let mut file = File::open(&handle.path).await.map_err(unreadable)?;
     let offset = match start {
         Start::Beginning => 0,
@@ -58,11 +75,11 @@ async fn run(
 
     let mut buf = vec![0u8; READ_CHUNK];
     let mut carry = Utf8Carry::default();
-    let mut state = sessions.state(id).ok_or_else(gone)?;
+    let mut state = state_of().ok_or_else(gone)?;
     loop {
         handle.progress.borrow_and_update();
         // The state is read before the log: once it shows the end, every write is in the file.
-        if let Some(now) = sessions.state(id) {
+        if let Some(now) = state_of() {
             state = now;
         }
         loop {
@@ -80,16 +97,13 @@ async fn run(
             if !data.is_empty() {
                 emit(tx, ResponseBody::Event { data }).await?;
             }
-            return emit(tx, ResponseBody::End { state }).await;
+            return Ok(Some(state));
         }
         tokio::select! {
             changed = handle.progress.changed() => {
-                // The session was pruned while followed; report what it last was.
+                // Pruned while followed; report what it last was.
                 if changed.is_err() {
-                    let state = sessions.state(id).unwrap_or(SessionState::Failed {
-                        message: "the session was deleted".to_owned(),
-                    });
-                    return emit(tx, ResponseBody::End { state }).await;
+                    return Ok(state_of());
                 }
             }
             () = tokio::time::sleep(HEARTBEAT) => {

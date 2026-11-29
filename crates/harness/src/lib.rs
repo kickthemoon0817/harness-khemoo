@@ -10,7 +10,9 @@ pub mod directive;
 mod gh;
 pub mod health;
 mod home;
-// The hub's library it leases through builds on Unix only.
+// The hub's library they lease and queue jobs through builds on Unix only.
+#[cfg(unix)]
+pub mod job;
 #[cfg(unix)]
 pub mod lease;
 pub mod lint;
@@ -22,6 +24,7 @@ mod os;
 pub mod pause;
 pub mod platform;
 pub mod process;
+pub mod records;
 mod regular;
 #[cfg(unix)]
 pub mod session;

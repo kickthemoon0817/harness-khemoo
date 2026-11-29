@@ -84,7 +84,9 @@ pub fn toml_list(items: &[String]) -> String {
 }
 
 pub async fn start(toml: &str) -> Running {
-    let cfg = Config::parse(toml).unwrap();
+    let mut cfg = Config::parse(toml).unwrap();
+    // The test binary is no fleetd; a job's runner goes through the real one's gate.
+    cfg.gate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_fleetd"));
     let tls = fleetd::tls::load(&cfg).unwrap();
     fleetd::server::start(cfg, tls).await.unwrap()
 }

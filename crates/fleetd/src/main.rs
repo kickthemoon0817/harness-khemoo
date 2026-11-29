@@ -45,6 +45,11 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == fleetd::jobs::GATE_FLAG) {
+        // Past `--exec-gated --`: a runner's argv, which no option parsing may touch.
+        return fleetd::jobs::run_gate(args.get(3..).unwrap_or_default());
+    }
     let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

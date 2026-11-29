@@ -62,7 +62,7 @@ const LABEL_KEYS: [(&str, &str); 8] = [
 ];
 
 /// The keys read from harness.env besides [`USAGE_KEYS`] and [`USAGE_PREFIXES`].
-pub const ENV_KEYS: [&str; 30] = [
+pub const ENV_KEYS: [&str; 31] = [
     "GH_TOKEN",
     "GH_REPO",
     "LANE_MODEL",
@@ -83,6 +83,7 @@ pub const ENV_KEYS: [&str; 30] = [
     "BUILD_LOCK_REMOTE",
     "BUILD_LOCK_NAMES",
     "FLEET_STATUS_CMD",
+    "FLEET_RECORDS_CMD",
     "FLEET_CONFIG",
     "ISSUE_LABEL",
     "WIP_LABEL",
@@ -165,6 +166,9 @@ pub struct Args {
     /// How often to run `FLEET_STATUS_CMD`, when it is set, seconds.
     #[arg(long, default_value_t = 30.0)]
     fleet_interval: f64,
+    /// How often to run `FLEET_RECORDS_CMD`, when it is set, seconds.
+    #[arg(long, default_value_t = 300.0)]
+    records_interval: f64,
     /// How long a closed issue stays as done, hours.
     #[arg(long, default_value_t = 6.0)]
     done_hours: f64,
@@ -372,10 +376,12 @@ impl App {
         config.remote_interval_s = args.remote_interval;
         config.claimable_interval_s = args.claimable_interval;
         config.fleet_interval_s = args.fleet_interval;
+        config.records_interval_s = args.records_interval;
         config.resource_status_command = command_setting("RESOURCE_STATUS_CMD")?;
         config.device_probe_command = command_setting("DEVICE_PROBE_CMD")?;
         config.queue_depth_command = command_setting("QUEUE_DEPTH_CMD")?;
         config.fleet_status_command = command_setting("FLEET_STATUS_CMD")?;
+        config.fleet_records_command = command_setting("FLEET_RECORDS_CMD")?;
         config.fleet_environment = fleet_environment;
         config.worktree_root = path_setting("WORKTREE_ROOT");
         value("RUN_QUEUE_GLOB").clone_into(&mut config.run_queue_glob);
@@ -447,6 +453,9 @@ fn run_app(args: &Args) -> Result<(), String> {
         }
         if !collector.config.fleet_status_command.is_empty() {
             collector.refresh_fleet_in_place();
+        }
+        if !collector.config.fleet_records_command.is_empty() {
+            collector.refresh_records_in_place();
         }
         let mut body = pretty(&collector.snapshot());
         for secret in app.secret_values() {

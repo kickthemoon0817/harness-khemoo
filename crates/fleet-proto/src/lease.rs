@@ -51,9 +51,10 @@ impl ResourceKind {
     /// The variables beyond `FLEET_LEASE_*` a grant of this kind may set.
     pub fn grant_env_names(self) -> &'static [&'static str] {
         match self {
-            Self::Gpu => &["CUDA_VISIBLE_DEVICES"],
+            // A quiet lease can carry its card, for a timing read that runs on it.
+            Self::Gpu | Self::Quiet => &["CUDA_VISIBLE_DEVICES"],
             Self::Docker => &["DOCKER_HOST"],
-            Self::Cpu | Self::Build | Self::Quiet => &[],
+            Self::Cpu | Self::Build => &[],
         }
     }
 }

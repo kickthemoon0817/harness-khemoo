@@ -25,8 +25,10 @@ use crate::config::Config;
 use crate::discovery::Discovery;
 use crate::dispatch::Sessions;
 use crate::inventory::Inventory;
+use crate::jobs::Jobs;
 use crate::leases::{Acquired, Leases};
 use crate::logs::{self, Start};
+use crate::records::Records;
 use crate::tls::{self, PerIp};
 use crate::{ensure_private_dir, own_uid, stopped, unix_now};
 
@@ -79,6 +81,7 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     let inventory = Arc::new(Inventory::new(cfg.device.clone(), cfg.metrics.clone()));
     let leases =
         Leases::open(Arc::clone(&cfg), inventory.device().platform.as_ref()).context("leases")?;
+    let jobs = Jobs::open(Arc::clone(&cfg), Arc::clone(&leases)).context("jobs")?;
     let nofile = raise_nofile();
     // At most a quarter of the open-file limit, so streams can never take the descriptors a
     // lease write or a renewal's connection needs.
@@ -90,6 +93,8 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
         streams: Arc::new(Semaphore::new(streams)),
         tls_streams: Arc::new(Semaphore::new((streams / 2).max(1))),
         leases: Arc::clone(&leases),
+        jobs: Arc::clone(&jobs),
+        records: Records::new(Arc::clone(&cfg)),
         discovery: Arc::new(Discovery::new(&cfg)),
         discovered: tokio::sync::Mutex::new(None),
         conns: Arc::new(Semaphore::new(cfg.max_connections)),
@@ -112,6 +117,11 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     let (shutdown, rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     tasks.spawn(Arc::clone(&daemon).unix_loop(unix, rx.clone()));
+    // Once fleetd serves: stopping what an earlier run left can take each runner's kill grace.
+    drop(tokio::task::spawn_blocking({
+        let jobs = Arc::clone(&jobs);
+        move || jobs.recover()
+    }));
     if let (Some(tcp), Some(server_config), Some(t)) = (tcp, tls, &cfg.tls) {
         let policy = TlsPolicy {
             acceptor: TlsAcceptor::from(server_config),
@@ -123,6 +133,12 @@ pub async fn start(cfg: Config, tls: Option<Arc<rustls::ServerConfig>>) -> anyho
     }
     tasks.spawn(Arc::clone(&inventory).run(rx.clone()));
     tasks.spawn(prune_loop(Arc::clone(&daemon.sessions), rx.clone()));
+    tasks.spawn(Arc::clone(&daemon.records).run(
+        Arc::clone(&inventory),
+        Arc::clone(&leases),
+        Arc::clone(&jobs),
+        rx.clone(),
+    ));
     tasks.spawn(sweep_loop(leases, rx));
     tracing::info!(
         device = %cfg.device,
@@ -247,7 +263,9 @@ struct Daemon {
     sessions: Arc<Sessions>,
     inventory: Arc<Inventory>,
     leases: Arc<Leases>,
-    /// One permit per open `logs` or `wait` stream, daemon-wide.
+    jobs: Arc<Jobs>,
+    records: Arc<Records>,
+    /// One permit per open `logs`, `wait` or `job_wait` stream, daemon-wide.
     streams: Arc<Semaphore>,
     /// Half of them, which tls clients take theirs from as well, so peers on the network can
     /// never leave local and ssh clients without one.
@@ -687,14 +705,70 @@ impl Daemon {
             | RequestBody::JobSubmit(_)
             | RequestBody::JobStatus { .. }
             | RequestBody::JobWait { .. }
-            | RequestBody::JobCancel { .. } => ResponseBody::Error(WireError::new(
-                ErrorCode::NotSupported,
-                "this fleetd runs no jobs",
-            )),
-            RequestBody::Records { .. } => ResponseBody::Error(WireError::new(
-                ErrorCode::NotSupported,
-                "this fleetd keeps no records",
-            )),
+            | RequestBody::JobCancel { .. }
+                if !self.jobs.enabled() =>
+            {
+                ResponseBody::Error(WireError::new(
+                    ErrorCode::NotSupported,
+                    "this fleetd runs no jobs",
+                ))
+            }
+            RequestBody::Jobs {} => ResponseBody::Jobs {
+                jobs: self.jobs.list(role >= Role::Lease),
+            },
+            RequestBody::JobSubmit(spec) => {
+                let jobs = Arc::clone(&self.jobs);
+                let client = peer.client_id();
+                let runner = spec.runner.clone();
+                let submitted = tokio::task::spawn_blocking(move || jobs.submit(spec, &client))
+                    .await
+                    .unwrap_or_else(|_| Err(lost()));
+                match submitted {
+                    Ok((job, token)) => {
+                        tracing::info!(%peer, %runner, %job, "job submitted");
+                        ResponseBody::Submitted { job, token }
+                    }
+                    Err(e) => {
+                        tracing::info!(%peer, %runner, code = %e.code, reason = %e.message, "job refused");
+                        ResponseBody::Error(e)
+                    }
+                }
+            }
+            RequestBody::JobStatus { job } => match self.jobs.info(&job, role >= Role::Lease) {
+                Some(info) => ResponseBody::Job(info),
+                None => ResponseBody::Error(WireError::new(ErrorCode::NotFound, "no such job")),
+            },
+            RequestBody::JobWait { job } => {
+                let (tx, mut rx) = mpsc::channel(4);
+                let _producer = AbortOnDrop(tokio::spawn({
+                    let jobs = Arc::clone(&self.jobs);
+                    async move { jobs.wait(job, tx).await }
+                }));
+                while let Some(body) = rx.recv().await {
+                    let last = matches!(body, ResponseBody::JobEnd(_) | ResponseBody::Error(_));
+                    if !reply.send(body).await || last {
+                        return;
+                    }
+                }
+                return;
+            }
+            RequestBody::JobCancel { job, token } => match self.jobs.cancel(&job, &token) {
+                Ok(()) => {
+                    tracing::info!(%peer, %job, "job cancelled");
+                    ResponseBody::JobCancelled { job }
+                }
+                Err(e) => ResponseBody::Error(e),
+            },
+            RequestBody::Records { .. } if !self.records.enabled() => ResponseBody::Error(
+                WireError::new(ErrorCode::NotSupported, "this fleetd keeps no records"),
+            ),
+            RequestBody::Records { since } => {
+                let records = Arc::clone(&self.records);
+                match tokio::task::spawn_blocking(move || records.read(since)).await {
+                    Ok(samples) => ResponseBody::Records { samples },
+                    Err(_) => ResponseBody::Error(lost()),
+                }
+            }
         };
         reply.send(single).await;
     }

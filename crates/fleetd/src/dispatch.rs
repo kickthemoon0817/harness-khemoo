@@ -538,7 +538,7 @@ fn spawn(
 /// into that path in between would move the child elsewhere, and this catches it. A child
 /// already gone, or a cwd that cannot be read, passes: there is nothing left to stop.
 #[cfg(target_os = "linux")]
-fn started_in_roots(pid: Pid, roots: &[PathBuf]) -> bool {
+pub(crate) fn started_in_roots(pid: Pid, roots: &[PathBuf]) -> bool {
     match std::fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero())) {
         Ok(cwd) => roots.iter().any(|r| cwd.starts_with(r)),
         Err(_) => true,
@@ -546,12 +546,12 @@ fn started_in_roots(pid: Pid, roots: &[PathBuf]) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn started_in_roots(_pid: Pid, _roots: &[PathBuf]) -> bool {
+pub(crate) fn started_in_roots(_pid: Pid, _roots: &[PathBuf]) -> bool {
     true
 }
 
 #[cfg(target_os = "linux")]
-fn apply_rlimits(pid: Pid, nofile: u64) {
+pub(crate) fn apply_rlimits(pid: Pid, nofile: u64) {
     use rustix::process::{Resource, Rlimit, prlimit};
     let set = |resource, n| {
         let limit = Rlimit {
@@ -567,11 +567,11 @@ fn apply_rlimits(pid: Pid, nofile: u64) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_rlimits(_pid: Pid, _nofile: u64) {}
+pub(crate) fn apply_rlimits(_pid: Pid, _nofile: u64) {}
 
 /// Gives the rest of a group until `deadline` to exit, then SIGKILLs what remains. Only
 /// called once the leader is reaped: while any member lives the group id cannot be reused.
-async fn clear_group(pgid: Pid, deadline: Instant) {
+pub(crate) async fn clear_group(pgid: Pid, deadline: Instant) {
     while Instant::now() < deadline && group_alive(pgid) {
         tokio::time::sleep(GROUP_POLL).await;
     }
@@ -580,14 +580,14 @@ async fn clear_group(pgid: Pid, deadline: Instant) {
     }
 }
 
-fn group_alive(pgid: Pid) -> bool {
+pub(crate) fn group_alive(pgid: Pid) -> bool {
     !matches!(
         rustix::process::test_kill_process_group(pgid),
         Err(rustix::io::Errno::SRCH)
     )
 }
 
-fn exit_state(status: io::Result<ExitStatus>) -> SessionState {
+pub(crate) fn exit_state(status: io::Result<ExitStatus>) -> SessionState {
     match status {
         Ok(s) => match (s.code(), s.signal()) {
             (Some(code), _) => SessionState::Exited { code },
@@ -649,20 +649,20 @@ fn write_tick(dir: &Path, pid: Pid) {
 }
 
 #[cfg(target_os = "linux")]
-fn start_ticks(pid: Pid) -> Option<u64> {
+pub(crate) fn start_ticks(pid: Pid) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())).ok()?;
     let (_, rest) = stat.rsplit_once(')')?;
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn start_ticks(_pid: Pid) -> Option<u64> {
+pub(crate) fn start_ticks(_pid: Pid) -> Option<u64> {
     None
 }
 
 /// This boot's id: start times count from boot, so a file a crash left behind must not match a
 /// process of the next one.
-fn boot_id() -> Option<String> {
+pub(crate) fn boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
         .map(|id| id.trim().to_owned())
@@ -700,7 +700,7 @@ fn write_record(dir: &Path, session: &Session) {
 
 /// Appends output to the session log up to the cap, then marks it truncated and drops the
 /// rest, so the agent never blocks on a full pipe.
-struct LogWriter {
+pub(crate) struct LogWriter {
     file: tokio::fs::File,
     written: u64,
     cap: u64,
@@ -710,7 +710,7 @@ struct LogWriter {
 }
 
 impl LogWriter {
-    fn new(file: tokio::fs::File, cap: u64, progress: Arc<watch::Sender<u64>>) -> Self {
+    pub(crate) fn new(file: tokio::fs::File, cap: u64, progress: Arc<watch::Sender<u64>>) -> Self {
         Self {
             file,
             written: 0,
@@ -721,7 +721,7 @@ impl LogWriter {
         }
     }
 
-    async fn write(&mut self, chunk: &[u8]) {
+    pub(crate) async fn write(&mut self, chunk: &[u8]) {
         if self.full || chunk.is_empty() {
             return;
         }
@@ -751,7 +751,7 @@ impl LogWriter {
     }
 }
 
-async fn drain(
+pub(crate) async fn drain(
     stdout: Option<impl AsyncRead + Unpin>,
     stderr: Option<impl AsyncRead + Unpin>,
     log: LogWriter,

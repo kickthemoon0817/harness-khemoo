@@ -604,7 +604,7 @@ fn role_permissions() {
         (Op::Jobs, Role::Monitor),
         (Op::JobSubmit, Role::Lease),
         (Op::JobStatus, Role::Monitor),
-        (Op::JobWait, Role::Monitor),
+        (Op::JobWait, Role::Lease),
         (Op::JobCancel, Role::Lease),
         (Op::Records, Role::Monitor),
     ];
