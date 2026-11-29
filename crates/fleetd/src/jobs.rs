@@ -1581,8 +1581,10 @@ mod tests {
         assert!(alive(pid));
         let _ = lost.kill();
         let _ = lost.wait();
-        // The runner itself is stopped.
+        // The runner itself is stopped. Reaped as it dies, as a restarted fleetd's init reaps it,
+        // or it would linger as this test's zombie.
         let (mut runner, pid, start) = leader(&[("FLEET_JOB", job.as_str())]);
+        let reaper = std::thread::spawn(move || runner.wait());
         assert!(stop_stale_group(
             &job,
             pid,
@@ -1590,7 +1592,7 @@ mod tests {
             boot.as_deref(),
             grace
         ));
-        let _ = runner.wait();
+        let _ = reaper.join();
         assert!(!alive(pid));
     }
 
