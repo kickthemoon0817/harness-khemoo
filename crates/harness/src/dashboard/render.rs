@@ -516,6 +516,7 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
+    let (pool, agents) = usage_block(&snapshot["usage"]);
     format!(
         concat!(
             r#"<header><div class="masthead">{state}"#,
@@ -523,12 +524,13 @@ fn header(snapshot: &Value) -> String {
             // Filled and shown by the page script, which converts every UTC clock on the page into
             // the zone picked here; without the script the page stays in UTC.
             r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
-            r#"<div class="figures">{ticks}{waiting}{usage}</div></header>"#
+            r#"<div class="figures">{ticks}{waiting}{pool}</div>{agents}</header>"#
         ),
         state = state_pill,
         ticks = ticks,
         waiting = waiting,
-        usage = usage_block(&snapshot["usage"]),
+        pool = pool,
+        agents = agents,
         updated = clock(&snapshot["generated_at"], true),
     )
 }
@@ -604,17 +606,27 @@ pub(super) fn freshness_pill(agent: &Value) -> String {
     }
 }
 
-/// Each agent's usage windows as meters marked at their steps, the ticks each allows, and the
-/// pool's cap.
-fn usage_block(usage: &Value) -> String {
+/// The pool's cap as a figure, and each agent's usage windows as meters marked at their steps with
+/// the ticks each allows: one row of figures per agent, its accounts side by side.
+fn usage_block(usage: &Value) -> (String, String) {
     if !truthy(&usage["available"]) {
-        return format!(
+        let unknown = format!(
             r#"<span class="pill warning"><i></i>usage unknown: {}</span>"#,
             e(&usage["error"])
         );
+        return (unknown, String::new());
     }
-    let mut rows = String::new();
+    let mut groups: Vec<(&str, String)> = Vec::new();
     for agent in list(&usage["agents"]) {
+        let kind = s(&agent["agent"]);
+        let at = groups
+            .iter()
+            .position(|(name, _)| *name == kind)
+            .unwrap_or_else(|| {
+                groups.push((kind, String::new()));
+                groups.len() - 1
+            });
+        let rows = &mut groups[at].1;
         let name = match agent["account"].as_str() {
             Some(account) => escape(&format!("{}@{account}", s(&agent["agent"]))),
             None => e(&agent["agent"]),
@@ -712,7 +724,14 @@ fn usage_block(usage: &Value) -> String {
             text_of(&usage["room"])
         ),
     );
-    format!(r#"{rows}<div class="figure"><span class="k">Pool</span>{pool}</div>"#)
+    let rows = groups
+        .iter()
+        .map(|(_, figures)| format!(r#"<div class="figures">{figures}</div>"#))
+        .collect();
+    (
+        format!(r#"<div class="figure"><span class="k">Pool</span>{pool}</div>"#),
+        rows,
+    )
 }
 
 pub(super) fn meter_row(

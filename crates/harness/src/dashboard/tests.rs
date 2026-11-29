@@ -3180,6 +3180,18 @@ fn every_agents_windows_are_weighed_into_the_pool() {
     };
     assert_eq!(windows(figure_of("claude")), ["5-hour", "Weekly"]);
     assert_eq!(windows(figure_of("codex")), ["Weekly"]);
+    let row_of = |agent: &str| {
+        rendered
+            .find(&format!(
+                r#"<div class="figures"><div class="figure usage"><span class="k">{}{agent}</span>"#,
+                render::agent_mark(agent)
+            ))
+            .unwrap_or_else(|| panic!("{agent} starts no row of its own"))
+    };
+    let pool = rendered
+        .find(r#"<span class="k">Pool</span>"#)
+        .unwrap_or_default();
+    assert!(pool < row_of("claude") && row_of("claude") < row_of("codex"));
     for text in [
         "unmetered",
         "pool at most 6 of 6, room for 6",

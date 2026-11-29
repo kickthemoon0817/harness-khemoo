@@ -101,6 +101,8 @@ background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' wid
 .figure{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;align-content:start;min-width:0}
 .figures>.figure{position:relative}
 .figures>.figure::before{content:"";position:absolute;top:0;bottom:0;left:var(--rule);border-left:1px solid var(--hair)}
+/* The headline figures, then each agent, start rows of their own whatever the width. */
+header>.figures+.figures{margin-top:16px}
 .figure .k{font-size:13px;color:var(--ink2)}
 .figure .v{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
 .figure .meter{width:168px;max-width:100%;margin-top:4px}
