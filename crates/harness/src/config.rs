@@ -896,6 +896,8 @@ mod tests {
         assert_eq!(config.file("TARGET_REPO"), None);
     }
 
+    // Symlinks and link counts are Unix's here.
+    #[cfg(unix)]
     #[test]
     fn only_a_single_regular_harness_env_names_its_directory() {
         let directory = home_with("GH_TOKEN=t\n");
