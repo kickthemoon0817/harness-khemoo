@@ -589,6 +589,11 @@ const KNOWN: &[(&str, &str)] = &[
     ("IDLE_S", ""),
     ("IDLE_KIND", "gpu"),
     ("RELEASE_ORDER", "$HARNESS_INSTANCE_DIR/release-order"),
+    ("RELEASE_UNION_FILES", "CHANGELOG.md CHANGELOG CHANGES.md"),
+    (
+        "RELEASE_VERSION_FILES",
+        "Cargo.toml package.json pyproject.toml VERSION",
+    ),
     ("LOG_RETENTION", "200"),
     ("AGENT_ACCOUNTS_DIR", ""),
     ("SUPERVISOR", ""),

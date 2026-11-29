@@ -42,7 +42,9 @@ tail -5 ~/projects/state/logs/host.log             # what each firing split, and
 `host.log` reads `<UTC> plans: web 2 4 claude=4;api 1 4 claude=4 -> spawning 2: api:claude
 web:claude`: each project's plan (how many ticks it could start, its width, the cap of each seat
 it lists), then the ticks given and the seat each is expected to run on. As in `allocator.log`, a
-state that persists (`host paused`, an error) is logged once.
+state that persists (`host paused`, an error) is logged once. `the plan of web failed (exit 124,
+past 600s)` means that project's launcher hung, on GitHub say: it started nothing that firing, and
+the other projects went on.
 
 ## Reading the state
 
@@ -124,8 +126,11 @@ target/release/harness release --dry-run   # each release it would make, each is
 ```
 
 An issue is held while it `waits on #N` (an open dependency), `waits on the cap`, `overlaps #N in
-<file>` (its code conflicts with that issue's), names a dependency that `cannot be read`, or has
-a `Depends on:` line that is not `#N` numbers; fix the line, and the next firing reads it. To change the order, edit the operator's file
+<file>` (its code conflicts with that issue's), names a dependency that `cannot be read`, has a
+line that reads as a dependency but is not `Depends on: #N` (fix the line, and the next firing
+reads it), waits for the next firing's lookups (`the lookup budget is spent`), `cannot be
+labelled` (GitHub refused the edit), or is compared with code that `cannot be read` (an issue with
+two branches: delete the stale one). To change the order, edit the operator's file
 (`RELEASE_ORDER`, default `instance/release-order`), one issue number a line. A failed release is
 logged in `allocator.log` as `ERROR harness release failed (...)`, and the firing goes on.
 

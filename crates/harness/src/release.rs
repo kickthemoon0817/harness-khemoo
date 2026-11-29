@@ -1,27 +1,35 @@
 //! `harness release`: the issue release (#58), which the launcher runs at each firing, under its
-//! lock, for each project that sets `QUEUED_LABEL`.
+//! lock, for each project that sets `QUEUED_LABEL`. It runs from cron's launcher only, never from a
+//! tick: `gh` here inherits the launcher's environment, the config's `GH_TOKEN` among it.
 //!
 //! Issues labelled `QUEUED_LABEL` wait to be released, in the order the operator's file
 //! (`RELEASE_ORDER`) lists them, then by number. One is released, labelled `ISSUE_LABEL` and no
 //! longer `QUEUED_LABEL`, when every `Depends on: #N` line of its body names a closed issue, fewer
 //! than the cap are implementing (an open `ISSUE_LABEL` issue at neither sign-off, review nor
 //! landing), and its code merges cleanly with every implementing issue's. Only those lines of an
-//! issue are read, strictly: `#N` numbers and nothing else, so no text can steer a release.
+//! issue are read, strictly: `#N` numbers and nothing else, so no text can steer a release, and a
+//! line that only nearly reads so holds its issue rather than being passed over.
 //!
 //! Code is compared as each issue's own diff replayed onto the current head, so two branches
 //! started from different heads are weighed on what each changes: `merge-tree --merge-base=<own
-//! base>`, `commit-tree -p head`, then `merge-tree --merge-base=head` of the two replays. A hunk
-//! that only both sides' version lines make, or one in a CHANGELOG, merges by union and is no
-//! conflict. An issue's code is its issue branch (a WIP pause commit included), else the HEAD of a
-//! worktree named for it, else the head itself. Git runs on the main repository's own directory,
-//! never a worktree the cleanup may remove, with its hooks off.
+//! base>`, `commit-tree -p head`, then `merge-tree --merge-base=head` of the two replays. A conflict
+//! in a CHANGELOG the config names, or of nothing but the version key in a manifest it names,
+//! merges by union and is no conflict. An issue's code is the state of its worktree, uncommitted
+//! edits to tracked files included, else its one issue branch (a WIP pause commit included), here
+//! or only on origin, else the head.
+//!
+//! Ticks write the target repository's config and attributes, which could name commands for git
+//! to run: so the comparison runs in a bare repository of the release's own, which borrows the
+//! target's objects through its alternates and reads the target's refs and worktrees only as
+//! lists. Its config and attributes are the harness's alone, no system or user config is read, no
+//! replace ref or protocol applies, and no token reaches git.
 //!
 //! The cap is `RELEASE_CAP`. It rises by one, up to `RELEASE_CAP_MAX`, when an issue waits on it
 //! alone and every resource of kind `IDLE_KIND` has stood idle for `IDLE_S`, by the lease and job
 //! records of every project of the host and, when a fleet is configured, its leases and samples;
 //! and once at most each `IDLE_S`. It returns to the base once fewer issues are in work than it
 //! allows. Each sign-off, operator park, gate closing, cap change and release is appended once to
-//! `$HARNESS_STATE/logs/scheduler.events`. Nothing here waits for an operator.
+//! `$HARNESS_STATE/logs/scheduler.events`, as it happens. Nothing here waits for an operator.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -39,12 +47,40 @@ use crate::gh;
 
 /// What the listing asks GitHub for at most, per label.
 const LIST_LIMIT: &str = "200";
-/// A version line, which merges by union when both sides changed only such lines.
-static VERSION_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)^\s*"?version"?\s*[:=]"#).expect("a constant pattern compiles")
-});
+/// The most issues one issue may depend on.
+const MAX_DEPENDS: usize = 10;
+/// The most dependencies one firing asks GitHub about, and how many one query asks: each firing
+/// then makes a bounded number of calls, however long the queue.
+const LOOKUP_BUDGET: usize = 100;
+const LOOKUP_BATCH: usize = 50;
+/// How long a dependency found closed is taken as closed without asking again.
+const CLOSED_TTL_S: u64 = 6 * 3600;
 /// A held issue's reason names at most this many conflicting paths.
 const PATHS_SHOWN: usize = 3;
+/// Replays are dated alike, so the same replay is the same object at every firing.
+const REPLAY_DATE: &str = "1700000000 +0000";
+/// The CHANGELOGs, by path, whose conflicts merge by union.
+const UNION_FILES: &str = "CHANGELOG.md CHANGELOG CHANGES.md";
+/// The manifests, by name anywhere (or by path, with a `/`), whose version key merges by union.
+const VERSION_FILES: &str = "Cargo.toml package.json pyproject.toml VERSION";
+
+/// A manifest's version key and its value, and nothing else on the line.
+static VERSION_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*"?version"?\s*[:=]\s*"?[0-9A-Za-z.+-]*"?\s*,?\s*$"#)
+        .expect("a constant pattern compiles")
+});
+/// A `VERSION` file's one line.
+static VERSION_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*v?[0-9][0-9A-Za-z.+-]*\s*$").expect("a constant pattern compiles")
+});
+/// What makes a line read as a dependency once invisible and markdown characters are gone: one
+/// that starts so, or names an issue after saying so.
+static DEPENDS_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\W*depends\s*on").expect("a constant pattern compiles"));
+static DEPENDS_ANY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)depends\s*on.*#\s*\d").expect("a constant pattern compiles"));
+static NOT_READ: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Cf}*_`~>]").expect("a constant pattern compiles"));
 
 #[derive(clap::Args)]
 #[command(
@@ -53,10 +89,11 @@ const PATHS_SHOWN: usize = 3;
 Reads QUEUED_LABEL (unset: nothing to release), ISSUE_LABEL, SIGNOFF_LABEL, READY_LABEL,
 OPERATOR_LABEL, REVIEW_LABEL, RELEASE_CAP (default 2), RELEASE_CAP_MAX (default RELEASE_CAP + 1),
 IDLE_S (unset: the cap never rises), IDLE_KIND (default gpu), RELEASE_ORDER (default
-$HARNESS_INSTANCE_DIR/release-order, one issue number a line), TARGET_REPO, WORKTREE_ROOT,
-BRANCH_PREFIX, WORK_BRANCH (the head is origin/WORK_BRANCH, else origin/HEAD, else HEAD),
-GH_REPO, HARNESS_STATE and FLEET_CONFIG through the one config loader. Prints each release, each
-issue held and why, and each cap change; --dry-run decides the same and changes nothing."
+$HARNESS_INSTANCE_DIR/release-order, one issue number a line), RELEASE_UNION_FILES,
+RELEASE_VERSION_FILES, TARGET_REPO, WORKTREE_ROOT, BRANCH_PREFIX, WORK_BRANCH (the head is
+origin/WORK_BRANCH, or origin/HEAD without it, else HEAD), GH_REPO, HARNESS_STATE and FLEET_CONFIG through
+the one config loader. Prints each release, each issue held and why, each cap change, and a line
+`note: ...` for what the launcher logs; --dry-run decides the same and changes nothing."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -129,6 +166,8 @@ struct Settings {
     idle_s: Option<u64>,
     idle_kind: String,
     order: PathBuf,
+    union_files: String,
+    version_files: String,
     target: Option<PathBuf>,
     worktrees: Option<PathBuf>,
     prefix: String,
@@ -139,7 +178,7 @@ struct Settings {
     fleet: Option<PathBuf>,
 }
 
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 20] = [
     "QUEUED_LABEL",
     "ISSUE_LABEL",
     "SIGNOFF_LABEL",
@@ -151,6 +190,8 @@ const KEYS: [&str; 18] = [
     "IDLE_S",
     "IDLE_KIND",
     "RELEASE_ORDER",
+    "RELEASE_UNION_FILES",
+    "RELEASE_VERSION_FILES",
     "TARGET_REPO",
     "WORKTREE_ROOT",
     "BRANCH_PREFIX",
@@ -215,6 +256,8 @@ impl Settings {
             order: config
                 .get("RELEASE_ORDER")
                 .map_or_else(|| instance.join("release-order"), PathBuf::from),
+            union_files: text("RELEASE_UNION_FILES", UNION_FILES),
+            version_files: text("RELEASE_VERSION_FILES", VERSION_FILES),
             target: config.get("TARGET_REPO").map(PathBuf::from),
             worktrees: config.get("WORKTREE_ROOT").map(PathBuf::from),
             prefix: text("BRANCH_PREFIX", "ai/"),
@@ -282,35 +325,78 @@ fn list(repo: &str, label: &str, bodies: bool) -> Result<Vec<Issue>, String> {
     serde_json::from_slice(&output.stdout).map_err(|error| format!("gh issue list: {error}"))
 }
 
-/// Whether issue `number` is closed, or a PR of that number merged.
-fn closed(repo: &str, number: u64) -> Result<bool, String> {
-    let number = number.to_string();
-    let output = gh::run(
-        &[
-            "issue", "view", &number, "--repo", repo, "--json", "state", "--jq", ".state",
-        ],
-        gh::Stderr::Capture,
-    )
-    .map_err(|error| format!("gh issue view: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("gh issue view {number}: {}", output.stderr));
-    }
-    Ok(matches!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "CLOSED" | "MERGED"
-    ))
+/// `[HOST/]OWNER/NAME` split, each part checked, since the owner and name go into a query.
+fn repo_parts(repo: &str) -> Option<(Option<&str>, &str, &str)> {
+    let parts: Vec<&str> = repo.split('/').collect();
+    let (host, owner, name) = match parts[..] {
+        [owner, name] => (None, owner, name),
+        [host, owner, name] => (Some(host), owner, name),
+        _ => return None,
+    };
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    (plain(owner) && plain(name) && host.is_none_or(plain)).then_some((host, owner, name))
 }
 
-/// The most issues one issue may depend on: each is a GitHub lookup a firing makes.
-const MAX_DEPENDS: usize = 10;
+/// Whether each of `numbers` is closed (or a PR of that number merged), in one GraphQL query: an
+/// issue GitHub does not show is absent. An error when the query could not be made at all.
+fn states(repo: &str, numbers: &[u64]) -> Result<HashMap<u64, bool>, String> {
+    let (host, owner, name) =
+        repo_parts(repo).ok_or_else(|| format!("GH_REPO '{repo}' is not [HOST/]OWNER/NAME"))?;
+    let mut query = format!("query {{ repository(owner: \"{owner}\", name: \"{name}\") {{");
+    for number in numbers {
+        let _ = write!(
+            query,
+            " n{number}: issueOrPullRequest(number: {number}) {{ ... on Issue {{ state }} ... on PullRequest {{ state }} }}"
+        );
+    }
+    query.push_str(" } }");
+    let field = format!("query={query}");
+    let mut args = vec!["api"];
+    if let Some(host) = host {
+        args.extend(["--hostname", host]);
+    }
+    args.extend(["graphql", "-f", &field]);
+    let output = gh::run(&args, gh::Stderr::Capture).map_err(|error| format!("gh api: {error}"))?;
+    // A missing issue makes GitHub answer with an error beside the others' data, and gh exit 1.
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| format!("gh api graphql: {}", clip(&output.stderr, 200)))?;
+    let repository = value
+        .pointer("/data/repository")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("gh api graphql: {}", clip(&output.stderr, 200)))?;
+    Ok(numbers
+        .iter()
+        .filter_map(|number| {
+            let state = repository
+                .get(&format!("n{number}"))?
+                .get("state")?
+                .as_str()?;
+            Some((*number, matches!(state, "CLOSED" | "MERGED")))
+        })
+        .collect())
+}
 
 /// The issues each `Depends on:` line of `body` names. A line that starts so must hold `#N`
-/// numbers and nothing else, separated by commas or spaces: anything else is refused, so the
-/// issue waits rather than being read some other way, and so is naming more than [`MAX_DEPENDS`].
+/// numbers and nothing else, separated by commas or spaces, and an issue may name at most
+/// [`MAX_DEPENDS`]. A line that reads as a dependency once invisible and markdown characters are
+/// gone (`**Depends on:**`, `depends on: #3`, one with a zero-width space) but does not parse so is
+/// refused too: the issue waits rather than being read some other way. A line inside an HTML
+/// comment counts as one GitHub shows.
 pub fn depends_on(body: &str) -> Result<Vec<u64>, String> {
     let mut found = Vec::new();
     for line in body.lines() {
         let Some(rest) = line.trim().strip_prefix("Depends on:") else {
+            let plain = NOT_READ.replace_all(line, "");
+            if DEPENDS_START.is_match(&plain) || DEPENDS_ANY.is_match(&plain) {
+                return Err(format!(
+                    "a line reads as a dependency but is not `Depends on: #N`: '{}'",
+                    clip(line.trim(), 40)
+                ));
+            }
             continue;
         };
         let refs: Vec<&str> = rest
@@ -440,35 +526,47 @@ impl std::fmt::Display for Hold {
     }
 }
 
-/// What the state keeps between firings: the last raise (its cap the base once it returned), and
-/// which events were written.
+/// What the state keeps between firings: the last raise (its cap the base once it returned),
+/// which events were written, and the dependencies found closed, with when.
 struct Memory {
     dir: PathBuf,
     raised: Option<Raised>,
     seen: BTreeSet<String>,
+    closed: HashMap<u64, u64>,
 }
 
 impl Memory {
     fn read(state: &Path) -> Self {
         let dir = state.join("release");
-        let raised = files::read_text_limited(&dir.join("cap"), 256)
-            .ok()
-            .and_then(|text| {
-                let mut words = text.split_whitespace();
-                Some(Raised {
-                    cap: words.next()?.parse().ok()?,
-                    at: words.next()?.parse().ok()?,
+        let pairs = |name: &str| -> Vec<(u64, u64)> {
+            files::read_text_limited(&dir.join(name), 1 << 20)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| {
+                    let mut words = line.split_whitespace();
+                    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
                 })
-            });
+                .collect()
+        };
+        let raised = pairs("cap").first().map(|(cap, at)| Raised {
+            cap: u32::try_from(*cap).unwrap_or(u32::MAX),
+            at: *at,
+        });
+        let closed = pairs("closed").into_iter().collect();
         let seen = files::read_text_limited(&dir.join("seen"), 1 << 20)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
             .collect();
-        Self { dir, raised, seen }
+        Self {
+            dir,
+            raised,
+            seen,
+            closed,
+        }
     }
 
-    fn write(&self) -> Result<(), String> {
+    fn write(&self, now: u64) -> Result<(), String> {
         files::prepare_private_dir(&self.dir)?;
         let fail = |error: std::io::Error| format!("{}: {error}", self.dir.display());
         match self.raised {
@@ -486,25 +584,75 @@ impl Memory {
                 _ => {}
             },
         }
-        let mut text = self.seen.iter().fold(String::new(), |mut text, key| {
-            let _ = writeln!(text, "{key}");
-            text
-        });
-        if text.is_empty() {
-            text.push('\n');
-        }
-        files::write_replacing(&self.dir.join("seen"), &text).map_err(fail)
+        let lines = |items: &mut dyn Iterator<Item = String>| {
+            let text = items.fold(String::new(), |mut text, line| {
+                let _ = writeln!(text, "{line}");
+                text
+            });
+            if text.is_empty() {
+                "\n".to_owned()
+            } else {
+                text
+            }
+        };
+        files::write_replacing(
+            &self.dir.join("seen"),
+            &lines(&mut self.seen.iter().cloned()),
+        )
+        .map_err(fail)?;
+        let mut closed: Vec<(&u64, &u64)> = self
+            .closed
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(**at) < CLOSED_TTL_S)
+            .collect();
+        closed.sort();
+        files::write_replacing(
+            &self.dir.join("closed"),
+            &lines(&mut closed.into_iter().map(|(n, at)| format!("{n} {at}"))),
+        )
+        .map_err(fail)
+    }
+
+    fn known_closed(&self, number: u64, now: u64) -> bool {
+        self.closed
+            .get(&number)
+            .is_some_and(|at| now.saturating_sub(*at) < CLOSED_TTL_S)
     }
 }
 
-/// The events of this firing, each a key it is remembered by and its line: a key already
-/// remembered writes nothing, so each event is written once.
-#[derive(Default)]
+/// The events of this firing, each appended to the events file as it happens, so none is lost to
+/// a later failure: a key remembered or already met this firing writes nothing again.
 struct Events {
+    file: Option<PathBuf>,
+    stamp: String,
     lines: Vec<String>,
+    error: Option<String>,
 }
 
 impl Events {
+    fn new(file: Option<PathBuf>, now: u64) -> Self {
+        Self {
+            file,
+            stamp: timestamp(now),
+            lines: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        if let Some(file) = &self.file {
+            let written = file
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| files::append(file, &format!("{} {line}\n", self.stamp)));
+            if let Err(error) = written {
+                self.error
+                    .get_or_insert(format!("{}: {error}", file.display()));
+            }
+        }
+        self.lines.push(line);
+    }
+
     /// Records `line` once for `key`, and keeps `key` in `now_keys`, the keys still true.
     fn once(
         &mut self,
@@ -513,18 +661,58 @@ impl Events {
         key: String,
         line: String,
     ) {
-        if !seen.contains(&key) {
-            self.lines.push(line);
+        if !seen.contains(&key) && !now_keys.contains(&key) {
+            self.push(line);
         }
         now_keys.insert(key);
     }
 }
 
+/// Each candidate's dependencies, read: those GitHub is asked about this firing, within the
+/// budget, the rest left unknown; an answer of none for one that cannot be read.
+struct Lookups {
+    known: HashMap<u64, Option<bool>>,
+}
+
+impl Lookups {
+    fn ask(
+        repo: &str,
+        candidates: &[&Issue],
+        open: &HashSet<u64>,
+        memory: &Memory,
+        now: u64,
+    ) -> Self {
+        let mut wanted: Vec<u64> = Vec::new();
+        for issue in candidates {
+            for number in depends_on(issue.body.as_deref().unwrap_or_default()).unwrap_or_default()
+            {
+                if !open.contains(&number)
+                    && !memory.known_closed(number, now)
+                    && !wanted.contains(&number)
+                {
+                    wanted.push(number);
+                }
+            }
+        }
+        wanted.truncate(LOOKUP_BUDGET);
+        let mut known = HashMap::new();
+        for batch in wanted.chunks(LOOKUP_BATCH) {
+            let answers = states(repo, batch).unwrap_or_default();
+            for number in batch {
+                known.insert(*number, answers.get(number).copied());
+            }
+        }
+        Self { known }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, String> {
     let queued = list(&settings.repo, &settings.queued, true)?;
     let in_work = list(&settings.repo, &settings.issue, false)?;
     let mut memory = Memory::read(&settings.state);
-    let mut events = Events::default();
+    let events_file = (!dry_run).then(|| settings.state.join("logs").join("scheduler.events"));
+    let mut events = Events::new(events_file, now);
     let mut keys: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
@@ -575,7 +763,7 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
 
     let (mut cap, fell) = cap_now(settings.base, memory.raised, count(&implementing));
     if let (true, Some(raised)) = (fell, memory.raised) {
-        events.lines.push(format!(
+        events.push(format!(
             "cap {} -> {cap}: {} issues in work, fewer than it allowed",
             raised.cap,
             implementing.len()
@@ -596,9 +784,14 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
             .filter_map(|number| queued.iter().find(|issue| issue.number == number))
             .collect()
     };
+    let lookups = Lookups::ask(&settings.repo, &candidates, &open, &memory, now);
+    for (number, known) in &lookups.known {
+        if *known == Some(true) {
+            memory.closed.insert(*number, now);
+        }
+    }
 
-    let mut closed_cache: HashMap<u64, Option<bool>> = HashMap::new();
-    let mut code: Option<Code> = None;
+    let mut code: Option<Result<Code, String>> = None;
     let mut released: Vec<u64> = Vec::new();
     let mut held: Vec<(u64, Hold)> = Vec::new();
     // A second pass follows a raise, for the issues the first left waiting on the cap alone.
@@ -609,29 +802,30 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
             if released.contains(&issue.number) {
                 continue;
             }
-            let hold = match gates(
-                settings,
-                issue,
-                &open,
-                &mut closed_cache,
-                &memory.seen,
-                &mut keys,
-                &mut events,
-            ) {
+            let gate = Gate {
+                open: &open,
+                lookups: &lookups,
+                memory: &memory,
+                now,
+            };
+            let hold = match gate.check(issue, &mut keys, &mut events) {
                 Some(hold) => Some(hold),
                 None if waits_on_cap.is_some() => Some(Hold::Cap(cap)),
                 None => {
-                    if code.is_none() {
-                        code = Some(Code::open(settings)?);
-                    }
-                    let code = code.as_mut().expect("opened above");
-                    match code.overlap(issue.number, &implementing)? {
-                        Some((other, paths)) => Some(Hold::Overlaps(other, paths)),
-                        None if count(&implementing) >= cap => {
-                            waits_on_cap = Some(issue.number);
-                            Some(Hold::Cap(cap))
-                        }
-                        None => None,
+                    let code = code.get_or_insert_with(|| Code::open(settings));
+                    match code {
+                        Err(why) => Some(Hold::Unreadable(format!(
+                            "its code cannot be compared: {why}"
+                        ))),
+                        Ok(code) => match code.overlap(issue.number, &implementing) {
+                            Err(why) => Some(Hold::Unreadable(why)),
+                            Ok(Some((other, paths))) => Some(Hold::Overlaps(other, paths)),
+                            Ok(None) if count(&implementing) >= cap => {
+                                waits_on_cap = Some(issue.number);
+                                Some(Hold::Cap(cap))
+                            }
+                            Ok(None) => None,
+                        },
                     }
                 }
             };
@@ -639,12 +833,16 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
                 held.push((issue.number, hold));
                 continue;
             }
-            if !dry_run {
-                label(settings, issue.number)?;
+            if !dry_run && let Err(why) = label(settings, issue.number) {
+                held.push((
+                    issue.number,
+                    Hold::Unreadable(format!("cannot be labelled: {why}")),
+                ));
+                continue;
             }
             released.push(issue.number);
             implementing.push(issue.number);
-            events.lines.push(format!("release #{}", issue.number));
+            events.push(format!("release #{}", issue.number));
         }
         let Some(idle_s) = settings.idle_s else {
             break;
@@ -661,7 +859,7 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
             }
         }
         let waiter = waits_on_cap.unwrap_or_default();
-        events.lines.push(format!(
+        events.push(format!(
             "cap {cap} -> {}: every {} resource idle for {idle_s}s while #{waiter} waits on the cap",
             cap + 1,
             settings.idle_kind
@@ -670,27 +868,19 @@ fn release(settings: &Settings, dry_run: bool, now: u64) -> Result<Vec<String>, 
         memory.raised = Some(Raised { cap, at: now });
     }
 
+    if let Some(Ok(code)) = &code {
+        out.extend(code.notes.iter().map(|note| format!("note: {note}")));
+    }
     for (number, hold) in &held {
         out.push(format!("holds #{number}: {hold}"));
     }
-    for line in &events.lines {
-        out.push(line.clone());
-    }
+    out.extend(events.lines.iter().cloned());
     if !dry_run {
-        let stamp = timestamp(now);
-        let text = events.lines.iter().fold(String::new(), |mut text, line| {
-            let _ = writeln!(text, "{stamp} {line}");
-            text
-        });
-        if !text.is_empty() {
-            let logs = settings.state.join("logs");
-            std::fs::create_dir_all(&logs)
-                .map_err(|error| format!("{}: {error}", logs.display()))?;
-            files::append(&logs.join("scheduler.events"), &text)
-                .map_err(|error| format!("scheduler.events: {error}"))?;
-        }
         memory.seen = keys;
-        memory.write()?;
+        memory.write(now)?;
+    }
+    if let Some(error) = events.error {
+        return Err(format!("an event could not be written: {error}"));
     }
     Ok(out)
 }
@@ -699,48 +889,62 @@ fn count(issues: &[u64]) -> u32 {
     u32::try_from(issues.len()).unwrap_or(u32::MAX)
 }
 
-/// Why a candidate's own gates keep it queued: a `Depends on:` line that does not read, an issue
-/// it names that GitHub does not show, or one that is open. A gate found closed is an event, once.
-#[allow(clippy::too_many_arguments)]
-fn gates(
-    settings: &Settings,
-    issue: &Issue,
-    open: &HashSet<u64>,
-    cache: &mut HashMap<u64, Option<bool>>,
-    seen: &BTreeSet<String>,
-    keys: &mut BTreeSet<String>,
-    events: &mut Events,
-) -> Option<Hold> {
-    let depends = match depends_on(issue.body.as_deref().unwrap_or_default()) {
-        Ok(depends) => depends,
-        Err(why) => return Some(Hold::Unreadable(why)),
-    };
-    let mut waiting = Vec::new();
-    for number in depends {
-        // A dependency GitHub will not show (missing, private, deleted) holds its issue alone:
-        // anyone who can write an issue body can name one, and the rest of the queue goes on.
-        let known = if open.contains(&number) {
-            Some(false)
-        } else {
-            *cache
-                .entry(number)
-                .or_insert_with(|| closed(&settings.repo, number).ok())
+/// What a candidate's own gates are weighed against.
+struct Gate<'a> {
+    open: &'a HashSet<u64>,
+    lookups: &'a Lookups,
+    memory: &'a Memory,
+    now: u64,
+}
+
+impl Gate<'_> {
+    /// Why a candidate's own gates keep it queued: a `Depends on:` line that does not read, an
+    /// issue it names that GitHub does not show or that this firing's budget left unasked, or one
+    /// that is open. A gate found closed is an event, once.
+    fn check(
+        &self,
+        issue: &Issue,
+        keys: &mut BTreeSet<String>,
+        events: &mut Events,
+    ) -> Option<Hold> {
+        let depends = match depends_on(issue.body.as_deref().unwrap_or_default()) {
+            Ok(depends) => depends,
+            Err(why) => return Some(Hold::Unreadable(why)),
         };
-        let Some(is_closed) = known else {
-            return Some(Hold::Unreadable(format!("#{number} cannot be read")));
-        };
-        if is_closed {
-            events.once(
-                seen,
-                keys,
-                format!("gate {number}"),
-                format!("gate #{number} closed, which #{} waited on", issue.number),
-            );
-        } else {
-            waiting.push(number);
+        let mut waiting = Vec::new();
+        for number in depends {
+            // A dependency GitHub will not show (missing, private, deleted) holds its issue
+            // alone: anyone who can write an issue body can name one, and the queue goes on.
+            let is_closed = if self.open.contains(&number) {
+                false
+            } else if self.memory.known_closed(number, self.now) {
+                true
+            } else {
+                match self.lookups.known.get(&number) {
+                    None => {
+                        return Some(Hold::Unreadable(format!(
+                            "the lookup budget is spent before #{number}"
+                        )));
+                    }
+                    Some(None) => {
+                        return Some(Hold::Unreadable(format!("#{number} cannot be read")));
+                    }
+                    Some(Some(closed)) => *closed,
+                }
+            };
+            if is_closed {
+                events.once(
+                    &self.memory.seen,
+                    keys,
+                    format!("gate {number}"),
+                    format!("gate #{number} closed, which #{} waited on", issue.number),
+                );
+            } else {
+                waiting.push(number);
+            }
         }
+        (!waiting.is_empty()).then_some(Hold::Waits(waiting))
     }
-    (!waiting.is_empty()).then_some(Hold::Waits(waiting))
 }
 
 /// Releases issue `number`: the work label on, the queue's off.
@@ -764,7 +968,10 @@ fn label(settings: &Settings, number: u64) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!("gh issue edit {number}: {}", output.stderr))
+        Err(format!(
+            "gh issue edit {number}: {}",
+            clip(&output.stderr, 200)
+        ))
     }
 }
 
@@ -785,17 +992,90 @@ fn timestamp(at: u64) -> String {
 
 // ---- the overlap check -------------------------------------------------------------------------
 
-/// The main repository, and each issue's code replayed onto its head, worked out once a firing.
-struct Code {
-    git_dir: PathBuf,
+/// A worktree of the target, as `git worktree list` gives it.
+#[derive(Clone, Debug)]
+struct Worktree {
+    path: PathBuf,
     head: String,
+    branch: Option<String>,
+}
+
+/// The release's own repository, the target's refs and worktrees, and each issue's code replayed
+/// onto the head, worked out once a firing.
+struct Code {
+    /// The bare repository the comparison runs in.
+    private: PathBuf,
+    /// The target's own git directory, read only for its refs and worktrees.
+    common: PathBuf,
+    head: String,
+    refs: Vec<(String, String)>,
+    trees: Vec<Worktree>,
     prefix: String,
-    worktrees: Option<PathBuf>,
-    /// The attributes file that sends every content merge through [`merge_file`].
-    attributes: PathBuf,
+    worktree_root: Option<PathBuf>,
     driver: String,
-    replays: HashMap<u64, String>,
-    trees: Option<Vec<(PathBuf, String)>>,
+    union_files: String,
+    version_files: String,
+    replays: HashMap<u64, Result<String, String>>,
+    notes: Vec<String>,
+}
+
+/// git with no system or user config, no replace refs, no prompt, no protocol and no token.
+fn hardened(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.allow=never",
+        ])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "harness release")
+        .env("GIT_AUTHOR_EMAIL", "harness@localhost")
+        .env("GIT_COMMITTER_NAME", "harness release")
+        .env("GIT_COMMITTER_EMAIL", "harness@localhost")
+        .env("GIT_AUTHOR_DATE", REPLAY_DATE)
+        .env("GIT_COMMITTER_DATE", REPLAY_DATE);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_ATTR_SOURCE",
+        "GIT_EXEC_PATH",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Runs `command`, its stdout trimmed; an error naming `what` when it fails.
+fn output(mut command: Command, what: &str) -> Result<String, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("git {what}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {what}: {}",
+            clip(String::from_utf8_lossy(&output.stderr).trim(), 200)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 impl Code {
@@ -804,217 +1084,333 @@ impl Code {
             .target
             .as_ref()
             .ok_or("TARGET_REPO is not set: no repository to compare code in")?;
-        let common = plain_git(
-            target,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        let git_dir = PathBuf::from(common);
-        let exe = std::env::current_exe().map_err(|error| format!("this binary: {error}"))?;
+        let mut command = hardened(target);
+        command.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let common = PathBuf::from(output(command, "rev-parse")?);
         let dir = settings.state.join("release");
         files::prepare_private_dir(&dir)?;
-        let attributes = dir.join("attributes");
-        files::write_replacing(&attributes, "* merge=harness-release\n")
-            .map_err(|error| format!("{}: {error}", attributes.display()))?;
+        let private = dir.join("repo.git");
+        if !private.join("objects").is_dir() {
+            let mut init = hardened(&dir);
+            init.args(["init", "--bare", "--quiet", "--template="])
+                .arg(&private);
+            output(init, "init")?;
+        }
+        let write = |path: PathBuf, text: String| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| files::write_replacing(&path, &text))
+                .map_err(|error| format!("{}: {error}", path.display()))
+        };
+        write(
+            private.join("objects/info/alternates"),
+            format!("{}\n", common.join("objects").display()),
+        )?;
+        write(
+            private.join("info/attributes"),
+            "* merge=harness-release\n".to_owned(),
+        )?;
+        let exe = std::env::current_exe().map_err(|error| format!("this binary: {error}"))?;
         let mut code = Self {
-            git_dir,
+            private,
+            common,
             head: String::new(),
+            refs: Vec::new(),
+            trees: Vec::new(),
             prefix: settings.prefix.clone(),
-            worktrees: settings.worktrees.clone(),
-            attributes,
+            worktree_root: settings.worktrees.clone(),
             driver: format!(
                 "{} release merge-file %O %A %B %L %P",
                 shell_quote(&exe.display().to_string())
             ),
+            union_files: settings.union_files.clone(),
+            version_files: settings.version_files.clone(),
             replays: HashMap::new(),
-            trees: None,
+            notes: Vec::new(),
         };
-        let head = match &settings.work_branch {
+        code.refs = code.target_refs()?;
+        code.trees = code.target_worktrees()?;
+        let wanted = match &settings.work_branch {
             Some(branch) => format!("refs/remotes/origin/{branch}"),
             None => "refs/remotes/origin/HEAD".to_owned(),
         };
-        code.head = code
-            .rev(&format!("{head}^{{commit}}"))
-            .or_else(|_| code.rev("HEAD^{commit}"))?;
+        if let Some(sha) = code.target_ref(&wanted).map(str::to_owned) {
+            code.head = sha;
+        } else {
+            let mut command = code.target_git();
+            command.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+            code.head = output(command, "rev-parse HEAD")?;
+            code.notes.push(format!(
+                "the release compares code against HEAD: {} names no commit",
+                wanted.trim_start_matches("refs/remotes/")
+            ));
+        }
         Ok(code)
     }
 
-    fn git(&self, args: &[&str]) -> Command {
-        let mut command = Command::new("git");
+    /// git reading the target's own directory, for lists only.
+    fn target_git(&self) -> Command {
+        let mut command = hardened(&self.common);
+        command.arg(format!("--git-dir={}", self.common.display()));
         command
-            .arg(format!("--git-dir={}", self.git_dir.display()))
-            .args(["-c", "core.hooksPath=/dev/null"])
-            .arg("-c")
-            .arg(format!("core.attributesFile={}", self.attributes.display()))
+    }
+
+    fn target_refs(&self) -> Result<Vec<(String, String)>, String> {
+        let mut command = self.target_git();
+        command.args([
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ]);
+        Ok(output(command, "for-each-ref")?
+            .lines()
+            .filter_map(|line| {
+                let (sha, name) = line.split_once(' ')?;
+                Some((name.to_owned(), sha.to_owned()))
+            })
+            .collect())
+    }
+
+    fn target_ref(&self, name: &str) -> Option<&str> {
+        self.refs
+            .iter()
+            .find(|(own, _)| own == name)
+            .map(|(_, sha)| sha.as_str())
+    }
+
+    fn target_worktrees(&self) -> Result<Vec<Worktree>, String> {
+        let mut command = self.target_git();
+        command.args(["worktree", "list", "--porcelain"]);
+        let mut trees = Vec::new();
+        for entry in output(command, "worktree list")?.split("\n\n") {
+            let mut path = None;
+            let mut head = None;
+            let mut branch = None;
+            for line in entry.lines() {
+                if let Some(rest) = line.strip_prefix("worktree ") {
+                    path = Some(PathBuf::from(rest));
+                } else if let Some(rest) = line.strip_prefix("HEAD ") {
+                    head = Some(rest.to_owned());
+                } else if let Some(rest) = line.strip_prefix("branch ") {
+                    branch = Some(rest.to_owned());
+                }
+            }
+            if let (Some(path), Some(head)) = (path, head) {
+                trees.push(Worktree { path, head, branch });
+            }
+        }
+        Ok(trees)
+    }
+
+    /// git in the release's own repository, its merge driver set.
+    fn git(&self) -> Command {
+        let mut command = hardened(&self.private);
+        command
+            .arg(format!("--git-dir={}", self.private.display()))
             .arg("-c")
             .arg(format!("merge.harness-release.driver={}", self.driver))
             .args([
                 "-c",
-                "merge.harness-release.name=union for version and CHANGELOG lines",
+                "merge.harness-release.name=union for CHANGELOG and version lines",
             ])
-            .args(args)
-            .current_dir(&self.git_dir)
-            .stdin(Stdio::null());
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_CONFIG_PARAMETERS",
-        ] {
-            command.env_remove(name);
-        }
-        // commit-tree needs a name; the replays are never pushed or kept on a ref.
-        command
-            .env("GIT_AUTHOR_NAME", "harness release")
-            .env("GIT_AUTHOR_EMAIL", "harness@localhost")
-            .env("GIT_COMMITTER_NAME", "harness release")
-            .env("GIT_COMMITTER_EMAIL", "harness@localhost");
+            .env("HARNESS_RELEASE_UNION_FILES", &self.union_files)
+            .env("HARNESS_RELEASE_VERSION_FILES", &self.version_files);
         command
     }
 
-    /// Runs git, its stdout trimmed, and its status.
-    fn run(&self, args: &[&str]) -> Result<(bool, String), String> {
-        let output = self
-            .git(args)
-            .output()
-            .map_err(|error| format!("git: {error}"))?;
-        Ok((
-            output.status.success(),
-            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        ))
+    fn run(&self, args: &[&str], what: &str) -> Result<String, String> {
+        let mut command = self.git();
+        command.args(args);
+        output(command, what)
     }
 
-    fn rev(&self, name: &str) -> Result<String, String> {
-        match self.run(&["rev-parse", "--verify", "--quiet", name])? {
-            (true, sha) if !sha.is_empty() => Ok(sha),
-            _ => Err(format!(
-                "{name} names no commit in {}",
-                self.git_dir.display()
-            )),
-        }
-    }
-
-    /// The issue's code: its issue branch, newest first, else the HEAD of a worktree named for
-    /// it, else the head.
-    fn code_of(&mut self, issue: u64) -> Result<String, String> {
-        if valid_prefix(&self.prefix) {
-            let pattern = format!("refs/heads/{}{issue}-*", self.prefix);
-            let (_, refs) = self.run(&[
-                "for-each-ref",
-                "--sort=-committerdate",
-                "--format=%(objectname)",
-                &pattern,
-            ])?;
-            if let Some(sha) = refs.lines().next().filter(|sha| !sha.is_empty()) {
-                return Ok(sha.to_owned());
-            }
-        }
+    /// The issue's code, by one rule: its worktree's state, uncommitted edits to tracked files
+    /// layered on the worktree's HEAD; else its one issue branch here, else its one on origin;
+    /// else the head. An issue with several branches and no worktree to tell which is unreadable.
+    fn code_of(&self, issue: u64) -> Result<String, String> {
+        let local = self.branches("refs/heads/", issue);
+        let remote = self.branches("refs/remotes/origin/", issue);
         let suffix = format!("-{issue}");
-        for (path, sha) in self.worktrees()? {
-            let named = path
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let tree = self.trees.iter().find(|tree| {
+            let on_branch = tree
+                .branch
+                .as_ref()
+                .is_some_and(|branch| local.iter().any(|(name, _)| name == branch));
+            let named = tree
+                .path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
-                    name.ends_with(&suffix)
-                        && name[..name.len() - suffix.len()]
-                            .bytes()
-                            .next()
-                            .is_some_and(|b| b.is_ascii_alphabetic())
+                    name.len() > suffix.len()
+                        && name.ends_with(&suffix)
+                        && name.as_bytes()[0].is_ascii_alphabetic()
                 });
-            let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let under = self
-                .worktrees
+                .worktree_root
                 .as_ref()
-                .is_some_and(|root| real(&path).starts_with(real(root)));
-            if named && under {
-                return Ok(sha);
-            }
+                .is_some_and(|root| real(&tree.path).starts_with(real(root)));
+            on_branch || (named && under)
+        });
+        if let Some(tree) = tree {
+            return self.worktree_state(tree);
         }
-        Ok(self.head.clone())
+        let one = |branches: &[(String, String)]| -> Result<Option<String>, String> {
+            match branches {
+                [] => Ok(None),
+                [(_, sha)] => Ok(Some(sha.clone())),
+                several => {
+                    let names: Vec<&str> = several.iter().map(|(name, _)| name.as_str()).collect();
+                    Err(format!(
+                        "#{issue} has several branches: {}",
+                        names.join(", ")
+                    ))
+                }
+            }
+        };
+        if let Some(sha) = one(&local)? {
+            return Ok(sha);
+        }
+        Ok(one(&remote)?.unwrap_or_else(|| self.head.clone()))
     }
 
-    /// Each worktree of the repository and its HEAD, as the main repository lists them.
-    fn worktrees(&mut self) -> Result<Vec<(PathBuf, String)>, String> {
-        if let Some(trees) = &self.trees {
-            return Ok(trees.clone());
+    /// The target's refs under `prefix` that are issue `issue`'s branches.
+    fn branches(&self, prefix: &str, issue: u64) -> Vec<(String, String)> {
+        if !valid_prefix(&self.prefix) {
+            return Vec::new();
         }
-        let (_, text) = self.run(&["worktree", "list", "--porcelain"])?;
-        let mut trees = Vec::new();
-        let mut path: Option<PathBuf> = None;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(rest));
-            } else if let (Some(sha), Some(at)) = (line.strip_prefix("HEAD "), path.take()) {
-                trees.push((at, sha.to_owned()));
-            }
+        let start = format!("{prefix}{}{issue}-", self.prefix);
+        self.refs
+            .iter()
+            .filter(|(name, _)| name.len() > start.len() && name.starts_with(&start))
+            .cloned()
+            .collect()
+    }
+
+    /// A worktree's HEAD with its uncommitted edits to tracked files, as a commit of the release's
+    /// own repository: its files are hashed through an index of the release's, with the release's
+    /// config, so nothing the worktree's repository configures runs.
+    fn worktree_state(&self, tree: &Worktree) -> Result<String, String> {
+        let index = self
+            .private
+            .join(format!("worktree-{}.index", std::process::id()));
+        let staged = |args: &[&str], what: &str| {
+            let mut command = self.git();
+            command
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_WORK_TREE", &tree.path)
+                .current_dir(&tree.path)
+                .args(args);
+            output(command, what)
+        };
+        let written = staged(&["read-tree", &tree.head], "read-tree")
+            .and_then(|_| staged(&["add", "--update", "--", "."], "add"))
+            .and_then(|_| staged(&["write-tree"], "write-tree"));
+        let _ = std::fs::remove_file(&index);
+        let written = written
+            .map_err(|why| format!("the worktree {} cannot be read: {why}", tree.path.display()))?;
+        let own = self.run(
+            &["rev-parse", &format!("{}^{{tree}}", tree.head)],
+            "rev-parse",
+        )?;
+        if written == own {
+            return Ok(tree.head.clone());
         }
-        self.trees = Some(trees.clone());
-        Ok(trees)
+        self.run(
+            &[
+                "commit-tree",
+                &written,
+                "-p",
+                &tree.head,
+                "-m",
+                "uncommitted edits",
+            ],
+            "commit-tree",
+        )
     }
 
     /// The issue's own diff replayed onto the head: the head itself when it changes nothing.
     fn replay(&mut self, issue: u64) -> Result<String, String> {
-        if let Some(sha) = self.replays.get(&issue) {
-            return Ok(sha.clone());
+        if let Some(known) = self.replays.get(&issue) {
+            return known.clone();
         }
+        let replayed = self.replay_uncached(issue);
+        self.replays.insert(issue, replayed.clone());
+        replayed
+    }
+
+    fn replay_uncached(&self, issue: u64) -> Result<String, String> {
         let code = self.code_of(issue)?;
         let head = self.head.clone();
-        let replayed = if code == head
-            || self
-                .git(&["merge-base", "--is-ancestor", &code, &head])
-                .status()
-                .is_ok_and(|status| status.success())
-        {
-            head
-        } else {
-            let (_, base) = self.run(&["merge-base", &head, &code])?;
-            let base_arg = format!("--merge-base={base}");
-            let (_, out) = self.run(&["merge-tree", "--write-tree", &base_arg, &head, &code])?;
-            // Clean or not, the first line is the tree; a conflict it keeps marks its paths.
-            let tree = out.lines().next().unwrap_or_default().to_owned();
-            if tree.len() < 40 {
-                return Err(format!("git merge-tree gave no tree for #{issue}'s code"));
-            }
-            let message = format!("#{issue} replayed onto the head");
-            let (ok, sha) = self.run(&["commit-tree", &tree, "-p", &head, "-m", &message])?;
-            if !ok || sha.is_empty() {
-                return Err(format!("git commit-tree failed for #{issue}"));
-            }
-            sha
-        };
-        self.replays.insert(issue, replayed.clone());
-        Ok(replayed)
+        let mut ancestor = self.git();
+        ancestor.args(["merge-base", "--is-ancestor", &code, &head]);
+        if code == head || ancestor.status().is_ok_and(|status| status.success()) {
+            return Ok(head);
+        }
+        let base = self
+            .run(&["merge-base", &head, &code], "merge-base")
+            .map_err(|why| format!("#{issue}'s code shares no history with the head: {why}"))?;
+        let mut tree = self.git();
+        tree.args([
+            "merge-tree",
+            "--write-tree",
+            &format!("--merge-base={base}"),
+            &head,
+            &code,
+        ]);
+        // Clean or not, the first line is the tree; a conflict it keeps marks its paths.
+        let out = tree
+            .output()
+            .map_err(|error| format!("git merge-tree: {error}"))?;
+        let tree = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if !matches!(out.status.code(), Some(0 | 1)) || tree.len() < 40 {
+            return Err(format!("git merge-tree gave no tree for #{issue}'s code"));
+        }
+        let message = format!("#{issue} replayed onto the head");
+        self.run(
+            &["commit-tree", &tree, "-p", &head, "-m", &message],
+            "commit-tree",
+        )
     }
 
     /// The first implementing issue whose replayed code conflicts with `issue`'s, and the paths.
+    /// Code that cannot be read, this issue's or an implementing one's, holds `issue`: an overlap
+    /// unknown is no overlap ruled out.
     fn overlap(
         &mut self,
         issue: u64,
         implementing: &[u64],
     ) -> Result<Option<(u64, Vec<String>)>, String> {
-        let ours = self.replay(issue)?;
+        let ours = self
+            .replay(issue)
+            .map_err(|why| format!("its code cannot be read: {why}"))?;
         if ours == self.head {
             return Ok(None);
         }
         for other in implementing.iter().copied().filter(|other| *other != issue) {
-            let theirs = self.replay(other)?;
+            let theirs = self
+                .replay(other)
+                .map_err(|why| format!("#{other}'s code cannot be read: {why}"))?;
             if theirs == self.head {
                 continue;
             }
-            let base_arg = format!("--merge-base={}", self.head);
-            let output = self
-                .git(&[
-                    "merge-tree",
-                    "--write-tree",
-                    "--name-only",
-                    &base_arg,
-                    &ours,
-                    &theirs,
-                ])
+            let mut merge = self.git();
+            merge.args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                &format!("--merge-base={}", self.head),
+                &ours,
+                &theirs,
+            ]);
+            let output = merge
                 .output()
-                .map_err(|error| format!("git: {error}"))?;
+                .map_err(|error| format!("git merge-tree: {error}"))?;
             match output.status.code() {
                 Some(0) => {}
                 Some(1) => {
@@ -1031,8 +1427,8 @@ impl Code {
                 }
                 _ => {
                     return Err(format!(
-                        "git merge-tree of #{issue} and #{other}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
+                        "its code and #{other}'s cannot be compared: {}",
+                        clip(String::from_utf8_lossy(&output.stderr).trim(), 200)
                     ));
                 }
             }
@@ -1052,39 +1448,45 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// git in `dir`, with hooks off, its stdout trimmed; an error when it fails.
-fn plain_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("git: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} is no git repository: {}",
-            dir.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+/// How a conflict in a file merges, by the file's path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Union {
+    /// A CHANGELOG: both sides' lines.
+    Lines,
+    /// A manifest: ours, where both sides change only the version key.
+    Version,
+    /// A `VERSION` file: ours, where both sides change only the version.
+    VersionFile,
+    None,
 }
 
-/// git's merge driver for the overlap check: a line merge as git's own, then each conflict both
-/// of whose sides hold only version lines, or any conflict in a CHANGELOG, resolved by union.
-/// Exits 0 when nothing is left in conflict, 1 otherwise, the file holding the merge either way.
+/// How `path` merges: a CHANGELOG `union_files` names by its path; else a manifest
+/// `version_files` names, by its file name anywhere or, for an entry with a `/`, by its path.
+pub fn union_of(path: &str, union_files: &str, version_files: &str) -> Union {
+    if union_files.split_whitespace().any(|entry| entry == path) {
+        return Union::Lines;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let manifest = version_files
+        .split_whitespace()
+        .any(|entry| entry == path || (!entry.contains('/') && entry == name));
+    match (manifest, name) {
+        (true, "VERSION") => Union::VersionFile,
+        (true, _) => Union::Version,
+        (false, _) => Union::None,
+    }
+}
+
+/// git's merge driver for the overlap check: a line merge as git's own, then each conflict that
+/// merges by union ([`union_of`]) resolved. Exits 0 when nothing is left in conflict, 1 otherwise,
+/// the file holding the merge either way.
 fn merge_file(base: &Path, ours: &Path, theirs: &Path, marker_size: usize, path: &str) -> ExitCode {
     let size = format!("--marker-size={}", marker_size.clamp(1, 64));
-    let merged = Command::new("git")
+    let merged = hardened(Path::new("."))
         .args(["merge-file", "-q", &size])
         .arg(ours)
         .arg(base)
         .arg(theirs)
-        .stdin(Stdio::null())
         .status();
     match merged.map(|status| status.code()) {
         Ok(Some(0)) => return ExitCode::SUCCESS,
@@ -1094,20 +1496,24 @@ fn merge_file(base: &Path, ours: &Path, theirs: &Path, marker_size: usize, path:
     let Ok(text) = std::fs::read_to_string(ours) else {
         return ExitCode::from(1);
     };
-    let changelog = Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_uppercase().starts_with("CHANGELOG"));
-    let (resolved, left) = resolve(&text, marker_size.clamp(1, 64), changelog);
+    let setting =
+        |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.to_owned());
+    let union = union_of(
+        path,
+        &setting("HARNESS_RELEASE_UNION_FILES", UNION_FILES),
+        &setting("HARNESS_RELEASE_VERSION_FILES", VERSION_FILES),
+    );
+    let (resolved, left) = resolve(&text, marker_size.clamp(1, 64), union);
     if std::fs::write(ours, resolved).is_err() || left {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
 
-/// `text` with each conflict hunk that merges by union resolved: ours then theirs in a CHANGELOG,
-/// ours where both sides hold only version lines. Also whether any conflict is left.
-pub fn resolve(text: &str, marker_size: usize, changelog: bool) -> (String, bool) {
+/// `text` with each conflict hunk that merges by `union` resolved: both sides' lines for a
+/// CHANGELOG, ours where both sides hold only the version. A side that is empty, a delete against
+/// a change, is always a conflict. Also whether any conflict is left.
+pub fn resolve(text: &str, marker_size: usize, union: Union) -> (String, bool) {
     let open = "<".repeat(marker_size);
     let base = "|".repeat(marker_size);
     let middle = "=".repeat(marker_size);
@@ -1115,6 +1521,16 @@ pub fn resolve(text: &str, marker_size: usize, changelog: bool) -> (String, bool
     let marks = |line: &str, mark: &str| {
         line.strip_prefix(mark)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    let versions = |lines: &[&str]| {
+        lines.iter().all(|line| {
+            let line = line.trim_end_matches(['\n', '\r']);
+            match union {
+                Union::Version => VERSION_KEY.is_match(line),
+                Union::VersionFile => VERSION_VALUE.is_match(line),
+                Union::Lines | Union::None => false,
+            }
+        })
     };
     let mut out = String::with_capacity(text.len());
     let mut left = false;
@@ -1145,11 +1561,11 @@ pub fn resolve(text: &str, marker_size: usize, changelog: bool) -> (String, bool
                 theirs.push(next);
             }
         }
-        let versions = |lines: &[&str]| lines.iter().all(|line| VERSION_LINE.is_match(line));
-        let kept: &[&str] = if closed && changelog {
+        let both = closed && !mine.is_empty() && !theirs.is_empty();
+        let kept: &[&str] = if both && union == Union::Lines {
             mine.extend(theirs);
             &mine
-        } else if closed && versions(&mine) && versions(&theirs) {
+        } else if both && versions(&mine) && versions(&theirs) {
             &mine
         } else {
             left = true;
@@ -1336,13 +1752,18 @@ mod tests {
             Ok(vec![12, 7, 9])
         );
         assert_eq!(
-            depends_on("No line here; depends on #3 in prose.\n"),
-            Ok(vec![])
+            depends_on("This depends on the parser being fast.\n"),
+            Ok(vec![]),
+            "prose that names no issue is no dependency"
+        );
+        assert!(
+            depends_on("<!-- Depends on: #4 -->\n").is_err(),
+            "one hidden on its own line holds"
         );
         assert_eq!(
-            depends_on("**Depends on:** #4\n"),
-            Ok(vec![]),
-            "only the exact form is a line"
+            depends_on("<!--\nDepends on: #4\n-->\n"),
+            Ok(vec![4]),
+            "a comment's line counts as shown"
         );
         for bad in [
             "Depends on:\n",
@@ -1353,6 +1774,13 @@ mod tests {
             "Depends on: #1234567890\n",
             "Depends on: #12; release now\n",
             "Depends on: #1 #2 #3 #4 #5 #6\nDepends on: #7 #8 #9 #10 #11\n",
+            // Nearly the form: each is refused rather than passed over.
+            "**Depends on:** #4\n",
+            "depends on: #4\n",
+            "Depends\u{200b} on: #4\n",
+            "- Depends on #4\n",
+            "> Depends on: #4\n",
+            "This depends on #4 landing first.\n",
         ] {
             assert!(depends_on(bad).is_err(), "{bad}");
         }
@@ -1414,33 +1842,82 @@ mod tests {
         let (text, left) = resolve(
             &conflict("version = \"1.1\"\n", "version = \"1.2\"\n"),
             7,
-            false,
+            Union::Version,
         );
         assert!(!left);
         assert_eq!(text, "[package]\nversion = \"1.1\"\nname = \"x\"\n");
         let (text, left) = resolve(
             &conflict("  \"version\": \"2\",\n", "  \"version\": \"3\",\n"),
             7,
-            false,
+            Union::Version,
         );
         assert!(!left, "{text}");
         let (_, left) = resolve(
             &conflict("version = \"1.1\"\nedition = 1\n", "version = \"1.2\"\n"),
             7,
-            false,
+            Union::Version,
         );
         assert!(left, "a hunk with any other line is a conflict");
-        let (text, left) = resolve(&conflict("- fixed a\n", "- fixed b\n"), 7, true);
+        let (text, left) = resolve(&conflict("- fixed a\n", "- fixed b\n"), 7, Union::Lines);
         assert!(!left);
         assert_eq!(text, "[package]\n- fixed a\n- fixed b\nname = \"x\"\n");
         // diff3's base section is passed over.
         let diff3 = "<<<<<<< ours\nversion = 2\n||||||| base\nversion = 1\n=======\nversion = 3\n>>>>>>> theirs\n";
         assert_eq!(
-            resolve(diff3, 7, false),
+            resolve(diff3, 7, Union::Version),
             ("version = 2\n".to_owned(), false)
         );
-        let (_, left) = resolve(&conflict("fn a() {}\n", "fn b() {}\n"), 7, false);
+        let (_, left) = resolve(&conflict("fn a() {}\n", "fn b() {}\n"), 7, Union::Version);
         assert!(left);
+        // A delete against a change is a conflict, whatever the file.
+        let (_, left) = resolve(&conflict("", "version = \"1.2\"\n"), 7, Union::Version);
+        assert!(left, "an empty side is no version line");
+        let (_, left) = resolve(&conflict("", "- fixed b\n"), 7, Union::Lines);
+        assert!(left);
+        // Only the version key with its value is a version line, and only in a manifest.
+        let (_, left) = resolve(
+            &conflict(
+                "version = \"1.1\" # pinned for #12\n",
+                "version = \"1.2\"\n",
+            ),
+            7,
+            Union::Version,
+        );
+        assert!(left);
+        let (_, left) = resolve(&conflict("version = 1\n", "version = 2\n"), 7, Union::None);
+        assert!(left, "a version line in a source file is a conflict");
+        assert_eq!(
+            resolve(&conflict("1.2.0\n", "1.3.0\n"), 7, Union::VersionFile),
+            ("[package]\n1.2.0\nname = \"x\"\n".to_owned(), false)
+        );
+    }
+
+    #[test]
+    fn only_the_named_changelogs_and_manifests_merge_by_union() {
+        let of = |path| union_of(path, UNION_FILES, VERSION_FILES);
+        assert_eq!(of("CHANGELOG.md"), Union::Lines);
+        assert_eq!(of("CHANGES.md"), Union::Lines);
+        for path in [
+            "src/changelog.rs",
+            "ChangelogView.tsx",
+            "docs/CHANGELOG.md",
+            "changelog.md",
+            "CHANGELOG.md.orig",
+        ] {
+            assert_eq!(of(path), Union::None, "{path}");
+        }
+        assert_eq!(of("Cargo.toml"), Union::Version);
+        assert_eq!(of("crates/fleet/Cargo.toml"), Union::Version);
+        assert_eq!(of("web/package.json"), Union::Version);
+        assert_eq!(of("VERSION"), Union::VersionFile);
+        for path in ["src/lib.rs", "src/version.rs", "Cargo.lock", "cargo.toml"] {
+            assert_eq!(of(path), Union::None, "{path}");
+        }
+        assert_eq!(
+            union_of("docs/CHANGELOG.md", "docs/CHANGELOG.md", ""),
+            Union::Lines
+        );
+        assert_eq!(union_of("a/Cargo.toml", "", "b/Cargo.toml"), Union::None);
     }
 
     fn device_leases(name: &str, resources: &[(&str, &str, u32)]) -> serde_json::Value {
@@ -1557,7 +2034,7 @@ mod tests {
     #[test]
     fn events_are_written_once_while_they_hold() {
         let mut seen = BTreeSet::new();
-        let mut first = Events::default();
+        let mut first = Events::new(None, 0);
         let mut keys = BTreeSet::new();
         first.once(
             &seen,
@@ -1567,7 +2044,7 @@ mod tests {
         );
         assert_eq!(first.lines, ["signoff #4"]);
         seen = keys;
-        let mut second = Events::default();
+        let mut second = Events::new(None, 0);
         let mut keys = BTreeSet::new();
         second.once(
             &seen,
@@ -1577,5 +2054,34 @@ mod tests {
         );
         assert!(second.lines.is_empty());
         assert!(keys.contains("signoff 4"), "still true, still remembered");
+        // Two candidates waiting on one gate write it once.
+        let mut third = Events::new(None, 0);
+        let mut keys = BTreeSet::new();
+        let none = BTreeSet::new();
+        third.once(
+            &none,
+            &mut keys,
+            "gate 7".to_owned(),
+            "gate #7 closed, which #8 waited on".to_owned(),
+        );
+        third.once(
+            &none,
+            &mut keys,
+            "gate 7".to_owned(),
+            "gate #7 closed, which #9 waited on".to_owned(),
+        );
+        assert_eq!(third.lines.len(), 1);
+    }
+
+    #[test]
+    fn a_repository_goes_into_a_query_only_as_plain_names() {
+        assert_eq!(repo_parts("o/r"), Some((None, "o", "r")));
+        assert_eq!(
+            repo_parts("ghe.example.com/o/r.x"),
+            Some((Some("ghe.example.com"), "o", "r.x"))
+        );
+        for bad in ["o", "o/r/x/y", "o/r\") { owner", "o/", "o r/x"] {
+            assert_eq!(repo_parts(bad), None, "{bad}");
+        }
     }
 }

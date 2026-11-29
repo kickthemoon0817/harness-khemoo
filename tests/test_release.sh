@@ -14,12 +14,27 @@ trap 'pkill -f "$H/" 2>/dev/null; sleep 0.2; rm -rf "$H"' EXIT
 I="$H/instance"; S="$H/state"; R="$H/repo"; WT="$H/worktrees"
 mkdir -p "$I/prompts" "$S" "$H/fakebin" "$H/bin" "$H/lib" "$H/prompts" "$WT"
 DB="$H/issues.json"; GHLOG="$H/gh.log"
-# gh: lists, views and edits the issues of $DB, [{number, state, body, labels}], logging each edit.
+# gh: lists and edits the issues of $DB, [{number, state, body, labels}], and answers the GraphQL
+# query for their states as GitHub does, a missing one null and an error beside it. Each call is
+# logged to $FAKE_GH_CALLS (the query's issue numbers for GraphQL), each edit to $FAKE_GH_LOG, and
+# an edit of the issue $FAKE_GH_EDIT_FAILS names fails.
 cat > "$H/fakebin/gh" <<'EOF'
 #!/usr/bin/env bash
 db=$FAKE_GH_DB
-[ "$1 $2" = "issue list" ] || [ "$1 $2" = "issue view" ] || [ "$1 $2" = "issue edit" ] || exit 1
+if [ "$1 $2" = "api graphql" ] || [ "$1 $3" = "api graphql" ]; then
+    query=""
+    while [ $# -gt 0 ]; do case $1 in -f) query=${2#query=}; shift 2 ;; *) shift ;; esac; done
+    numbers=$(grep -oE 'issueOrPullRequest\(number: [0-9]+' <<<"$query" | grep -oE '[0-9]+$' | tr '\n' ' ')
+    echo "graphql $numbers" >> "$FAKE_GH_CALLS"
+    jq -c --arg ns "$numbers" '. as $db | ($ns | split(" ") | map(select(. != "") | tonumber)) as $ns
+        | {data: {repository: ([$ns[] | {key: "n\(.)", value: (. as $n | [$db[] | select(.number == $n) | {state}] | first)}] | from_entries)}}' "$db"
+    missing=$(jq --arg ns "$numbers" '. as $db | [$ns | split(" ")[] | select(. != "") | tonumber | . as $n | select([$db[] | select(.number == $n)] | length == 0)] | length' "$db")
+    [ "$missing" -eq 0 ] || { echo "GraphQL: Could not resolve to an issue or pull request" >&2; exit 1; }
+    exit 0
+fi
+[ "$1 $2" = "issue list" ] || [ "$1 $2" = "issue edit" ] || exit 1
 cmd=$2; shift 2
+echo "$cmd" >> "$FAKE_GH_CALLS"
 number=""; label=""; add=""; remove=""
 [ "$cmd" != list ] && { number=$1; shift; }
 while [ $# -gt 0 ]; do
@@ -33,16 +48,15 @@ done
 case $cmd in
     list) jq -c --arg l "$label" '[.[] | select(.state == "OPEN" and (.labels | index($l)))
             | {number, body, labels: [.labels[] | {name: .}]}]' "$db" ;;
-    view) state=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .state' "$db")
-          [ -n "$state" ] || { echo "GraphQL: Could not resolve to an issue or pull request with the number of $number." >&2; exit 1; }
-          echo "$state" ;;
-    edit) jq --argjson n "$number" --arg a "$add" --arg r "$remove" \
+    edit) [ "$number" = "${FAKE_GH_EDIT_FAILS:-}" ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+          jq --argjson n "$number" --arg a "$add" --arg r "$remove" \
             'map(if .number == $n then .labels = ((.labels - [$r]) + [$a]) else . end)' "$db" > "$db.new" && mv "$db.new" "$db"
           echo "edit $number +$add -$remove" >> "$FAKE_GH_LOG" ;;
 esac
 EOF
 chmod +x "$H/fakebin/gh"
-export PATH="$H/fakebin:$PATH" FAKE_GH_DB="$DB" FAKE_GH_LOG="$GHLOG" HOME="$H"
+CALLS="$H/gh.calls"
+export PATH="$H/fakebin:$PATH" FAKE_GH_DB="$DB" FAKE_GH_LOG="$GHLOG" FAKE_GH_CALLS="$CALLS" HOME="$H"
 unset HARNESS_PROJECTS_DIR HARNESS_STATE HARNESS_ENV GH_TOKEN QUEUED_LABEL RELEASE_CAP IDLE_S
 pass=0; fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
@@ -110,7 +124,7 @@ issues() {  # each argument: number|STATE|label,label[|body]
       echo "]"; } > "$DB"
 }
 release() { HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$I" "$HARNESS_BIN" release "$@" 2>&1; }
-fresh() { rm -rf "$S" "$GHLOG" "$I/release-order"; mkdir -p "$S"; }
+fresh() { rm -rf "$S" "$GHLOG" "$CALLS" "$I/release-order"; mkdir -p "$S"; }
 labels_of() { jq -r --argjson n "$1" '.[] | select(.number == $n) | .labels | join(",")' "$DB"; }
 
 # --- overlaps ---------------------------------------------------------------------------------------
@@ -203,6 +217,87 @@ out=$(release)
 check "it returns to the base once fewer issues are in work" \
     'grep -q " cap 2 -> 1: 1 issues in work" "$EVENTS" && [ "$(labels_of 52)" = ai:queued ] && [ "$(cut -d" " -f1 "$S/release/cap")" = 1 ]' \
     "$out $(cat "$EVENTS")"
+
+# --- what an issue's code is, and what merges by union ------------------------------------------------
+fresh
+cat > "$I/harness.env" <<EOF
+TARGET_REPO=$R
+WORKTREE_ROOT=$WT
+GH_REPO=example-org/example-repo
+HARNESS_STATE=$S
+QUEUED_LABEL=ai:queued
+RELEASE_CAP=10
+EOF
+g checkout -q main
+mkdir -p "$R/src"
+printf 'pub fn notes() {}\n// entries\n' > "$R/src/changelog.rs"
+printf 'fn main() {}\nversion = "1"\n' > "$R/src/build.rs"
+g add -A; g commit -qm c2; c2=$(g rev-parse HEAD)
+change() {  # $1 = branch, $2 = file, $3 = sed expression
+    g checkout -q -b "$1" "$c2"
+    sed -i.bak "$3" "$R/$2" && rm -f "$R/$2.bak"
+    g commit -qam "$1"
+}
+change ai/75-notes src/changelog.rs 's|^// entries$|// entries: seventy-five|'
+change ai/76-notes src/changelog.rs 's|^// entries$|// entries: seventy-six|'
+change ai/77-build src/build.rs 's/^version = "1"$/version = "2"/'
+change ai/78-build src/build.rs 's/^version = "1"$/version = "3"/'
+# #70 is in work on a fleet device: its branch is only on origin.
+change ai/70-remote lib.rs 's/^line 16$/line 16 by 70/'
+g update-ref refs/remotes/origin/ai/70-remote "$(g rev-parse ai/70-remote)"; g checkout -q main; g branch -q -D ai/70-remote
+change ai/71-sixteen lib.rs 's/^line 16$/line 16 by 71/'
+# #72 has two branches and no worktree to say which is its code; #73 changes line 3.
+change ai/72-a lib.rs 's/^line 1$/line 1 by 72/'
+change ai/72-b lib.rs 's/^line 1$/line 1 by 72 too/'
+change ai/73-three lib.rs 's/^line 3$/line 3 by 73/'
+# #79 has a worktree whose edit to line 12 is not committed.
+g checkout -q main
+g worktree add -q -b ai/79-wip "$WT/work-79" "$c2"
+sed -i.bak 's/^line 12$/line 12 by 79, not committed/' "$WT/work-79/lib.rs" && rm -f "$WT/work-79/lib.rs.bak"
+change ai/80-twelve lib.rs 's/^line 12$/line 12 by 80/'
+g checkout -q main
+# A tick may write the repository's config and attributes: commands it names there must never run.
+git -C "$R" config merge.evil.driver "touch $H/pwned-merge; false"
+git -C "$R" config filter.evil.clean "touch $H/pwned-filter; cat"
+printf '* merge=evil filter=evil\n' > "$(git -C "$R" rev-parse --path-format=absolute --git-common-dir)/info/attributes"
+issues '75|OPEN|ai' '77|OPEN|ai' '70|OPEN|ai' '79|OPEN|ai' '72|OPEN|ai' \
+    '76|OPEN|ai:queued' '78|OPEN|ai:queued' '71|OPEN|ai:queued' '73|OPEN|ai:queued' '80|OPEN|ai:queued' '74|OPEN|ai:queued'
+out=$(release); rc=$?
+rm -f "$(git -C "$R" rev-parse --path-format=absolute --git-common-dir)/info/attributes"
+git -C "$R" config --unset merge.evil.driver; git -C "$R" config --unset filter.evil.clean
+check "a file named like a CHANGELOG is no CHANGELOG: src/changelog.rs conflicts" \
+    'grep -q "^holds #76: overlaps #75 in src/changelog.rs$" <<<"$out"' "rc=$rc $out"
+check "a version line in a source file conflicts" 'grep -q "^holds #78: overlaps #77 in src/build.rs$" <<<"$out"' "$out"
+check "a branch only on origin is its issue's code" 'grep -q "^holds #71: overlaps #70 in lib.rs$" <<<"$out"' "$out"
+check "uncommitted edits in an issue's worktree are its code" 'grep -q "^holds #80: overlaps #79 in lib.rs$" <<<"$out"' "$out"
+check "an issue whose code is several branches holds what it would be compared with, and the run goes on" \
+    'grep -q "^holds #73: #72.s code cannot be read: #72 has several branches" <<<"$out" && [ "$rc" -eq 0 ] && [ "$(labels_of 74)" = ai ]' "$out"
+check "nothing the target repository's config or attributes name runs" \
+    '[ ! -e "$H/pwned-merge" ] && [ ! -e "$H/pwned-filter" ]' "$(ls "$H")"
+check "the worktree's edits stay where they were, and the target gains no ref" \
+    'grep -q "not committed" "$WT/work-79/lib.rs" && [ -n "$(git -C "$WT/work-79" status --porcelain)" ] && ! git -C "$R" for-each-ref | grep -qv "refs/heads/\|refs/remotes/origin/"' \
+    "$(git -C "$R" for-each-ref)"
+
+# --- a failed label, and the lookups' bound -----------------------------------------------------------------
+fresh
+issues '81|OPEN|ai:queued' '82|OPEN|ai:queued'
+out=$(FAKE_GH_EDIT_FAILS=81 release); rc=$?
+check "an issue that cannot be labelled is held, and the next is released and its event written" \
+    '[ "$rc" -eq 0 ] && grep -q "^holds #81: cannot be labelled" <<<"$out" && [ "$(labels_of 82)" = ai ] && grep -q " release #82$" "$EVENTS"' \
+    "rc=$rc $out"
+fresh
+specs=()
+for n in $(seq 101 220); do specs+=("$n|OPEN|ai:queued|Depends on: #$(( n + 1000 ))" "$(( n + 1000 ))|OPEN|"); done
+issues "${specs[@]}"
+out=$(release)
+check "a firing asks GitHub about a bounded number of dependencies, in few calls" \
+    '[ "$(grep -c "^graphql" "$CALLS")" -eq 2 ] && [ "$(wc -l < "$CALLS")" -eq 4 ] && [ "$(grep -c "lookup budget is spent" <<<"$out")" -eq 20 ] && [ "$(grep -c "waits on #" <<<"$out")" -eq 100 ]' \
+    "$(cat "$CALLS") $(tail -3 <<<"$out")"
+fresh
+issues '230|OPEN|ai:queued|Depends on: #1230, #1231' '1230|CLOSED|' '1231|OPEN|'
+release >/dev/null; : > "$CALLS"; release >/dev/null
+check "a dependency found closed is not asked about again at the next firing" \
+    'grep -q "^graphql 1231 $" "$CALLS"' "$(cat "$CALLS")"
 
 # --- the launcher runs it ------------------------------------------------------------------------------
 cp "$here/bin/tick.sh" "$H/bin/"; cp "$here/lib/instance.sh" "$H/lib/"

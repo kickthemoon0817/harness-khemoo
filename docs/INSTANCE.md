@@ -132,6 +132,10 @@ One crontab line serves them all:
 */2 * * * * HARNESS_PROJECTS_DIR=$HOME/projects /path/to/harness/bin/tick.sh
 ```
 
+The launcher makes a relative `HARNESS_PROJECTS_DIR` absolute before anything reads it, and the
+harness binary refuses a relative one, since from each project's directory it would name another
+folder.
+
 Each firing, under the host's lock (`state/locks/launcher.lock`), runs each project's launcher as
 its own firing would run, up to the point of starting work ticks: its pause, hold and
 completeness, its issue release ([Issue release](#issue-release)), its supervisor and its landing
@@ -139,9 +143,11 @@ tick. Each then says how many work ticks it could start and on which seats, and 
 them out one at a time: the next to the project with the lowest `running / weight` that still
 has one to start and lists a seat with room, a tie broken at random. Its live ticks are all it
 counts, so a missed firing costs nothing. A runner at its chain boundary asks the same split
-again, its own slot counted free: when the next tick is another project's, the runner leaves its
-slot and becomes a runner of that project (`allocator.log`: `slot1 hands over to project web`);
-when it is none, the chain ends.
+again, each project planning only (no release, supervisor or landing), its own slot counted free:
+when the next tick is another project's, the runner leaves its slot and becomes a runner of that
+project (`allocator.log`: `slot1 hands over to project web`), the ticks it chained still counted
+toward `MAX_CHAIN`; when it is none, the chain ends. Each plan has 600 s; one that fails or runs
+past it starts nothing, and `state/logs/host.log` says so.
 
 A project's processes start from the environment the launcher started with, never from another
 project's: what one project's `harness.env` or `hooks/env.sh` sets reaches only its own ticks.
@@ -155,15 +161,19 @@ environment are dropped, since each project names its own. The other scripts (`p
 
 | Key | Default | Meaning |
 |---|---|---|
-| `PROJECT_WEIGHT_<project>` | 1 | the project's weight in the split, a decimal; 0 gives it no tick; a `-` of the name is written `_` |
+| `PROJECT_WEIGHT_<project>` | 1 | the project's weight in the split, a decimal; 0 gives it no work tick; a `-` of the name is written `_` |
 | `HOST_PAUSED` | | `1` pauses every project: nothing starts and no runner chains |
 | `SEAT_CAP_<seat>` | | the most ticks the host's projects run on the seat together |
 | `SEAT_SHARE_<seat>` | | the fraction above 0 and at most 1 of the seat's computed cap this host may use, for a seat other hosts use too |
 | `USAGE_SHARED_MAX_AGE` | 600 | seconds a reading of a shared seat stays fresh, at most `USAGE_MAX_AGE` |
 | `STAGGER_SECONDS` | 8 | seconds between the runners one firing starts |
+| `SEAT_LOCK_WAIT_S` | 120 | how long a runner waits for the host's seat lock before it starts nothing, logging so |
 
 A seat is an agent, or an agent's account written `<agent>_<account>` (`claude_work` for
-`claude@work`, a `-` of the account written `_`). `harness host` prints the folder, the pause,
+`claude@work`, a `-` of the account written `_`). Two projects whose names read as one key
+(`web-app`, `web_app`) are both refused, their live ticks still counted, and `harness host` says so.
+A weight weighs work ticks only: a project of weight 0 still releases its queued issues and runs
+its supervisor and landing tick. `harness host` prints the folder, the pause,
 each project with its weight, live ticks and state, and the seat settings `host.env` sets;
 `tick.sh check` prints that, then each project's own check, and exits 1 when any is incomplete.
 
@@ -175,8 +185,15 @@ slot files. A project's cap for a seat is what its own usage settings read
 and its room on the seat is that cap less the host's live ticks on it, every project's. A project
 gets room only on the seats its model list and lane name. A runner picks its entry under the
 host's seat lock (`state/locks/seats.lock`) and holds the tick's place in its slot file before the
-next may pick, so two projects never take a seat's last room at once. An entry that hit its usage
-limit in one project cools down for every project, so the host spends one start finding it.
+next may pick, so two projects never take a seat's last room at once. The split holds each
+project's plan to the host's own limits too: a seat's cap in a plan counts for no more than the
+project's width, its share of it and `SEAT_CAP_<seat>`. An entry that hit its usage limit in one
+project cools down for every project, so the host spends one start finding it.
+
+A landing tick and a supervisor tick are outside `SEAT_CAP_<seat>`, by design, as they are outside
+the usage caps: a landing tick needs only a seat that can run at all, so an issue ready to merge
+never waits behind work, and the supervisor runs once, briefly, so the harness is steered when it
+is full. Both count as the seat's live ticks, so the work ticks that follow start that many fewer.
 
 `SEAT_SHARE_<seat>` divides a seat between hosts: each host's cap is `floor(cap × share)` of the
 cap its windows give, so a cap of 4 shared half and half gives each host 2, and a cap of 1 gives
@@ -201,13 +218,16 @@ state is its own, only its own slot files count, and `SEAT_SHARE_<seat>`, `SEAT_
    needs `HARNESS_HOME` set.
 5. Write `~/projects/host.env`; an empty one gives every project weight 1.
 6. Check it, `HARNESS_PROJECTS_DIR=~/projects bin/tick.sh check`, then install the line above in
-   place of the old one, and add the projects folder to each per-project cron script's line.
+   place of the old one. Each per-project cron script's line (`pr-sweep.sh`, `worktree-gc.sh`) now
+   names both the folder and its project:
+   `0 * * * * HARNESS_PROJECTS_DIR=$HOME/projects HARNESS_INSTANCE_DIR=$HOME/projects/web /path/to/harness/bin/worktree-gc.sh --apply`.
 
 ## Issue release
 
 With `QUEUED_LABEL` set, the launcher releases queued work at each firing (`harness release`, one
-firing at a time, under its lock in `$HARNESS_STATE/locks/release.lock`), so no operator session
-has to: an issue labelled `QUEUED_LABEL` gets
+firing at a time, under its lock in `$HARNESS_STATE/locks/release.lock`, within 300 s), so no
+operator session has to. It runs from cron's launcher only, never from a tick, since its `gh`
+holds the config's token: an issue labelled `QUEUED_LABEL` gets
 `ISSUE_LABEL`, and loses `QUEUED_LABEL`, when
 
 - every `Depends on: #N` line of its body names a closed issue (or a merged PR);
@@ -219,18 +239,42 @@ Candidates go in the order of the operator's file (`RELEASE_ORDER`, one issue nu
 before it or not; other lines are passed over), then by number. A `Depends on:` line is read
 strictly: `#N` numbers, separated by commas or spaces, and nothing else. A line that holds
 anything else keeps its issue queued and is read no other way, so no issue text steers a release;
-so do more than 10 dependencies, and one GitHub does not show (missing, private or deleted). Such
-an issue alone waits: the rest of the queue goes on.
+so does a line that reads as a dependency once invisible and markdown characters are taken out
+but is not in that form (`**Depends on:** #4`, `depends on: #4`, one with a zero-width space, or
+prose that says it depends on `#N`), more than 10 dependencies, and one GitHub does not show
+(missing, private or deleted). A line inside an HTML comment counts as one GitHub shows. Such an
+issue alone waits: the rest of the queue goes on, and an issue that cannot be labelled waits too.
 
-Code is compared as each issue's own diff replayed onto the current head (`origin/WORK_BRANCH`,
-else `origin/HEAD`, else the repository's `HEAD`): `git merge-tree --merge-base=<own base>` with the
+A firing asks GitHub about at most 100 dependencies, 50 to a GraphQL query, so it makes a few calls
+however long the queue; a candidate whose dependency the budget left unasked waits for the next
+firing (`the lookup budget is spent before #N`). A dependency found closed is taken as closed for
+six hours without asking again.
+
+Code is compared as each issue's own diff replayed onto the current head (`origin/WORK_BRANCH`
+with `WORK_BRANCH` set, else `origin/HEAD`; the repository's `HEAD` when that names no commit): `git merge-tree --merge-base=<own base>` with the
 head, `commit-tree -p head`, then `merge-tree --merge-base=head` of the two replays, so two
-branches started from different heads are weighed on what each changes. A conflict whose sides
-hold only version lines (`version = …`, `"version": …`), or any conflict in a CHANGELOG, merges by
-union and is none. An issue's code is its issue branch, newest first, a WIP pause commit included;
-else the HEAD of a worktree under `WORKTREE_ROOT` named `<name>-<issue>`; else the head. Git runs on
-the main repository's own directory, never a worktree, with its hooks off, and changes no ref,
-index or worktree.
+branches started from different heads are weighed on what each changes. Two conflicts merge by
+union and are none: any conflict in a CHANGELOG `RELEASE_UNION_FILES` names by its path, and one in
+a manifest `RELEASE_VERSION_FILES` names (by file name anywhere, or by path for an entry with a `/`)
+where both sides change only the version key and its value (`version = "1.2"`, `"version": "1.2",`,
+or a `VERSION` file's one line). A delete against a change is always a conflict.
+
+An issue's code, by one rule: the state of its worktree (the one checked out on its branch, or
+under `WORKTREE_ROOT` named `<name>-<issue>`), its uncommitted edits to tracked files layered on
+that worktree's HEAD; else its one issue branch, a WIP pause commit included, here or, for an issue
+worked on a fleet device, only on `origin`; else the head. An issue with several branches and no
+worktree to say which is unreadable, and so is code that shares no history with the head: a
+candidate compared with it waits (`#N's code cannot be read: ...`), and the rest go on. When the
+release compares against `HEAD`, `allocator.log` says so. The release fetches nothing: the head
+is as new as the repository's last fetch, which ticks make.
+
+Ticks can write the target repository's config and attributes, which could name commands for git
+to run, so the comparison runs in a bare repository of the release's own,
+`$HARNESS_STATE/release/repo.git`, which borrows the target's objects through its alternates and
+reads the target's refs and worktrees only as lists. A worktree's edits are hashed through an
+index of the release's own. No system or user config is read, no replace ref and no protocol
+applies, no token reaches git, and nothing the target configures runs; the target gains no ref,
+index change or object.
 
 The cap is `RELEASE_CAP`. With `IDLE_S` set it rises by one, up to `RELEASE_CAP_MAX`, when an
 issue waits on the cap alone and every resource of kind `IDLE_KIND` has stood idle for `IDLE_S`,
@@ -250,11 +294,13 @@ It returns to the base once fewer issues are in work than it allows.
 | `IDLE_KIND` | `gpu` | the resource kind whose idleness raises the cap |
 | `RELEASE_ORDER` | `$HARNESS_INSTANCE_DIR/release-order` | the operator's order |
 | `REVIEW_LABEL` | unset | an issue at review, which does not count toward the cap |
+| `RELEASE_UNION_FILES` | `CHANGELOG.md CHANGELOG CHANGES.md` | the CHANGELOGs, by path, whose conflicts merge by union |
+| `RELEASE_VERSION_FILES` | `Cargo.toml package.json pyproject.toml VERSION` | the manifests whose version key merges by union |
 
 Each release, sign-off, operator park (`OPERATOR_LABEL`), gate closing (an issue a candidate
 depends on, found closed) and cap change is appended once to `$HARNESS_STATE/logs/scheduler.events`
-([`docs/OPERATIONS.md`](OPERATIONS.md#the-issue-release)). `$HARNESS_STATE/release/` keeps the
-last raise and the events written. `harness release --dry-run` prints what a firing would release,
+([`docs/OPERATIONS.md`](OPERATIONS.md#the-issue-release)), as it happens. `$HARNESS_STATE/release/`
+keeps the last raise, the events written, the dependencies found closed and its own repository. `harness release --dry-run` prints what a firing would release,
 each issue it would hold and why, and changes nothing.
 
 ## Platform
