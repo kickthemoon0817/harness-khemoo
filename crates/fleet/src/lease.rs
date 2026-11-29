@@ -55,6 +55,30 @@ pub struct Want {
     /// For a quiet lease, the most hosts that may hold or wait for one at once among the
     /// devices placed on, this host included; `None` for no cap.
     pub quiet_hosts_max: Option<usize>,
+    pub local: Locality,
+}
+
+/// The margin [`Locality::margin`] has when none is configured: one slot's worth of load.
+pub const LOCAL_MARGIN: f64 = 1.0;
+
+/// How this host's devices weigh in placement. They come first, since nothing need be moved to
+/// them, unless their load per slot, with `ticks` added, exceeds the best other device's by more
+/// than `margin`: then they are ranked by load with the rest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Locality {
+    /// The agent ticks running on this host besides the one asking. fleetd counts only leases,
+    /// so the load the agents themselves put on the host is told to the hub.
+    pub ticks: u32,
+    pub margin: f64,
+}
+
+impl Default for Locality {
+    fn default() -> Self {
+        Self {
+            ticks: 0,
+            margin: LOCAL_MARGIN,
+        }
+    }
 }
 
 /// Whether a device holds a quiet lease or has one waiting, which keeps builds off it.
@@ -121,11 +145,13 @@ pub fn may_place(probe: &Probe<'_>, want: &Want, capped: bool) -> bool {
     }
 }
 
-/// The order devices are asked in: those on this host first, then the least loaded per slot
-/// of the resources that match, ties broken at random so equal devices share the load. A
-/// device with no matching resource is left out, as is, for build and docker work, one that is
-/// quiet ([`quiet_busy`]). For a quiet lease at its `quiet_hosts_max`, only the devices
-/// already quiet are kept.
+/// The order devices are asked in: each device scored by its load per slot of the resources
+/// that match, held and waiting, a device on this host with [`Locality::ticks`] added. Those on
+/// this host come first while within [`Locality::margin`] of the best other device, then the
+/// rest by score, ties broken at random so equal devices share the load. A device with no
+/// matching resource is left out, as is, for build and docker work, one that is quiet
+/// ([`quiet_busy`]). For a quiet lease at its `quiet_hosts_max`, only the devices already quiet
+/// are kept.
 pub fn rank(probes: &[Probe<'_>], want: &Want) -> Vec<usize> {
     let random = std::collections::hash_map::RandomState::new();
     let capped = quiet_capped(probes, want);
@@ -144,16 +170,32 @@ pub fn rank(probes: &[Probe<'_>], want: &Want) -> Vec<usize> {
             if slots == 0.0 {
                 return None;
             }
-            let load: f64 = matching
+            let mut load: f64 = matching
                 .iter()
                 .map(|r| f64::from(r.held) + f64::from(r.waiting))
                 .sum();
+            if p.local {
+                load += f64::from(want.local.ticks);
+            }
             let mut h = random.build_hasher();
             h.write_usize(i);
-            Some((!p.local, load / slots, h.finish(), i))
+            Some((p.local, load / slots, h.finish(), i))
         })
         .collect();
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let best_other = scored
+        .iter()
+        .filter(|s| !s.0)
+        .map(|s| s.1)
+        .min_by(f64::total_cmp);
+    let first = |&(local, score, ..): &(bool, f64, u64, usize)| {
+        local && best_other.is_none_or(|best| score <= best + want.local.margin)
+    };
+    scored.sort_by(|a, b| {
+        first(b)
+            .cmp(&first(a))
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
     scored.into_iter().map(|(.., i)| i).collect()
 }
 
@@ -678,6 +720,7 @@ mod tests {
             key: "k".parse().unwrap(),
             wait: Duration::ZERO,
             quiet_hosts_max: None,
+            local: Locality::default(),
         }
     }
 
@@ -742,19 +785,106 @@ mod tests {
         }
     }
 
+    fn with_local(ticks: u32, margin: f64) -> Want {
+        let mut w = want(&[]);
+        w.local = Locality { ticks, margin };
+        w
+    }
+
     #[test]
-    fn this_host_first_then_the_least_load_per_slot() {
-        let (far_idle, here_busy, far_half) = (
+    fn this_host_idle_comes_first() {
+        let (far_idle, here, far_half) = (
             device("far-idle", false),
             device("here", true),
             device("far-half", false),
         );
         let probes = [
             probe(&far_idle, vec![gpu(4, 0, 0, "24")]),
-            probe(&here_busy, vec![gpu(1, 1, 3, "24")]),
+            probe(&here, vec![gpu(1, 0, 0, "24")]),
             probe(&far_half, vec![gpu(4, 1, 1, "24")]),
         ];
         assert_eq!(rank(&probes, &want(&[])), vec![1, 0, 2]);
+        // Within the margin of the idle device, its own agents counted.
+        assert_eq!(rank(&probes, &with_local(1, LOCAL_MARGIN)), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn this_host_loaded_past_the_margin_goes_by_its_load() {
+        let (far_idle, here, far_half) = (
+            device("far-idle", false),
+            device("here", true),
+            device("far-half", false),
+        );
+        // 4 a slot here against 0 and 0.5 elsewhere.
+        let probes = [
+            probe(&far_idle, vec![gpu(4, 0, 0, "24")]),
+            probe(&here, vec![gpu(1, 1, 3, "24")]),
+            probe(&far_half, vec![gpu(4, 1, 1, "24")]),
+        ];
+        assert_eq!(rank(&probes, &want(&[])), vec![0, 2, 1]);
+        // Its leases alone are within the margin; its agents take it past.
+        let probes = [
+            probe(&far_idle, vec![gpu(4, 0, 0, "24")]),
+            probe(&here, vec![gpu(2, 1, 0, "24")]),
+            probe(&far_half, vec![gpu(4, 1, 1, "24")]),
+        ];
+        assert_eq!(rank(&probes, &want(&[])), vec![1, 0, 2]);
+        assert_eq!(rank(&probes, &with_local(2, LOCAL_MARGIN)), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn the_margin_is_kept_to() {
+        let (far, here) = (device("far", false), device("here", true));
+        // 0.5 a slot elsewhere, 0.5 here before its agents, each adding 0.5.
+        let probes = [
+            probe(&far, vec![gpu(2, 1, 0, "24")]),
+            probe(&here, vec![gpu(2, 1, 0, "24")]),
+        ];
+        assert_eq!(rank(&probes, &with_local(2, 1.0)), vec![1, 0]);
+        assert_eq!(rank(&probes, &with_local(3, 1.0)), vec![0, 1]);
+        assert_eq!(rank(&probes, &with_local(3, 1.5)), vec![1, 0]);
+        assert_eq!(rank(&probes, &with_local(0, 0.0)), vec![1, 0]);
+        assert_eq!(rank(&probes, &with_local(1, 0.0)), vec![0, 1]);
+    }
+
+    #[test]
+    fn this_host_past_the_margin_ties_at_random() {
+        let (best, here, other) = (
+            device("best", false),
+            device("here", true),
+            device("other", false),
+        );
+        // 1.5 a slot here with its agents, as on the other device; the best is idle.
+        let probes = [
+            probe(&best, vec![gpu(2, 0, 0, "24")]),
+            probe(&here, vec![gpu(2, 1, 0, "24")]),
+            probe(&other, vec![gpu(2, 3, 0, "24")]),
+        ];
+        let mut seconds = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let order = rank(&probes, &with_local(2, LOCAL_MARGIN));
+            assert_eq!(order[0], 0);
+            seconds.insert(order[1]);
+        }
+        assert_eq!(seconds, [1, 2].into(), "both come second some of the time");
+    }
+
+    #[test]
+    fn without_this_host_the_least_load_per_slot() {
+        let (a, b) = (device("a", false), device("b", false));
+        let probes = [
+            probe(&a, vec![gpu(2, 2, 0, "24")]),
+            probe(&b, vec![gpu(4, 1, 0, "24")]),
+        ];
+        // This host's agents load no other device.
+        assert_eq!(rank(&probes, &with_local(8, 0.0)), vec![1, 0]);
+    }
+
+    #[test]
+    fn this_host_alone_is_kept_however_loaded() {
+        let here = device("here", true);
+        let probes = [probe(&here, vec![gpu(1, 1, 3, "24")])];
+        assert_eq!(rank(&probes, &with_local(8, 0.0)), vec![0]);
     }
 
     #[test]

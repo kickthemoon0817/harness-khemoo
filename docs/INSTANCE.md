@@ -925,12 +925,16 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   ([`docs/FLEET.md`](FLEET.md), What fleet does not protect against).
 - **Where.** The devices are fleet.toml's (`FLEET_CONFIG`, else `$HARNESS_INSTANCE_DIR/fleet.toml`),
   else this host's own fleetd at its default socket. A `gpu` or `cpu` lease is taken only on a
-  `local` device; other kinds also on devices with `auto = true`. Devices on this host are asked
-  first, then the least loaded per slot of the matching resources, ties broken at random; a device
-  that is busy passes the request on to the next, and when every one is busy the best is waited on,
-  for a quarter of the wait at a time and at most a minute, placed again after each. It goes on
-  waiting on the same device while that device answers, so it keeps the age the device remembers
-  for it; a device that fails while it is waited on passes the wait to the next.
+  `local` device; other kinds also on devices with `auto = true`. Each device is scored by its
+  load per slot of the matching resources, held and waiting; a device on this host also counts
+  the live ticks of every project's slot files on this host ([Projects folder](#projects-folder)),
+  the asking tick's own aside, since fleetd sees only leases. Devices on this host are asked
+  first, as nothing need be moved to them, unless their score exceeds the best other device's by
+  more than `PLACE_LOCAL_MARGIN`; then the rest by score, ties broken at random. A device that is busy passes the request on to the next, and when every
+  one is busy the best is waited on, for a quarter of the wait at a time and at most a minute,
+  placed again after each. It goes on waiting on the same device while that device answers, so it
+  keeps the age the device remembers for it; a device that fails while it is waited on passes the
+  wait to the next.
 - **Waiting is bounded** by `--wait`, else `LEASE_WAIT_S`, else 300 seconds. When it runs out the
   tick should not wait on: `harness lease run` adds the line `waiting on <kind>` to the Harness trace
   block of the tick's claim comment (best effort, through `gh`), and exits 75 with a line on stderr,
@@ -991,6 +995,7 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
 |---|---|---|
 | `LEASE_WAIT_S` | 300 | how long `harness lease run` waits for a slot when `--wait` is not given |
 | `QUIET_HOSTS_MAX` | none | the most hosts that hold or wait for a quiet lease at once; unset, no cap. From harness.env first |
+| `PLACE_LOCAL_MARGIN` | 1 | how much more load per slot this host's device may carry, its ticks counted, than the best other device and still be asked first, for leases and jobs; a number of at least 0, else the default |
 
 ## Jobs
 
@@ -1025,11 +1030,11 @@ harness job cancel JOB
   HEAD`. A name such as `HEAD` or a branch is refused before anything is asked, and a commit no
   allowed ref reaches never runs.
 - **Placement.** `--kind` (default `gpu`) and `--match` describe the resources the runner takes,
-  for placement only: the hub asks the devices in the leases' order, this host first and then the
-  least load per slot of such resources, then any other device that answered, until one has the
-  runner and queues it. Build and docker jobs skip a host that is quiet, and a quiet job keeps to
-  `QUIET_HOSTS_MAX` as a quiet lease does. `--deadline S` drops it if it has not started within
-  `S` seconds.
+  for placement only: the hub asks the devices in the leases' order, this host first unless its
+  ticks load it past `PLACE_LOCAL_MARGIN`, then the least load per slot of such resources, then
+  any other device that answered, until one has the runner and queues it. Build and docker jobs
+  skip a host that is quiet, and a quiet job keeps to `QUIET_HOSTS_MAX` as a quiet lease does.
+  `--deadline S` drops it if it has not started within `S` seconds.
 - **Moving.** While `status` or `wait` finds a job still queued, it moves it to another device
   that has a matching slot free: it submits it there first, with the same key, so a retried
   submit names the same job, and only then cancels it where it waited; `wait` looks every 5

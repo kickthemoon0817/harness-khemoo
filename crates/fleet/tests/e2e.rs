@@ -634,6 +634,7 @@ fn want(pid: u32, key: &str, wait: Duration) -> fleet::lease::Want {
         key: key.parse().unwrap(),
         wait,
         quiet_hosts_max: None,
+        local: fleet::lease::Locality::default(),
     }
 }
 
@@ -1150,6 +1151,7 @@ fn job_want(runner: &str, commit: &str, key: &str) -> fleet::job::JobWant {
         kind: fleet_proto::ResourceKind::Gpu,
         matches: Vec::new(),
         quiet_hosts_max: None,
+        local: fleet::lease::Locality::default(),
     }
 }
 
