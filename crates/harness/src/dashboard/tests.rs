@@ -1672,7 +1672,7 @@ fn the_collector_reads_no_optional_source_and_the_page_leaves_their_panels_out()
     for absent in [
         "Resource slots",
         "Stalls",
-        "Device",
+        "<span class=\"k\">Device</span>",
         "lease:",
         "<th>Leases",
         "compile lane",
@@ -1680,8 +1680,22 @@ fn the_collector_reads_no_optional_source_and_the_page_leaves_their_panels_out()
         "no slot held",
         "\"grid split\"",
         "Agent sessions",
+        "id=\"projects\"",
+        "href=\"#leases\"",
+        "id=\"jobs\"",
+        "Fleet leases",
     ] {
         assert!(!rendered.contains(absent), "{absent}");
+    }
+    for key in [
+        "hold",
+        "failed_ticks",
+        "release",
+        "projects",
+        "fleet_leases",
+        "jobs",
+    ] {
+        assert!(snapshot.get(key).is_none(), "{key}");
     }
     assert!(rendered.contains("<title>Harness status</title>"));
 }
@@ -1842,6 +1856,8 @@ fn labels_come_from_the_env_file_and_the_flag_overrides_the_queue_label() {
         "BUILD_LOCK_NAMES",
         "FLEET_STATUS_CMD",
         "FLEET_RECORDS_CMD",
+        "FLEET_LEASES_CMD",
+        "FLEET_JOBS_CMD",
         "FLEET_CONFIG",
         "NET_CHECK",
     ];
@@ -3484,4 +3500,254 @@ fn accounts_off_leave_the_snapshot_and_the_page_as_they_were() {
     let rendered = page(&snapshot);
     assert!(!rendered.contains("data-section=\"accounts\""));
     assert!(!rendered.contains("id=\"accounts-h\""));
+}
+
+/// A collector over a bare home, with no optional source: the host views' tests add theirs.
+fn bare_collector(home: &Path, edit: impl FnOnce(&mut Config)) -> Collector {
+    std::fs::create_dir_all(home.join("state/logs")).ok();
+    let mut config = Config::new(home.to_path_buf(), home.join("data"));
+    config.remote_interval_s = 0.0;
+    config.usage_cache = home.join("usage-cache.json");
+    config.crontab_command = strings(&["true"]);
+    edit(&mut config);
+    Collector::new(config, None, pinned())
+}
+
+#[test]
+fn the_overview_reads_the_hold_the_failed_slots_and_the_release_from_state() {
+    let directory = TempDir::new();
+    let home = directory.path();
+    let logs = home.join("state/logs");
+    std::fs::create_dir_all(&logs).ok();
+    std::fs::write(home.join("state/held"), "the <b>farm</b> is down\n").ok();
+    let trailer =
+        |rc: i32| format!("work...\n[tick.sh] exit={rc} duration=42s agent=claude model=opus\n");
+    for (name, text) in [
+        ("tick-20261126T000000Z-slot1.log", trailer(0)),
+        ("tick-20261126T010000Z-slot1.log", trailer(1)),
+        ("tick-20261126T003000Z-slot2.log", trailer(1)),
+        ("tick-20261126T013000Z-slot2.log", trailer(0)),
+        ("tick-20261126T003000Z-slot3.log", trailer(2)),
+        (
+            "tick-20261126T013500Z-slot3.log",
+            "still running\n".to_owned(),
+        ),
+        ("tick-20261120T003000Z-slot4.log", trailer(1)),
+        ("tick-20261126T010\u{e9}0Z-slot5.log", trailer(1)),
+    ] {
+        std::fs::write(logs.join(name), text).ok();
+    }
+    std::fs::create_dir_all(home.join("state/release")).ok();
+    std::fs::write(
+        home.join("state/release/last.json"),
+        r#"{"at":1795657000,"cap":3,"implementing":2,"held":[{"issue":44,"reason":"<script>x</script> cannot be read"}]}"#,
+    )
+    .ok();
+    let snapshot = bare_collector(home, |_| {}).snapshot();
+    assert_eq!(snapshot["hold"], "the <b>farm</b> is down");
+    let failed = snapshot["failed_ticks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["slot"], "1");
+    assert_eq!(failed[0]["exit"], 1);
+    assert_eq!(failed[0]["duration_s"], 42);
+    assert_eq!(snapshot["release"]["cap"], 3);
+    assert_eq!(snapshot["release"]["queued"], 1);
+    assert_eq!(snapshot["release"]["held"][0]["issue"], 44);
+    let rendered = page(&snapshot);
+    for text in [
+        "held</span><span class=\"what\">the &lt;b&gt;farm&lt;/b&gt; is down",
+        "tick failed</span><span class=\"what\">slot 1 exited 1",
+        "release holds</span><span class=\"what\">#44 &lt;script&gt;x&lt;/script&gt; cannot be read",
+    ] {
+        assert!(rendered.contains(text), "{text}");
+    }
+    assert!(!rendered.contains("<script>x"));
+    // The launcher removes the kept reason once the hook stops holding.
+    std::fs::remove_file(home.join("state/held")).ok();
+    assert!(
+        bare_collector(home, |_| {})
+            .snapshot()
+            .get("hold")
+            .is_none()
+    );
+}
+
+#[test]
+fn projects_show_each_ones_weight_ticks_pause_hold_counts_and_release() {
+    let directory = TempDir::new();
+    let folder = directory.path().join("projects");
+    for name in ["web", "api"] {
+        std::fs::create_dir_all(folder.join(name).join("state/logs")).ok();
+        std::fs::write(folder.join(name).join("harness.env"), "").ok();
+    }
+    std::fs::write(
+        folder.join("host.env"),
+        "PROJECT_WEIGHT_web=2\nHOST_PAUSED=1\n",
+    )
+    .ok();
+    std::fs::write(folder.join("api/state/paused"), "").ok();
+    std::fs::write(
+        folder.join("web/state/logs/allocator.log"),
+        "20261126T010000Z usage=ok allowed=2 busy=0 claimable=5 young=0\n",
+    )
+    .ok();
+    std::fs::create_dir_all(folder.join("web/state/release")).ok();
+    std::fs::write(
+        folder.join("web/state/release/last.json"),
+        r#"{"at":1795657000,"cap":2,"implementing":2,"held":[{"issue":41,"reason":"waits on #39"}]}"#,
+    )
+    .ok();
+    let web = folder.join("web");
+    let collector = bare_collector(&web, |config| {
+        config.harness_state = Some(web.join("state"));
+        config.usage_settings = vec![(
+            "HARNESS_PROJECTS_DIR".to_owned(),
+            folder.display().to_string(),
+        )];
+    });
+    let snapshot = collector.snapshot();
+    let view = &snapshot["projects"];
+    assert_eq!(view["paused"], true);
+    let names: Vec<&str> = view["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|project| project["name"].as_str())
+        .collect();
+    assert_eq!(names, ["api", "web"]);
+    let (api, web) = (&view["projects"][0], &view["projects"][1]);
+    assert_eq!(
+        (api["paused"].clone(), api["own"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(api["weight"], "1");
+    assert_eq!(web["weight"], "2");
+    assert_eq!(web["own"], true);
+    assert_eq!(web["claimable"], 5);
+    assert_eq!(web["release"]["held"][0]["reason"], "waits on #39");
+    let rendered = page(&snapshot);
+    assert!(rendered.contains("href=\"#projects\""));
+    assert!(rendered.contains("<li><b>#41</b> waits on #39</li>"));
+    assert!(rendered.contains("host paused</span>"));
+}
+
+#[test]
+fn fleet_leases_and_jobs_come_from_their_commands_and_the_job_files_without_their_tokens() {
+    let directory = TempDir::new();
+    let home = directory.path();
+    let leases = json!({"version": 1, "generated_at": 1_795_657_200_u64, "devices": [
+        {"name": "dev-a", "ok": true, "error": null,
+         "resources": [{"name": "gpu0", "kind": "gpu", "slots": 1, "held": 1, "waiting": 2, "labels": {}, "max_hold_s": 600}],
+         "leases": [{"resource": "gpu0", "slot": 0, "expires_at": 1_795_657_290_u64, "holder": "0011223344556677",
+                     "project": "web", "issue": 41}]},
+        {"name": "dev-b", "ok": false, "error": {"code": "unreachable", "message": "<img src=x>"}, "resources": [], "leases": []}]});
+    let jobs = json!({"version": 1, "generated_at": 1_795_657_200_u64, "devices": [
+        {"name": "dev-a", "ok": true, "error": null, "jobs": [
+            {"job": "j-1-aaaa", "runner": "bench", "phase": "ended", "holder": "0011223344556677", "project": "web",
+             "issue": 41, "submitted_at": 1_795_650_000_u64, "started_at": 1_795_650_030_u64, "ended_at": 1_795_650_630_u64,
+             "state": {"kind": "failed", "message": "<b>disk</b> full"}, "record": {"wait_s": 30, "run_s": 600, "resource": "gpu0", "slot": 0}},
+            {"job": "j-2-bbbb", "runner": "bench", "phase": "queued", "holder": "0011223344556677",
+             "submitted_at": 1_795_657_000_u64, "started_at": null, "ended_at": null, "state": null, "record": null}]}]});
+    for (name, document) in [("leases.json", &leases), ("jobs.json", &jobs)] {
+        std::fs::write(home.join(name), document.to_string()).ok();
+    }
+    let jobs_dir = home.join("state/jobs");
+    std::fs::create_dir_all(&jobs_dir).ok();
+    std::fs::write(
+        jobs_dir.join("h-1795650000-0123456789abcdef.json"),
+        json!({"id": "h-1795650000-0123456789abcdef", "device": "dev-a", "job": "j-1-aaaa",
+               "token": "SECRET-holder-token-0123", "runner": "bench", "submitted_at": 1_795_650_000_u64,
+               "holder": {"project": "web", "issue": 41}})
+        .to_string(),
+    )
+    .ok();
+    std::fs::write(jobs_dir.join("h-1795650000-0123456789abcdef.recorded"), "").ok();
+    let collector = bare_collector(home, |config| {
+        config.fleet_leases_command = vec![
+            "cat".to_owned(),
+            home.join("leases.json").display().to_string(),
+        ];
+        config.fleet_jobs_command = vec![
+            "cat".to_owned(),
+            home.join("jobs.json").display().to_string(),
+        ];
+    });
+    collector.refresh_fleet_leases_in_place();
+    collector.refresh_fleet_jobs_in_place();
+    let snapshot = collector.snapshot();
+    assert!(!snapshot.to_string().contains("SECRET-holder-token"));
+    let lease = &snapshot["fleet_leases"]["devices"][0]["leases"][0];
+    assert_eq!(
+        (lease["project"].clone(), lease["expires_in_s"].clone()),
+        (json!("web"), json!(90))
+    );
+    assert_eq!(
+        snapshot["fleet_leases"]["devices"][1]["error"],
+        "unreachable: <img src=x>"
+    );
+    let rows = snapshot["jobs"]["jobs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["id"], "h-1795650000-0123456789abcdef");
+    assert_eq!(rows[0]["here"], true);
+    assert_eq!(rows[0]["collected"], true);
+    assert_eq!(rows[0]["phase"], "ended");
+    assert_eq!(rows[0]["state"], "failed: <b>disk</b> full");
+    assert_eq!(
+        (rows[0]["wait_s"].clone(), rows[0]["run_s"].clone()),
+        (json!(30), json!(600))
+    );
+    assert_eq!(
+        (rows[1]["id"].clone(), rows[1]["here"].clone()),
+        (json!("j-2-bbbb"), json!(false))
+    );
+    assert_eq!(rows[1]["wait_s"], 200, "a queued job has waited until now");
+    for name in ["fleet_leases", "fleet_jobs"] {
+        assert!(source_error(&snapshot, name).is_null(), "{name}");
+    }
+    let rendered = page(&snapshot);
+    for text in [
+        "Fleet leases",
+        "web #41",
+        "unreachable: &lt;img src=x&gt;",
+        "failed: &lt;b&gt;disk&lt;/b&gt; full",
+        "href=\"#jobs\"",
+    ] {
+        assert!(rendered.contains(text), "{text}");
+    }
+    assert!(!rendered.contains("<img src=x>") && !rendered.contains("<b>disk"));
+}
+
+#[test]
+fn a_slot_retrying_after_a_failed_attempt_or_running_a_tick_is_no_failed_tick() {
+    let directory = TempDir::new();
+    let home = directory.path();
+    let logs = home.join("state/logs");
+    std::fs::create_dir_all(&logs).ok();
+    std::fs::write(
+        logs.join("tick-20261126T010000Z-slot1.log"),
+        "limit hit\n[tick.sh] exit=1 duration=20s agent=claude model=opus\nretry on codex: working...\n",
+    )
+    .ok();
+    std::fs::write(
+        logs.join("tick-20261126T010000Z-slot2.log"),
+        "[tick.sh] exit=1 duration=20s agent=claude model=opus\n\n",
+    )
+    .ok();
+    let collector = bare_collector(home, |_| {});
+    assert_eq!(collector.snapshot()["failed_ticks"][0]["slot"], "2");
+    let slots = |live: &[i64]| -> Vec<Value> {
+        collector
+            .failed_ticks(PINNED_EPOCH, live)
+            .iter()
+            .map(|tick| tick["slot"].clone())
+            .collect()
+    };
+    assert_eq!(slots(&[]), [json!("2")], "a retry runs on slot 1");
+    assert!(slots(&[2]).is_empty(), "slot 2 runs a tick again");
 }

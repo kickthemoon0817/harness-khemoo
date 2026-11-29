@@ -337,6 +337,27 @@ impl Collector {
         if self.usage_setting("AGENT_ACCOUNTS_DIR").is_some() {
             snapshot["accounts"] = self.accounts_view(now);
         }
+        // The overview's and the host panels' parts, each left out while it has nothing to show.
+        if let Some(hold) = super::views::hold_of(&state_dir) {
+            snapshot["hold"] = Value::String(hold);
+        }
+        let live_slots: Vec<i64> = ticks.iter().filter_map(|tick| tick.slot).collect();
+        let failed_ticks = self.failed_ticks(now, &live_slots);
+        if !failed_ticks.is_empty() {
+            snapshot["failed_ticks"] = Value::Array(failed_ticks);
+        }
+        if let Some(release) = super::views::release_view(&state_dir) {
+            snapshot["release"] = release;
+        }
+        if let Some(projects) = self.projects_view() {
+            snapshot["projects"] = projects;
+        }
+        if !self.config.fleet_leases_command.is_empty() {
+            snapshot["fleet_leases"] = self.fleet_leases_view(now);
+        }
+        if let Some(jobs) = self.jobs_view(now) {
+            snapshot["jobs"] = jobs;
+        }
         snapshot
     }
 
@@ -849,6 +870,12 @@ impl Collector {
         if !config.fleet_status_command.is_empty() {
             intervals.push((Source::Fleet, config.fleet_interval_s));
         }
+        if !config.fleet_leases_command.is_empty() {
+            intervals.push((Source::FleetLeases, config.fleet_interval_s));
+        }
+        if !config.fleet_jobs_command.is_empty() {
+            intervals.push((Source::FleetJobs, config.fleet_interval_s));
+        }
         let results = lock(&self.results);
         let mut view = Map::new();
         for (source, interval) in intervals {
@@ -882,7 +909,7 @@ impl Collector {
 }
 
 /// The order of the sources on the page; the snapshot's map is sorted by name.
-pub const SOURCE_ORDER: [&str; 10] = [
+pub const SOURCE_ORDER: [&str; 12] = [
     "procs",
     "local",
     "paused",
@@ -892,6 +919,8 @@ pub const SOURCE_ORDER: [&str; 10] = [
     "lease",
     "activity",
     "fleet",
+    "fleet_leases",
+    "fleet_jobs",
     "host_health_tsv",
 ];
 

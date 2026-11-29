@@ -389,9 +389,10 @@ check "a hold hook that exits 0 holds the harness" '[ ! -e "$FAKE_PROMPT" ]' "$(
 check "the hold reason is logged once" '[ "$(grep -c "held: service down since noon$" "$LOG")" -eq 1 ] && [ "$(wc -l < "$LOG")" -eq 1 ]' "$(cat "$LOG")"
 "$H/bin/tick.sh" check >"$H/check.txt" 2>&1
 check "check reports the hold" 'grep -q "held: service down since noon" "$H/check.txt"' "$(cat "$H/check.txt")"
+check "the hold's reason is kept in the state while it holds" '[ "$(cat "$H/state/held")" = "service down since noon" ]' "$(cat "$H/state/held" 2>&1)"
 printf '#!/usr/bin/env bash\necho "not today"\nexit 1\n' > "$I/hooks/hold"
 launch
-check "a hold hook that exits 1 holds nothing" '[ -s "$FAKE_PROMPT" ] && ! grep -q held "$LOG"' "log=$(cat "$LOG")"
+check "a hold hook that exits 1 holds nothing, and the kept reason goes" '[ -s "$FAKE_PROMPT" ] && ! grep -q held "$LOG" && [ ! -e "$H/state/held" ]' "log=$(cat "$LOG")"
 printf '#!/usr/bin/env bash\necho "stuck"\nsleep 30\nexit 0\n' > "$I/hooks/hold"
 write_env "HOLD_TIMEOUT_S=1"
 start=$(date +%s); launch; took=$(( $(date +%s) - start ))

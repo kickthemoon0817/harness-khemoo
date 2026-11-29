@@ -6,6 +6,7 @@
     const sections = new Map(Array.from(document.querySelectorAll("[data-section]"),
         node => [node.dataset.section, node]));
     let validator = "";
+    let current = null;
     let timer;
     let polling = false;
 
@@ -101,6 +102,39 @@
         }
     }
 
+    // One view shows at a time; the markup stacks them all, so the page reads whole without this
+    // script. A link into a view shows that view, and any other anchor (the skip link) keeps it.
+    function listed(view) {
+        return document.querySelector(`.side a[href="#${CSS.escape(view.id)}"]`);
+    }
+
+    function showView(moveFocus) {
+        let name = "";
+        try {
+            name = decodeURIComponent(location.hash.slice(1));
+        } catch {
+            // A malformed hash names nothing: the overview shows.
+        }
+        const target = name ? document.getElementById(name) : null;
+        let view = target?.closest("main > .view");
+        if (!view && target && current?.isConnected) view = current;
+        if (!view || !listed(view)) view = document.getElementById("overview");
+        if (!view) return;
+        for (const other of document.querySelectorAll("main > .view")) {
+            other.classList.toggle("current", other === view);
+        }
+        for (const link of document.querySelectorAll(".side a")) {
+            if (link === listed(view)) link.setAttribute("aria-current", "page");
+            else link.removeAttribute("aria-current");
+        }
+        if (view !== current) listed(view).scrollIntoView({block: "nearest", inline: "nearest"});
+        if (moveFocus && view !== current) {
+            scrollTo(0, 0);
+            (target && target !== view && view.contains(target) ? target : view).focus({preventScroll: true});
+        }
+        current = view;
+    }
+
     async function poll() {
         clearTimeout(timer);
         if (polling || document.hidden) return;
@@ -111,6 +145,11 @@
             if (response.status === 304) return;
             if (!response.ok) throw Error("Section index: " + response.status);
             const versions = await response.json();
+            // A panel whose source came up after the page loaded has no place in it yet.
+            if (Object.keys(versions).some(name => !sections.has(name) && !name.startsWith("machine-"))) {
+                location.reload();
+                return;
+            }
             const changed = Object.entries(versions).filter(([name, hash]) => sections.get(name)?.dataset.version !== hash);
             const updates = await Promise.all(changed.map(async ([name, hash]) => {
                 const fragment = await fetch(url("/api/sections/" + hash));
@@ -147,6 +186,7 @@
             console.warn("Dashboard update deferred", error.message);
         } finally {
             polling = false;
+            showView(false);
             markScrollers();
             if (!document.hidden) {
                 updateAges();
@@ -160,6 +200,9 @@
         if (!document.hidden) poll();
     });
     addEventListener("resize", markScrollers);
+    addEventListener("hashchange", () => showView(true));
+    document.documentElement.classList.add("views");
+    showView(false);
     markScrollers();
     updateAges();
     if (!document.hidden) timer = setTimeout(poll, interval);

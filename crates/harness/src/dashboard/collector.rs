@@ -195,6 +195,11 @@ pub struct Config {
     pub fleet_status_command: Vec<String>,
     /// An argv printing `fleet records --json` (docs/FLEET.md), run with `fleet_environment`.
     pub fleet_records_command: Vec<String>,
+    /// An argv printing `fleet leases --json`, run as the records command is.
+    pub fleet_leases_command: Vec<String>,
+    /// An argv printing the jobs document (`fleet_proto::output::JobsOutput`), run as the
+    /// records command is.
+    pub fleet_jobs_command: Vec<String>,
     pub fleet_environment: Vec<(String, String)>,
     pub fleet_interval_s: f64,
     pub records_interval_s: f64,
@@ -259,6 +264,8 @@ impl Config {
             done_window_s: 21_600.0,
             fleet_status_command: Vec::new(),
             fleet_records_command: Vec::new(),
+            fleet_leases_command: Vec::new(),
+            fleet_jobs_command: Vec::new(),
             fleet_environment: Vec::new(),
             fleet_interval_s: 30.0,
             records_interval_s: 300.0,
@@ -347,6 +354,8 @@ pub enum Source {
     ClaimableSh,
     Fleet,
     Records,
+    FleetLeases,
+    FleetJobs,
     Activity,
     LocalHistory,
     GithubCache,
@@ -364,6 +373,8 @@ impl Source {
             Self::ClaimableSh => "claimable_sh",
             Self::Fleet => "fleet",
             Self::Records => "records",
+            Self::FleetLeases => "fleet_leases",
+            Self::FleetJobs => "fleet_jobs",
             Self::Activity => "activity",
             Self::LocalHistory => "local_history",
             Self::GithubCache => "github_cache",
@@ -406,6 +417,8 @@ pub struct Results {
     pub claimable_sh: Option<Slot<i64>>,
     pub fleet: Option<Slot<FleetReport>>,
     pub records: Option<Slot<fleet_proto::output::RecordsOutput>>,
+    pub fleet_leases: Option<Slot<fleet_proto::output::LeasesOutput>>,
+    pub fleet_jobs: Option<Slot<fleet_proto::output::JobsOutput>>,
     pub activity: Option<Slot<Activity>>,
     local_history: Option<Slot<()>>,
     github_cache: Option<Slot<()>>,
@@ -423,6 +436,8 @@ impl Results {
             Source::ClaimableSh => fail_slot(&mut self.claimable_sh, error, attempted_at),
             Source::Fleet => fail_slot(&mut self.fleet, error, attempted_at),
             Source::Records => fail_slot(&mut self.records, error, attempted_at),
+            Source::FleetLeases => fail_slot(&mut self.fleet_leases, error, attempted_at),
+            Source::FleetJobs => fail_slot(&mut self.fleet_jobs, error, attempted_at),
             Source::Activity => fail_slot(&mut self.activity, error, attempted_at),
             Source::LocalHistory => fail_slot(&mut self.local_history, error, attempted_at),
             Source::GithubCache => fail_slot(&mut self.github_cache, error, attempted_at),
@@ -440,6 +455,8 @@ impl Results {
             Source::ClaimableSh => meta_of(self.claimable_sh.as_ref()),
             Source::Fleet => meta_of(self.fleet.as_ref()),
             Source::Records => meta_of(self.records.as_ref()),
+            Source::FleetLeases => meta_of(self.fleet_leases.as_ref()),
+            Source::FleetJobs => meta_of(self.fleet_jobs.as_ref()),
             Source::Activity => meta_of(self.activity.as_ref()),
             Source::LocalHistory => meta_of(self.local_history.as_ref()),
             Source::GithubCache => meta_of(self.github_cache.as_ref()),
@@ -648,6 +665,20 @@ impl Collector {
                 Source::Records,
                 self.config.records_interval_s,
                 Self::refresh_records_in_place,
+            ));
+        }
+        if !self.config.fleet_leases_command.is_empty() {
+            sources.push((
+                Source::FleetLeases,
+                self.config.fleet_interval_s,
+                Self::refresh_fleet_leases_in_place,
+            ));
+        }
+        if !self.config.fleet_jobs_command.is_empty() {
+            sources.push((
+                Source::FleetJobs,
+                self.config.fleet_interval_s,
+                Self::refresh_fleet_jobs_in_place,
             ));
         }
         let mut threads = lock(&self.threads);
@@ -1188,11 +1219,9 @@ impl Collector {
         }
     }
 
-    /// Runs the fleet status command, keeping the last good read on failure. fleet exits 1 when
-    /// any device failed, its document still complete, so the document decides whether the read
-    /// worked.
-    pub fn refresh_fleet_in_place(&self) {
-        let started = self.now();
+    /// What every fleet command runs with: the dashboard's environment less what looks secret,
+    /// and the instance's fleet settings over it, as a tick's fleet finds them.
+    fn fleet_command_environment(&self) -> Vec<(String, String)> {
         let mut environment: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .filter(|(name, value)| !secret_variable(name, value))
@@ -1201,6 +1230,15 @@ impl Collector {
             environment.retain(|(existing, _)| existing != name);
             environment.push((name.clone(), value.clone()));
         }
+        environment
+    }
+
+    /// Runs the fleet status command, keeping the last good read on failure. fleet exits 1 when
+    /// any device failed, its document still complete, so the document decides whether the read
+    /// worked.
+    pub fn refresh_fleet_in_place(&self) {
+        let started = self.now();
+        let environment = self.fleet_command_environment();
         let outcome = self
             .run(
                 &self.config.fleet_status_command,
@@ -1232,14 +1270,7 @@ impl Collector {
     /// fleet exits 1 when any device failed, and the document decides whether the read worked.
     pub fn refresh_records_in_place(&self) {
         let started = self.now();
-        let mut environment: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(name, value)| !secret_variable(name, value))
-            .collect();
-        for (name, value) in &self.config.fleet_environment {
-            environment.retain(|(existing, _)| existing != name);
-            environment.push((name.clone(), value.clone()));
-        }
+        let environment = self.fleet_command_environment();
         let outcome = self
             .run(
                 &self.config.fleet_records_command,
@@ -1264,6 +1295,55 @@ impl Collector {
             }
             Err(error) => self.store_failure(Source::Records, self.describe(&error), started),
         }
+    }
+
+    /// Runs the fleet leases command, keeping the last good read on failure; as with records, the
+    /// document decides whether the read worked.
+    pub fn refresh_fleet_leases_in_place(&self) {
+        let started = self.now();
+        match self.read_fleet_document(&self.config.fleet_leases_command, fleet::parse_leases) {
+            Ok(document) => {
+                let duration = self.now() - started;
+                lock(&self.results).fleet_leases =
+                    Some(Slot::fresh(document, started, Some(duration)));
+            }
+            Err(error) => self.store_failure(Source::FleetLeases, error, started),
+        }
+    }
+
+    /// Runs the fleet jobs command, as the leases command is run.
+    pub fn refresh_fleet_jobs_in_place(&self) {
+        let started = self.now();
+        match self.read_fleet_document(&self.config.fleet_jobs_command, fleet::parse_jobs) {
+            Ok(document) => {
+                let duration = self.now() - started;
+                lock(&self.results).fleet_jobs =
+                    Some(Slot::fresh(document, started, Some(duration)));
+            }
+            Err(error) => self.store_failure(Source::FleetJobs, error, started),
+        }
+    }
+
+    fn read_fleet_document<T>(
+        &self,
+        command: &[String],
+        parse: fn(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let output = self
+            .run(
+                command,
+                Environment::Exactly(self.fleet_command_environment()),
+                seconds(self.config.fleet_timeout_s),
+                FLEET_OUTPUT_MAX_BYTES,
+            )
+            .map_err(|error: RunError| self.describe(&error.to_string()))?;
+        parse(&output.stdout).map_err(|error| {
+            self.describe(&format!(
+                "RuntimeError: fleet exit {}: {error}; {}",
+                output.status,
+                self.output_tail(&output.stderr, 200)
+            ))
+        })
     }
 
     /// Whether a device the report could not ask was cut off by this host's own network: only
