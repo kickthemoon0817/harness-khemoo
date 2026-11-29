@@ -79,11 +79,13 @@ pub const ENV_FIRST_KEYS: [&str; 4] = [
 /// The wanted keys the file assigns, each to its unquoted value; a missing or unreadable file
 /// yields none.
 pub fn read_keys(env_path: &Path, wanted: impl Fn(&str) -> bool) -> HashMap<String, String> {
-    let Ok(text) = read_text(env_path) else {
-        return HashMap::new();
-    };
+    read_text(env_path).map_or_else(|_| HashMap::new(), |text| parse_keys(&text, wanted))
+}
+
+/// The wanted keys `text`, a harness.env, assigns.
+fn parse_keys(text: &str, wanted: impl Fn(&str) -> bool) -> HashMap<String, String> {
     let mut values = HashMap::new();
-    for line in split_lines(&text) {
+    for line in split_lines(text) {
         let Some(found) = ASSIGNMENT.captures(line) else {
             continue;
         };
@@ -321,6 +323,61 @@ impl Source {
     }
 }
 
+/// harness.env opened once, never through a symlink and without blocking: its text and its real
+/// directory, when it is a regular file with no other hard link, which therefore lives in that
+/// directory alone. The directory's real path is checked to hold that same file.
+fn open_single(path: &Path) -> Result<(String, PathBuf), String> {
+    let fail = |why: String| format!("{}: {why}", path.display());
+    let file = crate::os::no_follow_nonblocking(std::fs::OpenOptions::new().read(true))
+        .open(path)
+        .map_err(|error| fail(format!("{error} (a symlink is refused)")))?;
+    let meta = file.metadata().map_err(|error| fail(error.to_string()))?;
+    if !meta.is_file() || links(&meta) != 1 {
+        return Err(fail("not a regular file with one link".to_owned()));
+    }
+    let dir = path
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .ok_or_else(|| fail("its directory cannot be resolved".to_owned()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| fail("no file name".to_owned()))?;
+    let there =
+        std::fs::symlink_metadata(dir.join(name)).map_err(|error| fail(error.to_string()))?;
+    if !same_file(&meta, &there) {
+        return Err(fail("moved while it was read".to_owned()));
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, crate::dashboard::files::MAX_FILE_BYTES),
+        &mut text,
+    )
+    .map_err(|error| fail(error.to_string()))?;
+    Ok((text, dir))
+}
+
+#[cfg(unix)]
+fn links(meta: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+#[cfg(not(unix))]
+fn links(_meta: &std::fs::Metadata) -> u64 {
+    1
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Windows keeps no inode here: the file is the one the path names.
+#[cfg(not(unix))]
+fn same_file(_a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    b.is_file()
+}
+
 /// The environment, as [`Config`] owns it.
 type EnvLookup = dyn Fn(&str) -> Option<String>;
 
@@ -329,6 +386,10 @@ pub struct Config {
     home: PathBuf,
     path: PathBuf,
     file: HashMap<String, String>,
+    /// The real directory of the harness.env the values were read from, opened once: a regular
+    /// file, no symlink, with no other hard link, so nothing but that directory holds it. Else why
+    /// it is none.
+    file_dir: Result<PathBuf, String>,
     placeholders: Vec<(&'static str, String)>,
     env: Box<EnvLookup>,
 }
@@ -349,7 +410,12 @@ impl Config {
     ) -> Self {
         let lookup: Lookup<'_> = &env;
         let path = env_path(home, lookup);
-        let file = read_keys(&path, |key| wanted(key) || key == "HARNESS_BIN");
+        let keys = |key: &str| wanted(key) || key == "HARNESS_BIN";
+        let (file, file_dir) = match open_single(&path) {
+            Ok((text, dir)) => (parse_keys(&text, keys), Ok(dir)),
+            // Read as every tool reads it, but never trusted as the one place it lives.
+            Err(why) => (read_keys(&path, keys), Err(why)),
+        };
         let mut placeholders = vec![
             ("HARNESS_HOME", home.display().to_string()),
             (
@@ -372,6 +438,7 @@ impl Config {
             home: home.to_path_buf(),
             path,
             file,
+            file_dir,
             placeholders,
             env: Box::new(env),
         }
@@ -381,9 +448,10 @@ impl Config {
         &self.home
     }
 
-    /// The harness.env this read.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The real directory of the harness.env this read, when it is the only place that file is;
+    /// else why not.
+    pub fn file_dir(&self) -> Result<&Path, &str> {
+        self.file_dir.as_deref().map_err(String::as_str)
     }
 
     /// harness.env's value of `key` as written, nothing expanded.
@@ -826,6 +894,52 @@ mod tests {
         );
         assert_eq!(config.file("USAGE_CACHE").as_deref(), Some("/u/c.json"));
         assert_eq!(config.file("TARGET_REPO"), None);
+    }
+
+    #[test]
+    fn only_a_single_regular_harness_env_names_its_directory() {
+        let directory = home_with("GH_TOKEN=t\n");
+        let config = Config::load_in(directory.path(), |_| None, |_| true);
+        assert_eq!(
+            config.file_dir().ok(),
+            Some(
+                directory
+                    .path()
+                    .join("instance")
+                    .canonicalize()
+                    .unwrap()
+                    .as_path()
+            )
+        );
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let real = directory.path().join("instance/harness.env");
+        for linked in ["symlink", "hard link"] {
+            let _ = std::fs::remove_file(elsewhere.join("harness.env"));
+            if linked == "symlink" {
+                std::os::unix::fs::symlink(&real, elsewhere.join("harness.env")).unwrap();
+            } else {
+                std::fs::hard_link(&real, elsewhere.join("harness.env")).unwrap();
+            }
+            let dir = elsewhere.display().to_string();
+            let config = Config::load_in(
+                directory.path(),
+                move |name| (name == "HARNESS_INSTANCE_DIR").then(|| dir.clone()),
+                |_| true,
+            );
+            assert!(config.file_dir().is_err(), "a {linked} names no directory");
+            assert_eq!(
+                config.file("GH_TOKEN").as_deref(),
+                Some("t"),
+                "a {linked} is still read"
+            );
+        }
+        let missing = TempDir::new();
+        assert!(
+            Config::load_in(missing.path(), |_| None, |_| true)
+                .file_dir()
+                .is_err()
+        );
     }
 
     #[test]

@@ -149,7 +149,7 @@ pub fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
 /// Appends text to a file of the dashboard's own, created owner-only.
 pub fn append(path: &Path, text: &str) -> io::Result<()> {
     let mut file =
-        os::nonblocking(os::private(OpenOptions::new().append(true).create(true))).open(path)?;
+        os::private_nonblocking(OpenOptions::new().append(true).create(true)).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

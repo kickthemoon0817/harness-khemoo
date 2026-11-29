@@ -269,29 +269,15 @@ const SYSTEM_PATH: &str =
 
 /// The gh that may be handed harness.env's token: the first on the `bin/` beside the harness.env
 /// it came from, then harness.env's own `HARNESS_PATH`, else [`SYSTEM_PATH`]. Nothing of the
-/// tick's environment picks it: harness.env must be no symlink and have no other hard link, so a
-/// tick cannot put the real file beside a `bin/` of its own, and the `bin/` is found from the file's
-/// real path; `$HOME` and `~` in `HARNESS_PATH` are this user's home from the password database,
+/// tick's environment picks it: harness.env, opened once, must be no symlink and have no other hard
+/// link, so a tick cannot put the real file beside a `bin/` of its own, and the `bin/` is found
+/// from the real directory of the file the token was read from ([`Config::file_dir`]); `$HOME` and `~` in `HARNESS_PATH` are this user's home from the password database,
 /// never the environment's, and an entry naming any other variable is passed over. The gh must be
 /// a regular file of this user or root that no one else may write to. Else why none is used.
 fn trusted_gh(config: &Config) -> Result<PathBuf, String> {
-    let env_file = config.path();
-    let instance_bin = match std::fs::symlink_metadata(env_file) {
-        Ok(meta) if meta.file_type().is_symlink() || links(&meta) > 1 => {
-            return Err(format!(
-                "{} is a symlink or has another hard link",
-                env_file.display()
-            ));
-        }
-        Ok(_) => env_file
-            .canonicalize()
-            .ok()
-            .and_then(|real| real.parent().map(|dir| dir.join("bin"))),
-        Err(_) => env_file.parent().map(|dir| dir.join("bin")),
-    };
+    let instance_bin = config.file_dir().map_err(str::to_owned)?.join("bin");
     let path = config.file_raw("HARNESS_PATH").unwrap_or(SYSTEM_PATH);
-    let dirs: Vec<PathBuf> = instance_bin
-        .into_iter()
+    let dirs: Vec<PathBuf> = std::iter::once(instance_bin)
         .chain(path_dirs(path, password_home().as_deref()))
         .collect();
     dirs.iter()
@@ -321,16 +307,6 @@ fn path_dirs(path: &str, home: Option<&str>) -> Vec<PathBuf> {
             (entry.starts_with('/') && !entry.contains('$')).then(|| PathBuf::from(entry))
         })
         .collect()
-}
-
-#[cfg(unix)]
-fn links(meta: &std::fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::nlink(meta)
-}
-
-#[cfg(not(unix))]
-fn links(_meta: &std::fs::Metadata) -> u64 {
-    1
 }
 
 /// This user's home directory from the password database.

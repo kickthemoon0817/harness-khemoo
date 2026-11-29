@@ -157,7 +157,7 @@ GH
 chmod +x "$H/fakebin/gh"; cp "$H/fakebin/gh" "$H/instance/bin/gh"; rm "$H/fakebin/gh"
 # OPERATOR_LOGINS, a rail, is read from harness.env only: $1, when it is one, goes there.
 notes() {
-    rm -rf "$H/state/operator-seen" "$H/instance/harness.env"
+    rm -rf "$H/state/operator-seen"; : > "$H/instance/harness.env"
     case ${1:-} in OPERATOR_LOGINS=*) printf '%s\n' "OPERATOR_LOGINS='${1#OPERATOR_LOGINS=}'" > "$H/instance/harness.env"; shift ;; esac
     echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"
     cache 10 10
@@ -198,7 +198,7 @@ done
 check "a tick's HOME, HARNESS_PATH or HARNESS_INSTANCE_DIR gives no gh of its own harness.env's token" \
     '! grep -q real-token "$H/stolen" 2>/dev/null' "$(cat "$H/stolen" 2>/dev/null)"
 check "a linked harness.env gives no gh the token, and says so" \
-    '[[ "$linked" == *"operator notes off: "*"has another hard link"* ]]' "$linked"
+    '[[ "$linked" == *"operator notes off: "*"not a regular file with one link"* ]]' "$linked"
 rm -f "$H/instance/harness.env" "$H/instance/harness.env.keep"
 chmod 777 "$H/instance/bin/gh"; mkdir -p "$H/nogh"
 rm -rf "$H/state/operator-seen"; echo "7 $$ 2026-11-01T00:00:00Z" > "$H/state/locks/claim.7"; cache 10 10

@@ -257,11 +257,10 @@ fn take_guard(path: &Path) -> Result<File, String> {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
     // A FIFO planted in its place would hang the open, and every claim behind it.
-    let file = crate::os::nonblocking(crate::os::private(
-        OpenOptions::new().create(true).write(true).truncate(false),
-    ))
-    .open(path)
-    .map_err(fail)?;
+    let file =
+        crate::os::private_nonblocking(OpenOptions::new().create(true).write(true).truncate(false))
+            .open(path)
+            .map_err(fail)?;
     if !file.metadata().map_err(fail)?.is_file() {
         return Err(format!(
             "could not lock {}: not a regular file",

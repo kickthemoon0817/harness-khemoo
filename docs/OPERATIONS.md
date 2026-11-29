@@ -198,8 +198,8 @@ The tools keep the scripts' output, exit codes and record formats, with these de
   harness.env's own `HARNESS_PATH` (`$HOME` and `~` read from the password database, never the
   environment; an entry naming any other variable is passed over), else
   `/usr/local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/snap/bin:/usr/bin:/bin`. It
-  must be a regular file of this user or root that no one else may write to, and harness.env
-  must be no symlink and have no other hard link. Without one, the check prints
+  must be a regular file of this user or root that no one else may write to, and harness.env, read
+  once, must exist and be no symlink and have no other hard link. Without one, the check prints
   `operator notes off: …` and reads no notes.
 - Error messages on stderr are worded for the subcommands (`ERROR: no tick … call harness claim
   from the tick's own shell`).
