@@ -24,6 +24,26 @@ A tick running a long verification can take up to its budget (set in the tick pr
 finish. That is normal, not a hang. Runners chain ticks while work is queued; a commented-out
 cron line or a `state/paused` file stops each chain at its next tick boundary.
 
+**A host with a projects folder** ([`docs/INSTANCE.md`](INSTANCE.md#projects-folder)) has one cron
+line for all its projects. To pause one project, touch its own `state/paused`; the others go on,
+and the host's split gives them its share. To pause them all, set `HOST_PAUSED=1` in the folder's
+`host.env`; delete the line, or set it empty, to go on. Either way running ticks finish, and no
+runner chains past its next boundary.
+
+```bash
+export HARNESS_PROJECTS_DIR=~/projects
+bin/tick.sh check                                  # the host, then each project's own check
+target/release/harness host                        # weights, live ticks and seat settings
+touch ~/projects/web/state/paused                  # pause one project
+echo HOST_PAUSED=1 >> ~/projects/host.env          # pause the host
+tail -5 ~/projects/state/logs/host.log             # what each firing split, and why it did not
+```
+
+`host.log` reads `<UTC> plans: web 2 4 claude=4;api 1 4 claude=4 -> spawning 2: api:claude
+web:claude`: each project's plan (how many ticks it could start, its width, the cap of each seat
+it lists), then the ticks given and the seat each is expected to run on. As in `allocator.log`, a
+state that persists (`host paused`, an error) is logged once.
+
 ## Reading the state
 
 ```bash
@@ -80,6 +100,34 @@ instance's, not the core's. On a host that reaches GitHub only through a proxy, 
 checks the proxy that `HTTPS_PROXY` or `HTTP_PROXY` names; where that does not fit either, set
 `NET_CHECK` ([`docs/INSTANCE.md`](INSTANCE.md#connection-errors)), or every outage reads as this
 host's.
+
+## The issue release
+
+With `QUEUED_LABEL` set ([`docs/INSTANCE.md`](INSTANCE.md#issue-release)), each firing releases
+queued issues on its own: nothing waits for an operator. What it did is in
+`state/logs/scheduler.events`, one line an event, each written once:
+
+```
+20261129T101502Z release #41
+20261129T101502Z gate #37 closed, which #44 waited on
+20261129T103002Z signoff #41 waits for the owner's sign-off
+20261129T103002Z park #39 waits for an operator
+20261129T110002Z cap 2 -> 3: every gpu resource idle for 1800s while #45 waits on the cap
+20261129T121502Z cap 3 -> 2: 2 issues in work, fewer than it allowed
+```
+
+A sign-off or park is written again only after it ended and began again; a gate, once. To see why
+an issue is still queued, ask for the decision without changing anything:
+
+```bash
+target/release/harness release --dry-run   # each release it would make, each issue held and why
+```
+
+An issue is held while it `waits on #N` (an open dependency), `waits on the cap`, `overlaps #N in
+<file>` (its code conflicts with that issue's), or has a `Depends on:` line that is not `#N`
+numbers; fix the line, and the next firing reads it. To change the order, edit the operator's file
+(`RELEASE_ORDER`, default `instance/release-order`), one issue number a line. A failed release is
+logged in `allocator.log` as `ERROR harness release failed (...)`, and the firing goes on.
 
 ## The supervisor
 
