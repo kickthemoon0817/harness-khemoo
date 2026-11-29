@@ -9,9 +9,7 @@ set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${HARNESS_BIN:?run through tests/run.sh, which builds the harness binary}"
 if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then echo "SKIP test_host.sh: the launcher needs bash 4"; exit 0; fi
-# Resolved, as the scripts resolve their own paths: on macOS the temp folder sits behind a
-# symlink, and a process started under the resolved path would escape `pkill -f "$H/"`.
-H=$(cd "$(mktemp -d)" && pwd -P)
+H=$(mktemp -d)
 trap 'pkill -f "$H/" 2>/dev/null; rm -rf "$H"' EXIT
 P="$H/projects"
 mkdir -p "$H/bin" "$H/lib" "$H/prompts" "$H/fakebin" "$H/seen" "$H/target" "$H/home"
@@ -255,7 +253,7 @@ sleep 0.3
 HARNESS_INSTANCE_DIR="$P/a" "$H/bin/tick.sh" runner 2 0
 check "a seat lock held too long makes the runner start nothing, and says so" \
     '[ "$(ran a)" -eq 0 ] && grep -q "slot1 starts nothing: the host.s seats.lock was held past 1s" "$P/a/state/logs/allocator.log"' \
-    "a=$(ran a) $(cat "$P/a/state/logs/allocator.log" 2>&1) markers: $(head -n 2 "$H/seen"/a.[0-9]* 2>&1) still running: $(ps -axo pid,ppid,etime,args | grep -F "${H#/private}" | grep -v grep)"
+    "a=$(ran a) $(cat "$P/a/state/logs/allocator.log" 2>&1)"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 
 echo "pass=$pass fail=$fail"
