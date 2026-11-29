@@ -286,6 +286,9 @@ pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
     if !snapshot["accounts"].is_null() {
         sections.push(("accounts".to_owned(), accounts_panel(snapshot)));
     }
+    if !snapshot["records"].is_null() {
+        sections.push(("records".to_owned(), records_panel(snapshot)));
+    }
     sections
 }
 
@@ -302,7 +305,8 @@ pub fn render(snapshot: &Value, refresh_s: u64, access_token: &str) -> String {
 }
 
 /// Wraps the prepared sections in the initial document. The ticks take the whole row when the
-/// instance has no resource panel; the fleet panels are left out with their key.
+/// instance has no resource panel; the fleet panels are left out with their key, and the
+/// accounts and records with their section.
 pub fn document(
     sections: &[(String, String)],
     versions: &[(String, String)],
@@ -330,10 +334,12 @@ pub fn document(
     let leases_present = sections
         .iter()
         .any(|(name, body)| name == "leases" && !body.is_empty());
-    let accounts = if sections.iter().any(|(name, _)| name == "accounts") {
-        slot("accounts")
-    } else {
-        String::new()
+    let optional = |name: &str| {
+        if sections.iter().any(|(section, _)| section == name) {
+            slot(name)
+        } else {
+            String::new()
+        }
     };
     format!(
         concat!(
@@ -346,7 +352,7 @@ pub fn document(
             r#"<body data-refresh="{refresh}">{header}<main>"#,
             r#"<section class="grid machines">{machines}</section>"#,
             r#"<section class="grid{split}">{ticks}{leases}"#,
-            "</section>{fleet_devices}{fleet_sessions}{queue}",
+            "</section>{fleet_devices}{fleet_sessions}{records}{queue}",
             r#"<section class="grid thirds">{landings}{stalls}{allocator}</section>"#,
             "{supervisor}{accounts}{flow}{sources}</main></body></html>"
         ),
@@ -365,12 +371,13 @@ pub fn document(
         leases = slot("leases"),
         fleet_devices = slot("fleet_devices"),
         fleet_sessions = slot("fleet_sessions"),
+        records = optional("records"),
         queue = slot("queue"),
         landings = slot("landings"),
         stalls = slot("stalls"),
         allocator = slot("allocator"),
         supervisor = slot("supervisor"),
-        accounts = accounts,
+        accounts = optional("accounts"),
         flow = slot("flow"),
         sources = slot("sources"),
     )
@@ -1584,6 +1591,180 @@ fn fleet_read_note(fleet: &Value) -> String {
     )
 }
 
+/// Each card's share of the records window its slot was held and its card in use, then this
+/// host's own day and week: busy time by issue, jobs by runner, quiet waits and busy time per day.
+fn records_panel(snapshot: &Value) -> String {
+    let records = &snapshot["records"];
+    let window = records["window_s"].as_f64().filter(|window| *window > 0.0);
+    let mut figures = String::new();
+    for resource in list(&records["resources"]) {
+        let sampled = resource["sampled_s"].as_f64().filter(|span| *span > 0.0);
+        let span = window.or(sampled);
+        let share = |key: &str| {
+            resource[key]
+                .as_f64()
+                .zip(span)
+                .map(|(seconds, span)| (seconds / span * 100.0).clamp(0.0, 100.0))
+        };
+        let held = share("held_s");
+        let used = share("used_s").map_or_else(String::new, |used| {
+            format!(" &middot; card in use {used:.0} %")
+        });
+        let of = span.map_or_else(String::new, |span| {
+            let hours = span / 3600.0;
+            if hours.fract() == 0.0 {
+                format!(" of {hours:.0} h")
+            } else {
+                format!(" of {}", duration(&Value::from(span)))
+            }
+        });
+        // A device that started inside the window covers less of it than the share implies.
+        let short = match (window, sampled) {
+            (Some(window), Some(sampled)) if sampled < window => {
+                format!(" &middot; {} sampled", duration(&Value::from(sampled)))
+            }
+            _ => String::new(),
+        };
+        figures.push_str(&figure(
+            &format!("{} &middot; {}", e(&resource["device"]), e(&resource["resource"])),
+            &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0} %")),
+            &format!(
+                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">slot held{of}{used}{short}</span>"#,
+                held.unwrap_or(0.0)
+            ),
+        ));
+    }
+    if !figures.is_empty() {
+        figures = format!(r#"<div class="figures">{figures}</div>"#);
+    }
+    let errors: Vec<String> = list(&records["errors"]).iter().map(e).collect();
+    if !errors.is_empty() {
+        write!(figures, r#"<div class="kv">{}</div>"#, errors.join("; ")).ok();
+    }
+    if truthy(&records["error"]) {
+        write!(
+            figures,
+            r#"<div class="err">last read failed: {}</div>"#,
+            e(&records["error"])
+        )
+        .ok();
+    }
+    let days = list(&records["days"]);
+    let today = days.last().map_or_else(String::new, records_today);
+    let busy_of = |day: &Value| -> u64 {
+        day["resources"]
+            .as_object()
+            .map_or(0, |busy| busy.values().filter_map(Value::as_u64).sum())
+    };
+    let most = days.iter().map(busy_of).max().unwrap_or(0);
+    let week: String = days
+        .iter()
+        .map(|day| {
+            let busy = Value::from(busy_of(day));
+            meter_row(
+                &escape(s(&day["date"]).get(5..).unwrap_or_default()),
+                &busy,
+                &Value::from(most),
+                &duration(&busy),
+                (f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            )
+        })
+        .collect();
+    let days_block = if days.is_empty() {
+        String::new()
+    } else {
+        format!(
+            concat!(
+                r#"<div class="grid split"><div>{today}</div><div><h3>Last {count} days "#,
+                r#"<span class="sub">busy time on this host's leases</span></h3><div class="meters">{week}</div></div></div>"#
+            ),
+            today = today,
+            count = days.len(),
+            week = week,
+        )
+    };
+    format!(
+        r#"<article class="panel"><h2>Records <span class="sub">how busy each card was, and this host's week</span></h2>{figures}{days_block}</article>"#
+    )
+}
+
+/// One day of this host's records: busy time by issue, longest first, each runner's jobs with
+/// their mean wait and run, and the quiet leases asked for.
+fn records_today(day: &Value) -> String {
+    let mut issues: Vec<(&String, u64)> = day["issues"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(issue, busy)| (issue, busy.as_u64().unwrap_or(0)))
+        .collect();
+    issues.sort_by(|(a, a_busy), (b, b_busy)| b_busy.cmp(a_busy).then(a.cmp(b)));
+    let mut body = String::new();
+    if !issues.is_empty() {
+        let items: String = issues
+            .iter()
+            .map(|(issue, busy)| {
+                format!(
+                    "<span>{} <b>{}</b></span>",
+                    escape(issue),
+                    duration(&Value::from(*busy))
+                )
+            })
+            .collect();
+        write!(
+            body,
+            r#"<div class="kv"><span>busy by issue</span>{items}</div>"#
+        )
+        .ok();
+    }
+    let mean = |total: &Value, count: &Value| match (total.as_f64(), count.as_f64()) {
+        (Some(total), Some(count)) if count > 0.0 => duration(&Value::from(total / count)),
+        _ => "-".to_owned(),
+    };
+    let runners: String = day["runners"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(runner, jobs)| {
+            format!(
+                r#"<tr><td>{}</td><td class="num">{}</td><td>{}</td><td>{}</td></tr>"#,
+                escape(runner),
+                t(&jobs["jobs"]),
+                mean(&jobs["wait_s"], &jobs["jobs"]),
+                mean(&jobs["run_s"], &jobs["jobs"])
+            )
+        })
+        .collect();
+    if !runners.is_empty() {
+        write!(
+            body,
+            concat!(
+                r#"<table><colgroup><col><col style="width:64px"><col style="width:96px"><col style="width:96px"></colgroup>"#,
+                "<tr><th>Runner</th><th>Jobs</th><th>Mean wait</th><th>Mean run</th></tr>{}</table>"
+            ),
+            runners
+        )
+        .ok();
+    }
+    let quiet = &day["quiet"];
+    if truthy(&quiet["asked"]) {
+        write!(
+            body,
+            r#"<div class="kv"><span>quiet leases</span><span><b>{}</b> asked</span><span>mean wait <b>{}</b></span><span><b>{}</b> got none</span></div>"#,
+            t(&quiet["asked"]),
+            mean(&quiet["wait_s"], &quiet["asked"]),
+            t(&quiet["unserved"])
+        )
+        .ok();
+    }
+    if body.is_empty() {
+        r#"<div class="empty">nothing recorded yet</div>"#.clone_into(&mut body);
+    }
+    format!(
+        r#"<h3>Today <span class="sub">{}</span></h3>{body}"#,
+        e(&day["date"])
+    )
+}
+
 /// One panel per issue group, sign-off stacked under claimable since both are usually short.
 /// The claimable panel leads with the dashboard's own count, sets the queue count's and the
 /// allocator's beside it, and lists under it what the first-before-low gate holds back.
@@ -2383,6 +2564,114 @@ mod tests {
             issue_link(&json!(1), &json!("http://example.com/i/1")),
             "#1"
         );
+    }
+
+    fn records_snapshot(device: &str, resource: &str, used_s: &Value) -> Value {
+        let quiet_day = |date: &str| {
+            json!({"date": date, "resources": {}, "issues": {}, "runners": {},
+                   "quiet": {"asked": 0, "wait_s": 0, "unserved": 0}})
+        };
+        let mut days: Vec<Value> = (23..29)
+            .map(|day| quiet_day(&format!("2026-11-{day}")))
+            .collect();
+        days[5]["resources"] = json!({"dev-a/gpu0": 1800});
+        days.push(json!({"date": "2026-11-29",
+            "resources": {format!("{device}/{resource}"): 3600},
+            "issues": {"repo#42": 600, "repo#7": 3000, resource: 60},
+            "runners": {"arm": {"jobs": 2, "wait_s": 60, "run_s": 1200}, device: {"jobs": 1, "wait_s": 0, "run_s": 5}},
+            "quiet": {"asked": 2, "wait_s": 630, "unserved": 1}}));
+        json!({"generated_epoch": 0, "records": {
+            "window_s": 21600,
+            "resources": [{"device": device, "resource": resource, "sampled_s": 21600,
+                           "held_s": 12960, "used_s": used_s, "runners": {"arm": 7200}}],
+            "errors": [format!("{device}: not_supported: this fleetd keeps no records")],
+            "error": null,
+            "days": days}})
+    }
+
+    fn records_section(snapshot: &Value) -> Option<String> {
+        sections(snapshot, "")
+            .into_iter()
+            .find(|(name, _)| name == "records")
+            .map(|(_, body)| body)
+    }
+
+    #[test]
+    fn records_show_each_cards_share_of_the_window_and_the_hosts_day_and_week() {
+        let snapshot = records_snapshot("dev-a", "gpu0", &json!(9720));
+        let panel = records_section(&snapshot).expect("a records section");
+        for text in [
+            r#"<span class="k">dev-a &middot; gpu0</span><span class="v num">60 %</span>"#,
+            r#"<b style="width:60%"></b>"#,
+            "slot held of 6 h &middot; card in use 45 %</span>",
+            r#"<div class="kv">dev-a: not_supported: this fleetd keeps no records</div>"#,
+            r#"<h3>Today <span class="sub">2026-11-29</span></h3>"#,
+            "<span>busy by issue</span><span>repo#7 <b>50m</b></span><span>repo#42 <b>10m</b></span>",
+            r#"<tr><td>arm</td><td class="num">2</td><td>30s</td><td>10m</td></tr>"#,
+            "<span><b>2</b> asked</span><span>mean wait <b>5m</b></span><span><b>1</b> got none</span>",
+            "<h3>Last 7 days ",
+            r#"<span class="k">11-29</span><span class="meter"><b class="" style="width:100.0%"></b></span><em>1h00m</em>"#,
+            r#"<span class="k">11-28</span><span class="meter"><b class="" style="width:50.0%"></b></span><em>30m</em>"#,
+            r#"<span class="k">11-23</span><span class="meter"><b class="" style="width:0.0%"></b></span><em>0s</em>"#,
+        ] {
+            assert!(panel.contains(text), "{text}\n{panel}");
+        }
+        assert!(!panel.contains("sampled"), "a whole window is not short");
+        let page = render(&snapshot, 30, "");
+        let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("{text}"));
+        assert!(at(r#"data-section="fleet_sessions""#) < at(r#"data-section="records""#));
+        assert!(at(r#"data-section="records""#) < at(r#"data-section="queue""#));
+    }
+
+    #[test]
+    fn a_card_without_a_use_reading_shows_only_its_slot() {
+        let snapshot = records_snapshot("dev-a", "build0", &Value::Null);
+        let panel = records_section(&snapshot).expect("a records section");
+        assert!(panel.contains("slot held of 6 h</span>"), "{panel}");
+        assert!(!panel.contains("card in use"));
+    }
+
+    #[test]
+    fn a_device_that_started_inside_the_window_says_how_much_it_sampled() {
+        let mut snapshot = records_snapshot("dev-a", "gpu0", &json!(0));
+        snapshot["records"]["resources"][0]["sampled_s"] = json!(7200);
+        let panel = records_section(&snapshot).expect("a records section");
+        assert!(
+            panel.contains("slot held of 6 h &middot; card in use 0 % &middot; 2h00m sampled"),
+            "{panel}"
+        );
+    }
+
+    #[test]
+    fn records_absent_leave_the_sections_and_the_page_as_they_were() {
+        let snapshot = json!({"generated_epoch": 0});
+        assert!(records_section(&snapshot).is_none());
+        let page = render(&snapshot, 30, "");
+        assert!(!page.contains("data-section=\"records\""));
+        assert!(!page.contains("<h2>Records"));
+        assert!(page.contains("</section><div data-section=\"fleet_devices\""));
+        assert!(page.contains("<div data-section=\"fleet_sessions\" data-version=\"\"></div><div data-section=\"queue\""));
+    }
+
+    #[test]
+    fn every_records_string_is_escaped() {
+        let mut snapshot = records_snapshot("<script>x</script>", "<img src=y>", &json!(1));
+        snapshot["records"]["error"] = json!("<b>failed</b>");
+        snapshot["records"]["days"][6]["date"] = json!("2026-<i>9");
+        let panel = records_section(&snapshot).expect("a records section");
+        for raw in ["<script>", "<img src=y>", "<b>failed</b>", "<i>"] {
+            assert!(!panel.contains(raw), "{raw}\n{panel}");
+        }
+        for escaped in [
+            "&lt;script&gt;x&lt;/script&gt; &middot; &lt;img src=y&gt;",
+            "<td>&lt;script&gt;x&lt;/script&gt;</td>",
+            "<span>&lt;img src=y&gt; <b>1m</b></span>",
+            "&lt;script&gt;x&lt;/script&gt;: not_supported",
+            "last read failed: &lt;b&gt;failed&lt;/b&gt;",
+            "<span class=\"k\">&lt;i&gt;9</span>",
+        ] {
+            assert!(panel.contains(escaped), "{escaped}\n{panel}");
+        }
     }
 
     #[test]
