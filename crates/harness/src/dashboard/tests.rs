@@ -1842,6 +1842,7 @@ fn labels_come_from_the_env_file_and_the_flag_overrides_the_queue_label() {
         "BUILD_LOCK_NAMES",
         "FLEET_STATUS_CMD",
         "FLEET_CONFIG",
+        "NET_CHECK",
     ];
     expected.sort_unstable();
     assert_eq!(keys, expected);
@@ -2231,6 +2232,61 @@ fn device_strings_are_redacted_and_escaped() {
         "{rendered}"
     );
     assert!(rendered.contains("/srv/work/[redacted]"));
+}
+
+#[test]
+fn a_device_cut_off_by_the_local_network_is_not_blamed() {
+    let mut fleet = FleetFixture::new();
+    let net_rc = fleet.directory.path().join("net.rc");
+    let mut collector_config = fleet.collector.config.clone();
+    collector_config.net_command = vec![
+        "bash".to_owned(),
+        "-c".to_owned(),
+        // Only with harness.env's NET_CHECK can it answer 1.
+        "[ \"$NET_CHECK\" = route ] || exit 3; exit \"$(cat \"$1\")\"".to_owned(),
+        "_".to_owned(),
+        net_rc.display().to_string(),
+    ];
+    collector_config.net_environment = vec![("NET_CHECK".to_owned(), "route".to_owned())];
+    fleet.collector = Collector::new(collector_config, None, pinned());
+
+    std::fs::write(&net_rc, "1").ok();
+    let snapshot = fleet.read(None, 1);
+    assert_eq!(snapshot["fleet"]["local_network_down"], true);
+    let rendered = page(&snapshot);
+    assert!(
+        rendered.contains("unreachable (local network)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(r#"<span class="pill critical"><i></i>unreachable</span>"#));
+
+    // Up, or a check that fails some other way: the device itself is unreachable.
+    for rc in ["0", "2"] {
+        std::fs::write(&net_rc, rc).ok();
+        let snapshot = fleet.read(None, 1);
+        assert_eq!(
+            snapshot["fleet"]["local_network_down"], false,
+            "net exit {rc}"
+        );
+        assert!(
+            page(&snapshot).contains(r#"<span class="pill critical"><i></i>unreachable</span>"#)
+        );
+    }
+
+    // Every device answered: the network is never checked.
+    let mut document = status_document();
+    document["devices"].as_array_mut().unwrap().truncate(1);
+    std::fs::write(&net_rc, "1").ok();
+    let before = lock(&fleet.collector.recorded).len();
+    let snapshot = fleet.read(Some(&document.to_string()), 0);
+    assert_eq!(snapshot["fleet"]["local_network_down"], false);
+    let commands = lock(&fleet.collector.recorded)[before..].to_vec();
+    assert!(
+        commands
+            .iter()
+            .all(|argv| !argv.contains(&net_rc.display().to_string())),
+        "{commands:?}"
+    );
 }
 
 fn assert_source_error_keeps_the_last_read(snapshot: &Value, expected: &str) {

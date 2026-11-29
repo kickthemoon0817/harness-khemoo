@@ -40,6 +40,23 @@ check "an issue below 100 is read from the trailing number of a hyphenated direc
 check "the branch names the issue of a worktree whose directory does not" 'echo "$out" | grep -qx "remove scratch (issue #7 closed)"' "$out"
 check "an open issue's worktree and one with no issue are kept" '! echo "$out" | grep -q "app-99\|notes"' "$out"
 
+# A run queue names the trees its runs need, `<holder pid> <path>` a line; the instance's hook names
+# those whose holder is alive, as a queued run's tree must outlive the gaps between its arms.
+cat > "$H/instance/hooks/worktree-busy" <<B
+#!/usr/bin/env bash
+while read -r pid path; do kill -0 "\$pid" 2>/dev/null && echo "\$path"; done < "$H/queue"
+exit 0
+B
+chmod +x "$H/instance/hooks/worktree-busy"
+sleep 60 & holder=$!
+echo "$holder $H/trees/my-app-42/build" > "$H/queue"
+out=$(bash "$here/bin/worktree-gc.sh" 2>&1)
+check "a tree a live holder names is kept" \
+    'echo "$out" | grep -qx "keep my-app-42: a process runs inside it or the instance has it in use" && echo "$out" | grep -qx "remove scratch (issue #7 closed)"' "$out"
+kill "$holder"; wait "$holder" 2>/dev/null
+out=$(bash "$here/bin/worktree-gc.sh" 2>&1)
+check "once its holder is gone, the tree goes" 'echo "$out" | grep -qx "remove my-app-42 (issue #42 closed)"' "$out"
+
 printf '#!/usr/bin/env bash\nsleep 30\n' > "$H/instance/hooks/worktree-busy"; chmod +x "$H/instance/hooks/worktree-busy"
 echo "WORKTREE_BUSY_TIMEOUT_S=1" >> "$H/instance/harness.env"
 start=$(date +%s); out=$(bash "$here/bin/worktree-gc.sh" 2>&1); rc=$?; took=$(( $(date +%s) - start ))
