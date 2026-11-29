@@ -1,14 +1,16 @@
+/* The state colours are one ladder: amber, orange and red step down in lightness as the state worsens, so
+   each neighbour stays apart for colour-blind readers too. Each state also keeps its own shape. */
 :root{color-scheme:light;
 --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display",system-ui,"Segoe UI",Roboto,sans-serif;
 --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
 --bg:#ffffff;--surface:#f5f5f7;--raised:#ffffff;--ink:#1d1d1f;--ink2:#636366;--hair:#d2d2d7;
 --fill:rgba(29,29,31,.06);--track:#e3e3e8;--accent:#0071e3;--accent-fill:rgba(0,113,227,.12);--link:#0066cc;
---good:#248a3d;--warning:#b07800;--serious:#d4620a;--critical:#d70015;--idle:#86868b;
+--good:#17a750;--warning:#f2b100;--serious:#f06f00;--critical:#d00f29;--idle:#86868b;
 --gut:48px;--ease:cubic-bezier(.2,.8,.2,1)}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;
 --bg:#000000;--surface:#1c1c1e;--raised:#2c2c2e;--ink:#f5f5f7;--ink2:#a1a1a6;--hair:#38383a;
 --fill:rgba(245,245,247,.08);--track:#3a3a3c;--accent:#2997ff;--accent-fill:rgba(41,151,255,.2);--link:#2997ff;
---good:#30d158;--warning:#ffcc00;--serious:#ff9f0a;--critical:#ff6961;--idle:#8e8e93}}
+--good:#3cd46f;--warning:#fad543;--serious:#ff9423;--critical:#f24f53;--idle:#8e8e93}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased;
