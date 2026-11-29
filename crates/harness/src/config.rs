@@ -171,6 +171,17 @@ pub fn instance_dir(harness_home: &Path, lookup: Lookup<'_>) -> PathBuf {
     lookup("HARNESS_INSTANCE_DIR").map_or_else(|| harness_home.join("instance"), PathBuf::from)
 }
 
+/// Where an instance keeps its state unless `HARNESS_STATE` names a place: the harness home's
+/// `state/`, or for a project of a projects folder its own `state/`, since every project of a
+/// host shares the one harness home.
+pub fn default_state(harness_home: &Path, lookup: Lookup<'_>) -> PathBuf {
+    if lookup("HARNESS_PROJECTS_DIR").is_some() {
+        instance_dir(harness_home, lookup).join("state")
+    } else {
+        harness_home.join("state")
+    }
+}
+
 /// `$HARNESS_ENV`, else harness.env in the instance directory.
 pub fn env_path(harness_home: &Path, lookup: Lookup<'_>) -> PathBuf {
     lookup("HARNESS_ENV").map_or_else(
@@ -505,10 +516,11 @@ impl Config {
         self.file.keys().map(String::as_str)
     }
 
-    /// `HARNESS_STATE`, else the harness home's `state/`.
+    /// `HARNESS_STATE`, else the harness home's `state/`, or the instance's own `state/` for a
+    /// project of a projects folder (`crate::host`).
     pub fn state(&self) -> PathBuf {
         self.get("HARNESS_STATE")
-            .map_or_else(|| self.home.join("state"), PathBuf::from)
+            .map_or_else(|| default_state(&self.home, &*self.env), PathBuf::from)
     }
 
     /// The harness binary: harness.env's `HARNESS_BIN`, the environment's, the checkout's release
@@ -570,6 +582,13 @@ const KNOWN: &[(&str, &str)] = &[
     ("NET_BACKOFF_S", "30"),
     ("NET_CHECK", ""),
     ("LEASE_WAIT_S", "300"),
+    ("QUEUED_LABEL", ""),
+    ("REVIEW_LABEL", ""),
+    ("RELEASE_CAP", "2"),
+    ("RELEASE_CAP_MAX", ""),
+    ("IDLE_S", ""),
+    ("IDLE_KIND", "gpu"),
+    ("RELEASE_ORDER", "$HARNESS_INSTANCE_DIR/release-order"),
     ("LOG_RETENTION", "200"),
     ("AGENT_ACCOUNTS_DIR", ""),
     ("SUPERVISOR", ""),
@@ -584,6 +603,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("USAGE_FETCH", ""),
     ("USAGE_CREDENTIALS_FILE", ""),
     ("USAGE_MAX_AGE", "1800"),
+    ("USAGE_SHARED_MAX_AGE", "600"),
     ("USAGE_REFRESH_AFTER", "120"),
     ("USAGE_CEILING_PCT", "90"),
     ("USAGE_TICK_STOP_PCT", ""),
@@ -617,7 +637,7 @@ const KNOWN: &[(&str, &str)] = &[
 ];
 
 /// Per-agent and per-window keys: each one set is listed.
-const FAMILIES: [&str; 8] = [
+const FAMILIES: [&str; 10] = [
     "AGENT_BIN_",
     "AGENT_FLAGS_",
     "AGENT_LIMIT_RE_",
@@ -626,6 +646,8 @@ const FAMILIES: [&str; 8] = [
     "USAGE_FETCH_",
     "USAGE_STEPS_",
     "SUPERVISOR_FLAGS_",
+    "SEAT_SHARE_",
+    "SEAT_CAP_",
 ];
 
 /// A command line: any argument of it may carry a credential, so its value is shown only on ask.
@@ -796,6 +818,7 @@ fn default_of(config: &Config, key: &str) -> String {
         )
         .to_string(),
         "HARNESS_BIN" => config.harness_bin().to_owned(),
+        "RELEASE_CAP_MAX" => number("RELEASE_CAP", 2).saturating_add(1).to_string(),
         "GH_REPO" => derived_repo(&config.home, &|name| (config.env)(name)),
         "PR_SWEEP_LOG" => config
             .state()

@@ -10,6 +10,7 @@ pub mod directive;
 mod gh;
 pub mod health;
 mod home;
+pub mod host;
 // The hub's library they lease and queue jobs through builds on Unix only.
 #[cfg(unix)]
 pub mod job;
