@@ -469,6 +469,33 @@ fn workdir_must_be_absolute_bounded_and_nul_free() {
 }
 
 #[test]
+fn a_windows_drive_path_is_absolute_but_not_a_relative_or_share_path() {
+    assert!(r"C:\work\repo".parse::<Workdir>().is_ok());
+    assert!("d:/work".parse::<Workdir>().is_ok());
+    for relative in [
+        r"C:work",
+        "C:",
+        r"work\repo",
+        r"\\server\share\repo",
+        r"1:\work",
+        "//attacker/share/x",
+        r"/\host\share",
+        "//host@80/x",
+        "//./pipe/x",
+        "//?/C:/x",
+        r"\\?\C:\x",
+        r"\\.\pipe\x",
+        "//srv/work",
+    ] {
+        assert_eq!(
+            relative.parse::<Workdir>(),
+            Err(Invalid::NotAbsolute { field: "workdir" }),
+            "{relative}"
+        );
+    }
+}
+
+#[test]
 fn prompt_is_bounded_and_free_of_control_characters() {
     assert!("line\n\tindented\r\n".parse::<Prompt>().is_ok());
     assert!("é and ☃".parse::<Prompt>().is_ok());

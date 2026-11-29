@@ -10,17 +10,24 @@
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::process::ExitStatus;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 use fleet_proto::{
     AcquireSpec, DeviceName, ErrorCode, Grant, Holder, IdempotencyKey, LabelMatch, LeaseId,
     LeaseInfo, Priority, RequestBody, ResourceInfo, ResourceKind, ResponseBody, Role, WaitSecs,
     WireError, check_grant_env,
 };
+#[cfg(unix)]
 use rustix::process::{Pid, Signal};
+#[cfg(unix)]
 use tokio::process::{Child, Command};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::time::{Instant, sleep_until, timeout};
+#[cfg(unix)]
+use tokio::time::sleep_until;
+use tokio::time::{Instant, timeout};
 
 use crate::client::unexpected;
 use crate::mux::Mux;
@@ -32,6 +39,7 @@ const WAIT_SLICE: Duration = Duration::from_secs(60);
 /// The pause between renewals that failed without an answer.
 const RETRY: Duration = Duration::from_secs(2);
 /// The most a fenced command is given between TERM and KILL.
+#[cfg(unix)]
 const MAX_GRACE: Duration = Duration::from_secs(10);
 
 /// What to lease, and for whom.
@@ -332,6 +340,7 @@ impl Held<'_> {
     /// passes TERM, INT and HUP on to its group, and releases the lease once the group is gone.
     /// It first names the group to the device in a renewal, and calls `ready` once the device
     /// has it: a child that waits for that before it starts its work is never unwatched.
+    #[cfg(unix)]
     pub async fn run(
         mut self,
         mut child: Child,
@@ -553,17 +562,20 @@ pub async fn release_once(device: &Device, id: &LeaseId, token: &fleet_proto::Ho
     }
 }
 
+#[cfg(unix)]
 /// How long one renewal may take, and the pause before the next after one failed.
 fn retry_after(ttl: Duration) -> Duration {
     (ttl / 16).clamp(Duration::from_millis(100), RETRY)
 }
 
+#[cfg(unix)]
 /// When to renew, when to fence and how long a fenced command has between TERM and KILL, for a
 /// lease of `ttl`: done fencing three quarters of the way to the device's expiry.
 fn timings(ttl: Duration) -> (Duration, Duration, Duration) {
     (ttl / 4, ttl / 2, (ttl / 4).min(MAX_GRACE))
 }
 
+#[cfg(unix)]
 fn overdue(fence_after: Duration) -> WireError {
     WireError::new(
         ErrorCode::Timeout,
@@ -574,10 +586,12 @@ fn overdue(fence_after: Duration) -> WireError {
     )
 }
 
+#[cfg(unix)]
 fn pass_on(pgid: Pid) {
     let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
 }
 
+#[cfg(unix)]
 /// TERM to the group, then, after `grace` or once the leader is reaped and the rest has had
 /// the same grace, KILL to whatever remains.
 async fn stop_group(child: &mut Child, pgid: Pid, grace: Duration) {
@@ -596,6 +610,7 @@ async fn stop_group(child: &mut Child, pgid: Pid, grace: Duration) {
     }
 }
 
+#[cfg(unix)]
 fn group_alive(pgid: Pid) -> bool {
     !matches!(
         rustix::process::test_kill_process_group(pgid),
@@ -603,6 +618,7 @@ fn group_alive(pgid: Pid) -> bool {
     )
 }
 
+#[cfg(unix)]
 /// Spawns `cmd` in a process group of its own with the grant's environment added.
 pub fn spawn(mut cmd: Command, held: &Held<'_>) -> std::io::Result<Child> {
     cmd.envs(held.env()).process_group(0).kill_on_drop(false);

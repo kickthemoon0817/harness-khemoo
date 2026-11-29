@@ -1,4 +1,5 @@
-//! `fleetd --stdio`: the ssh transport's relay from stdin and stdout to the daemon's socket.
+//! `fleetd --stdio`: the ssh transport's relay from stdin and stdout to the daemon's socket, or
+//! on Windows its named pipe.
 
 use std::path::Path;
 
@@ -6,7 +7,6 @@ use fleet_proto::{
     ClientName, Connection, ErrorCode, Hello, PROTOCOL_VERSION, ProtoError, Response, Role,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::UnixStream;
 
 use crate::server::send_hello;
 
@@ -43,7 +43,15 @@ pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(
         }
         Err(_) => return 1,
     };
-    let Ok(stream) = UnixStream::connect(socket).await else {
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::connect(socket).await;
+    // A pipe whose server is another user's is no fleetd of this user's.
+    #[cfg(windows)]
+    let stream = match socket.to_str() {
+        Some(name) => fleet_win::pipe::connect(name).await,
+        None => Err(std::io::Error::other("the pipe's name is not text")),
+    };
+    let Ok(stream) = stream else {
         refuse(&mut client, ErrorCode::Unavailable, "no fleetd is running").await;
         return 1;
     };
@@ -80,7 +88,7 @@ pub async fn run<T: AsyncRead + AsyncWrite + Unpin>(
     let (client, client_early) = client.into_parts();
     let (daemon, daemon_early) = daemon.into_parts();
     let (mut client_rx, mut client_tx) = tokio::io::split(client);
-    let (mut daemon_rx, mut daemon_tx) = daemon.into_split();
+    let (mut daemon_rx, mut daemon_tx) = tokio::io::split(daemon);
     let forward = async {
         daemon_tx.write_all(&client_early).await?;
         tokio::io::copy(&mut client_rx, &mut daemon_tx).await

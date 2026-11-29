@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -24,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::config::{Config, PLATFORM_LABELS, Resource};
-use crate::unix_now;
+use crate::{os, unix_now};
 
 const FILE: &str = "leases.json";
 /// The leases file holds at most a few hundred leases; anything larger is not one fleetd wrote.
@@ -293,7 +292,7 @@ impl Leases {
             })
             .collect();
         let now = Instant::now();
-        let boot = boot_id();
+        let boot = os::boot_id(&cfg.state_dir);
         // Without resources there is nothing to lease: the file is neither read nor written,
         // so a device that leases nothing behaves as one that predates leases.
         if cfg.resources.is_empty() {
@@ -514,7 +513,7 @@ impl Leases {
             return Err(err(
                 ErrorCode::Forbidden,
                 format!(
-                    "a {} lease is only for a holder on this device, which it checks by /proc",
+                    "a {} lease is only for a holder on this device, which it checks by {LOCAL_CHECK}",
                     spec.kind
                 ),
             ));
@@ -1368,11 +1367,20 @@ const RECOVER: &str = "; fleetd will not start without it. Restore it from a bac
      {\"generations\": {...}, \"leases\": [], \"written_at\": 0} listing each resource with a \
      generation above any its holders saw";
 
+/// How fleetd tells a holder runs on this device.
+#[cfg(unix)]
+const LOCAL_CHECK: &str = "/proc";
+#[cfg(windows)]
+const LOCAL_CHECK: &str = "its process's id and creation time";
+
+/// What the leases file must be.
+#[cfg(unix)]
+const PRIVATE: &str = "a regular file of fleetd's user with mode 0600";
+#[cfg(windows)]
+const PRIVATE: &str = "a regular file of fleetd's user that no one else may open";
+
 fn read_saved(path: &Path) -> io::Result<Saved> {
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nofollow())
-        .open(path);
+    let opened = os::open_nofollow(std::fs::OpenOptions::new().read(true), path);
     let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
@@ -1383,10 +1391,9 @@ fn read_saved(path: &Path) -> io::Result<Saved> {
             )));
         }
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != crate::own_uid() || meta.mode() & 0o077 != 0 {
+    if !file.metadata()?.is_file() || !os::private_to_me(&file)? {
         return Err(io::Error::other(format!(
-            "{}: must be a regular file of fleetd's user with mode 0600{RECOVER}",
+            "{}: must be {PRIVATE}{RECOVER}",
             path.display()
         )));
     }
@@ -1399,10 +1406,6 @@ fn read_saved(path: &Path) -> io::Result<Saved> {
         .map_err(|e| io::Error::other(format!("{}: {e}{RECOVER}", path.display())))
 }
 
-pub(crate) fn nofollow() -> i32 {
-    rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
-}
-
 pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     // A leftover of a crash, never followed: the new file is created afresh.
@@ -1410,17 +1413,15 @@ pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(nofollow())
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut file = os::open_nofollow(
+        os::private(std::fs::OpenOptions::new().write(true).create_new(true)),
+        &tmp,
+    )?;
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
     if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+        os::sync_dir(dir)?;
     }
     Ok(())
 }
@@ -1437,13 +1438,19 @@ fn alive(holder: &Holder) -> bool {
         == Some(holder.start_ticks)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn alive(holder: &Holder) -> bool {
+    fleet_win::identity::alive(holder.pid, holder.start_ticks)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn alive(_holder: &Holder) -> bool {
     true
 }
 
 /// What `/proc/<pid>/stat` says of a process: its parent, its process group and its start
 /// time.
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct Stat {
     ppid: u32,
@@ -1463,13 +1470,14 @@ fn stat_of(pid: u32) -> Option<Stat> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn stat_of(_pid: u32) -> Option<Stat> {
     None
 }
 
 /// The group `pgid`, when it is one the holder's command leads: its leader runs, leads it,
 /// and descends from the holder's process, and it is neither init's nor fleetd's own.
+#[cfg(unix)]
 fn verify_group(holder: &Holder, pgid: u32) -> Option<Group> {
     let own = rustix::process::getpgrp()
         .as_raw_nonzero()
@@ -1499,9 +1507,17 @@ fn verify_group(holder: &Holder, pgid: u32) -> Option<Group> {
     None
 }
 
+/// Windows has no process group a holder could name: what keeps a holder's command from
+/// outliving it there is the Job Object its renewer holds, which ends the command with it.
+#[cfg(windows)]
+fn verify_group(_holder: &Holder, _pgid: u32) -> Option<Group> {
+    None
+}
+
 /// Whether the recorded group still runs. Its leader, while it lives, must be the one
 /// recorded; once it is gone the group's id cannot be reused while any member lives, so a
 /// group that answers is the command's. One fleetd may not signal is not its holder's.
+#[cfg(unix)]
 fn group_runs(group: Group) -> bool {
     match stat_of(group.pgid) {
         Some(leader) => leader.start == group.leader_start && leader.pgrp == group.pgid,
@@ -1510,6 +1526,13 @@ fn group_runs(group: Group) -> bool {
             .and_then(rustix::process::Pid::from_raw)
             .is_some_and(|p| rustix::process::test_kill_process_group(p).is_ok()),
     }
+}
+
+/// On Windows only a job's runner has a recorded group, its gate, whose Job Object fleetd ends
+/// once the gate exits: the group runs while the gate does.
+#[cfg(windows)]
+fn group_runs(group: Group) -> bool {
+    fleet_win::identity::alive(group.pgid, group.leader_start)
 }
 
 /// The boot clock, which counts time suspended and is never set, in milliseconds.
@@ -1523,11 +1546,4 @@ fn boottime_ms() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 fn boottime_ms() -> Option<u64> {
     None
-}
-
-fn boot_id() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
 }

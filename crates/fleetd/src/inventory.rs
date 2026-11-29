@@ -176,6 +176,8 @@ async fn run_probe(argv: &[String], limit: Duration) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    crate::os::no_window(&mut cmd);
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }

@@ -9,13 +9,13 @@ pub mod inventory;
 pub mod jobs;
 pub mod leases;
 mod logs;
+mod os;
 pub mod records;
 pub mod relay;
 pub mod server;
 pub mod tls;
 
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,16 +50,14 @@ pub(crate) async fn stopped(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
-pub(crate) fn own_uid() -> u32 {
-    rustix::process::getuid().as_raw()
-}
-
 /// Creates `dir` with mode 0700 if it is missing, and refuses one that is not a real
 /// directory owned by fleetd's user without group or other permission bits: anyone else who
 /// could enter it could read session logs or reach the socket. Only `dir` itself is
 /// checked: whoever can write a parent can replace it, so the parents must be the
 /// operator's.
+#[cfg(unix)]
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -73,7 +71,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     };
     let problem = if !meta.is_dir() {
         Some("is not a directory")
-    } else if meta.uid() != own_uid() {
+    } else if meta.uid() != os::own_uid() {
         Some("is owned by another user")
     } else if meta.mode() & 0o077 != 0 {
         Some("has group or other permission bits; it must be mode 0700")
@@ -82,6 +80,33 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     };
     match problem {
         Some(p) => Err(io::Error::other(format!("{}: {p}", dir.display()))),
+        None => Ok(()),
+    }
+}
+
+/// As on Unix, with the DACL in place of the mode: a missing `dir` is created with a protected
+/// DACL granting only fleetd's user and SYSTEM, which what fleetd makes inside inherits, and one
+/// that is not a real directory, or that its owner or DACL opens to anyone else, is refused.
+#[cfg(windows)]
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match fleet_win::acl::create_private_dir(dir) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    match fleet_win::acl::dir_not_private(dir)? {
+        Some(p) => Err(io::Error::other(format!(
+            "{}: {p}; it must be private to fleetd's user",
+            dir.display()
+        ))),
         None => Ok(()),
     }
 }

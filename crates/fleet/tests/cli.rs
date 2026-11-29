@@ -1,4 +1,6 @@
 //! The `fleet` binary: exit codes, stdin handling, output formats and placement.
+// Unix sockets and /bin/sh fakes throughout; tests/windows.rs covers Windows.
+#![cfg(unix)]
 
 mod common;
 

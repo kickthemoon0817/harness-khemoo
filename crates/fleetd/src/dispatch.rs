@@ -4,8 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +13,6 @@ use fleet_proto::{
     AdapterInfo, AdapterName, DispatchSpec, ErrorCode, Origin, Session, SessionId, SessionState,
     WireError,
 };
-use rustix::process::{Pid, Signal};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
@@ -24,6 +21,7 @@ use tokio::time::Instant;
 
 use crate::config::{Config, Launch};
 use crate::discovery::summarize;
+use crate::os::{self, Tree};
 use crate::{ensure_private_dir, report_path, unix_now};
 
 /// The most ended sessions kept, beyond which the oldest are deleted before their
@@ -60,7 +58,7 @@ struct Entry {
 }
 
 struct Run {
-    pgid: Pid,
+    tree: Tree,
     stop: Arc<Notify>,
     ending: Option<Ending>,
 }
@@ -154,12 +152,24 @@ impl Sessions {
         self.table().get(id).map(|e| e.session.state.clone())
     }
 
-    /// The process groups of running sessions, which discovery leaves out.
+    /// What discovery leaves out, reporting it as these sessions instead: the process groups of
+    /// running sessions on Unix, which discovery matches each process's group against, and on
+    /// Windows each process in their jobs.
     pub fn running_groups(&self) -> HashSet<i32> {
         self.table()
             .values()
             .filter_map(|e| e.run.as_ref())
-            .map(|r| r.pgid.as_raw_nonzero().get())
+            .flat_map(|r| {
+                #[cfg(unix)]
+                {
+                    [r.tree.leader()]
+                }
+                #[cfg(windows)]
+                {
+                    r.tree.members()
+                }
+            })
+            .filter_map(|p| i32::try_from(p).ok())
             .collect()
     }
 
@@ -210,6 +220,16 @@ impl Sessions {
             launch.timeout.min(Duration::from_secs(t.get().into()))
         });
         let argv = launch.render(model.as_ref(), &workdir);
+        #[cfg(windows)]
+        if crate::config::is_batch(&launch.exe)
+            && !argv.iter().all(|a| crate::config::batch_safe(a))
+        {
+            return Err(WireError::new(
+                ErrorCode::Forbidden,
+                "the adapter runs a batch file through cmd.exe, and the workdir holds a character \
+                 cmd.exe would read as its own",
+            ));
+        }
 
         let _slot = self.launching.lock().await;
         if running_of(&self.table(), &adapter.name) >= launch.max_concurrent {
@@ -254,10 +274,11 @@ impl Sessions {
                     &id,
                     &adapter.name,
                     &dir.join(TICK_FILE),
+                    &self.cfg.gate,
                 )?,
             ))
         });
-        let (log, (mut child, pgid)) = match spawned {
+        let (log, (mut child, tree)) = match spawned {
             Ok(ok) => ok,
             Err(e) => {
                 tracing::warn!(session = %id, error = %e, "could not start the agent");
@@ -273,12 +294,17 @@ impl Sessions {
                 ));
             }
         };
-        apply_rlimits(pgid, launch.rlimit_nofile);
-        write_tick(&dir, pgid);
+        apply_rlimits(tree.leader(), launch.rlimit_nofile);
+        write_tick(&dir, &self.cfg.state_dir, tree.leader());
         if let Some(mut stdin) = child.stdin.take() {
             let prompt = spec.prompt;
             // Its own task, so an agent that never reads stdin cannot hold up the reply.
             tokio::spawn(async move {
+                // The gate reads its word and leaves the rest, the prompt, to the agent.
+                #[cfg(windows)]
+                if stdin.write_all(crate::jobs::GATE_GO).await.is_err() {
+                    return;
+                }
                 let _ = stdin.write_all(prompt.as_str().as_bytes()).await;
             });
         }
@@ -287,7 +313,7 @@ impl Sessions {
             child.stderr.take(),
             LogWriter::new(log, self.cfg.log_max_bytes, Arc::clone(&progress)),
         ));
-        session.pid = u32::try_from(pgid.as_raw_nonzero().get()).ok();
+        session.pid = Some(tree.leader());
         write_record(&dir, &session);
         let stop = Arc::new(Notify::new());
         self.insert(
@@ -295,12 +321,12 @@ impl Sessions {
             dir,
             progress,
             Some(Run {
-                pgid,
+                tree: tree.clone(),
                 stop: Arc::clone(&stop),
                 ending: None,
             }),
         );
-        tokio::spawn(Arc::clone(self).supervise(id.clone(), child, pgid, stop, timeout, drain));
+        tokio::spawn(Arc::clone(self).supervise(id.clone(), child, tree, stop, timeout, drain));
         Ok(id)
     }
 
@@ -320,7 +346,7 @@ impl Sessions {
             && run.ending.is_none()
         {
             run.ending = Some(why);
-            if let Err(e) = rustix::process::kill_process_group(run.pgid, Signal::TERM) {
+            if let Err(e) = run.tree.term() {
                 tracing::debug!(session = %id, error = %e, "SIGTERM to the group failed");
             }
             run.stop.notify_one();
@@ -348,7 +374,7 @@ impl Sessions {
 
     fn create_dir(&self, now: u64) -> io::Result<(SessionId, PathBuf)> {
         let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
+        os::private_dir(&mut builder);
         loop {
             let id: SessionId = format!("d-{now}-{:08x}", random_u32())
                 .parse()
@@ -366,17 +392,17 @@ impl Sessions {
         self: Arc<Self>,
         id: SessionId,
         mut child: Child,
-        pgid: Pid,
+        tree: Tree,
         stop: Arc<Notify>,
         timeout: Duration,
         mut drain: JoinHandle<()>,
     ) {
         let (status, on_its_own) = tokio::select! {
             status = child.wait() => (status, true),
-            () = stop.notified() => (self.reap(&mut child, pgid).await, false),
+            () = stop.notified() => (self.reap(&mut child, &tree).await, false),
             () = tokio::time::sleep(timeout) => {
                 self.stop(&id, Ending::TimedOut);
-                (self.reap(&mut child, pgid).await, false)
+                (self.reap(&mut child, &tree).await, false)
             }
         };
         // From here a cancel finds no process to signal.
@@ -385,11 +411,11 @@ impl Sessions {
             .get_mut(&id)
             .and_then(|e| e.run.take())
             .and_then(|r| r.ending);
-        if on_its_own && group_alive(pgid) {
+        if on_its_own && tree.alive() {
             // Helpers the agent left behind would otherwise run on with no timeout and no
             // way to cancel them.
-            let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
-            clear_group(pgid, Instant::now() + self.cfg.kill_grace).await;
+            let _ = tree.term();
+            clear_group(&tree, Instant::now() + self.cfg.kill_grace).await;
         }
         // Output still buffered in the pipes belongs in the log, but a process that left
         // the group could hold them open indefinitely.
@@ -414,13 +440,13 @@ impl Sessions {
 
     /// Waits for a signalled group to go: SIGKILL once `kill_grace_s` has passed, or as soon
     /// as the leader has exited and the rest of the group has had the same grace.
-    async fn reap(&self, child: &mut Child, pgid: Pid) -> io::Result<ExitStatus> {
+    async fn reap(&self, child: &mut Child, tree: &Tree) -> io::Result<ExitStatus> {
         let deadline = Instant::now() + self.cfg.kill_grace;
         if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
-            clear_group(pgid, deadline).await;
+            clear_group(tree, deadline).await;
             status
         } else {
-            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+            tree.kill();
             child.wait().await
         }
     }
@@ -485,7 +511,9 @@ fn running_of(table: &HashMap<SessionId, Entry>, adapter: &AdapterName) -> u32 {
 }
 
 /// Starts the agent in its own process group, with a cleared environment, in the
-/// canonical workdir, with stdin, stdout and stderr piped.
+/// canonical workdir, with stdin, stdout and stderr piped. On Windows it starts through fleetd's
+/// `gate`, which runs it only once its Job Object holds the gate, so nothing the agent starts can
+/// be outside the job.
 fn spawn(
     launch: &Launch,
     argv: &[OsString],
@@ -493,17 +521,33 @@ fn spawn(
     id: &SessionId,
     adapter: &AdapterName,
     tick: &Path,
-) -> io::Result<(Child, Pid)> {
-    let mut cmd = Command::new(&launch.exe);
-    cmd.args(argv)
+    gate: &Path,
+) -> io::Result<(Child, Tree)> {
+    #[cfg(unix)]
+    let mut cmd = {
+        let _ = gate;
+        let mut cmd = Command::new(&launch.exe);
+        cmd.args(argv);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new(gate);
+        cmd.arg(crate::jobs::GATE_STDIN_FLAG)
+            .arg("--")
+            .arg(&launch.exe)
+            .args(argv);
+        cmd
+    };
+    Tree::prepare(&mut cmd)
         .current_dir(workdir)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    for name in ["HOME", "PATH"]
-        .into_iter()
+        .stderr(Stdio::piped());
+    for name in os::BASE_ENV
+        .iter()
+        .copied()
         .chain(launch.env_allow.iter().map(String::as_str))
     {
         if let Some(value) = std::env::var_os(name) {
@@ -511,6 +555,8 @@ fn spawn(
         }
     }
     cmd.envs(&launch.env);
+    #[cfg(windows)]
+    os::no_search_in_cwd(&mut cmd);
     // Set last, so no env table can forge them: the harness finds the process a session started
     // through the tick file (`harness tick-pid`) and the agent its usage windows are read for
     // (`harness usage check`).
@@ -518,19 +564,26 @@ fn spawn(
         .env("FLEET_SESSION_TICK", tick)
         .env("FLEET_ADAPTER", adapter.as_str());
     let mut child = cmd.spawn()?;
-    let pgid = child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(Pid::from_raw)
-        .ok_or_else(|| io::Error::other("the agent exited before it could be tracked"))?;
-    if !started_in_roots(pgid, &launch.workdir_roots) {
-        let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+    let tree = match Tree::of(&child) {
+        Ok(Some(tree)) => tree,
+        Ok(None) => {
+            return Err(io::Error::other(
+                "the agent exited before it could be tracked",
+            ));
+        }
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(e);
+        }
+    };
+    if !started_in_roots(tree.leader(), &launch.workdir_roots) {
+        tree.kill();
         let _ = child.start_kill();
         return Err(io::Error::other(
             "the agent started outside the adapter's workdir_roots",
         ));
     }
-    Ok((child, pgid))
+    Ok((child, tree))
 }
 
 /// Whether the agent's working directory, read back after it started, is still inside the
@@ -538,21 +591,24 @@ fn spawn(
 /// into that path in between would move the child elsewhere, and this catches it. A child
 /// already gone, or a cwd that cannot be read, passes: there is nothing left to stop.
 #[cfg(target_os = "linux")]
-pub(crate) fn started_in_roots(pid: Pid, roots: &[PathBuf]) -> bool {
-    match std::fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero())) {
+pub(crate) fn started_in_roots(pid: u32, roots: &[PathBuf]) -> bool {
+    match std::fs::read_link(format!("/proc/{pid}/cwd")) {
         Ok(cwd) => roots.iter().any(|r| cwd.starts_with(r)),
         Err(_) => true,
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn started_in_roots(_pid: Pid, _roots: &[PathBuf]) -> bool {
+pub(crate) fn started_in_roots(_pid: u32, _roots: &[PathBuf]) -> bool {
     true
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn apply_rlimits(pid: Pid, nofile: u64) {
-    use rustix::process::{Resource, Rlimit, prlimit};
+pub(crate) fn apply_rlimits(pid: u32, nofile: u64) {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
     let set = |resource, n| {
         let limit = Rlimit {
             current: Some(n),
@@ -567,29 +623,29 @@ pub(crate) fn apply_rlimits(pid: Pid, nofile: u64) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn apply_rlimits(_pid: Pid, _nofile: u64) {}
+pub(crate) fn apply_rlimits(_pid: u32, _nofile: u64) {}
 
 /// Gives the rest of a group until `deadline` to exit, then SIGKILLs what remains. Only
 /// called once the leader is reaped: while any member lives the group id cannot be reused.
-pub(crate) async fn clear_group(pgid: Pid, deadline: Instant) {
-    while Instant::now() < deadline && group_alive(pgid) {
+pub(crate) async fn clear_group(tree: &Tree, deadline: Instant) {
+    while Instant::now() < deadline && tree.alive() {
         tokio::time::sleep(GROUP_POLL).await;
     }
-    if group_alive(pgid) {
-        let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+    if tree.alive() {
+        tree.kill();
     }
-}
-
-pub(crate) fn group_alive(pgid: Pid) -> bool {
-    !matches!(
-        rustix::process::test_kill_process_group(pgid),
-        Err(rustix::io::Errno::SRCH)
-    )
 }
 
 pub(crate) fn exit_state(status: io::Result<ExitStatus>) -> SessionState {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(unix)]
+    let signal = |s: &ExitStatus| s.signal();
+    // Windows ends a process with an exit code, never a signal.
+    #[cfg(windows)]
+    let signal = |_: &ExitStatus| None;
     match status {
-        Ok(s) => match (s.code(), s.signal()) {
+        Ok(s) => match (s.code(), signal(&s)) {
             (Some(code), _) => SessionState::Exited { code },
             (None, Some(signal)) => SessionState::Signalled { signal },
             (None, None) => SessionState::Failed {
@@ -617,56 +673,34 @@ fn random_u32() -> u32 {
 }
 
 fn create_log(dir: &Path) -> io::Result<tokio::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
+    let file = os::private(std::fs::OpenOptions::new().append(true).create_new(true))
         .open(dir.join(LOG_FILE))?;
     Ok(tokio::fs::File::from_std(file))
 }
 
-/// Writes the session's tick file: the agent's pid, its start time, field 22 of
-/// `/proc/<pid>/stat`, which a reused pid does not share, and the boot it counts from. Written whole, by rename, and readable by
-/// fleetd's user only. Without `/proc` there is no start time to record, and no file.
-fn write_tick(dir: &Path, pid: Pid) {
-    let (Some(start), Some(boot_id)) = (start_ticks(pid), boot_id()) else {
+/// Writes the session's tick file: the agent's pid, its start time ([`os::start_ticks`]), which a
+/// reused pid does not share, and the boot it counts from. Written whole, by rename, and
+/// readable by fleetd's user only. Without a start time to record there is no file. On Windows
+/// the pid is the gate's, which the agent runs under.
+fn write_tick(dir: &Path, state_dir: &Path, pid: u32) {
+    let (Some(start), Some(boot_id)) = (os::start_ticks(pid), os::boot_id(state_dir)) else {
         return;
     };
     let result = (|| {
         let tmp = dir.join("tick.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        writeln!(file, "{} {start} {boot_id}", pid.as_raw_nonzero())?;
+        let mut file = os::private(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+        )
+        .open(&tmp)?;
+        writeln!(file, "{pid} {start} {boot_id}")?;
         std::fs::rename(&tmp, dir.join(TICK_FILE))
     })();
     if let Err(e) = result {
         tracing::warn!(error = %e, "could not write the session's tick file");
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn start_ticks(pid: Pid) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())).ok()?;
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn start_ticks(_pid: Pid) -> Option<u64> {
-    None
-}
-
-/// This boot's id: start times count from boot, so a file a crash left behind must not match a
-/// process of the next one.
-pub(crate) fn boot_id() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
 }
 
 fn read_record(dir: &Path) -> io::Result<Session> {
@@ -683,12 +717,13 @@ fn read_record(dir: &Path) -> io::Result<Session> {
 fn write_record(dir: &Path, session: &Session) {
     let result = (|| {
         let tmp = dir.join("session.json.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = os::private(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+        )
+        .open(&tmp)?;
         file.write_all(&serde_json::to_vec(session).map_err(io::Error::other)?)?;
         file.sync_data()?;
         std::fs::rename(&tmp, dir.join(SESSION_FILE))
@@ -783,7 +818,7 @@ mod tests {
             .current_dir(&dir)
             .spawn()
             .unwrap();
-        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let pid = child.id();
         assert!(started_in_roots(pid, std::slice::from_ref(&dir)));
         assert!(!started_in_roots(pid, &[dir.join("elsewhere")]));
         child.kill().unwrap();

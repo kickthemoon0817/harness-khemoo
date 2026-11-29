@@ -258,10 +258,11 @@ reads that device's record, not the hub's.
   `/proc` is needed. A tick's identity is its pid and start time: on Linux the start time and boot
   id `/proc` gives, the fields a shell reading `/proc` records too; elsewhere the creation time the
   OS keeps. The dashboard and the fleet hub run on macOS too.
-- **Devices** (fleetd and the agent CLIs) are meant to run on Linux, macOS and Windows. fleetd runs
-  on Linux and macOS today; a Windows port is planned, and the wire protocol already carries a
-  Windows device's record. A harness tick is dispatched only to a device whose record offers
-  `procfs`, which fleetd records the tick it starts from: today, Linux.
+- **Devices** (fleetd and the agent CLIs) run on Linux, macOS and Windows. On Windows the local
+  transport is a named pipe, a command's process group is a Job Object, and file modes are DACLs
+  (docs/FLEET.md, Windows devices); a Windows device's record names its family, and the hub
+  places by what each record offers, so a fleet mixes the three. A harness tick is dispatched only
+  to a device whose record offers `procfs`, which fleetd records the tick it starts from: Linux.
 - **The tick-side tools** (`harness claim`, `merge-lock`, `tick-pid`, `usage check`) are
   subcommands of the binary, the same on Linux, macOS and Windows, so any agent's shell runs
   them, PowerShell included. `libexec/claim.sh`, `merge-lock.sh`, `tick-pid.sh` and `usage-ok.sh`
