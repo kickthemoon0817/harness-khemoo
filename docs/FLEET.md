@@ -1086,8 +1086,9 @@ working-directory check after the spawn and the rlimits are Linux's only.
   case, or it is `bad_request` or `forbidden`. Opening a share's path (`\\host\share`, or
   `//host/share`, which the wire refuses on every OS) would offer the device user's credentials to
   the host it names, and a device path (`\\.\pipe\x`) would open a device. Only then is it
-  canonicalized and checked again. A junction in a root that points to a share is followed, so the
-  roots must be writable only by trusted users, as on Unix.
+  canonicalized and checked again. Each of its components is looked at without following it, and
+  one that is a symlink or junction is refused, `forbidden`: Windows follows a link to a share as
+  readily as one to a local directory. Unlike Unix, Windows takes no workdir through a link.
 - A canonical path is a drive path: the `\\?\` prefix Windows gives it is dropped where the rest
   names the same file, and any other, such as a path past 259 characters, is refused, at load for
   a root and `not_found` for a workdir.

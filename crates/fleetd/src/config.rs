@@ -519,6 +519,28 @@ impl Launch {
                     "the workdir is outside the adapter's workdir_roots",
                 ));
             }
+            // Windows follows a link to a share as readily as one to a local directory, so no
+            // component may be a link: each is looked at itself, never followed.
+            let mut at = PathBuf::from(format!("{}\\", asked[0]));
+            for part in &asked[1..] {
+                at.push(part);
+                match std::fs::symlink_metadata(&at) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(WireError::new(
+                            ErrorCode::Forbidden,
+                            "the workdir passes through a symlink or junction, which Windows \
+                             could follow to a share",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(WireError::new(
+                            ErrorCode::NotFound,
+                            "the workdir does not exist",
+                        ));
+                    }
+                }
+            }
         }
         let canonical = canonical(requested)
             .map_err(|_| WireError::new(ErrorCode::NotFound, "the workdir does not exist"))?;
@@ -1849,6 +1871,54 @@ fn is_static_env_name(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_workdir_is_read_by_its_text_as_windows_would() {
+        let parts = |p: &str| drive_components(Path::new(p));
+        let root = parts(r"C:\Program Files\work").unwrap();
+        assert_eq!(root, ["c:", "program files", "work"]);
+        // `..` stops at the drive's root, as Windows takes it.
+        assert_eq!(parts(r"C:\work\..\..\..\x").unwrap(), ["c:", "x"]);
+        assert_eq!(parts(r"c:/WORK/./a").unwrap(), ["c:", "work", "a"]);
+        for refused in [
+            r"C:\work\NUL",
+            r"C:\work\nul.txt",
+            r"C:\work\COM1",
+            r"C:\work\a.",
+            r"C:\work\a ",
+            r"C:\work\a:stream",
+            r"C:work",
+            r"\\host\share\x",
+            r"\\?\C:\x",
+            r"\\.\pipe\x",
+            r"\work",
+        ] {
+            assert_eq!(parts(refused), None, "{refused}");
+        }
+        // Another drive, or a way out of the root, is outside it.
+        assert!(
+            !parts(r"Z:\Program Files\work\x")
+                .unwrap()
+                .starts_with(&root)
+        );
+        assert!(
+            !parts(r"C:\Program Files\work\..\other")
+                .unwrap()
+                .starts_with(&root)
+        );
+        assert!(
+            parts(r"C:\PROGRAM FILES\Work\x")
+                .unwrap()
+                .starts_with(&root)
+        );
+        // An 8.3 name is another text, and is outside a root named by its long name.
+        assert_eq!(
+            parts(r"C:\PROGRA~1\work").unwrap(),
+            ["c:", "progra~1", "work"]
+        );
+        assert!(!parts(r"C:\PROGRA~1\work\x").unwrap().starts_with(&root));
+    }
 
     #[test]
     fn args_parse_placeholders_and_reject_other_braces() {

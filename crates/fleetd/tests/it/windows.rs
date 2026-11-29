@@ -864,5 +864,20 @@ async fn a_workdir_is_a_drive_path_in_the_roots_by_its_text_before_anything_open
     let sub = dir.mkdir(r"work\sub");
     let shouted = sub.display().to_string().to_uppercase();
     assert_eq!(refusal(&running, &shouted).await, "dispatched");
+    // A link in a root could lead to a share, which Windows would follow: none is.
+    let elsewhere = dir.mkdir("elsewhere");
+    let link = root.join("link");
+    let made = Command::new(system32("cmd.exe"))
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&elsewhere)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    for through in [link.clone(), link.join(".")] {
+        let through = through.display().to_string();
+        assert_eq!(refusal(&running, &through).await, "forbidden", "{through}");
+    }
+    std::fs::remove_dir(&link).unwrap();
     running.shutdown().await;
 }

@@ -671,6 +671,10 @@ never placed on it ([`docs/FLEET.md`](FLEET.md#windows-devices) says what differ
    Administrators: fleetd refuses a key, and a `state_dir`, whose DACL admits anyone else, and
    `C:\ProgramData` admits every user. `icacls <key> /inheritance:r /grant:r "%USERNAME%:F"`
    makes one private. The roots of `workdir_roots` should be writable only by the user.
+   fleetd refuses a workdir that passes through a symlink or junction, which Windows would
+   follow to a share as readily as to a local directory. As a second layer, an administrator can
+   turn off links from local paths to remote ones for the whole machine:
+   `fsutil behavior set SymlinkEvaluation L2R:0`.
 3. `fleetd.exe --check` validates the config, its files' DACLs among them. Then start fleetd as
    the user whose agents it runs, at logon or at boot whether the user is logged on or not, with
    the Task Scheduler. It stops cleanly on Ctrl+C, Ctrl+Break, a closed console and a system
