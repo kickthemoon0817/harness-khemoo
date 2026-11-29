@@ -35,31 +35,35 @@ border-radius:8px;color:var(--ink2);font-size:14px;text-decoration:none;transiti
 .side .count{min-width:20px;padding:0 6px;border-radius:10px;background:var(--accent);color:var(--bg);font-size:12px;
 font-weight:600;line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
 main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
-/* With a pointer that can hover, the content takes the whole width and the sidebar waits off screen, a
-   clear 12px of it left at the window's edge; reaching that springs it in. The box reaches 32px past
-   the window, so the spring's overshoot never pulls it out from under the pointer. It must stretch:
-   WebKit applies the grid item's align-self:start to a fixed box too, shrinking it to its content's
-   height and leaving most of the edge dead. Touch screens keep the sidebar in place. */
+/* With a pointer that can hover, the content takes the whole width and the full-height sidebar waits off
+   screen, a clear 12px of it left at the window's edge; reaching that springs it in and nudges the
+   content aside. The box reaches 32px past the window, so the spring's overshoot never pulls it out
+   from under the pointer. It must stretch: WebKit applies the grid item's align-self:start to a fixed
+   box too, shrinking it to its content's height and leaving most of the edge dead. Touch screens keep
+   the sidebar in place. */
 @media (min-width:900px) and (hover:hover) and (pointer:fine){
-.shell{grid-template-columns:minmax(0,1fr);max-width:none}
-main{padding-left:var(--gut)}
-.side{position:fixed;z-index:4;top:12px;bottom:12px;left:-32px;width:264px;max-height:none;overflow:visible;
-align-self:stretch;
-padding:20px 12px 20px 44px;border-radius:0 18px 18px 0;background-color:transparent;
+/* The nudged content would otherwise widen the page and flash a horizontal scrollbar. */
+.shell{grid-template-columns:minmax(0,1fr);max-width:none;overflow-x:clip}
+main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
+.side{position:fixed;z-index:4;top:0;bottom:0;left:-32px;width:264px;max-height:none;overflow:visible;
+align-self:stretch;padding:24px 12px 24px 44px;background-color:transparent;
 -webkit-backdrop-filter:saturate(180%) blur(24px);backdrop-filter:saturate(180%) blur(24px);
 box-shadow:none;transform:translateX(-220px);
 transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,box-shadow 200ms var(--ease) 180ms,
 background-color 0s linear 440ms}
 .side ul{max-height:100%;overflow:auto}
-.side:hover,.side:focus-within{transform:none;background-color:color-mix(in srgb,var(--raised) 80%,transparent);
-box-shadow:0 0 0 1px var(--hair),0 16px 48px rgba(0,0,0,.14);
+.side:hover,.side:focus-within{transform:none;background-color:color-mix(in srgb,var(--raised) 90%,transparent);
+box-shadow:1px 0 0 var(--hair),8px 0 32px rgba(0,0,0,.08);
 transition:transform 520ms cubic-bezier(.3,1.45,.5,1),box-shadow 300ms var(--ease)}
+.side:hover~main,.side:focus-within~main{transform:translateX(40px);
+transition:transform 560ms cubic-bezier(.3,1.35,.5,1)}
 .side li{opacity:0;transform:translateX(-12px);transition:opacity 120ms var(--ease),transform 120ms var(--ease)}
 .side:hover li,.side:focus-within li{opacity:1;transform:none;
 transition:opacity 240ms var(--ease) calc(60ms + var(--i,0) * 22ms),
 transform 480ms cubic-bezier(.3,1.6,.5,1) calc(60ms + var(--i,0) * 22ms)}}
 @media (min-width:900px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:reduce){
-.side,.side:hover,.side:focus-within,.side li,.side:hover li,.side:focus-within li{transition:opacity 150ms var(--ease)}}
+.side,.side:hover,.side:focus-within,.side li,.side:hover li,.side:focus-within li{transition:opacity 150ms var(--ease)}
+main,.side:hover~main,.side:focus-within~main{transform:none;transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
 .view+.view{margin-top:72px}
 html.views .view:not(.current){display:none}
