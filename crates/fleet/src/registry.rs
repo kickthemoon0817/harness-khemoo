@@ -104,6 +104,32 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// One device, this host's fleetd at its default socket, with the default timeouts: what a
+    /// tick on a device that has no fleet.toml leases from.
+    pub fn this_host(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, ConfigError> {
+        let ctx = Ctx {
+            base: PathBuf::from("."),
+            home: non_empty(env("HOME")).map(PathBuf::from),
+        };
+        let socket = default_socket(&ctx, env)
+            .ok_or_else(|| err("no fleetd socket: neither XDG_STATE_HOME nor HOME is set"))?;
+        Ok(Self {
+            path: PathBuf::new(),
+            timeouts: Timeouts {
+                connect: Duration::from_secs(10),
+                request: Duration::from_secs(30),
+                stream_idle: Duration::from_secs(120),
+            },
+            devices: vec![Device {
+                name: DeviceName::from_str("local").map_err(|e| err(e.to_string()))?,
+                auto: true,
+                transport: Transport::Local { socket },
+            }],
+        })
+    }
+}
+
 /// Where fleet.toml is: `--config`, else `$FLEET_CONFIG`, else
 /// `$HARNESS_INSTANCE_DIR/fleet.toml`. An empty variable counts as unset.
 pub fn config_path(

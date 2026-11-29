@@ -95,7 +95,22 @@ pub async fn connect(running: &Running, role: Role) -> (Connection<UnixStream>, 
 
 pub async fn connect_at(socket: &Path, role: Role) -> (Connection<UnixStream>, Role) {
     let mut conn = Connection::new(UnixStream::connect(socket).await.unwrap());
-    let granted = conn.client_hello(role).await.unwrap();
+    let granted = conn.client_hello(role).await.unwrap().role;
+    (conn, granted)
+}
+
+/// A connection whose hello names `revision`, with the role granted.
+pub async fn connect_rev(
+    running: &Running,
+    role: Role,
+    revision: u32,
+) -> (Connection<UnixStream>, Role) {
+    let mut conn = Connection::new(UnixStream::connect(running.socket()).await.unwrap());
+    let granted = conn
+        .client_hello_as(hello_at(role, revision))
+        .await
+        .unwrap()
+        .role;
     (conn, granted)
 }
 
@@ -181,4 +196,14 @@ pub async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
 pub fn alive(pid: i32) -> bool {
     rustix::process::Pid::from_raw(pid)
         .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+}
+
+/// The hello a client of `revision` sends, asking for `role`.
+pub fn hello_at(role: Role, revision: u32) -> fleet_proto::Hello {
+    fleet_proto::Hello {
+        protocol_version: fleet_proto::PROTOCOL_VERSION,
+        role,
+        revision,
+        client: None,
+    }
 }

@@ -103,6 +103,9 @@ fn names_device(cert: &CertificateDer<'_>, device: &DeviceName) -> bool {
 pub(crate) struct Identity {
     pub role: Role,
     pub subject: String,
+    /// The subject's common name, else the serial: how lease limits and `allow_clients` name
+    /// this client, as `tls:<common name>`.
+    pub common_name: String,
     pub serial: String,
 }
 
@@ -139,10 +142,17 @@ pub(crate) fn identify(
     };
     let role = role
         .parse()
-        .map_err(|_| "the certificate's fleet role is not monitor or dispatch")?;
+        .map_err(|_| "the certificate's fleet role is not monitor, lease or dispatch")?;
+    let common_name = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map_or_else(|| format!("serial:{serial}"), report_str);
     Ok(Identity {
         role,
         subject: report_str(&cert.subject().to_string()),
+        common_name,
         serial,
     })
 }

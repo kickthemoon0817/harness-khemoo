@@ -69,51 +69,44 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
         }
     }
 
-    /// Runs the client side of the handshake and returns the role the server granted.
-    /// The client must not send a request before this returns.
-    pub async fn client_hello(&mut self, role: Role) -> Result<Role, ProtoError> {
-        self.client_hello_at(role, PROTOCOL_REVISION).await
-    }
-
-    /// [`Connection::client_hello`] naming `revision`: a relay names its client's, so the
-    /// daemon behind it sends only what that client reads.
-    pub async fn client_hello_at(&mut self, role: Role, revision: u32) -> Result<Role, ProtoError> {
-        self.send(&Hello {
+    /// Runs the client side of the handshake and returns the server's hello: the role it
+    /// granted and the revision it reads. The client must not send a request before this
+    /// returns.
+    pub async fn client_hello(&mut self, role: Role) -> Result<Hello, ProtoError> {
+        self.client_hello_as(Hello {
             protocol_version: PROTOCOL_VERSION,
             role,
-            revision,
+            revision: PROTOCOL_REVISION,
+            client: None,
         })
-        .await?;
-        let theirs = self.recv_hello().await?;
-        Ok(theirs.role)
+        .await
+    }
+
+    /// [`Connection::client_hello`] sending `hello` as it is: a relay names its client's
+    /// revision, so the daemon behind it sends only what that client reads, and the name its
+    /// pinned command gives the key.
+    pub async fn client_hello_as(&mut self, hello: Hello) -> Result<Hello, ProtoError> {
+        self.send(&hello).await?;
+        self.recv_hello().await
     }
 
     /// Runs the server side of the handshake and returns the client's hello, its role lowered
     /// to the grant. `max_role` is what the transport authenticated; the grant is the lesser of
-    /// it and the role the client asked for.
+    /// it and the role the client asked for, and never a role the client's revision cannot
+    /// decode ([`Role::for_revision`]).
     /// The server's hello is sent even on a version mismatch, granting `monitor`, so the
     /// client learns which version it reached; the caller then sends a `version_mismatch`
     /// error with id 0 and closes the connection.
     pub async fn server_hello(&mut self, max_role: Role) -> Result<Hello, ProtoError> {
         let theirs = match self.recv_hello().await {
             Err(e @ ProtoError::VersionMismatch { .. }) => {
-                self.send(&Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                    role: Role::Monitor,
-                    revision: PROTOCOL_REVISION,
-                })
-                .await?;
+                self.send(&server_hello(Role::Monitor)).await?;
                 return Err(e);
             }
             other => other?,
         };
-        let granted = theirs.role.min(max_role);
-        self.send(&Hello {
-            protocol_version: PROTOCOL_VERSION,
-            role: granted,
-            revision: PROTOCOL_REVISION,
-        })
-        .await?;
+        let granted = theirs.role.min(max_role).for_revision(theirs.revision);
+        self.send(&server_hello(granted)).await?;
         Ok(Hello {
             role: granted,
             ..theirs
@@ -141,6 +134,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
     pub fn into_parts(self) -> (T, BytesMut) {
         let parts = self.framed.into_parts();
         (parts.io, parts.read_buf)
+    }
+}
+
+fn server_hello(role: Role) -> Hello {
+    Hello {
+        protocol_version: PROTOCOL_VERSION,
+        role,
+        revision: PROTOCOL_REVISION,
+        client: None,
     }
 }
 

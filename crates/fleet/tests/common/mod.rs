@@ -280,6 +280,10 @@ async fn answer(mock: &MockDevice, body: RequestBody, revision: u32) -> Vec<Resp
             }
             v
         }
+        _ => vec![ResponseBody::Error(WireError::new(
+            fleet_proto::ErrorCode::NotSupported,
+            "the mock has no resources",
+        ))],
     }
 }
 
@@ -516,4 +520,118 @@ pub async fn run_fleet(config: &Path, args: &[&str], stdin: &[u8], env: &[(&str,
         stdout: String::from_utf8(out.stdout).unwrap(),
         stderr: String::from_utf8(out.stderr).unwrap(),
     }
+}
+
+/// The requests of a fleetd before revision 2, frozen as its decoder read them: only these
+/// six, each with only its own fields.
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(dead_code)]
+enum LegacyBody {
+    Status {},
+    Sessions {},
+    Dispatch {
+        adapter: String,
+        workdir: String,
+        model: Option<String>,
+        prompt: String,
+        timeout_s: Option<u64>,
+        labels: Option<BTreeMap<String, String>>,
+    },
+    Logs {
+        session: String,
+        lines: Option<u64>,
+        follow: Option<bool>,
+    },
+    Cancel {
+        session: String,
+    },
+    Wait {
+        session: String,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct LegacyRequest {
+    id: u64,
+    body: LegacyBody,
+}
+
+/// Serves one connection as a fleetd of `revision` 0 or 1 did, from `mock`'s data: its hello
+/// knows only the monitor and dispatch roles, revision 0 sends none and revision 1 its own,
+/// and a frame its decoder rejects ends the connection with `bad_request`, id 0.
+pub async fn serve_legacy<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    revision: u32,
+    mock: Arc<MockDevice>,
+) {
+    mock.connections.fetch_add(1, Ordering::SeqCst);
+    let mut conn = Connection::new(io);
+    let Ok(Some(hello)) = conn.recv::<serde_json::Value>().await else {
+        return;
+    };
+    let hello_of = |role: &str| {
+        let mut h = serde_json::json!({"protocol_version": 1, "role": role});
+        if revision >= 1 {
+            h["revision"] = serde_json::json!(1);
+        }
+        h
+    };
+    let refuse = |message: &str| Response {
+        id: 0,
+        body: ResponseBody::Error(WireError::new(fleet_proto::ErrorCode::BadRequest, message)),
+    };
+    let role = match hello["role"].as_str() {
+        Some("monitor") => Role::Monitor,
+        Some("dispatch") => Role::Dispatch,
+        _ => {
+            let _ = conn.send(&hello_of("monitor")).await;
+            let _ = conn.send(&refuse("the frame did not decode")).await;
+            return;
+        }
+    };
+    let reads = if revision >= 1 {
+        u32::from(hello["revision"].as_u64().is_some_and(|r| r >= 1))
+    } else {
+        0
+    };
+    if conn.send(&hello_of(role.as_str())).await.is_err() {
+        return;
+    }
+    mock.roles.lock().unwrap().push(role);
+    while let Ok(Some(frame)) = conn.recv::<serde_json::Value>().await {
+        if serde_json::from_value::<LegacyRequest>(frame.clone()).is_err() {
+            let _ = conn.send(&refuse("the frame did not decode")).await;
+            return;
+        }
+        let req: Request = serde_json::from_value(frame).unwrap();
+        let id = req.id.get();
+        mock.requests.lock().unwrap().push(req.body.clone());
+        let replies = if role.permits(req.body.op()) {
+            answer(&mock, req.body, reads).await
+        } else {
+            vec![ResponseBody::Error(WireError::new(
+                fleet_proto::ErrorCode::Unauthorized,
+                "role",
+            ))]
+        };
+        for body in replies {
+            if conn.send(&Response { id, body }).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Listens on a unix socket at `socket` and serves every connection as a fleetd of
+/// `revision` 0 or 1 would.
+pub fn serve_legacy_unix(socket: &Path, revision: u32, mock: Arc<MockDevice>) {
+    let listener = UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve_legacy(stream, revision, Arc::clone(&mock)));
+        }
+    });
 }

@@ -8,6 +8,7 @@ pub mod directive;
 mod gh;
 pub mod health;
 mod home;
+pub mod lease;
 pub mod lint;
 pub mod net;
 pub mod operator;

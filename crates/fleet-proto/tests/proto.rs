@@ -589,34 +589,36 @@ fn invalid_values_fail_decoding() {
 
 #[test]
 fn role_permissions() {
+    // monitor ⊂ lease ⊂ dispatch.
     let table = [
-        (Op::Status, true, true),
-        (Op::Sessions, true, true),
-        (Op::Logs, true, true),
-        (Op::Wait, true, true),
-        (Op::Dispatch, false, true),
-        (Op::Cancel, false, true),
+        (Op::Status, Role::Monitor),
+        (Op::Sessions, Role::Monitor),
+        (Op::Logs, Role::Monitor),
+        (Op::Wait, Role::Monitor),
+        (Op::Dispatch, Role::Dispatch),
+        (Op::Cancel, Role::Dispatch),
+        (Op::Leases, Role::Monitor),
+        (Op::LeaseAcquire, Role::Lease),
+        (Op::LeaseRenew, Role::Lease),
+        (Op::LeaseRelease, Role::Lease),
+        (Op::Jobs, Role::Monitor),
+        (Op::JobSubmit, Role::Lease),
+        (Op::JobStatus, Role::Monitor),
+        (Op::JobWait, Role::Monitor),
+        (Op::JobCancel, Role::Lease),
+        (Op::Records, Role::Monitor),
     ];
     assert_eq!(table.len(), Op::ALL.len());
-    for (op, monitor, dispatch) in table {
-        assert_eq!(Role::Monitor.permits(op), monitor, "monitor {op:?}");
-        assert_eq!(Role::Dispatch.permits(op), dispatch, "dispatch {op:?}");
-        assert_eq!(
-            op.required_role(),
-            if monitor {
-                Role::Monitor
-            } else {
-                Role::Dispatch
-            }
-        );
+    for (op, least) in table {
+        assert_eq!(op.required_role(), least, "{op:?}");
+        for role in [Role::Monitor, Role::Lease, Role::Dispatch] {
+            assert_eq!(role.permits(op), role >= least, "{role} {op:?}");
+        }
     }
-    assert_eq!(RequestBody::Dispatch(dispatch_spec()).op(), Op::Dispatch);
-    assert_eq!("monitor".parse::<Role>(), Ok(Role::Monitor));
-    assert!("admin".parse::<Role>().is_err());
-    assert_eq!(
-        serde_json::to_value(Role::Dispatch).unwrap(),
-        json!("dispatch")
-    );
+    assert!(Role::Monitor < Role::Lease && Role::Lease < Role::Dispatch);
+    for role in [Role::Monitor, Role::Lease, Role::Dispatch] {
+        assert_eq!(role.as_str().parse::<Role>().unwrap(), role);
+    }
 }
 
 // ---- framing and handshake ----
@@ -698,7 +700,7 @@ async fn handshake_grants_the_lesser_role() {
         let (a, b) = tokio::io::duplex(4096);
         let (mut client, mut server) = (Connection::new(a), Connection::new(b));
         let (c, s) = tokio::join!(client.client_hello(asked), server.server_hello(max));
-        assert_eq!(c.unwrap(), granted);
+        assert_eq!(c.unwrap().role, granted);
         let s = s.unwrap();
         assert_eq!(s.role, granted);
         assert_eq!(s.revision, PROTOCOL_REVISION);
@@ -917,9 +919,217 @@ async fn the_server_learns_the_revision_its_client_reads() {
     let (a, b) = tokio::io::duplex(4096);
     let (mut client, mut server) = (Connection::new(a), Connection::new(b));
     let (c, s) = tokio::join!(
-        client.client_hello_at(Role::Monitor, 0),
+        client.client_hello_as(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            role: Role::Monitor,
+            revision: 0,
+            client: None,
+        }),
         server.server_hello(Role::Dispatch)
     );
-    assert_eq!(c.unwrap(), Role::Monitor);
+    assert_eq!(c.unwrap().role, Role::Monitor);
     assert_eq!(s.unwrap().revision, 0);
+}
+
+// ---- revision 2: leases and jobs ----
+
+#[test]
+fn lease_requests_have_the_documented_wire_form() {
+    let acquire = json!({"id": 3, "body": {
+        "op": "lease_acquire",
+        "kind": "gpu",
+        "matches": ["vram_gb>=24", "model=a6000"],
+        "holder": {"boot_id": "0b9e-77", "pid": 4242, "start_ticks": 123_456,
+                   "project": "repo", "issue": 42},
+        "priority": "lane",
+        "key": "0b9e-77:4242:123456:5f3a",
+        "wait_s": 300,
+    }});
+    let req: Request = serde_json::from_value(acquire.clone()).unwrap();
+    let RequestBody::LeaseAcquire(spec) = &req.body else {
+        panic!("{req:?}")
+    };
+    assert_eq!(spec.kind, fleet_proto::ResourceKind::Gpu);
+    assert_eq!(spec.priority, fleet_proto::Priority::Lane);
+    assert_eq!(spec.holder.tick(), "0b9e-77:4242:123456");
+    assert_eq!(serde_json::to_value(&req).unwrap(), acquire);
+    assert_eq!(req.body.op(), Op::LeaseAcquire);
+
+    let token = "0123456789abcdef0123456789abcdef";
+    for body in [
+        json!({"op": "lease_renew", "lease": "l-1-ab", "token": token}),
+        json!({"op": "lease_renew", "lease": "l-1-ab", "token": token, "group": 4242}),
+        json!({"op": "lease_release", "lease": "l-1-ab", "token": token}),
+        json!({"op": "leases"}),
+        json!({"op": "jobs"}),
+        json!({"op": "job_status", "job": "j-1-ab"}),
+        json!({"op": "job_wait", "job": "j-1-ab"}),
+        json!({"op": "job_cancel", "job": "j-1-ab", "token": token}),
+        json!({"op": "records", "since": 0}),
+        json!({"op": "job_submit", "runner": "train", "params": {"steps": "100"},
+               "commit": "a".repeat(40), "deadline": 1_700_000_000u64,
+               "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "repo"},
+               "priority": "work", "key": "k"}),
+    ] {
+        let frame = json!({"id": 1, "body": body});
+        let req: Request =
+            serde_json::from_value(frame.clone()).unwrap_or_else(|e| panic!("{frame}: {e}"));
+        round_trip(&req);
+    }
+    // The wait and the token are bounded; a holder names no more than its fields.
+    for bad in [
+        json!({"op": "lease_renew", "lease": "l-1", "token": "short"}),
+        json!({"op": "lease_renew", "lease": "l-1", "token": token.to_uppercase()}),
+        json!({"op": "lease_acquire", "kind": "gpu", "priority": "work", "key": "k",
+               "wait_s": 3601, "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "p"}}),
+        json!({"op": "lease_acquire", "kind": "tpu", "priority": "work", "key": "k",
+               "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "p"}}),
+        json!({"op": "lease_acquire", "kind": "gpu", "priority": "work", "key": "k",
+               "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "p", "seat": "x"}}),
+        json!({"op": "lease_acquire", "kind": "gpu", "priority": "urgent", "key": "k",
+               "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "p"}}),
+        json!({"op": "job_submit", "runner": "train", "argv": ["/bin/sh"], "commit": "a".repeat(40),
+               "deadline": 1, "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "p"},
+               "priority": "work", "key": "k"}),
+        json!({"op": "job_submit", "runner": "train", "commit": "main", "deadline": 1,
+               "holder": {"boot_id": "b", "pid": 2, "start_ticks": 1, "project": "p"},
+               "priority": "work", "key": "k"}),
+    ] {
+        let frame = json!({"id": 1, "body": bad});
+        assert!(
+            serde_json::from_value::<Request>(frame.clone()).is_err(),
+            "accepted {frame}"
+        );
+    }
+}
+
+#[test]
+fn lease_responses_round_trip_and_a_grant_names_its_resource_kind_apart_from_its_tag() {
+    let grant = json!({"id": 3, "body": {
+        "kind": "granted", "lease": "l-1700000000-0011223344556677",
+        "token": "0123456789abcdef0123456789abcdef", "resource": "gpu0",
+        "resource_kind": "gpu", "slot": 0, "generation": 9, "expires_at": 1_700_000_120u64,
+        "ttl_s": 120, "env": {"CUDA_VISIBLE_DEVICES": "0", "FLEET_LEASE_GEN": "9"},
+    }});
+    let resp: Response = serde_json::from_value(grant.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&resp).unwrap(), grant);
+    for body in [
+        json!({"kind": "waiting"}),
+        json!({"kind": "renewed", "lease": "l-1", "expires_at": 5, "ttl_s": 120}),
+        json!({"kind": "released", "lease": "l-1"}),
+        json!({"kind": "leases", "resources": [{"name": "gpu0", "kind": "gpu", "slots": 2,
+            "held": 1, "waiting": 0, "labels": {"vram_gb": "24"}, "max_hold_s": 86400}],
+            "leases": [{"resource": "gpu0", "slot": 0, "expires_at": 5,
+                        "holder": "0011223344556677"}]}),
+        json!({"kind": "error", "code": "expired", "message": "late"}),
+        json!({"kind": "error", "code": "not_supported", "message": "no jobs"}),
+    ] {
+        let frame = json!({"id": 1, "body": body});
+        let resp: Response =
+            serde_json::from_value(frame.clone()).unwrap_or_else(|e| panic!("{frame}: {e}"));
+        assert_eq!(serde_json::to_value(&resp).unwrap(), frame);
+    }
+}
+
+#[test]
+fn a_holder_token_never_shows_in_debug_output() {
+    let token: fleet_proto::HolderToken = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert!(!format!("{token:?}").contains("0123"));
+}
+
+#[test]
+fn label_matches_compare_strings_exactly_and_numbers_by_order() {
+    let m = |s: &str| s.parse::<fleet_proto::LabelMatch>().unwrap();
+    assert!(m("model=a6000").accepts(Some("a6000")));
+    assert!(!m("model=a6000").accepts(Some("A6000")));
+    assert!(!m("model=a6000").accepts(None));
+    assert!(m("vram_gb>=24").accepts(Some("24")));
+    assert!(m("vram_gb>=24").accepts(Some("80")));
+    assert!(!m("vram_gb>=24").accepts(Some("16")));
+    assert!(!m("vram_gb>=24").accepts(Some("lots")));
+    assert!(m("cc<=8.6").accepts(Some("8.0")));
+    assert_eq!(String::from(m("vram_gb>=24")), "vram_gb>=24");
+    for bad in ["vram_gb>=big", "novalue", "Bad=x", "k=\u{1}"] {
+        assert!(bad.parse::<fleet_proto::LabelMatch>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn grant_env_names_come_from_a_per_kind_list_and_never_carry_a_secret() {
+    use fleet_proto::ResourceKind::{Build, Docker, Gpu};
+    let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let check = fleet_proto::check_grant_env;
+    assert!(
+        check(
+            Gpu,
+            &env(&[("CUDA_VISIBLE_DEVICES", "0,1"), ("FLEET_LEASE_GEN", "4")])
+        )
+        .is_ok()
+    );
+    assert!(check(Docker, &env(&[("DOCKER_HOST", "unix:///run/docker.sock")])).is_ok());
+    assert!(check(Docker, &env(&[("DOCKER_HOST", "ssh://builder@host")])).is_ok());
+    for (kind, bad) in [
+        (Build, env(&[("CUDA_VISIBLE_DEVICES", "0")])),
+        (Gpu, env(&[("DOCKER_HOST", "tcp://h")])),
+        (Gpu, env(&[("PATH", "/tmp")])),
+        (Gpu, env(&[("FLEET_LEASE_", "x")])),
+        (Gpu, env(&[("FLEET_LEASE_TOKEN", "x")])),
+        (Gpu, env(&[("FLEET_LEASE_API_KEY", "x")])),
+        (Gpu, env(&[("CUDA_VISIBLE_DEVICES", "0\n")])),
+        (Gpu, env(&[("CUDA_VISIBLE_DEVICES", &"0".repeat(1025))])),
+        (
+            Docker,
+            env(&[("DOCKER_HOST", "tcp://user:hunter2@host:2376")]),
+        ),
+    ] {
+        assert!(check(kind, &bad).is_err(), "{kind} {bad:?}");
+    }
+    let many: BTreeMap<String, String> = (0..17)
+        .map(|i| (format!("FLEET_LEASE_X{i}"), "1".to_owned()))
+        .collect();
+    assert!(check(Gpu, &many).is_err());
+}
+
+#[tokio::test]
+async fn a_client_before_revision_2_is_never_granted_the_lease_role() {
+    for (revision, asked, max, granted) in [
+        (1, Role::Lease, Role::Dispatch, Role::Monitor),
+        (0, Role::Dispatch, Role::Lease, Role::Monitor),
+        (2, Role::Dispatch, Role::Lease, Role::Lease),
+        (2, Role::Lease, Role::Dispatch, Role::Lease),
+        (1, Role::Dispatch, Role::Dispatch, Role::Dispatch),
+    ] {
+        let (a, b) = tokio::io::duplex(4096);
+        let (mut client, mut server) = (Connection::new(a), Connection::new(b));
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            role: asked,
+            revision,
+            client: None,
+        };
+        let (c, s) = tokio::join!(client.client_hello_as(hello), server.server_hello(max));
+        assert_eq!(c.unwrap().role, granted, "revision {revision}");
+        assert_eq!(s.unwrap().role, granted);
+    }
+}
+
+#[test]
+fn a_hello_names_its_client_only_when_it_has_one() {
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        role: Role::Lease,
+        revision: 2,
+        client: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&hello).unwrap(),
+        json!({"protocol_version": 1, "role": "lease", "revision": 2})
+    );
+    hello.client = Some("hub-b".parse().unwrap());
+    assert_eq!(serde_json::to_value(&hello).unwrap()["client"], "hub-b");
 }

@@ -1238,6 +1238,8 @@ if [ "${1:-}" = "runner" ]; then
             # The slot file still records the dead tick until the runner decides on a retry: claim.sh
             # counts its claims held while this runner holds the slot.
             wait "$tick_pid"; rc=$?
+            # A command the tick left running under a lease ends with the tick, and its lease goes back.
+            [ -d "$HARNESS_STATE/leases/slot$slot" ] && "$HARNESS_BIN" lease release --slot "$slot" >>"$log" 2>&1
             limited=""; neterr=""
             short=""; [ $(( $(date +%s) - run_s )) -lt "${CHAIN_MIN_TICK_S:-180}" ] && short=1
             if [ "$agent" = agy ]; then
