@@ -1223,6 +1223,8 @@ Every source below is optional. While its keys are empty, its panel stays off th
 | `BUILD_LOCK_DIR`, `BUILD_LOCK_LOCAL`, `BUILD_LOCK_REMOTE`, `BUILD_LOCK_NAMES` | build lanes on the flow board |
 | `FLEET_STATUS_CMD` | Devices and Agent sessions, from `fleet status --json` (or `fleet sessions --json`, which gives the sessions only) every 30 s (`--fleet-interval`). Split shell-style and run without a shell, with `HARNESS_HOME`, `HARNESS_INSTANCE_DIR` and any `FLEET_CONFIG` in its environment as a tick's fleet has them, so a plain `fleet status --json` reads the instance's fleet.toml |
 | `FLEET_RECORDS_CMD` | Records: each resource's busy time from `fleet records --json`, such as `fleet records --json --hours 6`, every 300 s (`--records-interval`) and on `--once`, run as `FLEET_STATUS_CMD` is. The panel also shows when only [Records](#records) of this host exist |
+| `FLEET_LEASES_CMD` | Fleet leases: each device's resources (held of slots, waiting, longest hold) and each lease held (resource, slot, holder, expiry, kept past it), from `fleet leases --json`, every 30 s, run as `FLEET_STATUS_CMD` is. A holder shows as its hash; `fleet leases --json --detail`, which asks with the lease role, also shows its project and issue |
+| `FLEET_JOBS_CMD` | Jobs: fleet's jobs beside this host's job files, from a command printing the [jobs document](#fleet_jobs_cmd-output), every 30 s, run as `FLEET_STATUS_CMD` is. The panel shows this host's job files alone without it |
 
 The live ticks are those `harness ticks` lists, with the agent, model and kind each slot file names.
 The usage panel weighs each agent's windows as `harness usage` does, from the model list
@@ -1234,6 +1236,29 @@ launcher wants a lane tick, so its pool is shown as at most the cap it gives. Wi
 `AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder with its sign-in as last
 checked, a warning when the sign-in ends in under 3 days and a critical mark once it has ended, its
 cap and its reading; the page never asks an agent's CLI itself.
+
+The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
+an Attention list of what needs the operator now, worst first: a slot whose newest tick
+exited non-zero within the history window, the harness's pause, a `hooks/hold` hold the launcher
+logged and no tick has followed, a host or project pause, a seat signed out, a sign-in that ends in
+under 3 days or has ended, a fleet device that cannot be asked (one line when this host's own
+network is down), a machine down, an issue the release holds for a reason other than waiting on a
+dependency or the cap, and an issue parked for an operator. A sidebar (a segmented control on a
+narrow screen) switches between the detail views: Ticks, Queue, Projects, Seats, Devices, Leases,
+Jobs, Records, Accounts, Supervisor, Flow and Logs; a view whose sources are off is not listed.
+Without scripts the page shows every view, stacked, and the links scroll to them.
+
+The Seats panel lists each agent and account seat: its live ticks against its cap, the host's
+`SEAT_SHARE_<seat>` and `SEAT_CAP_<seat>` of it, its usage windows, its sign-in and its reading.
+With `HARNESS_PROJECTS_DIR` set, its live ticks are the host's, every project's, and the Projects
+panel lists each project of the folder: its live work ticks against its weight, its pause and
+hold, its claimable count as its allocator last logged it, and its issue release's last decision
+(the issues queued, implementing of the cap, and each held issue with why), which the release
+keeps in `$HARNESS_STATE/release/last.json` at each firing. The Jobs panel lists this host's job
+files (`$HARNESS_STATE/jobs`), never their cancel tokens, queued, running and recent, each with
+its exit, wait and run once fleet reports them. A snapshot key appears only with its source:
+`projects`, `fleet_leases` and `jobs` with theirs, `release` once the release has fired, `hold`
+while a hold lasts and `failed_ticks` while a slot's newest tick failed.
 
 The host-health and stall panels appear when `$HARNESS_STATE/host_health.tsv` and
 `$HARNESS_STATE/stalls.log` exist. The instance's own scripts write them. `host_health.tsv` has
@@ -1264,6 +1289,15 @@ of each device with `held_s` (a slot was held), `used_s` (its card was in use at
 be asked in `errors`, and the daily summaries in `days`. `harness dashboard --once` prints it, so
 it reports each card's busy time over the last 6 h, this host's included when its own fleetd is in
 the registry. Without `FLEET_RECORDS_CMD` and without records the snapshot has no `records` key.
+
+### `FLEET_JOBS_CMD` output
+
+`{"version": 1, "generated_at": <unix>, "devices": [{"name", "ok", "error", "jobs"}]}`, the
+devices in registry order, each device's `jobs` the `JobInfo` list fleetd's `jobs` request
+answers ([`docs/FLEET.md`](FLEET.md)), and `error` set, with `jobs` empty, for a device that could
+not be asked. It is decoded as strictly as `fleet leases --json`; anything else is a failed read
+that keeps the last good one. A job of this host's is matched to its device's entry by device and
+job id.
 
 ### `RESOURCE_STATUS_CMD` output
 

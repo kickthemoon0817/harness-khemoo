@@ -412,7 +412,7 @@ fn split(
 
 /// Each project's weight, `PROJECT_WEIGHT_<project>` (a `-` of its name written `_`), 1 unless
 /// set; 0 gives it no tick. A weight that does not read is reported and gives none either.
-fn weights(dir: &Path, projects: &[Project]) -> (HashMap<String, Decimal>, Vec<String>) {
+pub(crate) fn weights(dir: &Path, projects: &[Project]) -> (HashMap<String, Decimal>, Vec<String>) {
     let mut weights = HashMap::new();
     let mut errors = Vec::new();
     for project in projects {
@@ -433,7 +433,7 @@ fn weights(dir: &Path, projects: &[Project]) -> (HashMap<String, Decimal>, Vec<S
 }
 
 /// The host's pause: `HOST_PAUSED=1` in host.env.
-fn paused(dir: &Path) -> bool {
+pub(crate) fn paused(dir: &Path) -> bool {
     host_value(dir, "HOST_PAUSED").as_deref() == Some("1")
 }
 
@@ -552,7 +552,7 @@ pub fn run(args: &Args) -> ExitCode {
 
 /// Each project's live ticks (the supervisor's aside: it claims nothing) and the host's ticks on
 /// each seat, the supervisor's included, from every project's slot files.
-fn live(folder: &Folder) -> (HashMap<String, u32>, HashMap<String, u32>) {
+pub(crate) fn live(folder: &Folder) -> (HashMap<String, u32>, HashMap<String, u32>) {
     let mut running = HashMap::new();
     let mut seats = HashMap::new();
     let mut counted: Vec<PathBuf> = Vec::new();

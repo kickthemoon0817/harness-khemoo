@@ -282,6 +282,32 @@ pub fn parse_records(text: &str) -> Result<fleet_proto::output::RecordsOutput, S
     Ok(document)
 }
 
+/// Parses the stdout of `fleet leases --json`.
+pub fn parse_leases(text: &str) -> Result<fleet_proto::output::LeasesOutput, String> {
+    let document: fleet_proto::output::LeasesOutput = serde_json::from_str(text)
+        .map_err(|error| format!("fleet leases output does not read: {error}"))?;
+    if i64::from(document.version) != OUTPUT_VERSION {
+        return Err(format!(
+            "fleet leases output version {}, expected {OUTPUT_VERSION}",
+            document.version
+        ));
+    }
+    Ok(document)
+}
+
+/// Parses the stdout of `fleet jobs --json`.
+pub fn parse_jobs(text: &str) -> Result<fleet_proto::output::JobsOutput, String> {
+    let document: fleet_proto::output::JobsOutput = serde_json::from_str(text)
+        .map_err(|error| format!("fleet jobs output does not read: {error}"))?;
+    if i64::from(document.version) != OUTPUT_VERSION {
+        return Err(format!(
+            "fleet jobs output version {}, expected {OUTPUT_VERSION}",
+            document.version
+        ));
+    }
+    Ok(document)
+}
+
 fn parse_device(entry: &Object, path: &str) -> Result<(FleetDevice, Vec<FleetSession>), String> {
     let name = string(entry, "name", path)?;
     let transport = string(entry, "transport", path)?;
