@@ -80,6 +80,7 @@ struct State {
 /// age gathered under one request never carries over to another holder, class or match.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Request {
+    job: bool,
     key: IdempotencyKey,
     tick: String,
     priority: Priority,
@@ -88,9 +89,12 @@ struct Request {
 }
 
 impl Request {
-    fn of(spec: &AcquireSpec) -> Self {
+    /// A tick's request, by its acquire's key; a job's, by its submit's key, apart from every
+    /// tick's, so a job queued again keeps its age without its lease sharing the ticks' keys.
+    fn of(spec: &AcquireSpec, job_key: Option<&IdempotencyKey>) -> Self {
         Self {
-            key: spec.key.clone(),
+            job: job_key.is_some(),
+            key: job_key.unwrap_or(&spec.key).clone(),
             tick: spec.holder.tick(),
             priority: spec.priority,
             kind: spec.kind,
@@ -150,6 +154,8 @@ struct Waiter {
     /// A job's, which holds no connection and is bounded by its runner's queue instead of the
     /// lease limits.
     job: bool,
+    /// What makes it the same request again, for its age.
+    request: Request,
     /// For a quiet acquire, since when a lease it excludes has held it up: the work it keeps
     /// off the device waits for it at most its resources' `quiet_wait_s` of that, whatever its
     /// own `wait_s`. `None` while it waits for nothing but another quiet lease.
@@ -428,21 +434,22 @@ impl Leases {
         client: &str,
         now: Instant,
     ) -> Result<Acquired, WireError> {
-        self.acquire_as(spec, client, now, false)
+        self.acquire_as(spec, client, now, None)
     }
 
     /// Queues a job's acquire, or grants it at once: a lease fleetd holds and renews for work it
     /// runs itself. It is limited by the runner's queue rather than the lease limits, may be of
     /// a local-only kind whatever host its holder is on, and waits for as long as its `Wait`
-    /// is kept. Its key is its submit's, which names one job of the device; no tick's acquire
-    /// can name its lease by it.
+    /// is kept. Its lease's key is its job's id, which no tick's acquire can name; its age goes
+    /// by `submit_key`, the key its submit came with, so a job queued again under it keeps it.
     pub fn acquire_job(
         self: &Arc<Self>,
         spec: AcquireSpec,
+        submit_key: &IdempotencyKey,
         client: &str,
         now: Instant,
     ) -> Result<Acquired, WireError> {
-        self.acquire_as(spec, client, now, true)
+        self.acquire_as(spec, client, now, Some(submit_key))
     }
 
     fn acquire_as(
@@ -450,8 +457,9 @@ impl Leases {
         mut spec: AcquireSpec,
         client: &str,
         now: Instant,
-        job: bool,
+        submit_key: Option<&IdempotencyKey>,
     ) -> Result<Acquired, WireError> {
+        let job = submit_key.is_some();
         let mut st = self.state();
         if let Some((id, lease)) = st.leases.iter().find(|(_, l)| l.key == spec.key) {
             // A key alone must not hand out another request's token, nor a job's to a tick.
@@ -623,7 +631,8 @@ impl Leases {
                 ));
             }
         }
-        let since = remember(&mut st, client, &spec, now);
+        let request = Request::of(&spec, submit_key);
+        let since = remember(&mut st, client, request.clone(), now);
         let (tx, rx) = oneshot::channel();
         st.next_waiter += 1;
         let id = st.next_waiter;
@@ -634,6 +643,7 @@ impl Leases {
             since,
             tx,
             job,
+            request,
             blocked_since: None,
         };
         if self.held_up(&st, &waiter) {
@@ -645,7 +655,7 @@ impl Leases {
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(client)
-                    .and_then(|of| of.get_mut(&Request::of(&waiter.spec)))
+                    .and_then(|of| of.get_mut(&waiter.request.clone()))
                 {
                     seen.left = Some(now);
                 }
@@ -681,7 +691,7 @@ impl Leases {
         if let Some(seen) = st
             .first_seen
             .get_mut(&waiter.client)
-            .and_then(|of| of.get_mut(&Request::of(&waiter.spec)))
+            .and_then(|of| of.get_mut(&waiter.request.clone()))
         {
             seen.left = Some(now);
         }
@@ -774,7 +784,7 @@ impl Leases {
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(&w.client)
-                    .and_then(|of| of.get_mut(&Request::of(&w.spec)))
+                    .and_then(|of| of.get_mut(&w.request.clone()))
                 {
                     seen.left = Some(now);
                 }
@@ -958,7 +968,7 @@ impl Leases {
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(&w.client)
-                    .and_then(|of| of.get_mut(&Request::of(&w.spec)))
+                    .and_then(|of| of.get_mut(&w.request.clone()))
                 {
                     seen.left = Some(now);
                 }
@@ -1146,7 +1156,7 @@ impl Leases {
             let Some(n) = best else { return };
             let waiter = st.waiters.remove(n);
             if let Some(of) = st.first_seen.get_mut(&waiter.client) {
-                of.remove(&Request::of(&waiter.spec));
+                of.remove(&waiter.request.clone());
                 if of.is_empty() {
                     st.first_seen.remove(&waiter.client);
                 }
@@ -1249,7 +1259,7 @@ fn held<'a>(st: &'a State, id: &LeaseId, token: &HolderToken) -> Result<&'a Leas
 /// queued, while it waits or within [`REQUEUE_GRACE`] of its last wait, else now. Entries whose
 /// waiter left longer ago are forgotten, and a client that already has
 /// [`FIRST_SEEN_PER_CLIENT`] remembered gets no more, which costs only itself.
-fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> Instant {
+fn remember(st: &mut State, client: &str, request: Request, now: Instant) -> Instant {
     if !st.first_seen.contains_key(client) && st.first_seen.len() >= FIRST_SEEN_CLIENTS {
         let oldest = st
             .first_seen
@@ -1265,7 +1275,6 @@ fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> I
         seen.left
             .is_none_or(|left| now.saturating_duration_since(left) < REQUEUE_GRACE)
     });
-    let request = Request::of(spec);
     let full = of.len() >= FIRST_SEEN_PER_CLIENT;
     let since = if let Some(seen) = of.get_mut(&request) {
         seen.left = None;

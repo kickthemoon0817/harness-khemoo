@@ -261,9 +261,10 @@ async fn a_retried_submit_gets_its_job_back_and_another_client_cannot_name_it() 
     let dir = TempDir::new();
     let (src, commit) = repo(&dir, "sleep 1\n");
     let root = dir.mkdir("jobs");
+    let dock = "\n[resources.dock0]\nkind = \"docker\"\n";
     let running = start(&config(
         &dir,
-        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, "")),
+        &format!("{GPU}{dock}{}", runner("arm", "gpu", &src, &root, "")),
     ))
     .await;
     let mut conn = lease_conn(&running).await;
@@ -282,15 +283,28 @@ async fn a_retried_submit_gets_its_job_back_and_another_client_cannot_name_it() 
         .unwrap();
     let stolen = ask(&mut other, 1, submit("arm", &commit, "a", "k1")).await;
     assert_eq!(error_code(&stolen), "forbidden");
-    // A tick's acquire cannot name the job's lease by its key, even on a kind it may lease.
-    let acquire = json!({"op": "lease_acquire", "kind": "gpu", "holder": holder(100),
-                         "priority": "work", "key": "k1"});
-    let refused = ask(&mut conn, 3, acquire).await;
+    // A tick's acquire cannot name the job's lease by its id, which is its lease's key...
+    let acquire = |key: &str, id| {
+        json!({"op": "lease_acquire", "kind": "docker", "holder": holder(id),
+               "priority": "work", "key": key})
+    };
+    let refused = ask(&mut conn, 3, acquire(&first.0, 100)).await;
     assert!(
         matches!(&refused, ResponseBody::Error(e) if e.code.as_str() == "forbidden"
             && e.message.contains("another request")),
         "{refused:?}"
     );
+    // ...and the job's submit key is in no lease's key space: a tick's lease under it is its own,
+    // and leaves the job's alone.
+    let ResponseBody::Granted(tick) = ask(&mut conn, 6, acquire("k1", 101)).await else {
+        panic!("the tick's own lease")
+    };
+    assert_eq!(tick.resource.as_str(), "dock0");
+    let release = json!({"op": "lease_release", "lease": tick.lease, "token": tick.token.as_str()});
+    assert!(matches!(
+        ask(&mut conn, 7, release).await,
+        ResponseBody::Released { .. }
+    ));
     let wrong = json!({"op": "job_cancel", "job": first.0, "token": "0".repeat(32)});
     assert_eq!(error_code(&ask(&mut conn, 4, wrong).await), "not_found");
     let (_, _, end) = wait_job(&mut conn, 5, &first.0).await;
