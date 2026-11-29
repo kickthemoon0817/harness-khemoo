@@ -290,8 +290,9 @@ fn holder_of(text: &str) -> &str {
 }
 
 /// Whether `holder` holds a record: alive, or, for a claim, the tick a slot file still records
-/// while that slot's runner holds the slot's lock. The runner is then deciding whether to retry
-/// that tick, and hands it the claim if it does (bin/tick.sh).
+/// while that slot's runner lives, as `slot<n>.runner` names it by pid, start time and boot. The
+/// runner is then deciding whether to retry that tick, and hands it the claim if it does
+/// (bin/tick.sh). A process left holding the slot's lock is no runner.
 fn holding(hold: &Hold, holder: &str) -> bool {
     alive(holder)
         || hold
@@ -304,6 +305,8 @@ fn slot_holds(locks: &Path, holder: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(locks) else {
         return false;
     };
+    let first_line =
+        |path: &Path| read_record(path).and_then(|text| text.lines().next().map(str::to_owned));
     entries.flatten().any(|entry| {
         let name = entry.file_name();
         let Some(slot) = name
@@ -312,18 +315,24 @@ fn slot_holds(locks: &Path, holder: &str) -> bool {
         else {
             return false;
         };
-        let recorded = read_record(&entry.path()).is_some_and(|text| {
-            text.lines()
-                .next()
-                .and_then(|line| line.split_whitespace().next())
-                == Some(holder)
-        });
-        // A lock file no one made is one no runner holds.
+        let recorded = first_line(&entry.path())
+            .is_some_and(|line| line.split_whitespace().next() == Some(holder));
         recorded
-            && OpenOptions::new()
-                .write(true)
-                .open(locks.join(format!("slot{slot}.lock")))
-                .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+            && first_line(&locks.join(format!("slot{slot}.runner"))).is_some_and(|line| {
+                let mut fields = line.split_whitespace();
+                let (Some(pid), Some(start), Some(boot)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    return false;
+                };
+                pid.parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid > 1)
+                    .and_then(process::identity)
+                    .is_some_and(|identity| {
+                        identity.start.to_string() == start && identity.boot == boot
+                    })
+            })
     })
 }
 

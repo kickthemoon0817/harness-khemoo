@@ -36,17 +36,27 @@ out=$(HARNESS_STATE="$H/st" "$CLAIM" acquire 12); check "the claim lives under H
 "$CLAIM" acquire abc >/dev/null 2>&1; rc=$?; check "a non-numeric issue is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
 "$CLAIM" take 7 >/dev/null 2>&1; rc=$?; check "an unknown command is refused" '[ "$rc" -eq 2 ]' "rc=$rc"
 
-# A dead holder that a slot file still records is held while that slot's runner holds its lock: the
-# runner is deciding whether to retry the tick.
+# A dead holder that a slot file still records is held while that slot's runner lives: the runner is
+# deciding whether to retry the tick. A leftover child holding the slot lock is no runner.
 echo "16 $D 2026-09-28T00:00:00Z" > "$L/claim.16"
 echo "$D 1 x claude m work" > "$L/slot2.tick"
-bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 30' _ "$L/slot2.lock" & R=$!
-until ! "$HARNESS_BIN" lock test "$L/slot2.lock"; do sleep 0.05; done
+sleep 30 & R=$!
+runner_id=$("$HARNESS_BIN" identity "$R"); read -r runner_start runner_boot <<<"$runner_id"
+echo "$R $runner_id" > "$L/slot2.runner"
 out=$("$CLAIM" acquire 16); rc=$?; st=$("$CLAIM" status 16)
-check "a dead holder whose runner still holds its slot keeps the issue" '[ "$rc" -eq 1 ] && [[ "$out" == "BUSY 16 $D "* ]] && [[ "$st" == "HELD 16 $D "* ]]' "rc=$rc $out $st"
+check "a dead holder whose runner still lives keeps the issue" '[ "$rc" -eq 1 ] && [[ "$out" == "BUSY 16 $D "* ]] && [[ "$st" == "HELD 16 $D "* ]]' "rc=$rc $out $st"
+echo "$R 1 $runner_boot" > "$L/slot2.runner"
+st=$("$CLAIM" status 16)
+check "a runner pid whose start time differs is no runner" '[[ "$st" == "ORPHAN 16 $D "* ]]' "$st"
+echo "$R $runner_id" > "$L/slot2.runner"
 kill "$R"; wait "$R" 2>/dev/null
-out=$("$CLAIM" acquire 16); check "once the runner lets the slot go, the issue is free" '[[ "$out" == ACQUIRED ]]' "$out"
-rm -f "$L/slot2.tick"
+bash -c 'exec 9>"$1"; "$HARNESS_BIN" lock take <&9 && exec sleep 30' _ "$L/slot2.lock" & K=$!
+until ! "$HARNESS_BIN" lock test "$L/slot2.lock"; do sleep 0.05; done
+st=$("$CLAIM" status 16)
+check "with the runner gone, a leftover holding the slot lock keeps nothing" '[[ "$st" == "ORPHAN 16 $D "* ]]' "$st"
+out=$("$CLAIM" acquire 16); check "and the issue is free" '[[ "$out" == ACQUIRED ]]' "$out"
+kill "$K"; wait "$K" 2>/dev/null
+rm -f "$L/slot2.tick" "$L/slot2.runner"
 
 # With the supervisor on every new claim is logged for its loop signal, a holder's own again none.
 out=$(HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17; HARNESS_SUPERVISOR=1 "$CLAIM" acquire 17)
