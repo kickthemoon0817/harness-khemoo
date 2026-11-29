@@ -516,6 +516,25 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
+    format!(
+        concat!(
+            r#"<header><div class="masthead">{state}"#,
+            r#"<span class="sub num updated">updated {updated}</span>"#,
+            // Filled and shown by the page script, which converts every UTC clock on the page into
+            // the zone picked here; without the script the page stays in UTC.
+            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
+            r#"<div class="figures">{ticks}{waiting}{usage}</div></header>"#
+        ),
+        state = state_pill,
+        ticks = ticks,
+        waiting = waiting,
+        usage = usage_block(&snapshot["usage"]),
+        updated = clock(&snapshot["generated_at"], true),
+    )
+}
+
+/// The model priority list, best first, with the entries cooling down and the lane's model.
+pub(super) fn model_order(harness: &Value) -> String {
     let models: Vec<String> = list(&harness["tick_models"])
         .iter()
         .map(|entry| {
@@ -552,25 +571,7 @@ fn header(snapshot: &Value) -> String {
     } else {
         models.join(" &gt; ")
     };
-    format!(
-        concat!(
-            r#"<header><div class="masthead">{state}"#,
-            r#"<span class="sub num updated">updated {updated}</span>"#,
-            // Filled and shown by the page script, which converts every UTC clock on the page into
-            // the zone picked here; without the script the page stays in UTC.
-            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
-            r#"<div class="figures">{ticks}{waiting}{usage}</div>"#,
-            r#"<div class="flag sub">models: {models}{cooling}{lane}</div></header>"#
-        ),
-        state = state_pill,
-        ticks = ticks,
-        waiting = waiting,
-        usage = usage_block(&snapshot["usage"]),
-        models = models_text,
-        cooling = cooling,
-        lane = lane,
-        updated = clock(&snapshot["generated_at"], true),
-    )
+    format!(r#"<p class="flag sub"><span>Model order: {models_text}</span>{cooling}{lane}</p>"#)
 }
 
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.

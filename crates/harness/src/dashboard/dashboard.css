@@ -113,7 +113,6 @@ background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' wid
 .figure .uses .v{font-size:17px;line-height:1.2;letter-spacing:-.01em;text-align:right}
 .figure .uses .note{display:grid;font-size:12px;line-height:1.3;white-space:nowrap}
 .figure .note{font-size:13px}
-header>.flag{gap:4px 12px;font-size:13px}
 .grid{display:grid;gap:56px 48px}
 .machines{grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:16px}
 .split{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}

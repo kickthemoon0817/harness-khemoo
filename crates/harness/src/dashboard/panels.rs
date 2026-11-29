@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, list, percent, pill,
-    reset_text, s, sample_time, t, truthy,
+    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, list, model_order, percent,
+    pill, reset_text, s, sample_time, t, truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -479,10 +479,11 @@ pub fn seats_panel(snapshot: &Value) -> String {
         )
     };
     format!(
-        r#"<article class="panel"><h2 id="seats-h">Seats <span class="sub">pool at most {} of {}, room for {}</span></h2><div class="hscroll" role="region" aria-labelledby="seats-h">{table}</div></article>"#,
+        r#"<article class="panel"><h2 id="seats-h">Seats <span class="sub">pool at most {} of {}, room for {}</span></h2>{}<div class="hscroll" role="region" aria-labelledby="seats-h">{table}</div></article>"#,
         t(&usage["pool_cap"]),
         t(&usage["width"]),
-        t(&usage["room"])
+        t(&usage["room"]),
+        model_order(&snapshot["harness"])
     )
 }
 
@@ -876,6 +877,7 @@ mod tests {
         let panel = seats_panel(&seats_snapshot("work"));
         for text in [
             "Seats <span class=\"sub\">pool at most 3 of 4, room for 1</span>",
+            "<p class=\"flag sub\"><span>Model order: default</span></p>",
             "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
             "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td>share 0.5 &middot; SEAT_CAP 2</td>",
             "five_hour <b class=\"num\">42 %</b> &middot; resets",
