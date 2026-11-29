@@ -2,12 +2,15 @@
 
 use std::fmt::Write as _;
 
+use std::collections::BTreeMap;
+
 use fleet_proto::output::{
-    DeviceError, DeviceLeases, DeviceReport, DeviceSession, LeasesOutput, OUTPUT_VERSION,
-    SessionsOutput, StatusOutput,
+    DeviceError, DeviceLeases, DeviceRecords, DeviceReport, DeviceSession, LeasesOutput,
+    OUTPUT_VERSION, RecordsOutput, ResourceBusy, SessionsOutput, StatusOutput, USED_PERCENT,
 };
 use fleet_proto::{
-    Capability, DispatchSpec, ErrorCode, Role, Session, SessionId, StatusReport, WireError,
+    Capability, DispatchSpec, ErrorCode, RequestBody, ResourceName, ResourceSample, ResponseBody,
+    Role, Session, SessionId, StatusReport, WireError,
 };
 use futures_util::stream::{self, StreamExt};
 
@@ -136,6 +139,119 @@ pub async fn leases(devices: &[&Device], timeouts: Timeouts, now: u64, role: Rol
     }
 }
 
+/// The most pages of samples read from one device for one window: far more than a day at a
+/// second's interval for a few resources, so a device that keeps answering cannot hold the hub.
+const MAX_RECORD_PAGES: usize = 256;
+
+/// `fleet records`: how busy each resource of every device was over the last `window_s`.
+pub async fn records(
+    devices: &[&Device],
+    timeouts: Timeouts,
+    now: u64,
+    window_s: u64,
+) -> RecordsOutput {
+    let since = now.saturating_sub(window_s);
+    let reports = each(devices, |device| async move {
+        match samples(device, timeouts, since).await {
+            Ok(samples) => DeviceRecords {
+                name: device.name.clone(),
+                ok: true,
+                error: None,
+                resources: busy(&samples, now),
+            },
+            Err(e) => DeviceRecords {
+                name: device.name.clone(),
+                ok: false,
+                error: Some(e),
+                resources: Vec::new(),
+            },
+        }
+    })
+    .await;
+    RecordsOutput {
+        version: OUTPUT_VERSION,
+        generated_at: now,
+        window_s,
+        devices: reports,
+    }
+}
+
+/// Every sample since `since`, a page at a time: each page ends between two sampling times, so
+/// the next starts a second after the last.
+async fn samples(
+    device: &Device,
+    timeouts: Timeouts,
+    since: u64,
+) -> Result<Vec<ResourceSample>, WireError> {
+    let mux = crate::mux::Mux::connect(device, timeouts, Role::Monitor).await?;
+    let mut all: Vec<ResourceSample> = Vec::new();
+    let mut from = since;
+    for _ in 0..MAX_RECORD_PAGES {
+        let page = match mux
+            .call(RequestBody::Records { since: from }, timeouts.request)
+            .await?
+        {
+            ResponseBody::Records { samples } => samples,
+            other => return Err(crate::client::unexpected(&other)),
+        };
+        let Some(last) = page.last().map(|s| s.at) else {
+            break;
+        };
+        if page.iter().any(|s| s.at < from) {
+            return Err(WireError::new(
+                ErrorCode::Protocol,
+                "the device sent samples from before the time asked",
+            ));
+        }
+        all.extend(page);
+        from = last + 1;
+    }
+    Ok(all)
+}
+
+/// Each resource's busy time from its samples, in name order. A sample counts until the next,
+/// or for at most twice the median gap between the resource's samples, the last one up to
+/// `now`.
+pub fn busy(samples: &[ResourceSample], now: u64) -> Vec<ResourceBusy> {
+    let mut by: BTreeMap<&ResourceName, Vec<&ResourceSample>> = BTreeMap::new();
+    for s in samples {
+        by.entry(&s.resource).or_default().push(s);
+    }
+    by.into_iter()
+        .map(|(resource, mut list)| {
+            list.sort_by_key(|s| s.at);
+            let mut gaps: Vec<u64> = list.windows(2).map(|w| w[1].at - w[0].at).collect();
+            gaps.sort_unstable();
+            let cap = 2 * gaps.get(gaps.len() / 2).copied().unwrap_or(1).max(1);
+            let mut out = ResourceBusy {
+                resource: resource.clone(),
+                samples: list.len() as u64,
+                sampled_s: 0,
+                held_s: 0,
+                used_s: list.iter().any(|s| s.util_percent.is_some()).then_some(0),
+                runners: BTreeMap::new(),
+            };
+            for (i, s) in list.iter().enumerate() {
+                let next = list.get(i + 1).map_or(now, |n| n.at);
+                let span = next.saturating_sub(s.at).min(cap);
+                out.sampled_s += span;
+                if s.busy_slots > 0 {
+                    out.held_s += span;
+                }
+                if let (Some(used), Some(u)) = (out.used_s.as_mut(), s.util_percent)
+                    && u >= USED_PERCENT
+                {
+                    *used += span;
+                }
+                for r in &s.runners {
+                    *out.runners.entry(r.clone()).or_default() += span;
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// A dispatch that a device accepted, with the dispatch-role connection it went over,
 /// on which the caller may go on to `wait`.
 pub struct Dispatched<'a> {
@@ -243,4 +359,47 @@ fn is_refusal(e: &WireError) -> bool {
         e.code,
         ErrorCode::Timeout | ErrorCode::Unreachable | ErrorCode::Protocol | ErrorCode::Internal
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(at: u64, busy: u32, util: Option<f32>, runner: Option<&str>) -> ResourceSample {
+        ResourceSample {
+            at,
+            resource: "gpu0".parse().unwrap(),
+            busy_slots: busy,
+            util_percent: util,
+            memory_used_bytes: None,
+            holders: Vec::new(),
+            runners: runner.map(|r| r.parse().unwrap()).into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn busy_time_counts_each_sample_until_the_next_and_not_across_a_gap() {
+        let samples = [
+            sample(100, 1, Some(80.0), Some("arm")),
+            sample(105, 1, Some(20.0), Some("arm")),
+            sample(110, 0, Some(90.0), None),
+            // fleetd was down for ten minutes.
+            sample(715, 0, None, None),
+            sample(720, 1, None, None),
+        ];
+        let got = busy(&samples, 722);
+        assert_eq!(got.len(), 1);
+        let r = &got[0];
+        assert_eq!(r.samples, 5);
+        assert_eq!(r.sampled_s, 5 + 5 + 10 + 5 + 2);
+        assert_eq!(r.held_s, 5 + 5 + 2);
+        assert_eq!(r.used_s, Some(5 + 10));
+        assert_eq!(r.runners.get("arm"), Some(&10));
+    }
+
+    #[test]
+    fn a_resource_without_card_use_reports_none() {
+        let got = busy(&[sample(0, 1, None, None), sample(5, 0, None, None)], 10);
+        assert_eq!((got[0].used_s, got[0].held_s), (None, 5));
+    }
 }

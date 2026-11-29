@@ -7,7 +7,9 @@
 use std::fmt::Write as _;
 
 use fleet_proto::SessionState;
-use fleet_proto::output::{LeasesOutput, SessionsOutput, StatusOutput, TransportKind};
+use fleet_proto::output::{
+    LeasesOutput, RecordsOutput, SessionsOutput, StatusOutput, TransportKind,
+};
 
 /// Bidi controls and invisible characters: they can make text read in another order than it
 /// is (a "Trojan Source" spoof) or hide a difference between two names. Tag characters can
@@ -228,6 +230,40 @@ pub fn sessions_table(doc: &SessionsOutput) -> String {
 }
 
 /// `fleet leases`: one line per resource, then one per lease under it.
+/// Hours, to a tenth.
+fn hours(s: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let h = s as f64 / 3600.0;
+    format!("{h:.1} h")
+}
+
+pub fn records_table(doc: &RecordsOutput) -> String {
+    let mut out = String::new();
+    for d in &doc.devices {
+        if let Some(e) = &d.error {
+            let _ = writeln!(out, "{}  {}: {}", d.name, e.code, clean(&e.message));
+            continue;
+        }
+        if d.resources.is_empty() {
+            let _ = writeln!(out, "{}  no samples", d.name);
+        }
+        for r in &d.resources {
+            let used = r
+                .used_s
+                .map_or_else(String::new, |u| format!(", card in use {}", hours(u)));
+            let _ = writeln!(
+                out,
+                "{}  {}  held {}{used} of {} sampled",
+                d.name,
+                r.resource,
+                hours(r.held_s),
+                hours(r.sampled_s)
+            );
+        }
+    }
+    out
+}
+
 pub fn leases_table(doc: &LeasesOutput) -> String {
     let mut out = String::new();
     for d in &doc.devices {

@@ -47,13 +47,15 @@ const KEEP_POLL: Duration = Duration::from_millis(200);
 /// How long the keeper waits to be told the device has its group, past any renewal's time.
 const KEEP_GO_WAIT: Duration = Duration::from_secs(120);
 
-/// What the holder's identity comes from: harness.env first, so a tick cannot pick its state
-/// directory or repository, and with it its slot record and project, from its environment.
-const IDENTITY_KEYS: [&str; 3] = ["HARNESS_STATE", "GH_REPO", "TARGET_REPO"];
+/// What the holder's identity and the fleet's caps come from: harness.env first, so a tick
+/// cannot pick its state directory or repository, and with them its slot record and project,
+/// nor lift `QUIET_HOSTS_MAX`, from its environment.
+pub(crate) const IDENTITY_KEYS: [&str; 4] =
+    ["HARNESS_STATE", "GH_REPO", "TARGET_REPO", "QUIET_HOSTS_MAX"];
 
 /// The keys read, the identity keys from harness.env first, the rest from the environment
 /// first.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 9] = [
     "HARNESS_STATE",
     "GH_REPO",
     "TARGET_REPO",
@@ -62,6 +64,7 @@ const KEYS: [&str; 8] = [
     "LONG_LABEL",
     "FLEET_CONFIG",
     "LEASE_WAIT_S",
+    "QUIET_HOSTS_MAX",
 ];
 
 #[derive(clap::Args)]
@@ -281,6 +284,7 @@ async fn run_leased(lookup: Lookup<'_>, ask: &Ask, cmd: &[OsString]) -> u8 {
         priority,
         key,
         wait: ask.wait,
+        quiet_hosts_max: lookup("QUIET_HOSTS_MAX").and_then(|v| v.trim().parse().ok()),
     };
     let devices: Vec<&fleet::registry::Device> = registry.devices.iter().collect();
     let held = match fleet::lease::acquire(&devices, registry.timeouts, &want).await {

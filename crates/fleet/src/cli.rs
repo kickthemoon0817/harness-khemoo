@@ -95,6 +95,16 @@ enum Command {
         #[arg(long)]
         detail: bool,
     },
+    /// How busy each resource was: the time a slot was held and its card in use.
+    Records {
+        #[arg(long)]
+        json: bool,
+        #[arg(long = "device", value_name = "NAME")]
+        devices: Vec<DeviceName>,
+        /// The window, in hours back from now; at most the 24 a device is sure to keep.
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u64).range(1..=24))]
+        hours: u64,
+    },
     /// Cancel a dispatched session.
     Cancel {
         device: DeviceName,
@@ -277,6 +287,11 @@ async fn run(cli: Cli) -> u8 {
             devices,
             detail,
         } => leases(config, &env, json, &devices, detail).await,
+        Command::Records {
+            json,
+            devices,
+            hours,
+        } => records(config, &env, json, &devices, hours).await,
         Command::Pki { command } => pki_command(config, &env, command),
     };
     match result {
@@ -683,6 +698,31 @@ async fn leases(
         out(&format!("{}\n", to_json(&doc)));
     } else {
         out(&render::leases_table(&doc));
+    }
+    let mut code = EXIT_OK;
+    for d in &doc.devices {
+        if let Some(e) = &d.error {
+            Failure::Op(Some(d.name.clone()), e.clone()).report();
+            code = EXIT_FAILED;
+        }
+    }
+    Ok(code)
+}
+
+async fn records(
+    config: Option<&Path>,
+    env: Env<'_>,
+    json: bool,
+    names: &[DeviceName],
+    hours: u64,
+) -> Result<u8, Failure> {
+    let registry = load(config, env)?;
+    let devices = select(&registry, names)?;
+    let doc = query::records(&devices, registry.timeouts, now(), hours * 3600).await;
+    if json {
+        out(&format!("{}\n", to_json(&doc)));
+    } else {
+        out(&render::records_table(&doc));
     }
     let mut code = EXIT_OK;
     for d in &doc.devices {
