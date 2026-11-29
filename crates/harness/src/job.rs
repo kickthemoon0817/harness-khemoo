@@ -208,6 +208,24 @@ fn write_file(state: &Path, f: &JobFile) -> std::io::Result<()> {
     std::fs::rename(&tmp, dir.join(format!("{}.json", f.id)))
 }
 
+/// Deletes the job files, and their records' markers, untouched for as long as the records are
+/// kept: their devices have long forgotten those jobs.
+fn prune_files(state: &Path, now: std::time::SystemTime) {
+    let keep = std::time::Duration::from_secs(records::KEEP_DAYS * 86_400);
+    let Ok(entries) = std::fs::read_dir(jobs_dir(state)) else {
+        return;
+    };
+    for entry in entries.take(65_536).flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > keep));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn read_file(state: &Path, id: &JobId) -> Option<JobFile> {
     crate::dashboard::files::read_text(&jobs_dir(state).join(format!("{id}.json")))
         .ok()
@@ -248,6 +266,7 @@ async fn submit(
         matches: matches.to_vec(),
         quiet_hosts_max: quiet_cap(lookup),
     };
+    prune_files(&id.state, std::time::SystemTime::now());
     let devices: Vec<&Device> = id.registry.devices.iter().collect();
     let submitted = match fleet::job::submit(&devices, id.registry.timeouts, &want).await {
         Ok(s) => s,
@@ -597,6 +616,33 @@ mod tests {
             "no longer than this host saw: {}",
             jobs[0].busy_s
         );
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn job_files_past_the_records_days_are_pruned() {
+        let state = std::env::temp_dir().join(format!("harness-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(jobs_dir(&state)).unwrap();
+        for name in ["h-1-00.json", "h-1-00.recorded", "h-2-00.json"] {
+            std::fs::write(jobs_dir(&state).join(name), "{}").unwrap();
+        }
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs((records::KEEP_DAYS + 1) * 86_400);
+        for name in ["h-1-00.json", "h-1-00.recorded"] {
+            std::fs::File::options()
+                .write(true)
+                .open(jobs_dir(&state).join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        prune_files(&state, std::time::SystemTime::now());
+        let left: Vec<String> = std::fs::read_dir(jobs_dir(&state))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["h-2-00.json"]);
         std::fs::remove_dir_all(&state).unwrap();
     }
 

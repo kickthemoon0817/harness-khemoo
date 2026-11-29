@@ -310,8 +310,9 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
     held back go on. One that waits only behind another quiet lease waits as long as it asked.
   - A client whose quiet wait was turned away, or that gave one up while held up, is refused any
     quiet wait on the device for another `quiet_wait_s`, whatever holder it names; a grant that
-    needs no wait is still made. A client holds or waits for at most `quiet_max_per_client`
-    quiet leases of the device (1 by default), and a quiet lease is held at most
+    needs no wait is still made. A client's ticks hold or wait for at most
+    `quiet_max_per_client` quiet leases of the device (1 by default); quiet jobs keep to the jobs'
+    own limits instead, so the issues of one host queue theirs side by side, and a quiet lease is held at most
     `quiet_max_hold_s` (one hour by default). These bound one client; a quiet resource should
     also name its clients in `allow_clients`, since any client it admits can keep the device's
     builds back.
@@ -407,7 +408,9 @@ without `[resources]` answers `records` so, as a fleetd before them does.
   its process group was recorded and synced, with its leader's start time and the boot it counts
   from; a gate whose fleetd died first never runs it. Once fleetd serves, it stops every such
   group at once, each where `/proc` confirms it is still the runner's: the same boot, and its
-  leader running at that start time with `FLEET_JOB` naming the job in its environment, or gone. Once the group is gone, or confirmed another's, the job's lease is given back and its
+  leader running at that start time with `FLEET_JOB` naming the job in its environment, or gone.
+  A leader at that start time whose environment no longer names the job, as after an `env -i`,
+  may still be the runner, and is kept, unsignalled; only another start time marks a reused id. Once the group is gone, or confirmed another's, the job's lease is given back and its
   checkout removed. A live group that cannot be confirmed, as on a device without `/proc`, is not
   signalled, and keeps the job's lease and its checkout. That lease is restored for at most one
   TTL, and its recorded group keeps the slot one TTL past that, so the slot is held about two
@@ -1242,7 +1245,7 @@ What bounds jobs, whose queue holds no connection; printed by `--check` only wit
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `max_per_client` | integer 1 to 4096 | 64 | jobs one authenticated client has queued or running |
+| `max_per_client` | integer 1 to 4096 | 16 | jobs one authenticated client has queued or running, well under a runner's `max_queued` (64 by default), so one client cannot fill a runner |
 | `max_per_holder` | integer 1 to 4096 | 16 | jobs one tick has queued or running |
 | `max_deadline_s` | integer 60 to 2592000 | 604800 | how far ahead a job's `deadline` may be |
 

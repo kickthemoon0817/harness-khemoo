@@ -185,10 +185,12 @@ pub async fn submit<'a>(
 }
 
 /// Moves a job still queued on `current` to another device that has a matching slot free now,
-/// so a card that frees elsewhere takes it rather than it waiting behind work here. The job is
-/// cancelled on `current` first, so it never runs twice, and submitted elsewhere with the same
-/// key. A job that started in the instant before the cancel is stopped and runs again there.
-/// `None` when it stays: started, ended, or with no free slot elsewhere.
+/// so a card that frees elsewhere takes it rather than it waiting behind work here. It is
+/// submitted there first, with the same key, so a submit retried after a lost answer names the
+/// same job; a device without the runner, or one that refuses it, leaves the job where it is,
+/// untouched. Only then is it cancelled on `current`; if it started there meanwhile, the copy is
+/// cancelled instead and the job stays. Both may run for the instant between the two, and the
+/// one cancelled is stopped. `None` when it stays.
 pub async fn replace<'a>(
     devices: &[&'a Device],
     timeouts: Timeouts,
@@ -205,7 +207,7 @@ pub async fn replace<'a>(
     let probes = probe(devices, timeouts, Some(current), &mut why).await;
     let placing = want.placing();
     let capped = lease::quiet_capped(&probes, &placing);
-    let free = |p: &Probe<'_>| {
+    let free = |p: &&Probe<'_>| {
         lease::may_place(p, &placing, capped)
             && p.resources.iter().any(|r| {
                 r.kind == want.kind
@@ -214,22 +216,48 @@ pub async fn replace<'a>(
                     && r.waiting == 0
             })
     };
-    let Some(target) = probes.iter().find(|p| free(p)) else {
-        return Ok(None);
-    };
-    cancel(current, timeouts, job, token).await?;
-    let mux = Mux::connect(target.device, timeouts, Role::Lease).await?;
-    match mux
-        .call(RequestBody::JobSubmit(want.spec()), timeouts.request)
-        .await?
-    {
-        ResponseBody::Submitted { job, token } => Ok(Some(Submitted {
-            device: target.device,
-            job,
-            token,
-        })),
-        other => Err(unexpected(&other)),
+    for target in probes.iter().filter(free) {
+        let copy = match submit_to(target.device, timeouts, &want.spec()).await {
+            Ok(copy) => copy,
+            // No runner there, or it refused: the next free device, else the job stays.
+            Err(e) if refused(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        cancel(current, timeouts, job, token).await?;
+        let left = status(current, timeouts, job, Role::Lease).await?;
+        if left.started_at.is_some() && left.state != Some(fleet_proto::SessionState::Cancelled {})
+        {
+            // It started where it was and ran on: the copy goes.
+            cancel(copy.device, timeouts, &copy.job, &copy.token).await?;
+            return Ok(None);
+        }
+        return Ok(Some(copy));
     }
+    Ok(None)
+}
+
+/// Submits `spec` to `device`, asking again on a lost answer with the same key.
+async fn submit_to<'a>(
+    device: &'a Device,
+    timeouts: Timeouts,
+    spec: &JobSpec,
+) -> Result<Submitted<'a>, WireError> {
+    let mut why = WireError::new(ErrorCode::Unreachable, "not asked");
+    for _ in 0..SUBMIT_TRIES {
+        let mux = Mux::connect(device, timeouts, Role::Lease).await?;
+        match mux
+            .call(RequestBody::JobSubmit(spec.clone()), timeouts.request)
+            .await
+        {
+            Ok(ResponseBody::Submitted { job, token }) => {
+                return Ok(Submitted { device, job, token });
+            }
+            Ok(other) => return Err(unexpected(&other)),
+            Err(e) if matches!(e.code, ErrorCode::Unreachable | ErrorCode::Timeout) => why = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(lost_answer(device, &why))
 }
 
 /// How many times a submit whose answer was lost is sent to its device.

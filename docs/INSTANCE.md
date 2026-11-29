@@ -734,11 +734,15 @@ harness job cancel JOB
   `QUIET_HOSTS_MAX` as a quiet lease does. `--deadline S` drops it if it has not started within
   `S` seconds.
 - **Moving.** While `status` or `wait` finds a job still queued, it moves it to another device
-  that has a matching slot free: it cancels the job where it waits, then submits it there with the
-  same key, so it never runs twice; `wait` looks every 5 seconds. A job nothing polls stays where
-  it was queued. A job that started in the instant before the cancel is stopped and runs again on
-  the free device.
-- **Host state.** Each job gets this host's own id, `h-<unix>-<16 hex>`, which `submit` prints
+  that has a matching slot free: it submits it there first, with the same key, so a retried
+  submit names the same job, and only then cancels it where it waited; `wait` looks every 5
+  seconds. A device without the runner, or one that refuses it, leaves the job where it was,
+  untouched. If the job started where it was in the meantime, the copy is cancelled instead. For
+  the instant between the submit and the cancel both may start, and the one cancelled is stopped,
+  so a very short job can run once in full and once in part. A job nothing polls stays where it
+  was queued.
+- **Host state.** Job files and their records' markers untouched for the fourteen days records
+  are kept are deleted at the next `submit`. Each job gets this host's own id, `h-<unix>-<16 hex>`, which `submit` prints
   as `job`, and is recorded in `$HARNESS_STATE/jobs/<id>.json`, mode 0600: what it asked for, so it
   can be placed again, its device, the device's id for it and the token that cancels it. `status`,
   `wait` and `cancel` take that id, name only jobs recorded there, and exit 2 for any other. A job outlives the tick that queued it:

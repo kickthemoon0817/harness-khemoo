@@ -1,6 +1,7 @@
 //! Jobs: a runner's fixed work in a checkout of the job's commit, under a lease fleetd takes
 //! for it; and the quiet role, which keeps excluded work off a device for a bounded while.
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -971,10 +972,7 @@ async fn a_quiet_wait_behind_another_quiet_lease_is_not_cut_short() {
     let dir = TempDir::new();
     let (src, commit) = repo(&dir, "sleep 3\necho timed\n");
     let root = dir.mkdir("jobs");
-    let toml = format!("{QUIET}{}", runner("time", "quiet", &src, &root, "")).replace(
-        "quiet_wait_s = 2",
-        "quiet_wait_s = 2\nquiet_max_per_client = 4",
-    );
+    let toml = format!("{QUIET}{}", runner("time", "quiet", &src, &root, ""));
     let running = start(&config(&dir, &toml)).await;
     let mut conn = lease_conn(&running).await;
     let (a, _) = submitted(&mut conn, 1, submit("time", &commit, "a", "qa")).await;
@@ -987,12 +985,20 @@ async fn a_quiet_wait_behind_another_quiet_lease_is_not_cut_short() {
         SessionState::Exited { code: 0 },
         "B waited past quiet_wait_s for A"
     );
-    // A tick's quiet lease behind another's waits as long as it asked, no build in sight.
+    // A tick's quiet lease behind another client's waits as long as it asked, no build in sight.
     conn.send(&json!({"id": 5, "body": acquire("quiet", 100, "t1", 0)}))
         .await
         .unwrap();
     let first = granted(&mut conn, 5).await.unwrap();
-    let mut tick = lease_conn(&running).await;
+    let mut tick = Connection::new(UnixStream::connect(running.socket()).await.unwrap());
+    tick.client_hello_as(fleet_proto::Hello {
+        protocol_version: fleet_proto::PROTOCOL_VERSION,
+        role: Role::Lease,
+        revision: fleet_proto::PROTOCOL_REVISION,
+        client: Some("other".parse().unwrap()),
+    })
+    .await
+    .unwrap();
     tick.send(&json!({"id": 1, "body": acquire("quiet", 101, "t2", 30)}))
         .await
         .unwrap();
@@ -1286,4 +1292,75 @@ async fn a_repository_planted_where_a_runners_checkouts_live_changes_nothing_fet
     assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
     assert!(out.contains("allowed"), "{out}");
     running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_on_the_first_of_many_allowed_refs_runs() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "echo ran\n");
+    let other = commit_on(&src, "", "echo other\n");
+    // The commit is on one branch that sorts first; hundreds of others point elsewhere.
+    let mut stdin = format!("create refs/heads/aaa {commit}\n");
+    for i in 0..400 {
+        writeln!(stdin, "create refs/heads/z{i:04} {other}").unwrap();
+    }
+    let mut child = Command::new(git_path())
+        .args(["update-ref", "--stdin"])
+        .current_dir(&src)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let root = dir.mkdir("jobs");
+    let running = start(&config(
+        &dir,
+        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, "")),
+    ))
+    .await;
+    let mut conn = lease_conn(&running).await;
+    // The default branch the repository made sorts last of all once the z* branches are there;
+    // the commit is reached through aaa, first, and that branch.
+    let (job, _) = submitted(&mut conn, 1, submit("arm", &commit, "a", "k1")).await;
+    let (out, _, end) = wait_job(&mut conn, 2, &job).await;
+    assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_whose_runner_may_still_run_outlives_its_retention() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(
+        &dir,
+        "echo $$ > \"$FLEET_JOB_ARTIFACTS/pid\"\nexec sleep 60\n",
+    );
+    let root = dir.mkdir("jobs");
+    let toml = config(
+        &dir,
+        &format!("{GPU}{}", runner("arm", "gpu", &src, &root, "")),
+    )
+    .replace(
+        "kill_grace_s = 1\n",
+        "kill_grace_s = 1\nsession_retention_s = 0\n",
+    );
+    let (checkout, pid) = left_running(&toml, &dir, &root, &commit, "k1").await;
+    let job = checkout.file_name().unwrap().to_str().unwrap().to_owned();
+    let record = dir.join(&format!("state/jobs/{job}/job.json"));
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    rec["boot"] = json!("another-boot");
+    std::fs::write(&record, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let running = start(&toml).await;
+    let mut conn = lease_conn(&running).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(record.exists(), "its record is kept");
+    assert!(checkout.exists(), "and its checkout");
+    held_comes_to(&mut conn, 1).await;
+    drop(conn);
+    running.shutdown().await;
+    kill(pid);
 }

@@ -551,16 +551,18 @@ impl Leases {
                 .max()
                 .unwrap_or(1);
             let is_quiet = |i: usize| self.resource(i).kind == fleet_proto::ResourceKind::Quiet;
+            // Jobs keep to the jobs' own limits: every tick of a host is one client, and its
+            // issues' quiet jobs queue side by side.
             let held = st
                 .leases
                 .values()
-                .filter(|l| l.client == client && is_quiet(l.resource))
+                .filter(|l| !l.job && l.client == client && is_quiet(l.resource))
                 .count()
                 + st.waiters
                     .iter()
-                    .filter(|w| w.client == client && w.spec.kind == spec.kind)
+                    .filter(|w| !w.job && w.client == client && w.spec.kind == spec.kind)
                     .count();
-            if held >= budget {
+            if !job && held >= budget {
                 return Err(err(
                     ErrorCode::Forbidden,
                     format!(

@@ -177,7 +177,6 @@ impl Jobs {
             );
         }
         *jobs.table() = table;
-        jobs.prune(now);
         Ok(jobs)
     }
 
@@ -236,6 +235,8 @@ impl Jobs {
         for runner in &self.cfg.runners {
             self.tidy_runner(runner);
         }
+        // Only now: a record past its retention whose runner may still run is kept, with it.
+        self.prune(crate::unix_now());
     }
 
     /// Gives back an ended job's lease and removes its checkout, once nothing of it runs.
@@ -620,6 +621,7 @@ impl Jobs {
             let mut table = self.table();
             let mut ended: Vec<(u64, JobId)> = table
                 .iter()
+                .filter(|(_, e)| e.rec.group.is_none())
                 .filter_map(|(id, e)| e.rec.ended_at.map(|t| (t, id.clone())))
                 .collect();
             ended.sort_unstable_by(|a, b| b.cmp(a));
@@ -873,32 +875,21 @@ impl Jobs {
         git(runner, dir, &fetch, log).await?;
         // The tips and the objects come from the one fetch: a pull request's head or an object the
         // server merely holds is no branch a trusted tick pushed.
-        let listed = git_run(
+        let contains = format!("--contains={commit}");
+        let reached = git_run(
             runner,
             dir,
             &[
                 &git_dir,
                 "for-each-ref",
-                "--format=%(objectname)",
+                "--count=1",
+                &contains,
+                "--format=%(refname)",
                 "refs/allowed/",
             ],
         )
         .await
-        .ok_or_else(|| Prep::Failed("could not list the allowed refs".into()))?;
-        let mut reached = false;
-        for tip in listed.lines().filter(|l| is_oid(l)) {
-            let ancestor = [
-                git_dir.as_str(),
-                "merge-base",
-                "--is-ancestor",
-                commit.as_str(),
-                tip,
-            ];
-            if git_run(runner, dir, &ancestor).await.is_some() {
-                reached = true;
-                break;
-            }
-        }
+        .is_some_and(|found| !found.trim().is_empty());
         if !reached {
             return Err(Prep::Failed(
                 "the commit is reachable from no tip of the runner's allow_refs".into(),
@@ -1150,6 +1141,7 @@ fn git_config(runner: &Runner) -> Vec<String> {
         "fetch.recurseSubmodules=false".to_owned(),
         "submodule.recurse=false".to_owned(),
         "advice.detachedHead=false".to_owned(),
+        "advice.graftFileDeprecated=false".to_owned(),
         // No derived index stands in for the objects themselves when reachability is checked.
         "core.commitGraph=false".to_owned(),
         "core.multiPackIndex=false".to_owned(),
@@ -1215,11 +1207,6 @@ async fn git_run(runner: &Runner, cwd: &Path, args: &[&str]) -> Option<String> {
     status
         .is_ok_and(|s| s.success())
         .then(|| String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Whether `oid` is a full object id.
-fn is_oid(oid: &str) -> bool {
-    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The bare repository a job's checkout comes from, in the job's directory under fleetd's state.
@@ -1455,9 +1442,10 @@ fn stop_stale_group(
     let confirmed =
         named != Some(false) && still_the_runners(start, recorded_boot, boot.as_deref(), leader);
     if !confirmed {
-        // On this boot, a leader started for no such job or at another start time is a reused id,
-        // and the runner's group is gone.
-        let reused = same_boot && leader.is_some() && (named == Some(false) || start != leader);
+        // On this boot, a leader at another start time is a reused id, and the runner's group is
+        // gone. One at the recorded start time whose environment no longer names the job, as
+        // after an `env -i`, may still be the runner: it keeps its slot, unsignalled.
+        let reused = same_boot && leader.is_some() && start != leader;
         if !reused {
             tracing::warn!(
                 pgid,
@@ -1545,6 +1533,66 @@ fn same(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process leading a group of its own, with `env` its environment.
+    #[cfg(target_os = "linux")]
+    fn leader(env: &[(&str, &str)]) -> (std::process::Child, u32, u64) {
+        use std::os::unix::process::CommandExt as _;
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .env_clear()
+            .envs(env.iter().copied())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(100));
+        let start =
+            dispatch::start_ticks(Pid::from_raw(i32::try_from(pid).unwrap()).unwrap()).unwrap();
+        (child, pid, start)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_signals_only_a_group_whose_environment_still_names_its_job() {
+        let job: JobId = "j-1-0000000000000000".parse().unwrap();
+        let boot = dispatch::boot_id();
+        let grace = Duration::from_secs(1);
+        let alive =
+            |pid: u32| dispatch::group_alive(Pid::from_raw(i32::try_from(pid).unwrap()).unwrap());
+        // Its environment lost the job, as after `env -i`: kept, unsignalled, not taken for gone.
+        let (mut lost, pid, start) = leader(&[]);
+        assert!(!stop_stale_group(
+            &job,
+            pid,
+            Some(start),
+            boot.as_deref(),
+            grace
+        ));
+        assert!(alive(pid));
+        // Another start time on this boot: a reused id, gone as far as the job is concerned.
+        assert!(stop_stale_group(
+            &job,
+            pid,
+            Some(start + 1),
+            boot.as_deref(),
+            grace
+        ));
+        assert!(alive(pid));
+        let _ = lost.kill();
+        let _ = lost.wait();
+        // The runner itself is stopped.
+        let (mut runner, pid, start) = leader(&[("FLEET_JOB", job.as_str())]);
+        assert!(stop_stale_group(
+            &job,
+            pid,
+            Some(start),
+            boot.as_deref(),
+            grace
+        ));
+        let _ = runner.wait();
+        assert!(!alive(pid));
+    }
 
     #[test]
     fn only_a_group_confirmed_as_the_runners_is_signalled() {

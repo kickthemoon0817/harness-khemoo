@@ -1420,3 +1420,77 @@ async fn a_quiet_job_keeps_to_the_quiet_hosts_cap() {
     );
     drop(daemons);
 }
+
+/// A device with a free card but no runner for the job leaves it where it is, queued and
+/// untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_job_stays_where_it_is_when_the_free_card_has_no_runner() {
+    let dir = TempDir::new();
+    let (repo, commit) = job_repo(dir.path());
+    let root = dir.join("jobs-a");
+    std::fs::create_dir_all(&root).unwrap();
+    let a = Daemon::start_with(
+        &dir.join("a"),
+        "dev-a",
+        1,
+        None,
+        &card_and_runner(&repo, &root),
+        fleetd_bin(),
+    )
+    .await;
+    let b = Daemon::start_with(
+        &dir.join("b"),
+        "dev-b",
+        1,
+        None,
+        "\n[resources.gpu0]\nkind = \"gpu\"\n",
+        fleetd_bin(),
+    )
+    .await;
+    let config = write_config(dir.path(), &(local("a", &a) + &local("b", &b)));
+    let reg = registry(&config);
+    let all: Vec<_> = reg.devices.iter().collect();
+    let only_a: Vec<_> = reg
+        .devices
+        .iter()
+        .filter(|d| d.name.as_str() == "a")
+        .collect();
+    let mut slow = job_want("arm", &commit, "slow");
+    slow.params = fleet_proto::Labels::try_from(std::collections::BTreeMap::from([(
+        "arm".to_owned(),
+        "slow".to_owned(),
+    )]))
+    .unwrap();
+    let _long = fleet::job::submit(&only_a, reg.timeouts, &slow)
+        .await
+        .unwrap();
+    let want = job_want("arm", &commit, "queued");
+    let queued = fleet::job::submit(&only_a, reg.timeouts, &want)
+        .await
+        .unwrap();
+    let moved = fleet::job::replace(
+        &all,
+        reg.timeouts,
+        queued.device,
+        &queued.job,
+        &queued.token,
+        &want,
+    )
+    .await
+    .unwrap();
+    assert!(moved.is_none(), "nowhere to go");
+    let info = fleet::job::status(
+        queued.device,
+        reg.timeouts,
+        &queued.job,
+        fleet_proto::Role::Lease,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        info.phase,
+        fleet_proto::JobPhase::Queued,
+        "still queued, never cancelled"
+    );
+    drop((a, b));
+}

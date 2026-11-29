@@ -887,7 +887,7 @@ impl Config {
                 max_per_client: usize_of(ranged(
                     "jobs.max_per_client",
                     raw.jobs.max_per_client,
-                    64,
+                    16,
                     1,
                     4096,
                 )?),
