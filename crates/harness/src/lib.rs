@@ -27,6 +27,7 @@ pub mod platform;
 pub mod process;
 pub mod records;
 mod regular;
+pub mod release;
 #[cfg(unix)]
 pub mod session;
 pub mod supervisor;
