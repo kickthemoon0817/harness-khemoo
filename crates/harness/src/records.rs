@@ -173,26 +173,28 @@ pub fn summarize(date: String, records: &[Record]) -> Day {
     for r in records {
         if r.of != Of::Unserved {
             if let (Some(d), Some(res)) = (&r.device, &r.resource) {
-                *day.resources.entry(format!("{d}/{res}")).or_default() += r.busy_s;
+                let t = day.resources.entry(format!("{d}/{res}")).or_default();
+                *t = t.saturating_add(r.busy_s);
             }
             let issue = r
                 .issue
                 .map_or_else(|| r.project.clone(), |n| format!("{}#{n}", r.project));
-            *day.issues.entry(issue).or_default() += r.busy_s;
+            let t = day.issues.entry(issue).or_default();
+            *t = t.saturating_add(r.busy_s);
         }
         if r.of == Of::Job
             && let Some(runner) = &r.runner
         {
             let e = day.runners.entry(runner.clone()).or_default();
-            e.jobs += 1;
-            e.wait_s += r.wait_s;
-            e.run_s += r.busy_s;
+            e.jobs = e.jobs.saturating_add(1);
+            e.wait_s = e.wait_s.saturating_add(r.wait_s);
+            e.run_s = e.run_s.saturating_add(r.busy_s);
         }
         if r.kind == "quiet" && r.of != Of::Job {
-            day.quiet.asked += 1;
-            day.quiet.wait_s += r.wait_s;
+            day.quiet.asked = day.quiet.asked.saturating_add(1);
+            day.quiet.wait_s = day.quiet.wait_s.saturating_add(r.wait_s);
             if r.of == Of::Unserved {
-                day.quiet.unserved += 1;
+                day.quiet.unserved = day.quiet.unserved.saturating_add(1);
             }
         }
     }
@@ -264,6 +266,19 @@ mod tests {
         );
         assert!(any(&state));
         std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn summaries_saturate_rather_than_overflow() {
+        let day = summarize(
+            "d".into(),
+            &[
+                record(0, Of::Job, "gpu", Some(1), u64::MAX, u64::MAX),
+                record(0, Of::Job, "gpu", Some(1), u64::MAX, u64::MAX),
+            ],
+        );
+        assert_eq!(day.issues["proj#1"], u64::MAX);
+        assert_eq!(day.runners["arm"].run_s, u64::MAX);
     }
 
     #[test]

@@ -77,7 +77,7 @@ EOF
 chmod +x "$H/tick"
 
 "$FLEETD" --config "$H/fleetd.toml" 2>"$H/fleetd.log" & daemon=$!
-# A first build or a busy runner can take fleetd a while to come up.
+# fleetd can take seconds to start in a loaded container.
 for _ in $(seq 300); do [ -S "$H/fleetd/fleetd.sock" ] && break; sleep 0.1; done
 export HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$H/instance" HARNESS_STATE="$H/state" HARNESS_BIN
 unset FLEET_CONFIG HARNESS_ENV GH_REPO QUIET_HOSTS_MAX

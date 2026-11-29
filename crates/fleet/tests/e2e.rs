@@ -1398,7 +1398,7 @@ async fn a_queued_job_moves_to_a_card_that_frees_elsewhere() {
     drop(daemons);
 }
 
-/// A quiet runner's job keeps to QUIET_HOSTS_MAX as a quiet lease does.
+/// A quiet runner's job keeps to `QUIET_HOSTS_MAX` as a quiet lease does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_job_keeps_to_the_quiet_hosts_cap() {
     let dir = TempDir::new();

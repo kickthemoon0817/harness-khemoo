@@ -941,7 +941,7 @@ fn has_label(repo: &str, issue: u64, label: &str) -> bool {
 
 /// Eight bytes from the OS's random source, as hex; `None` when it fails, since a key of
 /// zeros would name every other failed request's lease too.
-fn random_hex() -> Option<String> {
+pub(crate) fn random_hex() -> Option<String> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).ok()?;
     Some(bytes.iter().fold(String::new(), |mut out, b| {

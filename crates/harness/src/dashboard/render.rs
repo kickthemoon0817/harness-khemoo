@@ -1657,9 +1657,11 @@ fn records_panel(snapshot: &Value) -> String {
     let days = list(&records["days"]);
     let today = days.last().map_or_else(String::new, records_today);
     let busy_of = |day: &Value| -> u64 {
-        day["resources"]
-            .as_object()
-            .map_or(0, |busy| busy.values().filter_map(Value::as_u64).sum())
+        day["resources"].as_object().map_or(0, |busy| {
+            busy.values()
+                .filter_map(Value::as_u64)
+                .fold(0, u64::saturating_add)
+        })
     };
     let most = days.iter().map(busy_of).max().unwrap_or(0);
     let week: String = days

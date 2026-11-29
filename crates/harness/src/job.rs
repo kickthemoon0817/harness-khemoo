@@ -2,10 +2,12 @@
 //! this runs under, and followed to its result.
 //!
 //! The holder, class, project and issue come from the tick's own record, as for `harness lease`.
-//! Each job submitted is recorded in `$HARNESS_STATE/jobs/<job>.json` with the device it went to
-//! and the token that cancels it; `status`, `wait` and `cancel` name only jobs recorded there.
-//! A job outlives its tick: its result stays on the device for a later tick to collect, and a
-//! job not started by its deadline is dropped.
+//! Each job submitted gets an id of this host's, `h-<unix>-<16 hex>`, and is recorded in
+//! `$HARNESS_STATE/jobs/<id>.json` with what it asked for, the device it went to, the device's id
+//! for it and the token that cancels it; `status`, `wait` and `cancel` name only jobs recorded
+//! there. While `status` or `wait` finds a job still queued, it moves it to another device that
+//! has a matching slot free. A job outlives its tick: its result stays on the device for a later
+//! tick to collect, and a job not started by its deadline is dropped.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -15,8 +17,8 @@ use std::process::ExitCode;
 use fleet::job::{JobWant, Outcome};
 use fleet::registry::{Device, Registry};
 use fleet_proto::{
-    CommitRef, HolderToken, JobId, JobInfo, LabelMatch, Labels, ResourceKind, Role, RunnerName,
-    SessionState,
+    CommitRef, Holder, HolderToken, IdempotencyKey, JobId, JobInfo, JobPhase, LabelMatch, Labels,
+    Priority, ResourceKind, Role, RunnerName, SessionState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -133,7 +135,10 @@ async fn dispatch(lookup: Lookup<'_>, sub: &Sub) -> u8 {
                 Ok(id) => id,
                 Err((code, message)) => return fail(code, message),
             };
-            submit(id, runner, params, commit, *deadline, *kind, matches).await
+            submit(
+                lookup, id, runner, params, commit, *deadline, *kind, matches,
+            )
+            .await
         }
         Sub::Status { job, artifacts } => follow(lookup, job, artifacts.as_deref(), false).await,
         Sub::Wait { job, artifacts } => follow(lookup, job, artifacts.as_deref(), true).await,
@@ -141,18 +146,45 @@ async fn dispatch(lookup: Lookup<'_>, sub: &Sub) -> u8 {
     }
 }
 
-/// What host state keeps of a job.
+/// How often `wait` looks for a free slot elsewhere while its job is queued.
+const REPLACE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What host state keeps of a job: what it asked for, so it can be placed again, and where it is.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobFile {
+    id: JobId,
     device: String,
     job: JobId,
     token: HolderToken,
     runner: RunnerName,
-    project: String,
-    issue: Option<u64>,
-    /// Whether its end is in the records already.
-    recorded: bool,
+    params: Labels,
+    commit: CommitRef,
+    deadline: u64,
+    holder: Holder,
+    priority: Priority,
+    key: IdempotencyKey,
+    kind: ResourceKind,
+    matches: Vec<LabelMatch>,
+    /// This host's clock when it was submitted, which bounds the times its device reports.
+    submitted_at: u64,
+}
+
+impl JobFile {
+    fn want(&self, quiet_hosts_max: Option<usize>) -> JobWant {
+        JobWant {
+            runner: self.runner.clone(),
+            params: self.params.clone(),
+            commit: self.commit.clone(),
+            deadline: self.deadline,
+            holder: self.holder.clone(),
+            priority: self.priority,
+            key: self.key.clone(),
+            kind: self.kind,
+            matches: self.matches.clone(),
+            quiet_hosts_max,
+        }
+    }
 }
 
 fn jobs_dir(state: &Path) -> PathBuf {
@@ -165,7 +197,7 @@ fn write_file(state: &Path, f: &JobFile) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    let tmp = dir.join(format!("{}.json.tmp", f.job));
+    let tmp = dir.join(format!("{}.json.tmp", f.id));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -173,16 +205,23 @@ fn write_file(state: &Path, f: &JobFile) -> std::io::Result<()> {
         .mode(0o600)
         .open(&tmp)?;
     file.write_all(&serde_json::to_vec(f).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&tmp, dir.join(format!("{}.json", f.job)))
+    std::fs::rename(&tmp, dir.join(format!("{}.json", f.id)))
 }
 
-fn read_file(state: &Path, job: &JobId) -> Option<JobFile> {
-    crate::dashboard::files::read_text(&jobs_dir(state).join(format!("{job}.json")))
+fn read_file(state: &Path, id: &JobId) -> Option<JobFile> {
+    crate::dashboard::files::read_text(&jobs_dir(state).join(format!("{id}.json")))
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|t| serde_json::from_str::<JobFile>(&t).ok())
+        .filter(|f| &f.id == id)
 }
 
+fn quiet_cap(lookup: Lookup<'_>) -> Option<usize> {
+    lookup("QUIET_HOSTS_MAX").and_then(|v| v.trim().parse().ok())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn submit(
+    lookup: Lookup<'_>,
     id: Identity,
     runner: &RunnerName,
     params: Labels,
@@ -191,6 +230,12 @@ async fn submit(
     kind: ResourceKind,
     matches: &[LabelMatch],
 ) -> u8 {
+    // This host's own name for the job: the device's could name any file here.
+    let Some(hub_id) =
+        lease::random_hex().and_then(|r| format!("h-{}-{r}", records::now()).parse::<JobId>().ok())
+    else {
+        return fail(EXIT_FAILED, "the OS random source failed");
+    };
     let want = JobWant {
         runner: runner.clone(),
         params,
@@ -201,6 +246,7 @@ async fn submit(
         key: id.key,
         kind,
         matches: matches.to_vec(),
+        quiet_hosts_max: quiet_cap(lookup),
     };
     let devices: Vec<&Device> = id.registry.devices.iter().collect();
     let submitted = match fleet::job::submit(&devices, id.registry.timeouts, &want).await {
@@ -208,13 +254,20 @@ async fn submit(
         Err(e) => return fail(EXIT_FAILED, format!("{}: {}", e.code, e.message)),
     };
     let file = JobFile {
+        id: hub_id,
         device: submitted.device.name.to_string(),
         job: submitted.job.clone(),
         token: submitted.token.clone(),
-        runner: runner.clone(),
-        project: id.holder.project.to_string(),
-        issue: id.issue,
-        recorded: false,
+        runner: want.runner,
+        params: want.params,
+        commit: want.commit,
+        deadline: want.deadline,
+        holder: want.holder,
+        priority: want.priority,
+        key: want.key,
+        kind: want.kind,
+        matches: want.matches,
+        submitted_at: records::now(),
     };
     if let Err(e) = write_file(&id.state, &file) {
         let _ = fleet::job::cancel(
@@ -228,86 +281,122 @@ async fn submit(
     }
     println!(
         "{}",
-        json!({"device": file.device, "job": file.job, "runner": file.runner})
+        json!({"job": file.id, "device": file.device, "runner": file.runner})
     );
     0
 }
 
-/// The state directory, the registry, and the job's file and device, for a job this state
-/// recorded.
-fn known<'r>(
-    lookup: Lookup<'_>,
-    registry: &'r Registry,
-    job: &JobId,
-) -> Result<(PathBuf, JobFile, &'r Device), (u8, String)> {
+/// The state directory and the job's file, for a job this state recorded.
+fn known(lookup: Lookup<'_>, id: &JobId) -> Result<(PathBuf, JobFile), (u8, String)> {
     let state = lease::state_dir(lookup).ok_or((
         EXIT_USAGE,
         "no state directory: set HARNESS_STATE".to_owned(),
     ))?;
-    let file = read_file(&state, job).ok_or((
+    let file = read_file(&state, id).ok_or((
         EXIT_USAGE,
-        format!("{job} is not a job this harness submitted"),
+        format!("{id} is not a job this harness submitted"),
     ))?;
-    let device = registry
+    Ok((state, file))
+}
+
+fn device_of<'r>(registry: &'r Registry, file: &JobFile) -> Result<&'r Device, (u8, String)> {
+    registry
         .devices
         .iter()
         .find(|d| d.name.as_str() == file.device)
         .ok_or((
             EXIT_FAILED,
             format!("device {} is no longer in the registry", file.device),
-        ))?;
-    Ok((state, file, device))
+        ))
 }
 
-async fn follow(lookup: Lookup<'_>, job: &JobId, artifacts: Option<&Path>, wait: bool) -> u8 {
+/// Moves a job still queued to a device with a matching slot free, and records where it went.
+async fn place_again(
+    lookup: Lookup<'_>,
+    registry: &Registry,
+    state: &Path,
+    file: &mut JobFile,
+) -> Result<(), String> {
+    let device = device_of(registry, file).map_err(|(_, m)| m)?;
+    let devices: Vec<&Device> = registry.devices.iter().collect();
+    let want = file.want(quiet_cap(lookup));
+    let moved = fleet::job::replace(
+        &devices,
+        registry.timeouts,
+        device,
+        &file.job,
+        &file.token,
+        &want,
+    )
+    .await
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    if let Some(m) = moved {
+        eprintln!(
+            "harness job: {} moved from {} to {}, where a slot was free",
+            file.id, file.device, m.device.name
+        );
+        file.device = m.device.name.to_string();
+        file.job = m.job;
+        file.token = m.token;
+        write_file(state, file).map_err(|e| format!("recording the move: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn follow(lookup: Lookup<'_>, id: &JobId, artifacts: Option<&Path>, wait: bool) -> u8 {
     let registry = match lease::registry(lookup) {
         Ok(r) => r,
         Err(e) => return fail(EXIT_USAGE, e),
     };
-    let (state, mut file, device) = match known(lookup, &registry, job) {
+    let (state, mut file) = match known(lookup, id) {
         Ok(k) => k,
         Err((code, message)) => return fail(code, message),
     };
     let timeouts = registry.timeouts;
-    let info = match fleet::job::status(device, timeouts, job, Role::Monitor).await {
-        Ok(i) => i,
-        Err(e) => return fail(code_for(wait), format!("{}: {}", e.code, e.message)),
+    let info = loop {
+        let device = match device_of(&registry, &file) {
+            Ok(d) => d,
+            Err((code, message)) => return fail(code, message),
+        };
+        let info = match fleet::job::status(device, timeouts, &file.job, Role::Lease).await {
+            Ok(i) => i,
+            Err(e) => return fail(code_for(wait), format!("{}: {}", e.code, e.message)),
+        };
+        if info.phase != JobPhase::Queued {
+            break info;
+        }
+        if let Err(e) = place_again(lookup, &registry, &state, &mut file).await {
+            eprintln!("harness job: placing {id} again: {e}");
+        }
+        if !wait {
+            let device = match device_of(&registry, &file) {
+                Ok(d) => d,
+                Err((code, message)) => return fail(code, message),
+            };
+            let info = fleet::job::status(device, timeouts, &file.job, Role::Lease)
+                .await
+                .unwrap_or(info);
+            println!("{}", document(&file, &info, None));
+            return 0;
+        }
+        tokio::time::sleep(REPLACE_EVERY).await;
+    };
+    let device = match device_of(&registry, &file) {
+        Ok(d) => d,
+        Err((code, message)) => return fail(code, message),
     };
     if !wait && info.state.is_none() {
         println!("{}", document(&file, &info, None));
         return 0;
     }
-    let outcome = match fleet::job::wait(device, timeouts, job).await {
+    let outcome = match fleet::job::wait(device, timeouts, &file.job).await {
         Ok(o) => o,
         Err(e) => return fail(code_for(wait), format!("{}: {}", e.code, e.message)),
     };
-    // Its start is known from its status once it has ended.
-    let info = fleet::job::status(device, timeouts, job, Role::Monitor)
+    let info = fleet::job::status(device, timeouts, &file.job, Role::Lease)
         .await
         .unwrap_or(info);
-    if !file.recorded {
-        records::append(
-            &state,
-            &records::Record {
-                // This host's clock: a device's could put the record, and the days it keeps,
-                // anywhere.
-                at: records::now(),
-                of: Of::Job,
-                kind: "job".to_owned(),
-                device: Some(file.device.clone()),
-                resource: info
-                    .started_at
-                    .map(|_| outcome.end.record.resource.to_string()),
-                runner: Some(file.runner.to_string()),
-                project: file.project.clone(),
-                issue: file.issue,
-                wait_s: outcome.end.record.wait_s,
-                busy_s: outcome.end.record.run_s,
-            },
-        );
-        file.recorded = true;
-        let _ = write_file(&state, &file);
-    }
+    record_once(&state, &file, &info, &outcome);
     if let Some(dir) = artifacts
         && let Err(e) = save_artifacts(dir, &outcome)
     {
@@ -319,6 +408,44 @@ async fn follow(lookup: Lookup<'_>, job: &JobId, artifacts: Option<&Path>, wait:
     } else {
         0
     }
+}
+
+/// Appends a job's end to the records once: the first `status` or `wait` to create its marker
+/// writes it, however many look at once. The times its device reports are bounded by this host's
+/// own clock since the job was submitted.
+fn record_once(state: &Path, file: &JobFile, info: &JobInfo, outcome: &Outcome) {
+    let marker = jobs_dir(state).join(format!("{}.recorded", file.id));
+    let first = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&marker)
+        .is_ok();
+    if !first {
+        return;
+    }
+    let now = records::now();
+    let elapsed = now.saturating_sub(file.submitted_at);
+    let wait_s = outcome.end.record.wait_s.min(elapsed);
+    let busy_s = outcome.end.record.run_s.min(elapsed - wait_s);
+    records::append(
+        state,
+        &records::Record {
+            // This host's clock: a device's could put the record, and the days kept, anywhere.
+            at: now,
+            of: Of::Job,
+            kind: "job".to_owned(),
+            device: Some(file.device.clone()),
+            resource: info
+                .started_at
+                .map(|_| outcome.end.record.resource.to_string()),
+            runner: Some(file.runner.to_string()),
+            project: file.holder.project.to_string(),
+            issue: file.holder.issue,
+            wait_s,
+            busy_s,
+        },
+    );
 }
 
 fn code_for(wait: bool) -> u8 {
@@ -339,8 +466,9 @@ fn exit_code(state: &SessionState) -> u8 {
 fn document(file: &JobFile, info: &JobInfo, outcome: Option<&Outcome>) -> serde_json::Value {
     let state = info.state.as_ref().or(outcome.map(|o| &o.end.state));
     json!({
+        "job": file.id,
         "device": file.device,
-        "job": info.job,
+        "device_job": info.job,
         "runner": info.runner,
         "phase": info.phase,
         "state": state,
@@ -379,11 +507,15 @@ async fn cancel(lookup: Lookup<'_>, job: &JobId) -> u8 {
         Ok(r) => r,
         Err(e) => return fail(EXIT_USAGE, e),
     };
-    let (_, file, device) = match known(lookup, &registry, job) {
+    let (_, file) = match known(lookup, job) {
         Ok(k) => k,
         Err((code, message)) => return fail(code, message),
     };
-    match fleet::job::cancel(device, registry.timeouts, job, &file.token).await {
+    let device = match device_of(&registry, &file) {
+        Ok(d) => d,
+        Err((code, message)) => return fail(code, message),
+    };
+    match fleet::job::cancel(device, registry.timeouts, &file.job, &file.token).await {
         Ok(()) => {
             println!(
                 "{}",
@@ -398,6 +530,75 @@ async fn cancel(lookup: Lookup<'_>, job: &JobId) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jobs_end_is_recorded_once_and_its_device_cannot_inflate_it() {
+        let state = std::env::temp_dir().join(format!("harness-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(jobs_dir(&state)).unwrap();
+        let now = records::now();
+        let file = JobFile {
+            id: "h-1-00".parse().unwrap(),
+            device: "dev-a".into(),
+            job: "j-1-00".parse().unwrap(),
+            token: "0".repeat(32).parse().unwrap(),
+            runner: "arm".parse().unwrap(),
+            params: Labels::default(),
+            commit: "a".repeat(40).parse().unwrap(),
+            deadline: now + 60,
+            holder: Holder {
+                boot_id: "b".parse().unwrap(),
+                pid: 1,
+                start_ticks: 1,
+                project: "repo".parse().unwrap(),
+                issue: Some(42),
+            },
+            priority: Priority::Work,
+            key: "k".parse().unwrap(),
+            kind: ResourceKind::Gpu,
+            matches: Vec::new(),
+            submitted_at: now - 100,
+        };
+        let outcome = Outcome {
+            tail: String::new(),
+            cut: false,
+            artifacts: Vec::new(),
+            end: fleet_proto::JobEnd {
+                state: SessionState::Exited { code: 0 },
+                record: fleet_proto::JobRecord {
+                    wait_s: 60,
+                    run_s: u64::MAX,
+                    resource: "gpu0".parse().unwrap(),
+                    slot: 0,
+                },
+            },
+        };
+        let info = JobInfo {
+            job: file.job.clone(),
+            runner: file.runner.clone(),
+            phase: JobPhase::Ended,
+            holder: "0123456789abcdef".parse().unwrap(),
+            project: None,
+            issue: None,
+            submitted_at: 0,
+            started_at: Some(1),
+            ended_at: Some(u64::MAX),
+            state: Some(SessionState::Exited { code: 0 }),
+            record: None,
+        };
+        record_once(&state, &file, &info, &outcome);
+        record_once(&state, &file, &info, &outcome);
+        let days = records::read(&state, records::now(), 1);
+        let jobs: Vec<&records::Record> = days[0].1.iter().filter(|r| r.of == Of::Job).collect();
+        assert_eq!(jobs.len(), 1, "recorded once");
+        assert_eq!(jobs[0].wait_s, 60);
+        assert!(
+            jobs[0].busy_s <= 40,
+            "no longer than this host saw: {}",
+            jobs[0].busy_s
+        );
+        std::fs::remove_dir_all(&state).unwrap();
+    }
 
     #[test]
     fn wait_exit_codes_tell_fleets_outcomes_from_the_jobs() {
