@@ -282,10 +282,15 @@ async fn a_retried_submit_gets_its_job_back_and_another_client_cannot_name_it() 
         .unwrap();
     let stolen = ask(&mut other, 1, submit("arm", &commit, "a", "k1")).await;
     assert_eq!(error_code(&stolen), "forbidden");
-    // A tick's acquire cannot name the job's lease by its key.
+    // A tick's acquire cannot name the job's lease by its key, even on a kind it may lease.
     let acquire = json!({"op": "lease_acquire", "kind": "gpu", "holder": holder(100),
-                         "priority": "work", "key": first.0});
-    assert_eq!(error_code(&ask(&mut conn, 3, acquire).await), "forbidden");
+                         "priority": "work", "key": "k1"});
+    let refused = ask(&mut conn, 3, acquire).await;
+    assert!(
+        matches!(&refused, ResponseBody::Error(e) if e.code.as_str() == "forbidden"
+            && e.message.contains("another request")),
+        "{refused:?}"
+    );
     let wrong = json!({"op": "job_cancel", "job": first.0, "token": "0".repeat(32)});
     assert_eq!(error_code(&ask(&mut conn, 4, wrong).await), "not_found");
     let (_, _, end) = wait_job(&mut conn, 5, &first.0).await;
@@ -1390,5 +1395,49 @@ async fn a_tick_rested_from_quiet_waits_leaves_its_hosts_quiet_jobs_queueing() {
     conn.send(&json!({"id": 4, "body": release})).await.unwrap();
     let (out, _, end) = wait_job(&mut conn, 5, &job).await;
     assert_eq!(end.state, SessionState::Exited { code: 0 }, "{out}");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_job_queued_again_past_its_bound_keeps_no_build_out() {
+    let dir = TempDir::new();
+    let (src, commit) = repo(&dir, "echo timed\n");
+    let root = dir.mkdir("jobs");
+    let toml = format!("{QUIET}{}", runner("time", "quiet", &src, &root, ""));
+    let running = start(&config(&dir, &toml)).await;
+    let mut conn = lease_conn(&running).await;
+    conn.send(&json!({"id": 1, "body": acquire("build", 100, "b1", 0)}))
+        .await
+        .unwrap();
+    let _build = granted(&mut conn, 1).await.unwrap();
+    // Held up by the build, the quiet job is turned away at quiet_wait_s.
+    let (first, _) = submitted(&mut conn, 2, submit("time", &commit, "a", "q1")).await;
+    let (_, _, end) = wait_job(&mut conn, 3, &first).await;
+    assert!(
+        matches!(&end.state, SessionState::Failed { message } if message.contains("quiet_wait_s")),
+        "{:?}",
+        end.state
+    );
+    // Asked again under another key at once, it is refused, and turns no build away.
+    let again = ask(&mut conn, 4, submit("time", &commit, "a", "q2")).await;
+    assert_eq!(error_code(&again), "busy");
+    conn.send(&json!({"id": 5, "body": acquire("build", 101, "b2", 0)}))
+        .await
+        .unwrap();
+    assert!(
+        granted(&mut conn, 5).await.is_ok(),
+        "a build still gets its slot"
+    );
+    // The ticks of the same client are not rested by their jobs' turn-away.
+    let mut tick = lease_conn(&running).await;
+    tick.send(&json!({"id": 1, "body": acquire("quiet", 102, "t1", 1)}))
+        .await
+        .unwrap();
+    let asked = Instant::now();
+    assert_eq!(granted(&mut tick, 1).await.unwrap_err(), "busy");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(900),
+        "it waited, unrested"
+    );
     running.shutdown().await;
 }

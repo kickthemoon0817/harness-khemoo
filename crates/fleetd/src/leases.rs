@@ -67,10 +67,13 @@ struct State {
     /// Per client, when each request first queued: a holder that gives up a wait and queues
     /// the same request again, as the hub does to place it again, keeps its age.
     first_seen: HashMap<String, HashMap<Request, Seen>>,
-    /// Clients whose quiet wait was turned away, until when they may wait for a quiet lease
-    /// again: one asking anew at once, as any holder it names, would otherwise keep builds off
-    /// the device for as long as it liked, `quiet_wait_s` at a time.
+    /// Clients whose ticks' quiet wait was turned away, until when their ticks may wait for a
+    /// quiet lease again: one asking anew at once, as any holder it names, would otherwise keep
+    /// builds off the device for as long as it liked, `quiet_wait_s` at a time.
     quiet_rest: HashMap<String, Instant>,
+    /// The same for clients' quiet jobs, apart, so a tick's wait does not rest the jobs of its
+    /// host, nor a job's the ticks.
+    quiet_job_rest: HashMap<String, Instant>,
 }
 
 /// What makes a queued request the same one again: its key and everything it asks for, so
@@ -304,6 +307,7 @@ impl Leases {
                     gone: VecDeque::new(),
                     first_seen: HashMap::new(),
                     quiet_rest: HashMap::new(),
+                    quiet_job_rest: HashMap::new(),
                 }),
             }));
         }
@@ -328,6 +332,7 @@ impl Leases {
             gone: VecDeque::new(),
             first_seen: HashMap::new(),
             quiet_rest: HashMap::new(),
+            quiet_job_rest: HashMap::new(),
         };
         let index = |name: &ResourceName| cfg.resources.iter().position(|r| &r.name == name);
         for (name, generation) in &saved.generations {
@@ -429,7 +434,8 @@ impl Leases {
     /// Queues a job's acquire, or grants it at once: a lease fleetd holds and renews for work it
     /// runs itself. It is limited by the runner's queue rather than the lease limits, may be of
     /// a local-only kind whatever host its holder is on, and waits for as long as its `Wait`
-    /// is kept. Its key must be its job's id, which no tick's acquire can name.
+    /// is kept. Its key is its submit's, which names one job of the device; no tick's acquire
+    /// can name its lease by it.
     pub fn acquire_job(
         self: &Arc<Self>,
         spec: AcquireSpec,
@@ -603,11 +609,14 @@ impl Leases {
         if !job && st.waiters.iter().filter(|w| !w.job).count() >= limits.max_waiters {
             return Err(err(ErrorCode::Busy, "the device is at max_waiters"));
         }
-        // The rest keeps a client's ticks from waiting again; its jobs, bounded by the jobs'
-        // limits, queue as ever.
-        if quiet && !job {
-            st.quiet_rest.retain(|_, until| *until > now);
-            if st.quiet_rest.contains_key(client) {
+        if quiet {
+            let rests = if job {
+                &mut st.quiet_job_rest
+            } else {
+                &mut st.quiet_rest
+            };
+            rests.retain(|_, until| *until > now);
+            if rests.contains_key(client) {
                 return Err(err(
                     ErrorCode::Busy,
                     "this client's quiet wait was turned away within quiet_wait_s",
@@ -631,8 +640,16 @@ impl Leases {
             // From the request's first queueing, so one given up and queued again keeps its
             // bound rather than starting a fresh one.
             let quiet_wait = self.quiet_wait_of(&waiter.spec);
-            if !job && since + quiet_wait <= now {
-                rest(&mut st, client.to_owned(), now + quiet_wait);
+            if since + quiet_wait <= now {
+                // Forgotten after the grace a request queued again has, as one that left is.
+                if let Some(seen) = st
+                    .first_seen
+                    .get_mut(client)
+                    .and_then(|of| of.get_mut(&Request::of(&waiter.spec)))
+                {
+                    seen.left = Some(now);
+                }
+                rest(&mut st, client.to_owned(), now + quiet_wait, job);
                 return Err(err(
                     ErrorCode::Busy,
                     "the work a quiet lease excludes did not end within quiet_wait_s",
@@ -672,9 +689,9 @@ impl Leases {
         // while that work held it up rests, as one turned away does, so giving up and queueing
         // again cannot keep the work off for longer.
         if waiter.spec.kind == fleet_proto::ResourceKind::Quiet {
-            if waiter.blocked_since.is_some() && !waiter.job {
+            if waiter.blocked_since.is_some() {
                 let quiet_wait = self.quiet_wait_of(&waiter.spec);
-                rest(&mut st, waiter.client.clone(), now + quiet_wait);
+                rest(&mut st, waiter.client.clone(), now + quiet_wait, waiter.job);
             }
             self.serve_all(&mut st, now);
         }
@@ -937,9 +954,7 @@ impl Leases {
         st.waiters = kept;
         if !late.is_empty() {
             for w in late {
-                if !w.job {
-                    rest(st, w.client.clone(), now + quiet_wait(&w));
-                }
+                rest(st, w.client.clone(), now + quiet_wait(&w), w.job);
                 if let Some(seen) = st
                     .first_seen
                     .get_mut(&w.client)
@@ -1273,19 +1288,23 @@ fn remember(st: &mut State, client: &str, spec: &AcquireSpec, now: Instant) -> I
     since
 }
 
-/// Keeps `client` from waiting for a quiet lease again until `until`; the oldest is forgotten
-/// first past 256 clients.
-fn rest(st: &mut State, client: String, until: Instant) {
-    if st.quiet_rest.len() >= FIRST_SEEN_CLIENTS
-        && let Some(oldest) = st
-            .quiet_rest
+/// Keeps `client`'s ticks, or its jobs, from waiting for a quiet lease again until `until`; the
+/// oldest is forgotten first past 256 clients.
+fn rest(st: &mut State, client: String, until: Instant, job: bool) {
+    let rests = if job {
+        &mut st.quiet_job_rest
+    } else {
+        &mut st.quiet_rest
+    };
+    if rests.len() >= FIRST_SEEN_CLIENTS
+        && let Some(oldest) = rests
             .iter()
             .min_by_key(|(_, t)| **t)
             .map(|(k, _)| k.clone())
     {
-        st.quiet_rest.remove(&oldest);
+        rests.remove(&oldest);
     }
-    st.quiet_rest.insert(client, until);
+    rests.insert(client, until);
 }
 
 fn count<T>(it: impl Iterator<Item = T>) -> u32 {

@@ -389,7 +389,6 @@ impl Jobs {
         let token: HolderToken = random_hex(16)
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| minted("token"))?;
-        let lease_key: IdempotencyKey = id.as_str().parse().map_err(|_| minted("lease key"))?;
         let mut h = self.hash_key.build_hasher();
         h.write(spec.holder.tick().as_bytes());
         let hash: HolderHash = format!("{:016x}", h.finish())
@@ -400,7 +399,9 @@ impl Jobs {
             matches: runner.matches.clone(),
             holder: spec.holder.clone(),
             priority: spec.priority,
-            key: lease_key,
+            // The submit's own key, which names one job of this device, so a job queued again
+            // under it keeps its age, and its quiet bound, as a tick's request does.
+            key: spec.key.clone(),
             wait_s: WaitSecs::default(),
         };
         let dir = self.root.join(id.as_str());
@@ -521,10 +522,10 @@ impl Jobs {
     /// The runners of the jobs whose lease keys are `keys`, for the records.
     pub fn runners_of(&self, keys: &[IdempotencyKey]) -> Vec<RunnerName> {
         let table = self.table();
-        let mut out: Vec<RunnerName> = keys
-            .iter()
-            .filter_map(|k| k.as_str().parse::<JobId>().ok())
-            .filter_map(|id| table.get(&id).map(|e| e.rec.runner.clone()))
+        let mut out: Vec<RunnerName> = table
+            .values()
+            .filter(|e| keys.contains(&e.rec.key))
+            .map(|e| e.rec.runner.clone())
             .collect();
         out.sort();
         out.dedup();

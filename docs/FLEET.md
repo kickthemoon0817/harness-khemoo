@@ -310,7 +310,9 @@ long as one command runs (`harness lease run`, docs/INSTANCE.md). It is fenced: 
     held back go on. One that waits only behind another quiet lease waits as long as it asked.
   - A client whose ticks' quiet wait was turned away, or that gave one up while held up, is
     refused any quiet wait for its ticks on the device for another `quiet_wait_s`, whatever holder
-    it names, while its quiet jobs queue as ever; a grant that
+    it names. Its quiet jobs keep the same bound, counted per submit key, and rest apart: one
+    turned away, or cancelled while held up, keeps the client's quiet jobs from queueing on the
+    device for `quiet_wait_s`, without resting its ticks, nor its ticks' rest its jobs; a grant that
     needs no wait is still made. A client's ticks hold or wait for at most
     `quiet_max_per_client` quiet leases of the device (1 by default); quiet jobs keep to the jobs'
     own limits instead, so the issues of one host queue theirs side by side, and a quiet lease is held at most
