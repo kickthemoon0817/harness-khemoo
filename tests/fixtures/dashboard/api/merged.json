@@ -1,0 +1,10 @@
+[
+  {
+    "number": 40,
+    "title": "fix: answer a bad cursor with 400",
+    "url": "https://github.com/example/api/pull/40",
+    "mergedAt": "2026-11-26T01:30:00Z",
+    "baseRefName": "main",
+    "author": {"login": "ci"}
+  }
+]

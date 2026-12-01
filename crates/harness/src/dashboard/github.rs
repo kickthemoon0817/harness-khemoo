@@ -148,6 +148,14 @@ impl GitHubClient {
         })
     }
 
+    /// A client for another repository through the same `gh` and token.
+    pub fn for_repo(&self, repo: &str) -> Result<Self, String> {
+        let mut client = Self::new(repo, self.token.as_deref(), &self.gh_binary)?;
+        client.timeout = self.timeout;
+        client.secrets.clone_from(&self.secrets);
+        Ok(client)
+    }
+
     /// The text with the token, the environment's GitHub tokens and every secret-looking value
     /// masked.
     pub fn redact(&self, text: &str) -> String {

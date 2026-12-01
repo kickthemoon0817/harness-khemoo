@@ -31,7 +31,7 @@ use super::models::{
 };
 use super::parsers::{self, model_label, parse_claim};
 use super::procs::{ProcessScanner, ProcessTable, TickCandidate, map_pids_to_issues};
-use super::queue::{IssueNode, IssueQueue, QueueLabels, parse_dependencies};
+use super::queue::{IssueNode, QueueLabels, parse_dependencies};
 use super::runqueue::{RunQueueReader, StopWords};
 use super::shlex;
 use super::text::{basename, float_g, iso, optional_int, parse_iso, split_lines, tail_chars};
@@ -389,7 +389,7 @@ pub struct Paused {
     pub reason: String,
 }
 
-/// The last GitHub read.
+/// One repository's GitHub read.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GithubPayload {
     #[serde(default)]
@@ -406,6 +406,36 @@ pub struct GithubPayload {
     pub pulls: Vec<Value>,
 }
 
+/// One project's last GitHub read, with the labels and the state its queue is grouped by.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectRead {
+    /// The project's name in the projects folder; none without one.
+    pub project: Option<String>,
+    pub repo: String,
+    /// The dashboard's own instance, whose ticks, leases and flow the page shows.
+    pub own: bool,
+    pub labels: QueueLabels,
+    pub state: PathBuf,
+    pub fetched_at: Option<f64>,
+    pub error: Option<String>,
+    pub payload: GithubPayload,
+}
+
+impl ProjectRead {
+    fn unread(project: Option<String>, repo: String, labels: QueueLabels, state: PathBuf) -> Self {
+        Self {
+            project,
+            repo,
+            own: false,
+            labels,
+            state,
+            fetched_at: None,
+            error: None,
+            payload: GithubPayload::default(),
+        }
+    }
+}
+
 pub type Activity = (Vec<RunQueue>, Vec<BuildLane>);
 
 #[derive(Default)]
@@ -415,7 +445,7 @@ pub struct Results {
     pub local: Option<Slot<MachineProbe>>,
     pub paused: Option<Slot<Paused>>,
     pub remote: Option<Slot<HashMap<String, Slot<MachineProbe>>>>,
-    pub github: Option<Slot<GithubPayload>>,
+    pub github: Option<Slot<Vec<ProjectRead>>>,
     pub claimable_sh: Option<Slot<i64>>,
     pub fleet: Option<Slot<FleetReport>>,
     pub records: Option<Slot<fleet_proto::output::RecordsOutput>>,
@@ -510,14 +540,14 @@ pub struct Collector {
     pub github: Option<GitHubClient>,
     pub clock: Box<dyn Fn() -> f64 + Send + Sync>,
     pub scanner: ProcessScanner,
-    pub queue: IssueQueue,
     pub results: Mutex<Results>,
     outages: Mutex<Outages>,
     fast_lock: Mutex<()>,
     pub history: Mutex<Vec<HistoryRow>>,
     activity_lock: Mutex<()>,
     host_health_cache: Mutex<HostHealthCache>,
-    dependency_cache: Mutex<HashMap<i64, (String, f64)>>,
+    /// A dependency's state and when it was read, by repository and number.
+    dependency_cache: Mutex<HashMap<(String, i64), (String, f64)>>,
     pub github_issue_by_pid: Mutex<HashMap<i64, i64>>,
     pid_lookup_attempts: Mutex<HashMap<i64, f64>>,
     pub processes: Mutex<Arc<ProcessTable>>,
@@ -563,9 +593,6 @@ impl Collector {
             github,
             clock,
             scanner: ProcessScanner::new(&state_dir),
-            queue: IssueQueue {
-                labels: config.labels.clone(),
-            },
             results: Mutex::new(Results::default()),
             outages: Mutex::new(Outages::default()),
             fast_lock: Mutex::new(()),
@@ -1098,34 +1125,134 @@ impl Collector {
         Ok(parsers::parse_machine_probe(&output.stdout))
     }
 
-    /// Reads the open issues, their dependencies' states, the last day's merges and any unmapped
-    /// tick's issue.
+    /// Reads, for each project the dashboard serves, the open issues, their dependencies' states,
+    /// the last day's merges, the open PRs and the issues closed lately, and any unmapped tick's
+    /// issue for its own. A project whose read fails keeps its last read with the error; the
+    /// source fails only with its own project's read.
     pub fn refresh_github_in_place(&self) {
         let started = self.now();
         let Some(github) = &self.github else {
             self.store_failure(Source::Github, "GH_REPO is not set".to_owned(), started);
             return;
         };
-        match self.read_github(github, started) {
-            Ok(payload) => {
+        let previous: Vec<ProjectRead> = lock(&self.results)
+            .github
+            .as_ref()
+            .and_then(|slot| slot.data.clone())
+            .unwrap_or_default();
+        let mut reads = self.github_projects();
+        for read in &mut reads {
+            let outcome = if read.own {
+                self.read_github(github, read, started)
+            } else {
+                github
+                    .for_repo(&read.repo)
+                    .map_err(GitHubError)
+                    .and_then(|client| self.read_github(&client, read, started))
+            };
+            match outcome {
+                Ok(payload) => {
+                    read.payload = payload;
+                    read.fetched_at = Some(started);
+                }
+                Err(error) => {
+                    if let Some(last) = previous
+                        .iter()
+                        .find(|last| last.project == read.project && last.repo == read.repo)
+                    {
+                        read.payload = last.payload.clone();
+                        read.fetched_at = last.fetched_at;
+                    }
+                    read.error = Some(self.describe(&error.to_string()));
+                }
+            }
+        }
+        match reads
+            .iter()
+            .find(|read| read.own)
+            .and_then(|read| read.error.clone())
+        {
+            None => {
                 let duration = self.now() - started;
-                self.save_github_cache(&payload, started);
-                lock(&self.results).github = Some(Slot::fresh(payload, started, Some(duration)));
+                self.save_github_cache(&reads, started);
+                lock(&self.results).github = Some(Slot::fresh(reads, started, Some(duration)));
                 self.record_github_outcome_in_place(started, true);
             }
-            Err(error) => {
-                self.store_failure(Source::Github, self.describe(&error.to_string()), started);
+            Some(error) => {
+                {
+                    let mut results = lock(&self.results);
+                    let fetched_at = results.github.as_ref().and_then(|slot| slot.fetched_at);
+                    results.github = Some(Slot {
+                        data: Some(reads),
+                        fetched_at,
+                        error: Some(error),
+                        duration_s: None,
+                        attempted_at: Some(started),
+                    });
+                }
                 self.record_github_outcome_in_place(started, false);
             }
         }
     }
 
+    /// The projects whose GitHub the dashboard reads: its own instance, and with a projects
+    /// folder every project of it, each with the repository and labels its harness.env names.
+    /// Its own is the project whose state is its own; it keeps the options it was started with.
+    fn github_projects(&self) -> Vec<ProjectRead> {
+        let state = self.config.state_dir();
+        let mut own = Some(ProjectRead {
+            own: true,
+            ..ProjectRead::unread(
+                None,
+                self.config.repo.clone().unwrap_or_default(),
+                self.config.labels.clone(),
+                state.clone(),
+            )
+        });
+        let lookup = |key: &str| self.usage_setting(key);
+        let Ok(Some(dir)) = crate::host::projects_dir(&lookup) else {
+            return own.into_iter().collect();
+        };
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let own_state = real(&state);
+        let home = &self.config.harness_home;
+        let mut reads = Vec::new();
+        for project in crate::host::projects(&dir, home, &lookup).projects {
+            if real(&project.state) == own_state
+                && let Some(mut read) = own.take()
+            {
+                read.project = Some(project.name);
+                reads.push(read);
+                continue;
+            }
+            let (repo, labels) = super::project_source(
+                home,
+                &dir,
+                &project,
+                &self.config.labels.all_issues,
+                &lookup,
+            );
+            reads.push(ProjectRead::unread(
+                Some(project.name),
+                repo,
+                labels,
+                project.state,
+            ));
+        }
+        if let Some(own) = own {
+            reads.insert(0, own);
+        }
+        reads
+    }
+
     fn read_github(
         &self,
         github: &GitHubClient,
+        project: &ProjectRead,
         started: f64,
     ) -> Result<GithubPayload, GitHubError> {
-        let labels = &self.config.labels;
+        let labels = &project.labels;
+        let repo = &project.repo;
         let issues = github.fetch_open_issues(&labels.all_issues)?;
         let open_numbers: HashSet<i64> = issues.iter().map(|issue| issue.number).collect();
         let first_only_issues: Vec<IssueNode> = if labels.first == labels.all_issues {
@@ -1151,7 +1278,10 @@ impl Collector {
                 .iter()
                 .copied()
                 .filter(|dependency| {
-                    started - cache.get(dependency).map_or(0.0, |(_, at)| *at)
+                    started
+                        - cache
+                            .get(&(repo.clone(), *dependency))
+                            .map_or(0.0, |(_, at)| *at)
                         >= self.config.dependency_ttl_s
                 })
                 .collect()
@@ -1160,7 +1290,7 @@ impl Collector {
             let states = github.fetch_states(&stale)?;
             let mut cache = lock(&self.dependency_cache);
             for (number, state) in states {
-                cache.insert(number, (state, started));
+                cache.insert((repo.clone(), number), (state, started));
             }
         }
         let landings = github.fetch_merged_pulls(&iso(started - 86400.0))?;
@@ -1169,12 +1299,16 @@ impl Collector {
             &labels.all_issues,
             &iso(started - self.config.done_window_s),
         )?;
-        self.look_up_unmapped_ticks_in_place(github, started)?;
+        if project.own {
+            self.look_up_unmapped_ticks_in_place(github, started)?;
+        }
         let dependency_states = {
             let cache = lock(&self.dependency_cache);
             wanted
                 .iter()
-                .filter_map(|number| Some((*number, cache.get(number)?.0.clone())))
+                .filter_map(|number| {
+                    Some((*number, cache.get(&(repo.clone(), *number))?.0.clone()))
+                })
                 .collect()
         };
         Ok(GithubPayload {
@@ -1425,7 +1559,8 @@ impl Collector {
         if candidates.is_empty() {
             return Ok(());
         }
-        let mapped = map_pids_to_issues(&self.read_claims(now), &lease_slots, &HashMap::new());
+        let claims = self.read_claims(&self.config.state_dir(), now);
+        let mapped = map_pids_to_issues(&claims, &lease_slots, &HashMap::new());
         let mut lookups = 0;
         let mut live_pids = HashSet::new();
         for candidate in &candidates {
@@ -1510,9 +1645,9 @@ impl Collector {
         rows
     }
 
-    /// The claim files written recently enough to belong to a live tick.
-    pub fn read_claims(&self, now: f64) -> Vec<ClaimRecord> {
-        let Ok(entries) = std::fs::read_dir(self.config.state_dir().join("locks")) else {
+    /// The claim files of a state directory written recently enough to belong to a live tick.
+    pub fn read_claims(&self, state: &Path, now: f64) -> Vec<ClaimRecord> {
+        let Ok(entries) = std::fs::read_dir(state.join("locks")) else {
             return Vec::new();
         };
         let mut claims = Vec::new();
@@ -1737,8 +1872,8 @@ impl Collector {
     }
 
     /// Saves the last GitHub read so a restart serves it at once, marked with its age.
-    fn save_github_cache(&self, payload: &GithubPayload, fetched_at: f64) {
-        let document = serde_json::json!({"fetched_at": fetched_at, "payload": payload});
+    fn save_github_cache(&self, reads: &[ProjectRead], fetched_at: f64) {
+        let document = serde_json::json!({"fetched_at": fetched_at, "reads": reads});
         let saved = std::fs::create_dir_all(&self.config.data_dir)
             .and_then(|()| files::write_replacing(&self.github_cache_path, &document.to_string()));
         if let Err(error) = saved {
@@ -1755,7 +1890,7 @@ impl Collector {
         #[derive(Deserialize)]
         struct Cached {
             fetched_at: f64,
-            payload: GithubPayload,
+            reads: Vec<ProjectRead>,
         }
         let Ok(text) = read_text(&self.github_cache_path) else {
             return;
@@ -1763,7 +1898,7 @@ impl Collector {
         let Ok(cached) = serde_json::from_str::<Cached>(&text) else {
             return;
         };
-        lock(&self.results).github = Some(Slot::fresh(cached.payload, cached.fetched_at, None));
+        lock(&self.results).github = Some(Slot::fresh(cached.reads, cached.fetched_at, None));
         lock(&self.outages).last_success = Some(cached.fetched_at);
     }
 

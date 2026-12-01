@@ -11,8 +11,9 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, lines, list, model_order,
-    percent, pill, reset_text, s, sample_time, sign_in_ends, t, truthy,
+    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, lines, list, many_projects,
+    model_order, percent, pill, project_prefix, reset_text, s, sample_time, sign_in_ends, t,
+    truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -210,12 +211,14 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
             });
         }
     }
+    let many = many_projects(snapshot);
     for issue in list(&snapshot["queue"]["groups"]["operator"]) {
         alerts.push(Alert {
             level: "warning",
             label: "parked".to_owned(),
             text: format!(
-                "{} {}",
+                "{}{} {}",
+                project_prefix(issue, many),
                 issue_link(&issue["number"], &issue["url"]),
                 e(&issue["title"])
             ),

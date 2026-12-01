@@ -169,9 +169,31 @@ pub(super) fn issue_link(number: &Value, url: &Value) -> String {
     reference(number, url, kind)
 }
 
+/// True when the GitHub panels read more than one project.
+pub(super) fn many_projects(snapshot: &Value) -> bool {
+    list(&snapshot["queue"]["projects"]).len() > 1
+}
+
+/// The attribute a client-side filter shows or hides an issue's or PR's row by.
+pub(super) fn project_attribute(item: &Value) -> String {
+    format!(r#" data-project="{}""#, e(&item["project"]))
+}
+
+/// An issue's or PR's project before its number, while the page reads more than one.
+pub(super) fn project_prefix(item: &Value, many: bool) -> String {
+    if many && truthy(&item["project"]) {
+        format!(r#"<span class="sub">{}</span> "#, e(&item["project"]))
+    } else {
+        String::new()
+    }
+}
+
 /// The repository the GitHub panels read, linked to its page: `OWNER/NAME` on github.com,
-/// `HOST/OWNER/NAME` on that host; any other value as text.
+/// `HOST/OWNER/NAME` on that host; any other value as text. Over several projects, how many.
 fn repo_name(snapshot: &Value) -> String {
+    if many_projects(snapshot) {
+        return format!("{} projects", list(&snapshot["queue"]["projects"]).len());
+    }
     let repo = s(&snapshot["repo"]);
     let parts: Vec<&str> = repo.split('/').collect();
     // Only names of these characters reach a link, so the URL needs no escaping.
@@ -1929,14 +1951,19 @@ fn records_today(day: &Value) -> String {
 fn queue_section(snapshot: &Value) -> String {
     let queue = &snapshot["queue"];
     let groups = &queue["groups"];
-    let labels = &snapshot["harness"]["labels"];
+    let many = many_projects(snapshot);
+    // Each issue's chips leave out its own project's structural labels.
+    let row = |issue: &Value| {
+        let labels = list(&queue["projects"])
+            .iter()
+            .find(|project| project["project"] == issue["project"])
+            .map_or(&snapshot["harness"]["labels"], |project| &project["labels"]);
+        issue_row(issue, labels, many)
+    };
     let mut panels: Vec<(&str, String)> = Vec::new();
     for (name, title) in QUEUE_TITLES {
         let issues = list(&groups[name]);
-        let mut rows: String = issues
-            .iter()
-            .map(|issue| issue_row(issue, labels))
-            .collect();
+        let mut rows: String = issues.iter().map(&row).collect();
         if rows.is_empty() {
             r#"<tr><td class="empty" colspan="2">none</td></tr>"#.clone_into(&mut rows);
         }
@@ -1946,7 +1973,7 @@ fn queue_section(snapshot: &Value) -> String {
             let held = list(&groups["held"]);
             if !held.is_empty() {
                 write!(rows, r#"<tr><td colspan="2" class="note"><b>held back by the first-before-low gate: {}</b></td></tr>"#, held.len()).ok();
-                rows.extend(held.iter().map(|issue| issue_row(issue, labels)));
+                rows.extend(held.iter().map(&row));
             }
         }
         panels.push((
@@ -2028,7 +2055,7 @@ fn claimable_counts(queue: &Value, queue_label: &str, count: usize) -> String {
 
 /// One issue: number and title, then its labels other than the queue's own and why it is in its
 /// group, then the age of its last comment.
-fn issue_row(issue: &Value, labels: &Value) -> String {
+fn issue_row(issue: &Value, labels: &Value, many: bool) -> String {
     let all_label = labels["all_issues"].as_str().unwrap_or("ai");
     let structural: Vec<&str> = ["all_issues", "queue", "wip", "operator", "signoff"]
         .iter()
@@ -2059,7 +2086,9 @@ fn issue_row(issue: &Value, labels: &Value) -> String {
     let last_comment = or(&issue["last_comment_at"], &issue["updated_at"]);
     let title = e(&issue["title"]);
     format!(
-        r#"<tr><td title="{title}">{} {title}<div class="note">{flags}{}</div></td><td class="sub" title="last comment {}">{}</td></tr>"#,
+        r#"<tr{}><td title="{title}">{}{} {title}<div class="note">{flags}{}</div></td><td class="sub" title="last comment {}">{}</td></tr>"#,
+        project_attribute(issue),
+        project_prefix(issue, many),
         issue_link(&issue["number"], &issue["url"]),
         e(&issue["reason"]),
         e(last_comment),
@@ -2070,15 +2099,18 @@ fn issue_row(issue: &Value, labels: &Value) -> String {
 /// The PRs merged in the last 24 hours.
 fn landings_panel(snapshot: &Value) -> String {
     let landings = list(&snapshot["landings"]);
+    let many = many_projects(snapshot);
     let mut rows: String = landings
         .iter()
         .map(|pull| {
             format!(
-                r#"<tr><td title="{0}">{1} {0}</td><td><span class="chip">{2}</span></td><td class="sub">{3}</td></tr>"#,
+                r#"<tr{4}><td title="{0}">{5}{1} {0}</td><td><span class="chip">{2}</span></td><td class="sub">{3}</td></tr>"#,
                 e(&pull["title"]),
                 merged_link(&pull["number"], &pull["url"]),
                 e(&pull["baseRefName"]),
-                sample_time(&pull["mergedAt"])
+                sample_time(&pull["mergedAt"]),
+                project_attribute(pull),
+                project_prefix(pull, many)
             )
         })
         .collect();
@@ -2097,6 +2129,7 @@ fn landings_panel(snapshot: &Value) -> String {
 /// when each last changed.
 fn pulls_panel(snapshot: &Value) -> String {
     let pulls = list(&snapshot["pulls"]);
+    let many = many_projects(snapshot);
     let mut rows: String = pulls
         .iter()
         .map(|pull| {
@@ -2122,10 +2155,12 @@ fn pulls_panel(snapshot: &Value) -> String {
                 r#" <span class="chip">fork</span>"#
             };
             format!(
-                r#"<tr><td title="{0}">{1} {0}{fork}</td><td>{review}</td><td>{checks}</td><td class="sub">{2}</td></tr>"#,
+                r#"<tr{3}><td title="{0}">{4}{1} {0}{fork}</td><td>{review}</td><td>{checks}</td><td class="sub">{2}</td></tr>"#,
                 e(&pull["title"]),
                 issue_link(&pull["number"], &pull["url"]),
-                sample_time(&pull["updated_at"])
+                sample_time(&pull["updated_at"]),
+                project_attribute(pull),
+                project_prefix(pull, many)
             )
         })
         .collect();
@@ -2503,7 +2538,12 @@ fn flow_section(snapshot: &Value) -> String {
             ));
         }
     }
-    parts.extend(list(&flow["cards"]).iter().map(flow_card));
+    let many = many_projects(snapshot);
+    parts.extend(
+        list(&flow["cards"])
+            .iter()
+            .map(|card| flow_card(card, many)),
+    );
     let mut legend = r#"<div class="flow-legend">"#.to_owned();
     for lane in list(&flow["lanes"]).iter().map(s) {
         let lane_name = if lane == "device" {
@@ -2656,7 +2696,7 @@ fn flow_device(device: &Value) -> String {
 }
 
 /// One issue card at its place; a moved card starts at its old place, a new one fades in.
-fn flow_card(card: &Value) -> String {
+fn flow_card(card: &Value, many: bool) -> String {
     let mut classes = format!("fcard {}", e(&card["column"]));
     let mut motion = String::new();
     if truthy(&card["moved"]) && !card["from_x"].is_null() {
@@ -2684,11 +2724,13 @@ fn flow_card(card: &Value) -> String {
     );
     format!(
         concat!(
-            r#"<div class="{classes}" data-key="issue-{issue}" style="left:{x}px;top:{y}px;width:{w}px;height:{h}px{motion}" title="{hover}">"#,
-            r#"<div class="l1">{link}{chips}</div><div class="l2">{detail}</div><div class="l3">{title}</div></div>"#
+            r#"<div class="{classes}" data-key="issue-{issue}"{project} style="left:{x}px;top:{y}px;width:{w}px;height:{h}px{motion}" title="{hover}">"#,
+            r#"<div class="l1">{prefix}{link}{chips}</div><div class="l2">{detail}</div><div class="l3">{title}</div></div>"#
         ),
         classes = classes,
         issue = card["issue"].as_i64().unwrap_or(0),
+        project = project_attribute(card),
+        prefix = project_prefix(card, many),
         x = t(&card["x"]),
         y = t(&card["y"]),
         w = t(&card["w"]),

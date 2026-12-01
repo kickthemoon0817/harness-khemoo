@@ -419,7 +419,8 @@ fn write_usage_cache(path: &Path, five_hour: u32, weekly: u32) {
     .ok();
 }
 
-/// A fake gh answering the dashboard's read-only queries from the fixtures, logging each call.
+/// A fake gh answering the dashboard's read-only queries from the fixtures, logging each call:
+/// example/api's from `api/`, example/broken's never, every other repository's from the rest.
 fn fake_gh(calls: &str, home: &str) -> String {
     let fixtures = FIXTURES.display();
     format!(
@@ -427,8 +428,7 @@ fn fake_gh(calls: &str, home: &str) -> String {
 fixtures="{fixtures}"
 printf 'gh %s\n' "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" >> "{calls}"
 [ "${{GH_TOKEN:-}}" = "{FAKE_TOKEN}" ] || {{ echo "no token" >&2; exit 4; }}
-if [ -e "{home}/gh-fail" ]; then echo "HTTP 401: Bad credentials for token $GH_TOKEN" >&2; exit 1; fi
-query=""; closed=""; first=""; search_issues=""
+query=""; closed=""; first=""; search_issues=""; repo=repo
 for argument in "$@"; do
     case "$argument" in
         query=*) query=${{argument#query=}} ;;
@@ -436,7 +436,15 @@ for argument in "$@"; do
         label=ai:first) first=1 ;;
         search/issues) search_issues=1 ;;
     esac
+    case "$argument" in
+        name=api|*repo:example/api\ *) repo=api ;;
+        name=broken|*repo:example/broken\ *) repo=broken ;;
+    esac
 done
+if [ -e "{home}/gh-fail" ] || [ -e "{home}/gh-fail-$repo" ] || [ "$repo" = broken ]; then
+    echo "HTTP 401: Bad credentials for token $GH_TOKEN" >&2; exit 1
+fi
+[ "$repo" = api ] && fixtures="$fixtures/api"
 if [ -n "$search_issues" ]; then
     echo '{{"items": [{{"number": 2490}}]}}'
 elif [[ "$query" == *"issues("* ]]; then
@@ -3707,6 +3715,238 @@ fn projects_show_each_ones_weight_ticks_pause_hold_counts_and_release() {
     assert!(rendered.contains("href=\"#projects\""));
     assert!(rendered.contains("<li><b>#41</b> waits on #39</li>"));
     assert!(rendered.contains("host paused</span>"));
+}
+
+/// The issue numbers of a queue group, each with its project and repository.
+fn tagged_numbers(snapshot: &Value, group: &str) -> Vec<(i64, String, String)> {
+    snapshot["queue"]["groups"][group]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|issue| {
+            (
+                issue["number"].as_i64().unwrap_or_default(),
+                issue["project"].as_str().unwrap_or("-").to_owned(),
+                issue["repo"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn without_a_projects_folder_every_item_carries_the_repository_and_the_page_is_as_it_was() {
+    let Loaded { snapshot, .. } = loaded();
+    let projects = snapshot["queue"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(projects.len(), 1, "{projects:?}");
+    assert_eq!(projects[0]["project"], Value::Null);
+    assert_eq!(projects[0]["repo"], "example/repo");
+    assert_eq!(projects[0]["own"], true);
+    for group in ["claimable", "operator", "other"] {
+        let numbers = tagged_numbers(&snapshot, group);
+        assert!(!numbers.is_empty(), "{group}");
+        assert!(
+            numbers
+                .iter()
+                .all(|(_, project, repo)| project == "-" && repo == "example/repo"),
+            "{numbers:?}"
+        );
+    }
+    for key in ["landings", "pulls"] {
+        for item in snapshot[key].as_array().into_iter().flatten() {
+            assert_eq!(
+                (&item["project"], &item["repo"]),
+                (&Value::Null, &json!("example/repo"))
+            );
+        }
+    }
+    for card in snapshot["flow"]["cards"].as_array().into_iter().flatten() {
+        assert_eq!(card["repo"], "example/repo");
+    }
+    let rendered = page(&snapshot);
+    assert!(rendered.contains(r#"<tr data-project=""><td title="#));
+    assert!(!rendered.contains(r#"data-project="web""#));
+    assert!(!rendered.contains(" projects</span>"));
+    assert!(rendered.contains(r#"<a href="https://github.com/example/repo""#));
+}
+
+#[test]
+fn a_projects_folder_reads_every_projects_github_and_one_failing_keeps_the_rest() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    for (name, env) in [
+        (
+            "web",
+            format!(
+                "HARNESS_STATE={}\nGH_REPO=example/repo\n",
+                harness.state.display()
+            ),
+        ),
+        (
+            "api",
+            "GH_REPO=example/api\nOPERATOR_LABEL=ai:operator\n".to_owned(),
+        ),
+        ("broken", "GH_REPO=example/broken\n".to_owned()),
+    ] {
+        std::fs::create_dir_all(folder.join(name).join("state/locks")).ok();
+        std::fs::write(folder.join(name).join("harness.env"), env).ok();
+    }
+    std::fs::write(folder.join("host.env"), "").ok();
+    // A live claim in api's own state, on api's #42 only: web's claims never hold api's issues.
+    std::fs::write(
+        folder.join("api/state/locks/claim.42"),
+        format!("42 {} 2026-11-26T01:30:00Z\n", std::process::id()),
+    )
+    .ok();
+    let mut config = harness.config();
+    config.usage_settings = vec![(
+        "HARNESS_PROJECTS_DIR".to_owned(),
+        folder.display().to_string(),
+    )];
+    let collector = harness.collector_with(config, pinned());
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+
+    assert_eq!(source_error(&snapshot, "github"), Value::Null);
+    let projects = snapshot["queue"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let summary: Vec<(&str, &str, bool)> = projects
+        .iter()
+        .map(|project| {
+            (
+                project["project"].as_str().unwrap_or_default(),
+                project["repo"].as_str().unwrap_or_default(),
+                project["own"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("api", "example/api", false),
+            ("broken", "example/broken", false),
+            ("web", "example/repo", true),
+        ]
+    );
+    assert_eq!(projects[0]["error"], Value::Null);
+    let broken = projects[1]["error"].as_str().unwrap_or_default();
+    assert!(broken.contains("Bad credentials"), "{broken}");
+    assert!(!broken.contains(FAKE_TOKEN), "{broken}");
+    assert_eq!(projects[2]["error"], Value::Null);
+
+    let api = |number: i64| (number, "api".to_owned(), "example/api".to_owned());
+    assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
+    assert!(tagged_numbers(&snapshot, "operator").contains(&api(2464)));
+    // Only Linux's process table tells the claimant is alive.
+    if cfg!(target_os = "linux") {
+        let claimed = snapshot["queue"]["groups"]["other"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|issue| issue["project"] == "api" && issue["number"] == 42)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            claimed["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("claimed by live pid")),
+            "{claimed}"
+        );
+    } else {
+        assert!(tagged_numbers(&snapshot, "claimable").contains(&api(42)));
+    }
+    let web_operator: Vec<_> = tagged_numbers(&snapshot, "operator")
+        .into_iter()
+        .filter(|(_, project, _)| project == "web")
+        .collect();
+    assert!(!web_operator.is_empty());
+    assert!(
+        web_operator
+            .iter()
+            .all(|(_, _, repo)| repo == "example/repo")
+    );
+    for (group, count) in snapshot["queue"]["counts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let by_project: u64 = projects
+            .iter()
+            .filter_map(|project| project["counts"][group].as_u64())
+            .sum();
+        assert_eq!(count.as_u64(), Some(by_project), "{group}");
+    }
+    let tags = |key: &str| -> Vec<(i64, String)> {
+        snapshot[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                (
+                    item["number"].as_i64().unwrap_or_default(),
+                    item["project"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
+    assert!(tags("landings").contains(&(40, "api".to_owned())));
+    assert!(tags("landings").contains(&(2499, "web".to_owned())));
+    assert!(tags("pulls").contains(&(43, "api".to_owned())));
+    assert!(tags("pulls").contains(&(2512, "web".to_owned())));
+    let cards = snapshot["flow"]["cards"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(!cards.is_empty());
+    assert!(cards.iter().all(|card| card["project"] == "web"));
+
+    let rendered = page(&snapshot);
+    for text in [
+        r#"<tr data-project="api"><td title="feat: page the search results"><span class="sub">api</span> "#,
+        r#"<tr data-project="web"><td title="#,
+        r#"<span class="sub">3 projects</span>"#,
+        "docs: name the &lt;api&gt; limits",
+        r#"data-key="issue-2464" data-project="web""#,
+    ] {
+        assert!(rendered.contains(text), "{text}");
+    }
+    assert!(!rendered.contains("<api>"));
+
+    // api's next read fails: it keeps its last read, with the error, and web's is fresh.
+    std::fs::write(harness.home.join("gh-fail-api"), "").ok();
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+    assert_eq!(source_error(&snapshot, "github"), Value::Null);
+    let api_view = &snapshot["queue"]["projects"][0];
+    assert!(
+        api_view["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Bad credentials"))
+    );
+    assert!(!api_view["fetched_at"].is_null());
+    assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
+
+    // The own project's read failing is the source's failure; the others' reads still land.
+    std::fs::remove_file(harness.home.join("gh-fail-api")).ok();
+    std::fs::write(harness.home.join("gh-fail-repo"), "").ok();
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+    assert!(
+        source_error(&snapshot, "github")
+            .as_str()
+            .is_some_and(|error| error.contains("Bad credentials"))
+    );
+    assert_eq!(snapshot["queue"]["projects"][0]["error"], Value::Null);
+    assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
+    assert!(
+        !tagged_numbers(&snapshot, "operator")
+            .iter()
+            .all(|(_, project, _)| project == "api")
+    );
 }
 
 #[test]

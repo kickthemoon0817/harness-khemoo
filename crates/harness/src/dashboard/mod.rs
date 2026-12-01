@@ -218,6 +218,57 @@ fn parse_build_lock_names(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The labels harness.env's label keys set, the defaults for the rest.
+fn labels_of(values: &HashMap<String, String>, all_issues: &str) -> QueueLabels {
+    let mut labels = QueueLabels {
+        all_issues: all_issues.to_owned(),
+        ..QueueLabels::default()
+    };
+    for (key, field) in LABEL_KEYS {
+        let Some(label) = values.get(key).filter(|label| !label.is_empty()) else {
+            continue;
+        };
+        let slot = match field {
+            "queue" => &mut labels.queue,
+            "wip" => &mut labels.wip,
+            "signoff" => &mut labels.signoff,
+            "operator" => &mut labels.operator,
+            "ready" => &mut labels.ready,
+            "lane" => &mut labels.lane,
+            "first" => &mut labels.first,
+            _ => &mut labels.low,
+        };
+        label.clone_into(slot);
+    }
+    labels
+}
+
+/// A project's repository and labels, read from its harness.env as its own dashboard reads them,
+/// with the environment it gets in the projects folder `dir`: `GH_REPO`, else derived from
+/// `TARGET_REPO`; empty when neither names one.
+fn project_source(
+    harness_home: &Path,
+    dir: &Path,
+    project: &crate::host::Project,
+    all_issues: &str,
+    lookup: Lookup<'_>,
+) -> (String, QueueLabels) {
+    let (instance, folder) = (project.dir.display().to_string(), dir.display().to_string());
+    let environment = |key: &str| match key {
+        "HARNESS_INSTANCE_DIR" => Some(instance.clone()),
+        "HARNESS_PROJECTS_DIR" => Some(folder.clone()),
+        "HOME" => lookup("HOME"),
+        _ => None,
+    };
+    let values = config::read_keys(&env_path(harness_home, &environment), |key| {
+        LABEL_KEYS.iter().any(|(name, _)| *name == key)
+    });
+    (
+        derived_repo(harness_home, &environment),
+        labels_of(&values, all_issues),
+    )
+}
+
 /// The options and the harness.env keys, read into the collector's config and the GitHub token.
 pub struct App {
     pub config: Config,
@@ -323,27 +374,7 @@ impl App {
         if !fleet_config.is_empty() {
             fleet_environment.push(("FLEET_CONFIG".to_owned(), fleet_config));
         }
-        let mut labels = QueueLabels {
-            all_issues: args.all_label.clone(),
-            ..QueueLabels::default()
-        };
-        for (key, field) in LABEL_KEYS {
-            let label = value(key);
-            if label.is_empty() {
-                continue;
-            }
-            let slot = match field {
-                "queue" => &mut labels.queue,
-                "wip" => &mut labels.wip,
-                "signoff" => &mut labels.signoff,
-                "operator" => &mut labels.operator,
-                "ready" => &mut labels.ready,
-                "lane" => &mut labels.lane,
-                "first" => &mut labels.first,
-                _ => &mut labels.low,
-            };
-            label.clone_into(slot);
-        }
+        let mut labels = labels_of(&values, &args.all_label);
         if let Some(queue_label) = args.queue_label.clone().filter(|label| !label.is_empty()) {
             labels.queue = queue_label;
         }

@@ -1259,7 +1259,19 @@ With `HARNESS_PROJECTS_DIR` set, its live ticks are the host's, every project's,
 panel lists each project of the folder: its live work ticks against its weight, its pause and
 hold, its claimable count as its allocator last logged it, and its issue release's last decision
 (the issues queued, implementing of the cap, and each held issue with why), which the release
-keeps in `$HARNESS_STATE/release/last.json` at each firing. The Jobs panel lists this host's job
+keeps in `$HARNESS_STATE/release/last.json` at each firing. With `HARNESS_PROJECTS_DIR` set, the
+dashboard also reads every project's GitHub, each with the repository and labels its own
+`harness.env` names (`GH_REPO`, else derived from `TARGET_REPO`) through the dashboard's own `gh`
+and token, the same queries a single instance makes; its own project keeps the options it was
+started with. A project's queue is grouped by its labels against the claims and live ticks of its
+own state. A project whose read fails keeps its last read with its error, and the others' reads
+are kept; only its own project's failure fails the GitHub source. Every issue of
+`queue.groups`, every landing, PR and flow card carries its `project` (null without a projects
+folder) and `repo`; `queue.groups`, `queue.counts`, `queue.claimable_count`, `landings` and
+`pulls` hold every project's, and `queue.projects` lists each project's repository, labels,
+counts, read time and error. The flow board, `harness.waiting_count` and the ticks stay the own
+project's. On the page each such row and card carries `data-project`, and with more than one
+project its number shows after the project's name. The Jobs panel lists this host's job
 files (`$HARNESS_STATE/jobs`), never their cancel tokens, queued, running and recent, each with
 its exit, wait and run once fleet reports them. A snapshot key appears only with its source:
 `projects`, `fleet_leases` and `jobs` with theirs, `release` once the release has fired, `hold`
