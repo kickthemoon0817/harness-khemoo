@@ -32,6 +32,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# The shell expands no ~ after --home=.
+case $home in "~"/*) home=$HOME/${home#"~/"} ;; esac
 case $home in /*) ;; *) home=$PWD/$home ;; esac
 home=${home%/}
 inst=$home/harness
@@ -209,18 +211,24 @@ unit_path() {
     else echo "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT"; fi
 }
 
+# Loaded, set to start at login, and running now.
 loaded() {
-    if [ "$os" = Darwin ]; then launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+    if [ "$os" = Darwin ]; then launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -q 'state = running'
     else systemctl --user is-enabled --quiet "$UNIT" && systemctl --user is-active --quiet "$UNIT"; fi
 }
 
+# Unloads first, so a service file written since the last load is the one that runs.
 load() {
-    if [ "$os" = Darwin ]; then launchctl bootstrap "gui/$(id -u)" "$1"
-    else systemctl --user daemon-reload && systemctl --user enable --now "$UNIT"; fi
+    if [ "$os" = Darwin ]; then
+        launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+        launchctl bootstrap "gui/$(id -u)" "$1"
+    else
+        systemctl --user daemon-reload && systemctl --user enable "$UNIT" && systemctl --user restart "$UNIT"
+    fi
 }
 
 fleetd_service() {
-    local bin unit want
+    local bin unit want wrote=""
     case $os in
         Darwin | Linux) ;;
         *) item missing "fleetd service" "install.sh writes one on macOS and Linux only; docs/INSTALL.md covers Windows" hard; return ;;
@@ -243,8 +251,9 @@ fleetd_service() {
         mkdir -p "$(dirname "$unit")" "$inst/state/logs"
         ( set -C; printf '%s\n' "$want" > "$unit" ) || { bad=1; return; }
         say wrote "$unit"
+        wrote=1
     fi
-    if loaded; then item ok "fleetd service loaded"
+    if [ -z "$wrote" ] && loaded; then item ok "fleetd service loaded"
     elif [ -n "$check" ]; then item missing "fleetd service loaded" "install.sh --fleetd"
     elif load "$unit" >/dev/null; then say loaded "$unit"
     else item missing "fleetd service loaded" "loading $unit failed" hard

@@ -41,7 +41,8 @@ cat > "$fake/launchctl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE_LOG/launchctl"
 case $1 in
-    print) [ -e "$FAKE_LOG/launchd.loaded" ] ;;
+    print) [ -e "$FAKE_LOG/launchd.loaded" ] && echo "	state = running" ;;
+    bootout) [ -e "$FAKE_LOG/launchd.loaded" ] && rm "$FAKE_LOG/launchd.loaded" ;;
     bootstrap) touch "$FAKE_LOG/launchd.loaded" ;;
 esac
 EOF
@@ -50,7 +51,7 @@ cat > "$fake/systemctl" <<'EOF'
 echo "$*" >> "$FAKE_LOG/systemctl"
 case "$2" in
     is-enabled | is-active) [ -e "$FAKE_LOG/systemd.loaded" ] ;;
-    enable) touch "$FAKE_LOG/systemd.loaded" ;;
+    restart) touch "$FAKE_LOG/systemd.loaded" ;;
 esac
 EOF
 cat > "$R/target/release/fleetd" <<'EOF'
@@ -173,6 +174,9 @@ check "launchctl bootstraps it in the user's domain" 'grep -qxF "bootstrap gui/$
 check "its log directory exists" '[ -d "$I/state/logs" ]'
 run FAKE_UNAME=Darwin -- --fleetd
 check "a second --fleetd loads nothing again" '[ "$(grep -c bootstrap "$L/launchctl")" = 1 ] && grep -q "^ok       fleetd service loaded" <<<"$out"'
+rm "$plist"
+run FAKE_UNAME=Darwin -- --fleetd
+check "a rewritten plist is loaded again" '[ "$rc" -eq 0 ] && [ -f "$plist" ] && [ "$(grep -c bootout "$L/launchctl")" = 2 ] && [ "$(grep -c bootstrap "$L/launchctl")" = 2 ]'
 run FAKE_UNAME=Darwin HARNESS_INSTANCE_DIR="$I" -- --check --fleetd
 check "--check --fleetd passes on macOS" '[ "$rc" -eq 0 ]'
 echo "<!-- mine -->" >> "$plist"
@@ -187,15 +191,20 @@ check "the unit runs fleetd on the instance's config" \
     'grep -qxF "ExecStart=\"$R/target/release/fleetd\" --config \"$I/fleetd.toml\"" "$unit"'
 check "the unit sets HARNESS_INSTANCE_DIR" 'grep -qxF "Environment=\"HARNESS_INSTANCE_DIR=$I\"" "$unit"'
 check "systemctl enables it for the user only" \
-    'grep -qxF -- "--user daemon-reload" "$L/systemctl" && grep -qxF -- "--user enable --now harness-fleetd.service" "$L/systemctl" && ! grep -qv -- "^--user " "$L/systemctl"'
+    'grep -qxF -- "--user daemon-reload" "$L/systemctl" && grep -qxF -- "--user enable harness-fleetd.service" "$L/systemctl" && grep -qxF -- "--user restart harness-fleetd.service" "$L/systemctl" && ! grep -qv -- "^--user " "$L/systemctl"'
 run FAKE_UNAME=Linux -- --fleetd
-check "a second --fleetd enables nothing again" '[ "$(grep -c "enable --now" "$L/systemctl")" = 1 ]'
+check "a second --fleetd restarts nothing" '[ "$(grep -c restart "$L/systemctl")" = 1 ]'
+rm "$unit"
+run FAKE_UNAME=Linux -- --fleetd
+check "a rewritten unit is reloaded and restarted" '[ "$rc" -eq 0 ] && [ "$(grep -c daemon-reload "$L/systemctl")" = 2 ] && [ "$(grep -c restart "$L/systemctl")" = 2 ]'
 run FAKE_UNAME=Linux HARNESS_INSTANCE_DIR="$I" -- --check --fleetd
 check "--check --fleetd passes on Linux" '[ "$rc" -eq 0 ]'
 
 # Boundaries.
 run -- --home "$T/a b"
 check "a home with a space is refused" '[ "$rc" -eq 2 ] && [ ! -e "$T/a b" ]'
+run -- --home=~/tilde --check
+check "--home=~/x is under HOME" 'grep -q "^missing  $H/tilde\$" <<<"$out"'
 run -- --bogus
 check "an unknown flag is refused" '[ "$rc" -eq 2 ]'
 
