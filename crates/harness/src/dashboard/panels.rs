@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::render::{
     agent_mark, clock, duration, e, escape, freshness_pill, issue_link, lines, list, model_order,
-    percent, pill, reset_text, s, sample_time, t, truthy,
+    percent, pill, reset_text, s, sample_time, sign_in_ends, t, truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -416,6 +416,14 @@ pub fn seats_panel(snapshot: &Value) -> String {
             "unknown" => pill("idle", "unknown"),
             _ => r#"<span class="sub">-</span>"#.to_owned(),
         };
+        // When the seat's sign-in ends is the account check's, read when the accounts source is on.
+        let ends = list(&snapshot["accounts"]["accounts"])
+            .iter()
+            .find(|account| {
+                account["agent"] == seat["agent"] && account["account"] == seat["account"]
+            })
+            .and_then(sign_in_ends);
+        let sign_in = lines([sign_in].into_iter().chain(ends));
         let mut limits = Vec::new();
         if !seat["share"].is_null() {
             limits.push(format!("share {}", e(&seat["share"])));
@@ -477,7 +485,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
         format!(
             concat!(
                 r#"<table><colgroup><col style="width:18%"><col style="width:120px"><col style="width:190px">"#,
-                r#"<col><col style="width:110px"><col style="width:130px"></colgroup>"#,
+                r#"<col><col style="width:200px"><col style="width:130px"></colgroup>"#,
                 "<tr><th>Seat</th><th>Running</th><th>Host limits</th><th>Usage windows</th>",
                 "<th>Sign-in</th><th>Reading</th></tr>{}</table>"
             ),
@@ -898,6 +906,19 @@ mod tests {
         assert!(
             seats_panel(&json!({"usage": {"available": false, "error": "no TICK_MODELS"}}))
                 .contains("usage unknown: no TICK_MODELS")
+        );
+
+        let mut snapshot = seats_snapshot("work");
+        snapshot["accounts"] = json!({"accounts": [
+            {"agent": "claude", "account": "work", "sign_in_days_left": 1,
+             "sign_in": {"state": "signed_in", "expires_at": "2026-12-25T10:40:00Z"}},
+            {"agent": "claude", "account": "home", "sign_in_days_left": 30,
+             "sign_in": {"state": "signed_in", "expires_at": "2027-01-30T10:40:00Z"}}]});
+        let panel = seats_panel(&snapshot);
+        assert!(panel.contains("ends 12-25 10:40Z, under 3 days"), "{panel}");
+        assert!(
+            !panel.contains("01-30"),
+            "another account's sign-in: {panel}"
         );
     }
 

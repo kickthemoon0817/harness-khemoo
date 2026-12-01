@@ -2239,6 +2239,17 @@ fn supervisor_panel(snapshot: &Value) -> String {
     )
 }
 
+/// When an account's sign-in ends, warning under 3 days and critical once it has; none when that is
+/// not known.
+pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
+    let ends = clock(&account["sign_in"]["expires_at"], false);
+    Some(match account["sign_in_days_left"].as_i64()? {
+        days if days < 0 => pill("critical", &format!("ended {ends}")),
+        days if days < 3 => pill("warning", &format!("ends {ends}, under 3 days")),
+        _ => format!(r#"<span class="sub">ends {}</span>"#, escape(&ends)),
+    })
+}
+
 /// Each account folder: its sign-in as last checked, when that ends, with a warning under 3 days,
 /// and the ticks its usage allows.
 fn accounts_panel(snapshot: &Value) -> String {
@@ -2257,13 +2268,8 @@ fn accounts_panel(snapshot: &Value) -> String {
                 "unknown" => pill("idle", "unknown"),
                 _ => pill("idle", "not checked yet"),
             };
-            let ends = clock(&sign_in["expires_at"], false);
-            let ends = match account["sign_in_days_left"].as_i64() {
-                Some(days) if days < 0 => pill("critical", &format!("ended {ends}")),
-                Some(days) if days < 3 => pill("warning", &format!("ends {ends}, under 3 days")),
-                Some(_) => format!(r#"<span class="sub">ends {}</span>"#, escape(&ends)),
-                None => r#"<span class="sub">-</span>"#.to_owned(),
-            };
+            let ends = sign_in_ends(account)
+                .unwrap_or_else(|| r#"<span class="sub">-</span>"#.to_owned());
             let key = match account["account"].as_str() {
                 Some(name) => format!("{}@{name}", s(&account["agent"])),
                 None => s(&account["agent"]).to_owned(),
