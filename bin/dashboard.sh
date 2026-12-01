@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts `harness dashboard` detached on 127.0.0.1 and prints its URL, which carries this start's access token.
 #   dashboard.sh [harness dashboard options]   start it, or print the URL of the one already running
+#   dashboard.sh open [options]           the same, then open the page in the default browser
 #   dashboard.sh status                   print its pid and URL (exit 1 when it is not running)
 #   dashboard.sh stop                     stop it
 # HARNESS_HOME names the harness it reads (default: this script's repo), DASHBOARD_PORT its port (8787,
@@ -39,6 +40,24 @@ running_pid() {
 }
 running_url() { cat "$URLFILE" 2>/dev/null || echo "http://127.0.0.1:$(awk '{print $2}' "$PIDFILE")/ (URL file missing)"; }
 
+# The opener gets a private page that forwards the browser to the URL, not the URL itself: another
+# user can read a process's arguments, and the URL carries the token. Linux's `open` is not a
+# browser opener; WSL reports linux and opens through wslview.
+open_page() {
+  local page="$DATA/open.html" opener
+  case ${HARNESS_OS:-} in
+    macos) opener=open ;;
+    *) opener=$(command -v xdg-open || command -v wslview) ;;
+  esac
+  [ -n "$opener" ] || { echo "dashboard.sh: no xdg-open or wslview to open the page with; open the URL above" >&2; return 1; }
+  printf '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=%s">\n' \
+    "$(cat "$URLFILE")" > "$page" || return 1
+  "$opener" "$page" > /dev/null 2>&1
+}
+
+opening=""
+[ "${1:-}" = open ] && { opening=1; shift; }
+
 case "${1:-}" in
   status)
     if p=$(running_pid); then echo "running pid $p $(running_url)"; exit 0; fi
@@ -63,7 +82,11 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     --port=*) PORT="${args[$i]#--port=}" ;;
   esac
 done
-if p=$(running_pid); then echo "already running (pid $p): $(running_url)"; exit 0; fi
+if p=$(running_pid); then
+  echo "already running (pid $p): $(running_url)"
+  [ -z "$opening" ] || open_page
+  exit
+fi
 mkdir -p "$DATA" || exit 1
 # The pid and URL files hold the access token: never write them where another user could.
 [ ! -L "$DATA" ] && [ -d "$DATA" ] && [ -O "$DATA" ] || { echo "dashboard.sh: $DATA is not a directory of this user's" >&2; exit 1; }
@@ -82,7 +105,9 @@ for _ in $(seq 1 150); do
       curl -qsf --config - --max-time 2 > /dev/null 2>&1; then
     bound="${url#http://127.0.0.1:}"
     echo "$pid ${bound%%/*}" > "$PIDFILE"
-    cat "$URLFILE"; exit 0
+    cat "$URLFILE"
+    [ -z "$opening" ] || open_page
+    exit
   fi
   kill -0 "$pid" 2>/dev/null || break
   sleep 0.2

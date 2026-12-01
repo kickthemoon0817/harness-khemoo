@@ -101,8 +101,9 @@ an access token. It opens on an overview of the headline figures and what needs 
 with views for running ticks, the queue, projects, seats, devices, leases, jobs, records, accounts,
 the supervisor, the flow board and the logs; the instance's devices, run queues and build locks
 show when `harness.env` configures them.
-`bin/dashboard.sh status` prints the URL again, `bin/dashboard.sh stop` stops it, and
-`harness dashboard --help` lists the options.
+`bin/dashboard.sh open` does the same and opens the page in the default browser (`open` on macOS,
+`xdg-open` on Linux, `wslview` on WSL), `bin/dashboard.sh status` prints the URL again,
+`bin/dashboard.sh stop` stops it, and `harness dashboard --help` lists the options.
 
 ## Fleet
 
