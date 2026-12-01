@@ -23,11 +23,12 @@ metacharacters works; pass it to `bin/install.sh --home`. With the settings outs
 holds only code: `git pull` upgrades it, and nothing private can be committed from it by mistake.
 Both folders are mode 700.
 
-`bin/install.sh` writes two lines into the `harness.env` it creates, so the file fits this layout:
+`bin/install.sh` changes three lines of the `harness.env` it creates, so the file fits this layout:
 
 - `: "${HARNESS_HOME:=<checkout>}"`, since the template otherwise takes the folder above its own
   as the checkout;
-- `HARNESS_STATE=<home>/harness/state`, since state otherwise lives in `<checkout>/state`.
+- `HARNESS_STATE=<home>/harness/state`, since state otherwise lives in `<checkout>/state`;
+- `# AGENT_ACCOUNTS_DIR=<home>/agents`, still commented out: accounts stay off until you turn them on.
 
 ### Every entry point needs `HARNESS_INSTANCE_DIR`
 
@@ -108,8 +109,8 @@ Expect two lines, each starting `drwx------`.
 
 ### 4. Export `HARNESS_INSTANCE_DIR`
 
-Add the line `install.sh` printed to the shell profile (`~/.zshrc` for zsh, `~/.bashrc` for bash),
-then open a new shell:
+Add the line `install.sh` printed to the shell profile (`~/.zshrc` for zsh; for bash,
+`~/.bash_profile` on macOS and `~/.bashrc` on Linux), then open a new shell:
 
 ```bash
 echo 'export HARNESS_INSTANCE_DIR="$HOME/.khemoo/harness"' >> ~/.zshrc
@@ -207,12 +208,12 @@ PATH to the agents it starts):
 | | macOS | Linux |
 |---|---|---|
 | file | `~/Library/LaunchAgents/harness.fleetd.plist` | `~/.config/systemd/user/harness-fleetd.service` |
-| loaded with | `launchctl bootstrap gui/<uid>` | `systemctl --user enable --now` |
+| loaded with | `launchctl bootstrap gui/<uid>` | `systemctl --user enable`, then `restart` |
 | log | `$HARNESS_INSTANCE_DIR/state/logs/fleetd.log` | `journalctl --user -u harness-fleetd` |
 | stop and unload | `launchctl bootout gui/$(id -u)/harness.fleetd` | `systemctl --user disable --now harness-fleetd` |
 
 An existing service file is never overwritten: `install.sh` names it `wrong` when it differs from
-what it would write. Remove the file and run `--fleetd` again to have it rewritten.
+what it would write. Remove the file and run `--fleetd` again to have it rewritten and reloaded.
 
 Verify, on macOS:
 
@@ -228,7 +229,9 @@ systemctl --user is-active harness-fleetd
 
 Expect `active`. A systemd user service stops when your last session ends unless lingering is on:
 `loginctl enable-linger "$USER"`, verified by `loginctl show-user "$USER" -p Linger` printing
-`Linger=yes`.
+`Linger=yes`. A macOS LaunchAgent runs in your login session: it starts when you log in at the
+Mac, not at boot, and `launchctl bootstrap gui/<uid>` fails over ssh with no one logged in. A Mac
+that must run fleetd unattended logs in automatically.
 
 #### A Windows device
 
@@ -359,7 +362,10 @@ running ticks finish their claims ([OPERATIONS.md](OPERATIONS.md#starting-and-st
 
 An agent installing the harness follows these items in order, from the checkout's root. Each item
 is a command to run, a command that checks it, and the result to expect. When a check gives
-anything else, stop and report the item's number and the output to the operator.
+anything else, stop and report the item's number and the output to the operator. Run every item
+in one shell session, so the export of item 6 reaches the items after it; where each command gets
+a fresh shell, start each command from item 6 on with
+`export HARNESS_INSTANCE_DIR="$HOME/.khemoo/harness";`.
 
 **Never, without the operator:**
 
@@ -379,10 +385,10 @@ write `$HOME/.khemoo`; with another home, use it wherever that path appears.
 Check:
 
 ```bash
-command -v git gh jq cargo >/dev/null; echo $?
+for t in git gh jq cargo; do command -v "$t" >/dev/null || echo "$t"; done
 ```
 
-Expect: `0`
+Expect: no output
 
 ### 2. gh sign-in
 
@@ -442,7 +448,7 @@ Run:
 
 ```bash
 line='export HARNESS_INSTANCE_DIR="$HOME/.khemoo/harness"'
-p=~/.bashrc; [ "$(basename "$SHELL")" = zsh ] && p=~/.zshrc
+p=~/.bashrc; [ "$(uname -s)" = Darwin ] && p=~/.bash_profile; [ "$(basename "$SHELL")" = zsh ] && p=~/.zshrc
 grep -qxF "$line" "$p" || echo "$line" >> "$p"
 export HARNESS_INSTANCE_DIR="$HOME/.khemoo/harness"
 ```
