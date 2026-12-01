@@ -59,6 +59,7 @@ cron runs with no instance at all.
 | jq | the scripts and the tests | `jq --version` | `jq-1.…` |
 | Rust, or a release binary | building `harness`, `fleet`, `fleetd` | `cargo --version` | `cargo 1.…`; `rust-toolchain.toml` pins the version, and rustup fetches it on the first build |
 | bash 4 or later, first on PATH | the tick launcher | `bash -c 'echo "${BASH_VERSINFO[0]}"'` | `4` or higher |
+| each agent CLI `TICK_MODELS` names: `claude`, `codex` or `agy`, signed in | the ticks themselves | `command -v claude` | its path, such as `/Users/you/.local/bin/claude`; its directory must also be on `HARNESS_PATH` (step 5) |
 | docker, if the instance's builds use it | the instance's own scripts | `docker info >/dev/null; echo $?` | `0` |
 
 On macOS, `/bin/bash` is 3.2: `brew install bash git gh jq`, and keep Homebrew's `bin` before
@@ -133,6 +134,9 @@ after a colon. Expect only `ok` lines, then `0`.
 - `WORKTREE_ROOT`: where ticks create their worktrees, outside that checkout;
 - `GH_REPO`, when the origin of `TARGET_REPO` does not name the repository;
 - `TICK_MODELS`: the agents and models, best first;
+- `HARNESS_PATH`, the PATH ticks run on, which cron does not give them: it must hold the directory
+  of each agent CLI (`dirname "$(command -v claude)"` prints it), or `AGENT_BIN_<agent>` names
+  the CLI's absolute path;
 - on macOS, `HARNESS_PATH` with Homebrew's `bin` before `/usr/bin`, such as
   `HARNESS_PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`. Runners re-run
   `bin/tick.sh` on this PATH, and a runner that finds bash 3.2 runs nothing.
@@ -486,7 +490,19 @@ PATH=$(target/release/harness config | awk '$1 == "HARNESS_PATH" {print $3}') ba
 
 Expect: a number of 4 or more
 
-### 9. The mission
+### 9. Agent CLIs on HARNESS_PATH
+
+Run: In harness.env, make `HARNESS_PATH` hold the directory of each agent CLI that `TICK_MODELS` names (`dirname "$(command -v claude)"` prints it for claude), or set `AGENT_BIN_<agent>` to the CLI's absolute path.
+
+Check:
+
+```bash
+bin/tick.sh check | grep -c '^missing: an executable AGENT_BIN_'
+```
+
+Expect: `0`
+
+### 10. The mission
 
 Run: Write the operator's text to `$HARNESS_INSTANCE_DIR/prompts/tick.md`.
 
@@ -498,7 +514,7 @@ cmp -s templates/instance/prompts/tick.md "$HARNESS_INSTANCE_DIR/prompts/tick.md
 
 Expect: `1`
 
-### 10. fleetd.toml, fleetd hosts only
+### 11. fleetd.toml, fleetd hosts only
 
 Run: In `$HARNESS_INSTANCE_DIR/fleetd.toml`, set `device = "<name>"`, and delete the template's `[adapters.*]` tables unless the operator gave their paths.
 
@@ -510,7 +526,7 @@ target/release/fleetd --check --config "$HARNESS_INSTANCE_DIR/fleetd.toml" >/dev
 
 Expect: `0`
 
-### 11. fleetd service, fleetd hosts only
+### 12. fleetd service, fleetd hosts only
 
 Run:
 
@@ -526,7 +542,7 @@ bin/install.sh --home "$HOME/.khemoo" --check --fleetd | grep -vc '^ok '
 
 Expect: `0`
 
-### 12. fleet.toml, fleetd hosts only
+### 13. fleet.toml, fleetd hosts only
 
 Run: In `$HARNESS_INSTANCE_DIR/fleet.toml`, keep `[devices.here]` and delete `[tls]`, `[devices.dev-a]` and `[devices.dev-b]`.
 
@@ -538,7 +554,7 @@ target/release/fleet status --json | jq -r '.devices[] | "\(.name) \(.ok)"'
 
 Expect: `here true`
 
-### 13. Dashboard sources, fleetd hosts only
+### 14. Dashboard sources, fleetd hosts only
 
 Run: In harness.env, set `FLEET_STATUS_CMD`, `FLEET_LEASES_CMD` and `FLEET_RECORDS_CMD` to the values in Part 1, step 9.
 
@@ -550,7 +566,7 @@ target/release/harness config | awk '$1 ~ /^FLEET_(STATUS|LEASES|RECORDS)_CMD$/ 
 
 Expect: three lines, in any order: `FLEET_STATUS_CMD harness.env set`, `FLEET_LEASES_CMD harness.env set`, `FLEET_RECORDS_CMD harness.env set`
 
-### 14. Dashboard
+### 15. Dashboard
 
 Run:
 
@@ -566,7 +582,7 @@ bin/dashboard.sh status >/dev/null; echo $?
 
 Expect: `0`
 
-### 15. Fleet panels, fleetd hosts only
+### 16. Fleet panels, fleetd hosts only
 
 Check:
 
@@ -576,7 +592,7 @@ target/release/harness dashboard --once --data-dir "$(mktemp -d)" | jq -r '.flee
 
 Expect: `here`
 
-### 16. Instance
+### 17. Instance
 
 Check:
 
@@ -586,7 +602,7 @@ bin/tick.sh check | tail -1
 
 Expect: `instance complete`
 
-### 17. Stop here
+### 18. Stop here
 
 Run: Report to the operator that the install is done, and that the labels (Part 1, step 5) and the schedule (Part 1, step 11) are theirs to take.
 
