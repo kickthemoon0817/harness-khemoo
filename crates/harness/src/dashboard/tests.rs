@@ -4068,6 +4068,20 @@ fn a_slot_retrying_after_a_failed_attempt_or_running_a_tick_is_no_failed_tick() 
 }
 
 #[test]
+fn the_queue_offers_a_project_filter_only_over_several_projects() {
+    let mut mock: Value = serde_json::from_str(&fixture_text("mock.json")).expect("the mock reads");
+    let filter = r#"<nav class="filter" data-keep aria-label="Project" hidden></nav>"#;
+    let page = render::render(&mock, 30, "");
+    assert!(page.contains(filter));
+    assert!(page.contains(r#"data-project="web""#) && page.contains(r#"data-project="api""#));
+    mock["queue"]["projects"]
+        .as_array_mut()
+        .expect("projects")
+        .truncate(1);
+    assert!(!render::render(&mock, 30, "").contains(filter));
+}
+
+#[test]
 fn a_snapshot_file_is_served_as_of_now_and_a_broken_one_keeps_the_last_page() {
     let served = serve(FixtureHarness::new());
     let port = served.port;

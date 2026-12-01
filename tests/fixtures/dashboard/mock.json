@@ -1183,7 +1183,9 @@
    "mergedAt": "2026-11-29T10:24:00Z",
    "number": 2496,
    "title": "docs: add the reading of the offers",
-   "url": "https://github.com/example/repo/pull/2496"
+   "url": "https://github.com/example/repo/pull/2496",
+   "project": "web",
+   "repo": "example/web"
   },
   {
    "author": {
@@ -1193,7 +1195,9 @@
    "mergedAt": "2026-11-29T10:20:00Z",
    "number": 2499,
    "title": "test: refresh the device record",
-   "url": "https://github.com/example/repo/pull/2499"
+   "url": "https://github.com/example/repo/pull/2499",
+   "project": "api",
+   "repo": "example/api"
   }
  ],
  "leases": {
@@ -1790,7 +1794,9 @@
      "tick_pid": null,
      "title": "fix: a free body on material holds only near a node plane",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2495"
+     "url": "https://github.com/example/repo/issues/2495",
+     "project": "web",
+     "repo": "example/web"
     },
     {
      "comment_count": 0,
@@ -1807,7 +1813,9 @@
      "tick_pid": null,
      "title": "test: a claim held by a live helper",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2501"
+     "url": "https://github.com/example/repo/issues/2501",
+     "project": "api",
+     "repo": "example/api"
     },
     {
      "comment_count": 0,
@@ -1825,7 +1833,9 @@
      "tick_pid": null,
      "title": "fix: escape issue titles in the flow cards",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2502"
+     "url": "https://github.com/example/repo/issues/2502",
+     "project": "web",
+     "repo": "example/web"
     },
     {
      "comment_count": 0,
@@ -1842,7 +1852,9 @@
      "tick_pid": null,
      "title": "feat: show each substep's residual in the solver log",
      "updated_at": "2026-11-29T09:05:00Z",
-     "url": "https://github.com/example/repo/issues/2505"
+     "url": "https://github.com/example/repo/issues/2505",
+     "project": "api",
+     "repo": "example/api"
     },
     {
      "comment_count": 2,
@@ -1860,7 +1872,9 @@
      "tick_pid": null,
      "title": "test: cover a rest state restored after a crash",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2506"
+     "url": "https://github.com/example/repo/issues/2506",
+     "project": "web",
+     "repo": "example/web"
     }
    ],
    "held": [
@@ -1880,7 +1894,9 @@
      "tick_pid": null,
      "title": "chore: tidy the low-priority probe names",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2503"
+     "url": "https://github.com/example/repo/issues/2503",
+     "project": "web",
+     "repo": "example/web"
     },
     {
      "comment_count": 1,
@@ -1898,7 +1914,9 @@
      "tick_pid": null,
      "title": "design: a new round on the face law",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2504"
+     "url": "https://github.com/example/repo/issues/2504",
+     "project": "api",
+     "repo": "example/api"
     }
    ],
    "operator": [
@@ -1919,7 +1937,9 @@
      "tick_pid": null,
      "title": "perf: pay the host's per-tick bookkeeping per active body",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2467"
+     "url": "https://github.com/example/repo/issues/2467",
+     "project": "web",
+     "repo": "example/web"
     },
     {
      "comment_count": 30,
@@ -1937,7 +1957,9 @@
      "tick_pid": null,
      "title": "app: field lateral law",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2063"
+     "url": "https://github.com/example/repo/issues/2063",
+     "project": "api",
+     "repo": "example/api"
     }
    ],
    "other": [
@@ -1962,7 +1984,9 @@
      "tick_pid": null,
      "title": "feat: let the field beside converted material give",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2388"
+     "url": "https://github.com/example/repo/issues/2388",
+     "project": "web",
+     "repo": "example/web"
     },
     {
      "comment_count": 2,
@@ -1982,7 +2006,9 @@
      "tick_pid": null,
      "title": "gate: state the pre-step budget",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/1240"
+     "url": "https://github.com/example/repo/issues/1240",
+     "project": "api",
+     "repo": "example/api"
     }
    ],
    "running": [
@@ -2002,7 +2028,9 @@
      "tick_pid": 51234,
      "title": "perf: run this material at two substeps",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2490"
+     "url": "https://github.com/example/repo/issues/2490",
+     "project": "web",
+     "repo": "example/web"
     },
     {
      "comment_count": 12,
@@ -2021,7 +2049,9 @@
      "tick_pid": 51877,
      "title": "feat: give each region of material a persistent rest state",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2464"
+     "url": "https://github.com/example/repo/issues/2464",
+     "project": "api",
+     "repo": "example/api"
     },
     {
      "comment_count": 6,
@@ -2039,7 +2069,9 @@
      "tick_pid": 52410,
      "title": "docs: describe the rest-state file format",
      "updated_at": "2026-11-29T10:36:00Z",
-     "url": "https://github.com/example/repo/issues/2486"
+     "url": "https://github.com/example/repo/issues/2486",
+     "project": "web",
+     "repo": "example/web"
     }
    ],
    "signoff": [
@@ -2059,10 +2091,67 @@
      "tick_pid": null,
      "title": "fix: stop the crate creeping",
      "updated_at": "2026-11-29T10:00:00Z",
-     "url": "https://github.com/example/repo/issues/2200"
+     "url": "https://github.com/example/repo/issues/2200",
+     "project": "web",
+     "repo": "example/web"
     }
    ]
-  }
+  },
+  "projects": [
+   {
+    "project": "web",
+    "repo": "example/web",
+    "own": true,
+    "labels": {
+     "all_issues": "ai",
+     "first": "ai:first",
+     "lane": "ai:lane",
+     "low": "ai:low",
+     "operator": "ai:operator",
+     "queue": "ai:plan",
+     "ready": "ai:ready",
+     "signoff": "ai:signoff",
+     "wip": "ai:wip"
+    },
+    "counts": {
+     "claimable": 3,
+     "held": 1,
+     "operator": 1,
+     "other": 1,
+     "running": 2,
+     "signoff": 1
+    },
+    "fetched_at": "2026-11-29T10:40:00Z",
+    "age_s": 0,
+    "error": null
+   },
+   {
+    "project": "api",
+    "repo": "example/api",
+    "own": false,
+    "labels": {
+     "all_issues": "ai",
+     "first": "ai:first",
+     "lane": "ai:lane",
+     "low": "ai:low",
+     "operator": "ai:operator",
+     "queue": "ai:plan",
+     "ready": "ai:ready",
+     "signoff": "ai:signoff",
+     "wip": "ai:wip"
+    },
+    "counts": {
+     "claimable": 2,
+     "held": 1,
+     "operator": 1,
+     "other": 1,
+     "running": 1
+    },
+    "fetched_at": "2026-11-29T10:40:00Z",
+    "age_s": 0,
+    "error": null
+   }
+  ]
  },
  "records": {
   "days": [
@@ -2504,7 +2593,9 @@
    "updated_at": "2026-11-29T10:40:00Z",
    "author": "ci",
    "review": "APPROVED",
-   "checks": "SUCCESS"
+   "checks": "SUCCESS",
+   "project": "web",
+   "repo": "example/web"
   },
   {
    "number": 2511,
@@ -2516,7 +2607,9 @@
    "updated_at": "2026-11-29T10:40:00Z",
    "author": "ci",
    "review": null,
-   "checks": "PENDING"
+   "checks": "PENDING",
+   "project": "api",
+   "repo": "example/api"
   },
   {
    "number": 2509,
@@ -2528,7 +2621,9 @@
    "updated_at": "2026-11-29T10:40:00Z",
    "author": "ci",
    "review": "CHANGES_REQUESTED",
-   "checks": "FAILURE"
+   "checks": "FAILURE",
+   "project": "web",
+   "repo": "example/web"
   },
   {
    "number": 2507,
@@ -2540,7 +2635,9 @@
    "updated_at": "2026-11-29T10:40:00Z",
    "author": "contributor",
    "review": "REVIEW_REQUIRED",
-   "checks": null
+   "checks": null,
+   "project": "api",
+   "repo": "example/api"
   }
  ]
 }

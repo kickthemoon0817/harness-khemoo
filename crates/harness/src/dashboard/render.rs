@@ -2002,8 +2002,14 @@ fn queue_section(snapshot: &Value) -> String {
     };
     let github = github_mark("gh-github");
     let repo = repo_name(snapshot);
+    // Filled and shown by the page script from the projects the rows name.
+    let filter = if many {
+        r#"<nav class="filter" data-keep aria-label="Project" hidden></nav>"#
+    } else {
+        ""
+    };
     format!(
-        r#"<section><div class="note lede">{}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        r#"<section><div class="note lede">{}</div>{filter}{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
         lines([format!("{github}Issue queue {repo}"), age]),
         panel("running"),
         panel("claimable"),

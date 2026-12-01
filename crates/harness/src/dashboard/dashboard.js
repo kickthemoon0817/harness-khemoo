@@ -223,6 +223,51 @@
         setAlertsOpen(group, !group.classList.contains("open"));
     });
 
+    // Over several projects, a row of their names narrows the Queue view to one. The choice is kept
+    // per browser and applied by one style rule, which the view's patches leave alone.
+    const projectKey = "harness.dashboard.project";
+    const projectRule = document.head.appendChild(document.createElement("style"));
+
+    function showProject(name) {
+        projectRule.textContent = name
+            ? `#queue [data-project]:not([data-project="${CSS.escape(name)}"]){display:none}` : "";
+        for (const button of document.querySelectorAll(".filter button")) {
+            button.setAttribute("aria-pressed", String(button.value === name));
+        }
+    }
+
+    function fillFilter() {
+        const filter = document.querySelector(".filter");
+        const names = [...new Set([...document.querySelectorAll("#queue [data-project]")]
+            .map(row => row.dataset.project).filter(Boolean))].sort();
+        if (!filter || names.length < 2) {
+            if (filter) filter.hidden = true;
+            showProject("");
+            return;
+        }
+        const choices = ["", ...names];
+        if ([...filter.children].map(button => button.value).join("\n") !== choices.join("\n")) {
+            filter.replaceChildren(...choices.map(name => {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.value = name;
+                button.textContent = name || "All";
+                return button;
+            }));
+        }
+        filter.hidden = false;
+        const kept = localStorage.getItem(projectKey) || "";
+        showProject(names.includes(kept) ? kept : "");
+    }
+
+    document.addEventListener("click", event => {
+        const button = event.target.closest?.(".filter button");
+        if (!button) return;
+        if (button.value) localStorage.setItem(projectKey, button.value);
+        else localStorage.removeItem(projectKey);
+        showProject(button.value);
+    });
+
     // A pinned sidebar stays open with the content laid out beside it; the choice is kept per browser.
     const pin = document.querySelector(".pin");
     const pinKey = "harness.dashboard.sidebar";
@@ -342,6 +387,7 @@
             markScrollers();
             convertClocks();
             foldAlerts();
+            fillFilter();
             if (!document.hidden) {
                 updateAges();
                 timer = setTimeout(poll, interval);
@@ -363,5 +409,6 @@
     fillPin();
     convertClocks();
     foldAlerts();
+    fillFilter();
     if (!document.hidden) timer = setTimeout(poll, interval);
 })();
