@@ -182,6 +182,10 @@ pub struct Args {
     /// Print the data directory this start would use and exit.
     #[arg(long)]
     print_data_dir: bool,
+    /// Serve the snapshot in this JSON file, read again on every refresh, in place of collecting
+    /// one: a fixed page to work on the dashboard's look against.
+    #[arg(long, value_name = "FILE")]
+    snapshot: Option<PathBuf>,
 }
 
 /// The process environment, a variable that is unset or empty reading as none, as the scripts'
@@ -488,7 +492,23 @@ fn run_app(args: &Args) -> Result<(), String> {
         port,
         args.refresh,
         &app.secret_values(),
+        args.snapshot.as_deref(),
     )
+}
+
+/// Publishes the snapshot a file holds, as of now.
+fn publish_file(server: &Server, path: &Path) -> Result<(), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_secs_f64());
+    snapshot["generated_at"] = serde_json::Value::from(text::iso(now));
+    snapshot["generated_epoch"] = serde_json::Value::from(now);
+    server.publish_snapshot(snapshot);
+    Ok(())
 }
 
 /// A listener on 127.0.0.1 only: the dashboard is never reachable from another host.
@@ -517,6 +537,7 @@ fn serve(
     port: u16,
     refresh_s: u64,
     secret_values: &[String],
+    snapshot: Option<&Path>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -542,10 +563,26 @@ fn serve(
         let publisher = Arc::clone(&server);
         #[allow(clippy::cast_precision_loss)]
         let interval = server.refresh_s as f64;
-        collector.start(
-            Some(Box::new(move || publisher.publish_in_place())),
-            interval,
-        )?;
+        match snapshot {
+            Some(path) => {
+                publish_file(&publisher, path)?;
+                let path = path.to_owned();
+                // An edit to the file shows on the next refresh; one that does not read keeps the
+                // last page and says why.
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(publisher.refresh_s));
+                        if let Err(error) = publish_file(&publisher, &path) {
+                            eprintln!("harness dashboard: {error}");
+                        }
+                    }
+                });
+            }
+            None => collector.start(
+                Some(Box::new(move || publisher.publish_in_place())),
+                interval,
+            )?,
+        }
         let url_path = collector.config.data_dir.join(URL_FILE_NAME);
         files::write_private(&url_path, &format!("{}\n", server.url()))
             .map_err(|error| format!("{}: {error}", url_path.display()))?;

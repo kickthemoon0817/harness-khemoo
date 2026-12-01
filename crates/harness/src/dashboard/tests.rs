@@ -18,9 +18,9 @@ use super::github::GitHubClient;
 use super::queue::QueueLabels;
 use super::render;
 use super::server::Server;
-#[cfg(target_os = "linux")]
-use super::testkit::fixture_text;
-use super::testkit::{FIXTURES, FLEET_FIXTURES, TempDir, fleet_fixture_text, write_script};
+use super::testkit::{
+    FIXTURES, FLEET_FIXTURES, TempDir, fixture_text, fleet_fixture_text, write_script,
+};
 use super::{App, Args, ENV_KEYS, env_path};
 
 pub const FAKE_TOKEN: &str = "ghp_FAKEtokenFAKEtokenFAKEtoken0123456789";
@@ -3825,4 +3825,33 @@ fn a_slot_retrying_after_a_failed_attempt_or_running_a_tick_is_no_failed_tick() 
     };
     assert_eq!(slots(&[]), [json!("2")], "a retry runs on slot 1");
     assert!(slots(&[2]).is_empty(), "slot 2 runs a tick again");
+}
+
+#[test]
+fn a_snapshot_file_is_served_as_of_now_and_a_broken_one_keeps_the_last_page() {
+    let served = serve(FixtureHarness::new());
+    let port = served.port;
+    let host = format!("127.0.0.1:{port}");
+    let query = format!("?t={ACCESS_TOKEN}");
+    let directory = TempDir::new();
+    let file = directory.path().join("mock.json");
+    let mut mock: Value = serde_json::from_str(&fixture_text("mock.json")).expect("the mock reads");
+    mock["generated_at"] = json!("2000-01-01T00:00:00Z");
+    std::fs::write(&file, mock.to_string()).ok();
+    super::publish_file(&served.server, &file).expect("publishes");
+    let state: Value =
+        serde_json::from_str(&request(port, &format!("/api/state{query}"), Some(&host), &[]).body)
+            .expect("state JSON");
+    assert_eq!(state["repo"], mock["repo"]);
+    assert_eq!(state["pulls"], mock["pulls"]);
+    assert_ne!(state["generated_at"], "2000-01-01T00:00:00Z");
+    let page = request(port, &format!("/{query}"), Some(&host), &[]).body;
+    assert!(page.contains("Pull requests"));
+
+    std::fs::write(&file, "{ not json").ok();
+    assert!(super::publish_file(&served.server, &file).is_err());
+    let after: Value =
+        serde_json::from_str(&request(port, &format!("/api/state{query}"), Some(&host), &[]).body)
+            .expect("state JSON");
+    assert_eq!(after["pulls"], mock["pulls"]);
 }

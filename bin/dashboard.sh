@@ -2,6 +2,8 @@
 # Starts `harness dashboard` detached on 127.0.0.1 and prints its URL, which carries this start's access token.
 #   dashboard.sh [harness dashboard options]   start it, or print the URL of the one already running
 #   dashboard.sh open [options]           the same, then open the page in the default browser
+#   dashboard.sh mock [status|stop]       open a dashboard of sample data, for work on its look, beside
+#                                         the real one (port 8788)
 #   dashboard.sh status                   print its pid and URL (exit 1 when it is not running)
 #   dashboard.sh stop                     stop it
 # HARNESS_HOME names the harness it reads (default: this script's repo), DASHBOARD_PORT its port (8787,
@@ -23,6 +25,16 @@ platform_load
 # The dashboard resolves the state directory, so this script and the server agree on it.
 DATA="${DASHBOARD_DATA_DIR:-}"
 [ -n "$DATA" ] || DATA=$("$HARNESS_BIN" dashboard --harness-home "$H" --print-data-dir) || exit 1
+# The mock serves the sample snapshot from its own data directory and port, so it runs beside the
+# real dashboard; editing the file changes the page on its next refresh.
+if [ "${1:-}" = mock ]; then
+  shift
+  case "${1:-}" in
+    status | stop) set -- "$1" ;;
+    *) set -- open --snapshot "$H/tests/fixtures/dashboard/mock.json" --refresh 3 "$@" ;;
+  esac
+  DASHBOARD_DATA_DIR="$DATA/mock" DASHBOARD_PORT="${DASHBOARD_PORT:-8788}" exec "$0" "$@"
+fi
 PORT="${DASHBOARD_PORT:-8787}"
 PIDFILE="$DATA/dashboard.pid"
 URLFILE="$DATA/dashboard.url"

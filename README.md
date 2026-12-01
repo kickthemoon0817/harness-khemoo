@@ -104,6 +104,9 @@ show when `harness.env` configures them.
 `bin/dashboard.sh open` does the same and opens the page in the default browser (`open` on macOS,
 `xdg-open` on Linux, `wslview` on WSL), `bin/dashboard.sh status` prints the URL again,
 `bin/dashboard.sh stop` stops it, and `harness dashboard --help` lists the options.
+`bin/dashboard.sh mock` opens a second dashboard on port 8788 that serves the sample snapshot in
+`tests/fixtures/dashboard/mock.json`, every panel filled, for work on the page's look: an edit to the
+file shows within seconds, and `bin/dashboard.sh mock stop` stops it.
 
 ## Fleet
 
