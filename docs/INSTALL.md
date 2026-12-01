@@ -173,10 +173,11 @@ In harness.env, uncomment `AGENT_ACCOUNTS_DIR` (install.sh set it to `<home>/age
 account in `TICK_MODELS` (`claude@work:<model>`), and give a claude account its own
 `USAGE_FETCH_claude_<account>` ([OPERATIONS.md](OPERATIONS.md#accounts)).
 
-Verify:
+Verify (`harness accounts` reads its settings from the environment only, so the subshell exports
+harness.env's keys first):
 
 ```bash
-target/release/harness accounts
+(set -a; . "$HARNESS_INSTANCE_DIR/harness.env"; target/release/harness accounts)
 ```
 
 Expect one line per account folder, signed in.
