@@ -41,35 +41,24 @@ infrastructure live in an instance directory that you own.
 
 ## Quickstart
 
-The launcher (`bin/tick.sh`) runs on Linux and on macOS, and on Windows through WSL. Of the host
-it needs bash 4 or later (on macOS, `brew install bash`) and the `harness` binary, which takes the
-locks, reads a tick's identity and runs its time limits itself. The tools a tick calls are
-`harness` subcommands, which run on Windows too. `harness platform` prints what a host has,
-`harness config` what each setting comes to and where from, and `bin/tick.sh check` refuses a host
-that lacks bash 4 ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platforms)).
+The launcher (`bin/tick.sh`) runs on Linux and on macOS, and on Windows through WSL, with bash 4
+or later (on macOS, `brew install bash`). [`docs/INSTALL.md`](docs/INSTALL.md) is the full install,
+step by step, with a checklist an agent can follow. In short:
 
 ```bash
 git clone <this repo> ~/harness && cd ~/harness
-cargo build --release                   # target/release/harness, and fleet and fleetd
-cp -r templates/instance instance       # gitignored; this is your installation
-mv instance/harness.env.example instance/harness.env
-$EDITOR instance/harness.env            # TARGET_REPO and WORKTREE_ROOT at least
-$EDITOR instance/prompts/tick.md        # the mission: what a tick does in your project
-bin/tick.sh check                       # prints what it resolved; exit 1 names what is missing
-
-gh label create ai     --description "Queued for the autonomous harness"
-gh label create ai:wip --description "Claimed by a running tick"
-
-crontab -e   # */2 * * * * /home/you/harness/bin/tick.sh
+cargo build --release      # target/release/harness, and fleet and fleetd
+bin/install.sh             # settings in $HOME/.khemoo/harness, outside the checkout
+export HARNESS_INSTANCE_DIR="$HOME/.khemoo/harness"   # in the shell profile and on every cron line
+$EDITOR "$HARNESS_INSTANCE_DIR/harness.env"           # TARGET_REPO and WORKTREE_ROOT at least
+$EDITOR "$HARNESS_INSTANCE_DIR/prompts/tick.md"       # the mission: what a tick does in your project
+bin/tick.sh check          # prints what it resolved; exit 1 names what is missing
 ```
 
-Label an issue `ai` and the next firing picks it up. An agent starts nothing until it has a
-fresh usage reading: Claude's usage cache, Codex's session rollouts, or the source
-`USAGE_SOURCE_<agent>` names (see `instance/harness.env`). Pause it with
-`touch state/paused` or by commenting out the cron line. Ticks already running finish their claim.
-
-Optional cron lines: `*/30 * * * * ~/harness/bin/pr-sweep.sh` closes PRs whose issue closed
-elsewhere, and `0 * * * * ~/harness/bin/worktree-gc.sh --apply` removes worktrees whose work is done.
+Then create the `ai` and `ai:wip` labels and add the cron line, as the guide's last steps say.
+Label an issue `ai` and the next firing picks it up. An agent starts nothing until it has a fresh
+usage reading: Claude's usage cache, Codex's session rollouts, or the source
+`USAGE_SOURCE_<agent>` names (see `harness.env`).
 
 ## Core and instance
 
@@ -147,6 +136,7 @@ An instance prompt may narrow these rails, never loosen them.
 
 ## Documentation
 
+- [`docs/INSTALL.md`](docs/INSTALL.md): installing it, for people and for agents
 - [`docs/INSTANCE.md`](docs/INSTANCE.md): the instance interface, hooks, prompt composition, lint rules, dashboard sources
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): why the design has this shape
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md): running it, reading the logs, recovery
