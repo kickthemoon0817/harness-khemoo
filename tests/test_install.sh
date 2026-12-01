@@ -201,8 +201,10 @@ run FAKE_UNAME=Linux HARNESS_INSTANCE_DIR="$I" -- --check --fleetd
 check "--check --fleetd passes on Linux" '[ "$rc" -eq 0 ]'
 
 # Boundaries.
-run -- --home "$T/a b"
-check "a home with a space is refused" '[ "$rc" -eq 2 ] && [ ! -e "$T/a b" ]'
+for bad in "a b" "x;y" "{x,y}" "a\$b"; do
+    run -- --home "$T/$bad"
+    check "a home of $bad is refused" '[ "$rc" -eq 2 ] && [ ! -e "$T/$bad" ] && [ ! -e "$T/x" ] && [ ! -e "$T/y" ]'
+done
 run -- --home=~/tilde --check
 check "--home=~/x is under HOME" 'grep -q "^missing  $H/tilde\$" <<<"$out"'
 run -- --bogus

@@ -38,12 +38,12 @@ case $home in /*) ;; *) home=$PWD/$home ;; esac
 home=${home%/}
 inst=$home/harness
 
-# These paths are written into harness.env, a plist, a systemd unit and a shell line; refusing the
-# characters any of them would need escaped keeps every one of them literal.
+# These paths are written unquoted into the harness.env every script sources, and into a plist, a
+# systemd unit and a shell line; only characters none of them gives a meaning stay literal in all.
 for p in "$home" "$repo"; do
     case $p in
-        *[[:space:]]* | *[\"\'\\\$%\&\<\>\`]*)
-            echo "install.sh: $p holds a space or one of \" ' \\ \$ % & < > \`; choose another path" >&2
+        *[!A-Za-z0-9._/@+-]*)
+            echo "install.sh: $p holds a character outside A-Z a-z 0-9 . _ / @ + -; choose another path" >&2
             exit 2 ;;
     esac
 done
