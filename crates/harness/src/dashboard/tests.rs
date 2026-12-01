@@ -922,7 +922,7 @@ fn page_renders_every_panel_and_escapes() {
         "Waiting for sign-off",
         "#2200",
         "Landings",
-        "Pull requests</span> <span class=\"sub\">4 open</span>",
+        r#"Pull requests</span> <span class="sub"><a href="https://github.com/example/repo" target="_blank" rel="noopener noreferrer">example/repo</a></span> <span class="sub">4 open</span>"#,
         "<span class=\"pill serious\"><i></i>changes requested</span>",
         "<span class=\"pill critical\"><i></i>failing</span>",
         "<span class=\"pill idle\"><i></i>draft</span>",

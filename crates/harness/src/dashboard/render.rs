@@ -169,6 +169,27 @@ pub(super) fn issue_link(number: &Value, url: &Value) -> String {
     reference(number, url, kind)
 }
 
+/// The repository the GitHub panels read, linked to its page: `OWNER/NAME` on github.com,
+/// `HOST/OWNER/NAME` on that host; any other value as text.
+fn repo_name(snapshot: &Value) -> String {
+    let repo = s(&snapshot["repo"]);
+    let parts: Vec<&str> = repo.split('/').collect();
+    // Only names of these characters reach a link, so the URL needs no escaping.
+    let plain = parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    });
+    let page = match (plain, parts.as_slice()) {
+        (true, [owner, name]) => format!("https://github.com/{owner}/{name}"),
+        (true, [host, owner, name]) => format!("https://{host}/{owner}/{name}"),
+        _ => return escape(repo),
+    };
+    let name = parts[parts.len() - 2..].join("/");
+    format!(r#"<a href="{page}" target="_blank" rel="noopener noreferrer">{name}</a>"#)
+}
+
 /// A merged PR's number, linked, after GitHub's merged mark.
 fn merged_link(number: &Value, url: &Value) -> String {
     reference(number, url, "gh-merged")
@@ -1953,9 +1974,10 @@ fn queue_section(snapshot: &Value) -> String {
         "issues not read yet".to_owned()
     };
     let github = github_mark("gh-github");
+    let repo = repo_name(snapshot);
     format!(
         r#"<section><div class="note lede">{}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
-        lines([format!("{github}Issue queue"), age]),
+        lines([format!("{github}Issue queue {repo}"), age]),
         panel("running"),
         panel("claimable"),
         panel("signoff"),
@@ -2064,8 +2086,9 @@ fn landings_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">none in the last 24 h</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{}</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
         github_mark("gh-github"),
+        repo_name(snapshot),
         landings.len()
     )
 }
@@ -2111,11 +2134,12 @@ fn pulls_panel(snapshot: &Value) -> String {
     }
     format!(
         concat!(
-            r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{} open</span></h2>"#,
+            r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{}</span> <span class="sub">{} open</span></h2>"#,
             r#"<div class="scroll" role="region" aria-labelledby="pulls-h"><table>"#,
             r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
         ),
         github_mark("gh-github"),
+        repo_name(snapshot),
         pulls.len(),
         rows = rows
     )
@@ -2813,6 +2837,13 @@ mod tests {
             merged_link(&json!(3), &json!("https://example.com/o/r/pull/3"))
                 .starts_with(&github_mark("gh-merged"))
         );
+        let repo = |name: &str| repo_name(&json!({"repo": name}));
+        assert!(repo("o/r").contains(r#"href="https://github.com/o/r""#));
+        assert!(
+            repo("git.example.com/o/r").contains(r#"href="https://git.example.com/o/r" target="_blank" rel="noopener noreferrer">o/r</a>"#)
+        );
+        assert_eq!(repo("o/<b>"), "o/&lt;b&gt;");
+        assert_eq!(repo(""), "");
     }
 
     fn records_snapshot(device: &str, resource: &str, used_s: &Value) -> Value {
