@@ -500,12 +500,12 @@ The attempt's claims never look free. Until the runner has decided on a retry, i
 records the dead attempt, and `harness claim` counts a dead holder's claim held while a slot file
 records it and that slot's runner lives: the runner writes its pid, start time and boot to
 `$HARNESS_STATE/locks/slot<n>.runner` when it takes the slot and removes it when it exits, so a
-leftover child that inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
+child that left the tick's process group (`setsid`) and inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
 pid, which stands for the tick in the slot file while it waits, and to the next attempt as soon as
 its process starts, before it can reach `harness claim`; that attempt's lane line names them, and its
 `harness claim acquire` of a claim it already holds is logged as no new claim (the supervisor's loop
-signal, `claims.log`). Before waiting, the runner stops what the dead attempt left running in its
-process group: TERM, then KILL after 10 s.
+signal, `claims.log`). What the dead attempt left running in its process group is stopped before it
+waits, as at every attempt's end (Ticks, below).
 
 The runner waits `NET_BACKOFF_S` (default 30 s), doubling at each retry to at most 300 s, then until
 `harness net` finds the local network up and the harness is neither paused nor held, then checks
@@ -561,8 +561,9 @@ ends, so a slot records one tick at most. A tick is live while its pid has the s
 which a reused pid does not. Only that is read, never a process's environment or descriptors, which
 an agent CLI that marks itself non-dumpable (the release Codex CLI does) keeps private. `harness ticks [--json]` lists
 the live ticks of `$HARNESS_STATE` as pid, age in seconds, slot, agent, model and kind; the launcher
-counts young, lane and landing ticks and each agent's running ticks with it. A tool child that
-outlives its tick, `nohup`'d or backgrounded, is no tick: no slot file records it.
+counts young, lane and landing ticks and each agent's running ticks with it. A tool child the tick
+left running, `nohup`'d or backgrounded, ends with it (below); one that left its process group
+(`setsid`) outlives it, and is no tick: no slot file records it.
 The supervisor's tick is recorded the same way in `$HARNESS_STATE/locks/supervisor.tick`, with
 `kind` `supervisor`, and listed as slot 0.
 
@@ -577,7 +578,8 @@ slot=<n> agent=<agent> model=<model> kind=<kind>"`, `agent@account` again on an 
 `harness usage check` among them, which agent they run under; nothing counts or identifies ticks by
 it. The runner starts the agent, or `fleet dispatch`, in a session and process group of its own
 (`harness session`), so `kill -TERM -<pid>` stops the tick and its tools but never the runner,
-which writes the exit trailer as usual. It starts it with SIGINT and SIGQUIT at their defaults,
+which writes the exit trailer as usual. When an attempt ends, the runner stops what it left in
+that group, TERM, then KILL after 10 s, before it writes the trailer or retries. It starts it with SIGINT and SIGQUIT at their defaults,
 which a background job of a non-interactive shell would otherwise ignore, so `kill -INT` and
 `timeout -s INT` reach every tool it runs.
 
