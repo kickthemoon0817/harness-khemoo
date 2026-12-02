@@ -124,7 +124,9 @@ missing.
 
 People file issues from the web page's forms, Bug and Feature request. Agents file them with
 `gh issue create --template "AI task"` or `--template "AI bug"` and fill every section: `gh` reads
-these markdown templates, never the forms. Either way, a dependency is one strict line
+these markdown templates, never the forms. A model that misbehaves (ignored an instruction, claimed
+an unverified result, broke a rail) is reported with `--template "AI defect"`, labelled `ai-defect`
+and `model:<model id>`, so defects can be read per model. Either way, a dependency is one strict line
 ([Issue release](docs/INSTANCE.md#issue-release)).
 
 ## Safety posture
