@@ -239,16 +239,27 @@ impl Check {
 /// For each `[tick.sh] exit=` trailer of a tick log, in order: the agent and model of an attempt
 /// that exited 0 and printed nothing before it, else `None`. An attempt that hit a usage limit or a
 /// connection error, or that the harness stopped, either printed the error or exited otherwise.
+///
+/// The runner starts no attempt after one that exited 0, so such an attempt's trailer ends its log.
+/// One with anything after it is a line the agent printed in the runner's form, which names any
+/// model it likes: never counted.
 fn silent_attempts(text: &str) -> Vec<Option<(String, String)>> {
     let mut found = Vec::new();
     let mut printed = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("[tick.sh] exit=") {
-            found.push(if printed { None } else { clean_exit(rest) });
+            found.push((!printed).then(|| clean_exit(rest)).flatten());
             printed = false;
         } else if !line.trim().is_empty() {
             printed = true;
+            if let Some(last) = found.last_mut() {
+                *last = None;
+            }
         }
+    }
+    let ends = found.len();
+    for earlier in found.iter_mut().take(ends.saturating_sub(1)) {
+        *earlier = None;
     }
     found
 }

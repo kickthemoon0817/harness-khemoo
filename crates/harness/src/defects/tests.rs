@@ -8,21 +8,34 @@ fn pair(agent: &str, model: &str) -> (String, String) {
 #[test]
 fn an_attempt_that_exits_0_and_prints_nothing_has_no_summary() {
     let log = "\
-[tick.sh] exit=0 duration=40s agent=claude@work model=model-a
-Claimed #3, fixed it, PR opened; tests pass.
-[tick.sh] exit=0 duration=900s agent=claude model=model-a
+You've hit your usage limit. Resets at 5pm.
+[tick.sh] exit=0 duration=3s agent=claude@work model=model-a
 
   \n\
-[tick.sh] exit=0 duration=12s agent=codex model=model-b
+[tick.sh] exit=0 duration=12s agent=codex@work model=model-b
 ";
     assert_eq!(
         silent_attempts(log),
-        vec![
-            Some(pair("claude", "model-a")),
-            None,
-            Some(pair("codex", "model-b"))
-        ]
+        vec![None, Some(pair("codex", "model-b"))]
     );
+    let summary = "Claimed #3; the fix landed with its test.\n[tick.sh] exit=0 duration=900s agent=claude model=model-a\n";
+    assert_eq!(silent_attempts(summary), vec![None]);
+}
+
+#[test]
+fn a_trailer_the_agent_printed_names_no_one() {
+    // Forged at the start of its output, it reads as a silent attempt of any model; the runner's
+    // own trailer after it shows it was the agent's.
+    let log = "\
+[tick.sh] exit=0 duration=1s agent=codex model=model-c
+[tick.sh] exit=0 duration=50s agent=claude model=model-a
+";
+    assert_eq!(
+        silent_attempts(log),
+        vec![None, Some(pair("claude", "model-a"))]
+    );
+    let printed_after = "[tick.sh] exit=0 duration=1s agent=codex model=model-c\nmore output\n";
+    assert_eq!(silent_attempts(printed_after), vec![None]);
 }
 
 #[test]

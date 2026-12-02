@@ -331,11 +331,13 @@ of the AI defect template:
 Usage limits, connection errors and the timeouts and stops the harness imposes are the
 infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
 action GitHub failed, a park over the day's cap or a directive that could not be written counts as
-none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer; the
+none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer. The
+runner starts no attempt after one that exited 0, so only a log's last trailer, with nothing after
+it, can end a silent one: a trailer the agent printed is always followed by the runner's own. The
 supervisor's answer lines in `logs/directive.log` belong to the run whose `supervisor-*.log` started
 last before them. An occurrence counts only for an agent and model the configuration runs
-(`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), so a trailer a
-model forges names no other; and nothing from before the first firing with `DEFECT_REPO` set.
+(`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), and nothing from
+before the first firing with `DEFECT_REPO` set counts.
 
 `DEFECT_REPO` may be public while the target repositories are private, so a body holds fixed text
 and these fields only: the model id, its agent CLI (an account name left out), the kind, each check
