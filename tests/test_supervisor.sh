@@ -229,6 +229,13 @@ for ended in limit neterr; do
     # The limit cools the supervisor's model, which the runs after it need.
     rm -rf "$S/model-cooldown"
 done
+# An answer that names a limit and a connection error is still the model's answer.
+printf '%s\n' "I read the snapshot: three ticks ended on API Error: Connection error." \
+    '{"directive": null, "github": [], "note": "You'"'"'ve hit your usage limit, said one; another hit a Connection error"}' > "$H/answer.json"
+"$H/bin/tick.sh" supervisor manual
+check "an answer that quotes a limit and a connection error is no run that ended on one" \
+    'grep -h "^\[tick.sh\] exit=" "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)" | tail -n 1 | grep -q "model=[^ ]*$" && grep -q "answer refused: unknown field \`note\`" "$DLOG" && [ ! -d "$S/model-cooldown" ]' \
+    "$(tail -n 4 "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)")"
 echo '{"directive": null, "github": [], "shell": "rm -rf /"}' > "$H/answer.json"
 "$H/bin/tick.sh" supervisor manual
 check "an answer with an unknown key is refused as such, nothing applied" \

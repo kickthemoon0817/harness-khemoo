@@ -1554,12 +1554,17 @@ if [ "${1:-}" = supervisor ]; then
     record_tick "$tick_pid" "$seat" "$model" supervisor
     wait "$tick_pid"; rc=$?
     dur=$(( $(date +%s) - run_s ))
-    cat "$answer" >>"$log"
     # An agent that exits 0 on its usage limit or a connection error leaves no answer through no
     # fault of its model: the trailer says how it ended, so `harness defects` counts it as none.
+    # Output that ends on a JSON document ends on an answer, whose text is the model's: it may name
+    # a limit or a connection error and still be one.
     ended=""
-    if tail -c +"$log_from" "$log" | tail -n 40 | grep -qE -- "$(agent_limit_re "$agent")"; then ended=limit
-    elif tail -c +"$log_from" "$log" | tail -n 40 | grep -qE -- "$(agent_neterr_re "$agent")"; then ended=neterr; fi
+    own=$( { tail -c +"$log_from" "$log"; cat "$answer"; } | grep -v '^[[:space:]]*$' | tail -n 40)
+    if ! tail -n 1 <<<"$own" | grep -qE '^[[:space:]]*\{|\}[[:space:]]*$'; then
+        if grep -qE -- "$(agent_limit_re "$agent")" <<<"$own"; then ended=limit
+        elif grep -qE -- "$(agent_neterr_re "$agent")" <<<"$own"; then ended=neterr; fi
+    fi
+    cat "$answer" >>"$log"
     echo "[tick.sh] exit=$rc duration=${dur}s agent=$seat model=$model${ended:+ ended=$ended}" >>"$log"
     if [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && [ "$ended" = limit ]; then
         mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
