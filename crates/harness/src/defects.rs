@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -959,21 +959,23 @@ struct Budget {
 }
 
 impl Budget {
-    /// Runs `gh` with `args` and `--repo`: its stdout, or why it failed. `None` once the budget is
-    /// spent.
-    fn gh(&mut self, args: &[&str]) -> Option<Result<Vec<u8>, String>> {
+    /// Runs `gh` with `args` and `--repo`, and `input` on its stdin: its stdout, or why it
+    /// failed. `None` once the budget is spent.
+    fn gh(&mut self, args: &[&str], input: Option<&str>) -> Option<Result<Vec<u8>, String>> {
         self.left = self.left.checked_sub(1)?;
         let mut argv = args.to_vec();
         argv.extend(["--repo", &self.repo]);
-        Some(match gh::run(&argv, gh::Stderr::Capture) {
-            Err(error) => Err(format!("gh {}: {error}", args[..2].join(" "))),
-            Ok(output) if output.status.success() => Ok(output.stdout),
-            Ok(output) => Err(format!(
-                "gh {}: {}",
-                args[..2].join(" "),
-                output.stderr.lines().last().unwrap_or_default()
-            )),
-        })
+        Some(
+            match gh::run_with_input(&argv, gh::Stderr::Capture, input.map(str::as_bytes)) {
+                Err(error) => Err(format!("gh {}: {error}", args[..2].join(" "))),
+                Ok(output) if output.status.success() => Ok(output.stdout),
+                Ok(output) => Err(format!(
+                    "gh {}: {}",
+                    args[..2].join(" "),
+                    output.stderr.lines().last().unwrap_or_default()
+                )),
+            },
+        )
     }
 }
 
@@ -1012,18 +1014,21 @@ fn publish(
         left: CALLS_PER_FIRING,
     };
     let listed = budget
-        .gh(&[
-            "issue",
-            "list",
-            "--label",
-            DEFECT_LABEL,
-            "--state",
-            "open",
-            "--limit",
-            "200",
-            "--json",
-            "number,title,labels",
-        ])
+        .gh(
+            &[
+                "issue",
+                "list",
+                "--label",
+                DEFECT_LABEL,
+                "--state",
+                "open",
+                "--limit",
+                "200",
+                "--json",
+                "number,title,labels",
+            ],
+            None,
+        )
         .unwrap_or_else(|| Err("no GitHub call left".to_owned()))?;
     let open: Vec<Issue> =
         serde_json::from_slice(&listed).map_err(|error| format!("gh issue list: {error}"))?;
@@ -1065,8 +1070,8 @@ fn publish(
             continue;
         }
         let done = match defect.issue {
-            Some(number) => comment(&mut budget, dir, defect, number, &commit),
-            None => file(&mut budget, dir, &mut ledger.labels, defect, &commit),
+            Some(number) => comment(&mut budget, defect, number, &commit),
+            None => file(&mut budget, &mut ledger.labels, defect, &commit),
         };
         let defect = &mut ledger.defects[index];
         match done {
@@ -1100,37 +1105,43 @@ enum Step {
 }
 
 /// Writes `body` where `gh` reads it, once the lint passes it as `kind`.
-fn linted(dir: &Path, body: &str, kind: &str) -> Result<PathBuf, String> {
-    let file = dir.join("body.md");
-    files::write_replacing(&file, body).map_err(|error| format!("{}: {error}", file.display()))?;
+/// Whether `harness lint` passes `text` as a `kind`. It reads the very bytes then posted: a file
+/// in the state, which a tick can write, could change between the two.
+fn linted(text: &str, kind: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     // The body carries the sections it has: the installation's own may differ, and name another
     // repository's.
-    let status = Command::new(exe)
-        .args(["lint", "--kind", kind])
-        .arg(&file)
+    let mut child = Command::new(exe)
+        .args(["lint", "--kind", kind, "-"])
         .env("PUBLIC_RECORD_ISSUE_SECTIONS", "Summary,Ask")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .map_err(|error| error.to_string())?;
-    if status.success() {
-        Ok(file)
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut pipe| pipe.write_all(text.as_bytes()));
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if written.is_ok() && status.success() {
+        Ok(())
     } else {
         Err("the lint blocks it".to_owned())
     }
 }
 
-fn comment(budget: &mut Budget, dir: &Path, defect: &Defect, number: u64, commit: &str) -> Step {
+fn comment(budget: &mut Budget, defect: &Defect, number: u64, commit: &str) -> Step {
     let what = format!("#{number} for {} {}", defect.model, defect.kind.name());
-    let file = match linted(dir, &comment_body(defect, commit), "comment") {
-        Ok(file) => file,
-        Err(why) => return Step::Failed(format!("no comment on {what}: {why}")),
-    };
+    let body = comment_body(defect, commit);
+    if let Err(why) = linted(&body, "comment") {
+        return Step::Failed(format!("no comment on {what}: {why}"));
+    }
     let number_text = number.to_string();
-    let path = file.display().to_string();
-    match budget.gh(&["issue", "comment", &number_text, "--body-file", &path]) {
+    match budget.gh(
+        &["issue", "comment", &number_text, "--body-file", "-"],
+        Some(&body),
+    ) {
         None => Step::OutOfCalls,
         Some(Err(why)) => Step::Failed(format!("no comment on {what}: {why}")),
         Some(Ok(_)) => Step::Done(
@@ -1140,21 +1151,16 @@ fn comment(budget: &mut Budget, dir: &Path, defect: &Defect, number: u64, commit
     }
 }
 
-fn file(
-    budget: &mut Budget,
-    dir: &Path,
-    labels: &mut BTreeSet<String>,
-    defect: &Defect,
-    commit: &str,
-) -> Step {
+fn file(budget: &mut Budget, labels: &mut BTreeSet<String>, defect: &Defect, commit: &str) -> Step {
     let what = format!("{} {}", defect.model, defect.kind.name());
-    if let Err(why) = linted(dir, &title(&defect.model, defect.kind), "comment") {
+    let title = title(&defect.model, defect.kind);
+    if let Err(why) = linted(&title, "comment") {
         return Step::Failed(format!("no issue for {what}: its title: {why}"));
     }
-    let path = match linted(dir, &issue_body(defect, commit), "issue") {
-        Ok(file) => file.display().to_string(),
-        Err(why) => return Step::Failed(format!("no issue for {what}: {why}")),
-    };
+    let body = issue_body(defect, commit);
+    if let Err(why) = linted(&body, "issue") {
+        return Step::Failed(format!("no issue for {what}: {why}"));
+    }
     let label = model_label(&defect.model);
     for (name, description) in [
         (
@@ -1166,15 +1172,18 @@ fn file(
         if labels.contains(name) {
             continue;
         }
-        match budget.gh(&[
-            "label",
-            "create",
-            name,
-            "--color",
-            "B60205",
-            "--description",
-            description,
-        ]) {
+        match budget.gh(
+            &[
+                "label",
+                "create",
+                name,
+                "--color",
+                "B60205",
+                "--description",
+                description,
+            ],
+            None,
+        ) {
             None => return Step::OutOfCalls,
             Some(Err(why)) if !why.contains("already exists") => {
                 return Step::Failed(format!("no issue for {what}: {why}"));
@@ -1184,19 +1193,21 @@ fn file(
             }
         }
     }
-    let title = title(&defect.model, defect.kind);
-    let created = budget.gh(&[
-        "issue",
-        "create",
-        "--title",
-        &title,
-        "--body-file",
-        &path,
-        "--label",
-        DEFECT_LABEL,
-        "--label",
-        &label,
-    ]);
+    let created = budget.gh(
+        &[
+            "issue",
+            "create",
+            "--title",
+            &title,
+            "--body-file",
+            "-",
+            "--label",
+            DEFECT_LABEL,
+            "--label",
+            &label,
+        ],
+        Some(&body),
+    );
     match created {
         None => Step::OutOfCalls,
         Some(Err(why)) => {

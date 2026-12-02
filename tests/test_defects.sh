@@ -15,7 +15,8 @@ DB="$H/issues.json"; LABELS="$H/labels.json"; CALLS="$H/gh.calls"
 # gh: lists, files and comments on the issues of $FAKE_GH_DB, [{number, state, title, labels}], and
 # makes the labels of $FAKE_GH_LABELS, refusing one that exists, and an issue with a label that does
 # not, as GitHub does. example-org/other-defects keeps its own, in `.other` beside them. Each call is
-# logged to $FAKE_GH_CALLS and each body posted kept under $FAKE_GH_BODIES.
+# logged to $FAKE_GH_CALLS and each body posted, which only stdin may carry, kept under
+# $FAKE_GH_BODIES.
 cat > "$H/fakebin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_GH_CALLS"
@@ -26,7 +27,8 @@ title=""; body=""; labels="[]"; repo=""
 while [ $# -gt 0 ]; do
     case $1 in
         --title) title=$2; shift 2 ;;
-        --body-file) body=$2; shift 2 ;;
+        --body-file) body=$2; shift 2
+            [ "$body" = - ] || { echo "a body from a file the lint may not have read" >&2; exit 1; } ;;
         --label) labels=$(jq -c --arg l "$2" '. + [$l]' <<<"$labels"); shift 2 ;;
         --repo) repo=$2; shift 2 ;;
         *) shift ;;
@@ -53,11 +55,11 @@ case $cmd in
         [ -z "$missing" ] || { echo "could not add label: '$missing' not found" >&2; exit 1; }
         n=$(( $(jq 'map(.number) | max // 100' "$db") + 1 ))
         jq --argjson n "$n" --arg t "$title" --argjson l "$labels" '. + [{number: $n, state: "OPEN", title: $t, labels: $l}]' "$db" > "$db.new" && mv "$db.new" "$db"
-        cp "$body" "$FAKE_GH_BODIES/issue-$n.md"
+        cat > "$FAKE_GH_BODIES/issue-$n.md"
         echo "https://github.com/example-org/ai-defects/issues/$n" ;;
     "issue comment")
         k=$(ls "$FAKE_GH_BODIES" | grep -c "^comment-$number-")
-        cp "$body" "$FAKE_GH_BODIES/comment-$number-$(( k + 1 )).md" ;;
+        cat > "$FAKE_GH_BODIES/comment-$number-$(( k + 1 )).md" ;;
     *) exit 1 ;;
 esac
 EOF
