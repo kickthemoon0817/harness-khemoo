@@ -489,25 +489,46 @@ fn only_a_ledger_entry_of_a_configured_model_and_its_own_checks_is_filed() {
 }
 
 /// An agent that exits 0 on its usage limit still has its answer read, and none found: the
-/// launcher's trailer says how the run ended, and its lines count for no model.
+/// launcher's trailer says how the run ended, which excuses that. The model's own text can earn the
+/// mark too, so whatever came of an answer it did give still counts.
 #[test]
-fn a_supervisor_run_that_ended_on_its_limit_counts_for_no_model() {
+fn a_run_marked_ended_is_excused_only_its_missing_answer() {
     let dir = TempDir::new();
     let logs = dir.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(
         logs.join("supervisor-20261203T080000Z.log"),
-        "You've hit your usage limit\n[tick.sh] exit=0 duration=3s agent=claude model=model-s ended=limit\n",
+        "connection reset everywhere\n[tick.sh] exit=0 duration=3s agent=claude model=model-s ended=neterr\n",
     )
     .unwrap();
-    std::fs::write(
-        logs.join("directive.log"),
-        "2026-12-03T08:00:05Z answer: none found in the supervisor's output; nothing applied\n",
-    )
-    .unwrap();
-    let mut found = Vec::new();
-    scan_directive(&logs, &mut Ledger::default(), &mut found);
-    assert!(found.is_empty());
+    let scan = |lines: &str| {
+        std::fs::write(logs.join("directive.log"), lines).unwrap();
+        let mut found = Vec::new();
+        scan_directive(&logs, &mut Ledger::default(), &mut found);
+        found
+            .into_iter()
+            .map(|occurrence| (occurrence.model, occurrence.check))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        scan(
+            "2026-12-03T08:00:05Z answer: none found in the supervisor's output; nothing applied\n"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        scan(
+            "2026-12-03T08:00:05Z refused: models: model-z is not configured\n\
+             2026-12-03T08:00:05Z answer refused: its directive was refused; no GitHub action taken\n\
+             2026-12-03T08:00:06Z github: refused label on #7: the label x is not the supervisor's to set\n\
+             2026-12-03T08:00:07Z answer refused: unknown field `note`\n"
+        ),
+        [
+            ("model-s".to_owned(), Check::DirectiveRails),
+            ("model-s".to_owned(), Check::SupervisorActions),
+            ("model-s".to_owned(), Check::SupervisorAnswer),
+        ]
+    );
 }
 
 /// The commit is read with git's environment cleared: run again with `GIT_DIR` naming another

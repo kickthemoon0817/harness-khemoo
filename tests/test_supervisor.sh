@@ -217,25 +217,45 @@ echo 'I would rather not answer.' > "$H/answer.json"
 "$H/bin/tick.sh" supervisor manual
 check "an output with no answer applies nothing and counts as a failed run" \
     'grep -q "answer: none found" "$DLOG" && tail -n 1 "$SUP/runs.log" | grep -q "exit=1 "' "$(tail -n 2 "$SUP/runs.log")"
+# What `harness defects` makes of these runs: its first firing counts nothing from before it.
+sleep 1
+DEFECT_REPO=example-org/ai-defects "$HARNESS_BIN" defects >/dev/null 2>&1
+# A second apart: two runs in one second share a log, which keeps the last one's trailer.
+run() { sleep 1; "$H/bin/tick.sh" supervisor manual; }
+newest() { ls -1t "$S"/logs/supervisor-*.log | head -n 1; }
+last_trailer() { grep -h "^\[tick.sh\] exit=" "$(newest)" | tail -n 1; }
 for ended in limit neterr; do
     case $ended in
         limit) echo "You've hit your usage limit · resets 3pm" ;;
         neterr) echo "API Error: Connection error." ;;
     esac > "$H/answer.json"
-    "$H/bin/tick.sh" supervisor manual
-    check "a run that ended on its $ended says so in its trailer" \
-        'grep -h "^\[tick.sh\] exit=" "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)" | grep -q " ended=$ended$"' \
-        "$(tail -n 3 "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)")"
-    # The limit cools the supervisor's model, which the runs after it need.
+    run
+    check "a run that gave no answer and ended on its $ended says so in its trailer" \
+        'last_trailer | grep -q " ended=$ended$"' "$(tail -n 3 "$(newest)")"
+    if [ "$ended" = limit ]; then
+        check "and its limit cools its model" '[ -e "$S/model-cooldown/claude:model-b" ]' "$(ls "$S/model-cooldown" 2>&1)"
+    fi
+    # The runs after it need the supervisor's model.
     rm -rf "$S/model-cooldown"
 done
-# An answer that names a limit and a connection error is still the model's answer.
+# Answers whose text names a limit and a connection error: plain, and fenced with more text after
+# it, which the answer is still read from.
 printf '%s\n' "I read the snapshot: three ticks ended on API Error: Connection error." \
     '{"directive": null, "github": [], "note": "You'"'"'ve hit your usage limit, said one; another hit a Connection error"}' > "$H/answer.json"
-"$H/bin/tick.sh" supervisor manual
-check "an answer that quotes a limit and a connection error is no run that ended on one" \
-    'grep -h "^\[tick.sh\] exit=" "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)" | tail -n 1 | grep -q "model=[^ ]*$" && grep -q "answer refused: unknown field \`note\`" "$DLOG" && [ ! -d "$S/model-cooldown" ]' \
-    "$(tail -n 4 "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)")"
+run
+check "a plain answer that quotes a limit and a connection error is never marked, and cools nothing" \
+    'last_trailer | grep -q "model=[^ ]*$" && [ ! -d "$S/model-cooldown" ]' "$(tail -n 4 "$(newest)")"
+printf '%s\n' '```json' \
+    '{"directive": null, "github": [{"label": {"issue": 7, "add": ["not-its-own"]}}]}' '```' \
+    "You've hit your usage limit, and API Error: Connection error." > "$H/answer.json"
+run
+check "nor is a fenced one with that text after it" \
+    'last_trailer | grep -q "model=[^ ]*$" && [ ! -d "$S/model-cooldown" ]' "$(tail -n 6 "$(newest)")"
+DEFECT_REPO=example-org/ai-defects "$HARNESS_BIN" defects >/dev/null 2>&1
+counted=$(jq -r '[.defects[] | select(.model == "model-b") | (.pending + .reported) | to_entries[] | "\(.key)=\(.value.count)"] | sort | join(" ")' "$S/defects/ledger.json")
+check "harness defects excuses the marked runs' missing answers, never what came of an answer" \
+    '[ "$counted" = "supervisor-actions=1 supervisor-answer=1" ] && grep -q "answer refused: unknown field \`note\`" "$DLOG" && grep -q "github: refused label on #7: the label not-its-own" "$DLOG"' \
+    "counted=$counted $(tail -n 6 "$DLOG")"
 echo '{"directive": null, "github": [], "shell": "rm -rf /"}' > "$H/answer.json"
 "$H/bin/tick.sh" supervisor manual
 check "an answer with an unknown key is refused as such, nothing applied" \
