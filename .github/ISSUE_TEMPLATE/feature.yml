@@ -1,24 +1,21 @@
-name: Task
-description: Work for a person or a harness tick to pick up
+name: Feature request
+description: Something you want the harness, fleet or dashboard to do (for people; agents use the AI task template)
 labels: ["enhancement"]
 body:
   - type: textarea
-    id: goal
+    id: want
     attributes:
-      label: Goal
-      description: What should be true when this is done, and why it matters.
+      label: What you want
+      description: What should be possible, and why it matters to you.
     validations:
       required: true
   - type: textarea
-    id: done
+    id: today
     attributes:
-      label: Done when
-      description: Checks a reviewer can run or read, one a line.
-      placeholder: |
-        - `harness lease run` refuses a slot the usage windows refuse
-        - tests/test_lease.sh covers it
+      label: What happens today
+      description: How you do it now, or what stops you.
     validations:
-      required: true
+      required: false
   - type: textarea
     id: dependencies
     attributes:
@@ -36,6 +33,6 @@ body:
     id: notes
     attributes:
       label: Notes
-      description: Context, files to read, approaches ruled out. No tokens, hosts or private names; the repository is public.
+      description: Anything else. No tokens, hosts or private names; the repository is public.
     validations:
       required: false

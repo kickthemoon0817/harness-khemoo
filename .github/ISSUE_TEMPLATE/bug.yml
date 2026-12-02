@@ -1,5 +1,5 @@
 name: Bug
-description: Something the harness, fleet or dashboard does wrong
+description: Something the harness, fleet or dashboard does wrong (for people; agents use the AI bug template)
 labels: ["bug"]
 body:
   - type: textarea
