@@ -1829,12 +1829,14 @@ mod tests {
             include_str!("../../../.github/ISSUE_TEMPLATE/ai-bug.md"),
         ] {
             assert_eq!(depends_on(template), Ok(vec![]));
+            // A Windows checkout ends these lines with CRLF, as a body from the web page does.
             let filled = template.replacen(
-                "## Dependencies\n",
+                "## Dependencies",
                 "## Dependencies\n\nDepends on: #12, #15\n",
                 1,
             );
             assert_eq!(depends_on(&filled), Ok(vec![12, 15]));
+            assert_eq!(depends_on(&filled.replace('\n', "\r\n")), Ok(vec![12, 15]));
         }
         assert_eq!(
             depends_on(include_str!("../../../.github/ISSUE_TEMPLATE/ai-defect.md")),
