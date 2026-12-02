@@ -1534,6 +1534,8 @@ if [ "${1:-}" = supervisor ]; then
     trap 'rm -f "$slot_file" "$answer"; rm -rf "$work"' EXIT
     harness_supervisor supervisor begin --reason "${2:-}" >/dev/null 2>>"$log"
     run_s=$(date +%s)
+    # Two runs in one second share a log: only this run's output tells how it ended.
+    log_from=$(( $(wc -c 2>/dev/null <"$log" || echo 0) + 1 ))
     sup_env=("HOME=$HOME" "PATH=$PATH")
     # On an account, its folder is the only way it signs in: the variables `harness accounts env`
     # unsets or sets are not taken from here.
@@ -1555,8 +1557,8 @@ if [ "${1:-}" = supervisor ]; then
     # An agent that exits 0 on its usage limit or a connection error leaves no answer through no
     # fault of its model: the trailer says how it ended, so `harness defects` counts it as none.
     ended=""
-    if tail -n 40 "$log" | grep -qE -- "$(agent_limit_re "$agent")"; then ended=limit
-    elif tail -n 40 "$log" | grep -qE -- "$(agent_neterr_re "$agent")"; then ended=neterr; fi
+    if tail -c +"$log_from" "$log" | tail -n 40 | grep -qE -- "$(agent_limit_re "$agent")"; then ended=limit
+    elif tail -c +"$log_from" "$log" | tail -n 40 | grep -qE -- "$(agent_neterr_re "$agent")"; then ended=neterr; fi
     echo "[tick.sh] exit=$rc duration=${dur}s agent=$seat model=$model${ended:+ ended=$ended}" >>"$log"
     if [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && [ "$ended" = limit ]; then
         mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
