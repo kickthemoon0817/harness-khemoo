@@ -115,7 +115,9 @@ impl Settings {
         let state = config.state();
         let lookup = |key: &str| config.get(key);
         let agent = lookup("TICK_AGENT").unwrap_or_else(|| "claude".to_owned());
-        let mut entries = crate::supervisor::configured_models(&lookup, &state)?;
+        // Not `tick-model`: a file in the state, which a tick can write, would make any name one
+        // the configuration runs.
+        let mut entries = crate::supervisor::tick_models(&lookup)?;
         let supervisor = crate::supervisor::supervisor_entry(&lookup, &entries)?;
         entries.push(supervisor);
         if let Some(lane) = lookup("LANE_MODEL") {

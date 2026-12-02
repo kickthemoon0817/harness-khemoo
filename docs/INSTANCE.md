@@ -341,11 +341,11 @@ the runner names them are read (`tick-<UTC>-slot<n>.log` for a slot up to `MAX_S
 `supervisor-<UTC>.log`), and a firing counts at most 50 occurrences. What remains: a tick runs as
 the harness's own user and can write `$HARNESS_STATE` ([ARCHITECTURE.md](ARCHITECTURE.md)), so one
 that ignored its prompt could plant or edit a log this step reads, or its ledger; only a separate
-user for ticks would close it. The
-supervisor's answer lines in `logs/directive.log` belong to the run whose `supervisor-*.log` started
-last before them. An occurrence counts only for an agent and model the configuration runs
-(`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), and nothing from
-before the first firing with `DEFECT_REPO` set counts.
+user for ticks would close it. The supervisor's answer lines in `logs/directive.log` belong to the
+run whose `supervisor-*.log` started last before them. An occurrence counts only for an agent and
+model `harness.env` names (`TICK_MODELS`, `LANE_MODEL`, `SUPERVISOR_MODEL`; a
+`$HARNESS_STATE/tick-model` entry only if `TICK_MODELS` has it too), and nothing from before the
+first firing with `DEFECT_REPO` set counts.
 
 `DEFECT_REPO` may be public while the target repositories are private, so a body holds fixed text
 and these fields only: the model id, its agent CLI (an account name left out), the kind, each check

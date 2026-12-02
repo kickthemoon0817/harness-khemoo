@@ -210,6 +210,15 @@ out=$(defects2)
 check "one open issue per model and kind: another state finds it and comments" \
     '[ "$(jq length "$DB")" -eq 5 ] && [ -f "$H/bodies/comment-$b-1.md" ]' "$out $(cat "$DB")"
 
+# --- tick-model names no model the configuration runs ---------------------------------------------
+echo "claude:model-t" > "$S/tick-model"
+silent 11 claude model-t
+: > "$CALLS"
+out=$(defects)
+check "a model only the state's tick-model names is never filed" \
+    '[ ! -s "$CALLS" ] && grep -q "^note: 1 occurrences not filed" <<<"$out" && ! grep -q model-t "$ledger"' "$out $(cat "$CALLS")"
+rm "$S/tick-model"
+
 # --- the lint reads every body first --------------------------------------------------------------
 cat > "$I/lint_rules.json" <<'EOF'
 {"rules": [{"id": "no-commit", "pattern": "Harness commit", "hint": "test", "blocking": true}]}
