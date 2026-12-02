@@ -510,25 +510,52 @@ fn a_supervisor_run_that_ended_on_its_limit_counts_for_no_model() {
     assert!(found.is_empty());
 }
 
+/// The commit is read with git's environment cleared: run again with `GIT_DIR` naming another
+/// repository, a plain `git -C` would read that one's.
 #[test]
 fn the_commit_is_the_checkouts_own_or_unknown() {
-    let dir = TempDir::new();
-    assert_eq!(commit(dir.path()), "unknown");
-    let git = |args: &[&str]| {
-        assert!(
-            crate::release::hardened(dir.path())
-                .args(args)
-                .stdout(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
+    if let Some(home) = std::env::var_os("DEFECTS_TEST_HOME") {
+        let expected = std::env::var("DEFECTS_TEST_COMMIT").unwrap();
+        assert_eq!(commit(Path::new(&home)), expected);
+        return;
+    }
+    let repo = |dir: &Path, message: &str| {
+        let git = |args: &[&str]| {
+            assert!(
+                crate::release::hardened(dir)
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", message]);
+        commit(dir)
     };
-    git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
-    let sha = commit(dir.path());
+    let home = TempDir::new();
+    assert_eq!(commit(home.path()), "unknown");
+    let sha = repo(home.path(), "home");
     assert_eq!(sha.len(), 12, "{sha}");
     assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    let other = TempDir::new();
+    let elsewhere = repo(other.path(), "elsewhere");
+    assert_ne!(sha, elsewhere);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "defects::tests::the_commit_is_the_checkouts_own_or_unknown",
+            "--exact",
+            "--quiet",
+        ])
+        .env("DEFECTS_TEST_HOME", home.path())
+        .env("DEFECTS_TEST_COMMIT", &sha)
+        .env("GIT_DIR", other.path().join(".git"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "GIT_DIR reached the commit's git");
 }
 
 #[test]
