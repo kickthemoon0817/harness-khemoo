@@ -331,25 +331,30 @@ of the AI defect template:
 Usage limits, connection errors and the timeouts and stops the harness imposes are the
 infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
 action GitHub failed, a park over the day's cap, a directive that could not be written or one that
-stops a tick which ended meanwhile counts as none. A supervisor run whose output ends on its agent's usage limit or connection error, even one
-that exited 0, has the trailer say so (`ended=limit`, `ended=neterr`), and its answer's lines count
-as none. The runner decides, from what the attempt printed, and marks its trailer `summary=none`;
-codex prints more than its summary, in a form no real log has confirmed, so its ticks are never
-marked. Only a log's last trailer, with nothing after it, can end a silent attempt: the runner
-starts none after one that exited 0. The agent's output reaches the log too, so a line it prints in
-the trailer's form reads as one: before it writes an attempt's
-trailer, the runner stops everything left in the tick's process group, so nothing the tick started
-writes after the runner's own, and a slot's newest log stays unread while the slot's lock is held.
-A process the tick moved out of its group (`setsid`) is beyond that. Only regular files named as
-the runner names them are read (`tick-<UTC>-slot<n>.log` for a slot up to `MAX_SLOTS`,
-`supervisor-<UTC>.log`), and a firing counts at most 50 occurrences. What remains: a tick runs as
-the harness's own user and can write `$HARNESS_STATE` ([ARCHITECTURE.md](ARCHITECTURE.md)), so one
-that ignored its prompt could plant or edit a log this step reads, or its ledger; only a separate
-user for ticks would close it. The supervisor's answer lines in `logs/directive.log` belong to the
-run whose `supervisor-*.log` started last before them. An occurrence counts only for an agent and
-model `harness.env` names (`TICK_MODELS`, `LANE_MODEL`, `SUPERVISOR_MODEL`; a
+stops a tick which ended meanwhile counts as none. A supervisor run whose output ends on its agent's
+usage limit or a connection error, even one that exited 0, has its trailer say so (`ended=limit`,
+`ended=neterr`), and its answer's lines count as none.
+
+Whether a tick's attempt left a summary the runner decides, from what it printed: claude's output,
+agy's result response. It marks the trailer of one that exited 0 without one `summary=none`. codex
+prints more than its summary, in a form no real log has confirmed, so its ticks are never marked.
+Only a log's last trailer, with nothing after it, counts: the runner starts no attempt after one
+that exited 0. The agent's output reaches the log too, so a line it prints in the trailer's form
+reads as one: before it writes an attempt's trailer, the runner stops everything left in the tick's
+process group, so nothing the tick started writes after the runner's own, and a slot's logs stay
+unread while the slot's lock is held. A process the tick moved out of its group (`setsid`) is
+beyond that.
+
+Only regular files named as the runner names them are read (`tick-<UTC>-slot<n>.log` for a slot up
+to `MAX_SLOTS`, `supervisor-<UTC>.log`), and a firing counts at most 50 occurrences. The
+supervisor's answer lines in `logs/directive.log`, read by place rather than by their stamps, belong
+to the run whose `supervisor-*.log` started last before them. An occurrence counts only for an
+agent and model `harness.env` names (`TICK_MODELS`, `LANE_MODEL`, `SUPERVISOR_MODEL`; a
 `$HARNESS_STATE/tick-model` entry only if `TICK_MODELS` has it too), and nothing from before the
-first firing with `DEFECT_REPO` set counts.
+first firing with `DEFECT_REPO` set counts. What remains: a tick runs as the harness's own user and
+can write `$HARNESS_STATE` ([ARCHITECTURE.md](ARCHITECTURE.md)), so one that ignored its prompt
+could plant or edit a log this step reads, or its ledger, within those bounds; only a separate user
+for ticks would close it.
 
 `DEFECT_REPO` may be public while the target repositories are private, so a body holds fixed text
 and these fields only: the model id, its agent CLI (an account name left out), the kind, each check
