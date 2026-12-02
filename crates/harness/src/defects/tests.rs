@@ -530,3 +530,21 @@ fn the_commit_is_the_checkouts_own_or_unknown() {
     assert_eq!(sha.len(), 12, "{sha}");
     assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
 }
+
+#[test]
+fn a_stop_for_a_tick_that_just_ended_is_no_broken_rail() {
+    let log = "\
+2026-12-03T11:00:00Z refused: stop: pid 4242 is not a live tick of this installation
+2026-12-03T11:00:00Z answer refused: its directive was refused; no GitHub action taken
+2026-12-03T12:00:00Z refused: stop: pid 4242 is listed twice
+2026-12-03T12:00:00Z answer refused: its directive was refused; no GitHub action taken
+";
+    let (checks, _) = answer_checks(log, None, 0);
+    assert_eq!(
+        checks,
+        [(
+            epoch_of("2026-12-03T12:00:00Z").unwrap(),
+            Check::DirectiveRails
+        )]
+    );
+}

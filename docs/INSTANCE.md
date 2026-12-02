@@ -330,8 +330,8 @@ of the AI defect template:
 
 Usage limits, connection errors and the timeouts and stops the harness imposes are the
 infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
-action GitHub failed, a park over the day's cap or a directive that could not be written counts as
-none. A supervisor run whose output ends on its agent's usage limit or connection error, even one
+action GitHub failed, a park over the day's cap, a directive that could not be written or one that
+stops a tick which ended meanwhile counts as none. A supervisor run whose output ends on its agent's usage limit or connection error, even one
 that exited 0, has the trailer say so (`ended=limit`, `ended=neterr`), and its answer's lines count
 as none. The runner decides, from what the attempt printed, and marks its trailer `summary=none`;
 codex prints more than its summary, in a form no real log has confirmed, so its ticks are never

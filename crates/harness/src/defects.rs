@@ -738,8 +738,11 @@ fn answer_checks(
         else {
             continue;
         };
-        if rest.starts_with("refused: ") {
-            refused = Some(at);
+        if let Some(why) = rest.strip_prefix("refused: ") {
+            // A tick that ended between the supervisor's look and its answer: a race, not a rail.
+            let race = why.starts_with("stop: pid ")
+                && why.ends_with(" is not a live tick of this installation");
+            refused = (!race).then_some(at);
         }
         if at < since {
             continue;
