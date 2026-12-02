@@ -133,6 +133,8 @@ fn the_checks_map_to_the_templates_kinds() {
 
 /// The answer's own lines, as `harness supervisor answer` writes them, read by the step: the
 /// two agree on the words, or this fails.
+// The supervisor's private directory is refused on Windows (`crate::os`).
+#[cfg(unix)]
 #[test]
 fn the_answers_own_log_lines_meet_their_checks() {
     let dir = TempDir::new();
@@ -183,6 +185,8 @@ fn the_answers_own_log_lines_meet_their_checks() {
 
 /// A label name the model chose is quoted in the refusal's line: a line end in it would start a
 /// line of the model's making, stamped as it chose, that reads as the answer's own.
+// The supervisor's private directory is refused on Windows (`crate::os`).
+#[cfg(unix)]
 #[test]
 fn a_line_end_in_what_the_model_chose_starts_no_line() {
     let dir = TempDir::new();
