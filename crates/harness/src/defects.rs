@@ -581,9 +581,19 @@ fn slot_held(locks: &Path, slot: u32) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
-/// The supervisor runs whose logs are kept, by start, each with its trailer's agent and model.
-fn supervisor_runs(logs: &Path) -> Vec<(u64, Option<(String, String)>)> {
-    let mut runs: Vec<(u64, Option<(String, String)>)> = std::fs::read_dir(logs)
+/// A supervisor run whose log is kept.
+struct Run {
+    start: u64,
+    /// Its trailer's agent and model.
+    seat: Option<(String, String)>,
+    /// Whether its launcher found its output ending on the agent's usage limit or a connection
+    /// error (`ended=`).
+    ended: bool,
+}
+
+/// The supervisor runs whose logs are kept, by start.
+fn supervisor_runs(logs: &Path) -> Vec<Run> {
+    let mut runs: Vec<Run> = std::fs::read_dir(logs)
         .into_iter()
         .flatten()
         .flatten()
@@ -593,22 +603,21 @@ fn supervisor_runs(logs: &Path) -> Vec<(u64, Option<(String, String)>)> {
             let start = compact_epoch(stamp)?;
             entry.file_type().ok()?.is_file().then_some(())?;
             let tail = files::read_tail(&entry.path(), TRAILER_TAIL);
-            // A run that ended on its agent's usage limit or a connection error left no answer
-            // through no fault of its model.
             let trailer = tail
                 .lines()
                 .rev()
-                .find_map(|line| line.strip_prefix("[tick.sh] exit="))
-                .filter(|rest| {
-                    !rest
-                        .split_whitespace()
+                .find_map(|line| line.strip_prefix("[tick.sh] exit="));
+            Some(Run {
+                start,
+                seat: trailer.and_then(seat_and_model),
+                ended: trailer.is_some_and(|rest| {
+                    rest.split_whitespace()
                         .any(|word| word.starts_with("ended="))
-                })
-                .and_then(seat_and_model);
-            Some((start, trailer))
+                }),
+            })
         })
         .collect();
-    runs.sort_by_key(|(start, _)| *start);
+    runs.sort_by_key(|run| run.start);
     runs
 }
 
@@ -648,8 +657,17 @@ fn scan_directive(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>)
         return;
     }
     let runs = supervisor_runs(logs);
-    for (at, check) in checks {
-        if let Some((_, Some((agent, model)))) = runs.iter().rev().find(|(start, _)| *start <= at) {
+    for (at, check, no_answer) in checks {
+        let Some(run) = runs.iter().rev().find(|run| run.start <= at) else {
+            continue;
+        };
+        // A run that ended on its agent's limit or a connection error found no answer through no
+        // fault of its model. Its launcher read that from output the model wrote too, so whatever
+        // came of an answer it did give still counts.
+        if no_answer && run.ended {
+            continue;
+        }
+        if let Some((agent, model)) = &run.seat {
             found.push(Occurrence {
                 at,
                 agent: agent.clone(),
@@ -723,13 +741,14 @@ fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
         })
 }
 
-/// The checks the directive log's lines `text` meet, each with its time, none before `since`; and
-/// the stamp of the last validation refusal, `refused` before them.
+/// The checks the directive log's lines `text` meet, each with its time and whether it is the
+/// line of an output with no answer, none before `since`; and the stamp of the last validation
+/// refusal, `refused` before them.
 fn answer_checks(
     text: &str,
     mut refused: Option<u64>,
     since: u64,
-) -> (Vec<(u64, Check)>, Option<u64>) {
+) -> (Vec<(u64, Check, bool)>, Option<u64>) {
     let mut found = Vec::new();
     for line in text.lines() {
         let Some((at, rest)) = line
@@ -750,7 +769,7 @@ fn answer_checks(
             continue;
         }
         if let Some(check) = directive_check(rest, refused == Some(at)) {
-            found.push((at, check));
+            found.push((at, check, rest.starts_with("answer: none found")));
         }
     }
     (found, refused)

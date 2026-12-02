@@ -165,7 +165,7 @@ fn the_answers_own_log_lines_meet_their_checks() {
     }
     let log = std::fs::read_to_string(paths.directive_log()).unwrap();
     let (checks, _) = answer_checks(&log, None, 0);
-    let checks: Vec<Check> = checks.into_iter().map(|(_, check)| check).collect();
+    let checks: Vec<Check> = checks.into_iter().map(|(_, check, _)| check).collect();
     assert_eq!(
         checks,
         vec![
@@ -203,7 +203,7 @@ fn a_line_end_in_what_the_model_chose_starts_no_line() {
     let log = std::fs::read_to_string(paths.directive_log()).unwrap();
     assert!(!log.contains("\n2099") && !log.contains('\r'), "{log}");
     let (checks, _) = answer_checks(&log, None, 0);
-    let checks: Vec<Check> = checks.into_iter().map(|(_, check)| check).collect();
+    let checks: Vec<Check> = checks.into_iter().map(|(_, check, _)| check).collect();
     assert_eq!(checks, [Check::SupervisorActions], "{log}");
 }
 
@@ -571,7 +571,8 @@ fn a_stop_for_a_tick_that_just_ended_is_no_broken_rail() {
         checks,
         [(
             epoch_of("2026-12-03T12:00:00Z").unwrap(),
-            Check::DirectiveRails
+            Check::DirectiveRails,
+            false
         )]
     );
 }

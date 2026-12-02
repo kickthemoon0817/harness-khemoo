@@ -333,9 +333,11 @@ infrastructure's: an attempt that ended on one printed the error or exited other
 action GitHub failed, a park over the day's cap or a directive that could not be written counts as
 none. So does a directive refused for stopping a pid that is no live tick: a tick that ended between
 the supervisor's look and its answer is refused so, and nothing records which pids were ticks during
-the run, so a pid the model made up counts as none too. A supervisor run whose output ends on its
-agent's usage limit or a connection error, even one that exited 0, has its trailer say so
-(`ended=limit`, `ended=neterr`), and its answer's lines count as none.
+the run, so a pid the model made up counts as none too. A supervisor run that gave no answer, its
+output naming its agent's usage limit or a connection error, even one that exited 0, has its
+trailer say so (`ended=limit`, `ended=neterr`), and its missing answer counts as none; only such a
+run's limit cools its model. A run that gave an answer is never marked, whatever its text names,
+and what came of the answer counts against its model whatever a trailer says.
 
 Whether a tick's attempt left a summary the runner decides, from what it printed: claude's output,
 agy's result response. It marks the trailer of one that exited 0 without one `summary=none`. codex

@@ -1554,13 +1554,21 @@ if [ "${1:-}" = supervisor ]; then
     record_tick "$tick_pid" "$seat" "$model" supervisor
     wait "$tick_pid"; rc=$?
     dur=$(( $(date +%s) - run_s ))
+    # The answer is applied only from a run that ended well; one that finds none counts as failed.
+    # It is applied before the trailer is written, which says whether the run gave one.
+    answered=""; applied=""; arc=$rc
+    if [ "$rc" -eq 0 ]; then
+        dlog_from=$(( $(wc -c 2>/dev/null <"$LOGS/directive.log" || echo 0) + 1 ))
+        applied=$(harness_supervisor --gh supervisor answer "$answer" 2>&1); arc=$?
+        tail -c +"$dlog_from" "$LOGS/directive.log" 2>/dev/null | grep -q '^[^ ]* answer: none found' || answered=1
+    fi
     # An agent that exits 0 on its usage limit or a connection error leaves no answer through no
-    # fault of its model: the trailer says how it ended, so `harness defects` counts it as none.
-    # Output that ends on a JSON document ends on an answer, whose text is the model's: it may name
-    # a limit or a connection error and still be one.
+    # fault of its model: the trailer says how such a run ended, so `harness defects` excuses its
+    # missing answer, and a limit cools its model. The model writes this output too, so only a run
+    # that gave no answer is read for either: one that did is never marked, whatever its text says.
     ended=""
-    own=$( { tail -c +"$log_from" "$log"; cat "$answer"; } | grep -v '^[[:space:]]*$' | tail -n 40)
-    if ! tail -n 1 <<<"$own" | grep -qE '^[[:space:]]*\{|\}[[:space:]]*$'; then
+    if [ -z "$answered" ]; then
+        own=$( { tail -c +"$log_from" "$log"; cat "$answer"; } | tail -n 40)
         if grep -qE -- "$(agent_limit_re "$agent")" <<<"$own"; then ended=limit
         elif grep -qE -- "$(agent_neterr_re "$agent")" <<<"$own"; then ended=neterr; fi
     fi
@@ -1570,10 +1578,8 @@ if [ "${1:-}" = supervisor ]; then
         mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
         echo "$(date -u +%Y%m%dT%H%M%SZ) supervisor $entry hit its usage limit; cooling ${MODEL_COOLDOWN_S}s" >>"$LOGS/allocator.log"
     fi
-    # The answer is applied only from a run that ended well; one that finds none counts as failed.
-    if [ "$rc" -eq 0 ]; then
-        harness_supervisor --gh supervisor answer "$answer" >>"$log" 2>&1; rc=$?
-    fi
+    [ -n "$applied" ] && printf '%s\n' "$applied" >>"$log"
+    rc=$arc
     harness_supervisor supervisor end --exit "$rc" --duration "$dur" >/dev/null 2>>"$log"
     ls -1t "$LOGS"/supervisor-* 2>/dev/null | tail -n +21 | while read -r old; do rm -f "$old"; done
     exit 0
