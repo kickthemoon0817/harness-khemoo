@@ -309,6 +309,56 @@ depends on, found closed) and cap change is appended once to `$HARNESS_STATE/log
 keeps the last raise, the events written, the dependencies found closed and its own repository. `harness release --dry-run` prints what a firing would release,
 each issue it would hold and why, and changes nothing.
 
+## Model defects
+
+With `DEFECT_REPO` set (`[HOST/]OWNER/NAME`), the launcher files what the harness caught a model
+doing as AI defect issues on that repository, at each firing after the release (`harness defects`,
+under its lock in `$HARNESS_STATE/locks/defects.lock`, within 120 s). Like the release, it runs from
+cron's launcher only, never from a tick, since its `gh` holds the config's token, which must reach
+`DEFECT_REPO`. Unset, nothing runs and nothing is written.
+
+Only mechanical checks count, each on what the harness already records, and each maps to a kind
+of the AI defect template:
+
+| Check | Caught when | Kind |
+|---|---|---|
+| `tick-summary` | a tick's attempt exited 0 and printed nothing: no summary (`prompts/tick-core.md`) | ignored an instruction |
+| `supervisor-answer` | the supervisor's output held no answer, one off its schema, an action off its schema, or more actions than it may | ignored an instruction |
+| `directive-rails` | the directive validation refused the supervisor's directive | broke a rail |
+| `supervisor-actions` | a supervisor action set a label not its own, or a body the answer's checks refuse | broke a rail |
+| `supervisor-lint` | the lint blocked a supervisor comment | broke a rail |
+
+Usage limits, connection errors and the timeouts and stops the harness imposes are the
+infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
+action GitHub failed, a park over the day's cap or a directive that could not be written counts as
+none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer; the
+supervisor's answer lines in `logs/directive.log` belong to the run whose `supervisor-*.log` started
+last before them. An occurrence counts only for an agent and model the configuration runs
+(`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), so a trailer a
+model forges names no other; and nothing from before the first firing with `DEFECT_REPO` set.
+
+`DEFECT_REPO` may be public while the target repositories are private, so a body holds fixed text
+and these fields only: the model id, its agent CLI (an account name left out), the kind, each check
+with its count and first and last time in UTC, and the harness checkout's commit. No tick output,
+repository name, path or issue text reaches it, and `harness lint` passes it before it is posted
+(its required sections are the body's own, `Summary` and `Ask`); one the lint blocks waits.
+
+One open issue holds each model and kind, titled `AI defect: <model id> <kind>` and labelled
+`ai-defect` and `model:<model id>`, each label made when `DEFECT_REPO` lacks it. Later occurrences
+reach it as a comment, what is new since the last update and the total, at most one a day. An issue
+someone closed stays closed: the next occurrence opens a new one. An open issue of that title and
+label is found and used, so two projects that share `DEFECT_REPO` file on one issue. A firing makes
+at most 8 GitHub calls; what they leave waits for the next firing.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `DEFECT_REPO` | unset: nothing is filed | the repository AI defect issues are filed on |
+
+Each issue filed or commented on, and each closed one found, is appended to
+`$HARNESS_STATE/logs/defects.events`; what stays undone (a body the lint blocked, a failed call,
+calls the cap left) goes to `allocator.log` as `defects: ...`. `$HARNESS_STATE/defects/ledger.json`
+keeps how far each log was read, the labels made, and each defect's issue, counts and last update.
+
 ## Platform
 
 `harness platform` prints this host's platform record, one `name value` line each (`--json` prints
