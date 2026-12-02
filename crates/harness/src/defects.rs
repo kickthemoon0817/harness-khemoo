@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -384,11 +385,16 @@ struct Scanned {
     trailers: usize,
 }
 
-/// How far the directive log was read: the time of its last line, and how many lines bear it.
+/// How far the directive log was read, by place, not by stamp: a line's stamp is when its writer
+/// started, so writers that interleave put stamps out of order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Cursor {
-    at: u64,
-    lines: usize,
+    /// The file read, so a log put in its place is read from its start.
+    file: Option<(u64, u64)>,
+    offset: u64,
+    /// The stamp of the last validation refusal read: the answer's refusal line that follows it,
+    /// at the same stamp, may come a firing later.
+    refused: Option<u64>,
 }
 
 /// What the state keeps between firings, in `$HARNESS_STATE/defects/ledger.json`.
@@ -608,9 +614,9 @@ fn compact_epoch(stamp: &str) -> Option<u64> {
 /// The directive log's new answer refusals, each the model's of the supervisor run that started
 /// last before it: one runs at a time, and its answer is applied as it ends.
 fn scan_directive(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
-    let text = files::read_tail(&logs.join("directive.log"), DIRECTIVE_TAIL);
-    let (checks, cursor) = answer_checks(whole_lines(&text), ledger.directive, ledger.since);
-    ledger.directive = cursor;
+    let text = read_on(&logs.join("directive.log"), &mut ledger.directive);
+    let (checks, refused) = answer_checks(&text, ledger.directive.refused, ledger.since);
+    ledger.directive.refused = refused;
     if checks.is_empty() {
         return;
     }
@@ -627,15 +633,77 @@ fn scan_directive(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>)
     }
 }
 
-/// The checks the directive log's lines after `cursor` meet, each with its time, none before
-/// `since`; and the cursor past them.
-fn answer_checks(text: &str, cursor: Cursor, since: u64) -> (Vec<(u64, Check)>, Cursor) {
-    let mut found = Vec::new();
-    let mut next = Cursor {
-        at: cursor.at,
-        lines: 0,
+/// The whole lines of `path` past `cursor`, which moves past them. A log cut short or put in place
+/// of the one read is read from its start; of more than `DIRECTIVE_TAIL` new, only the end.
+fn read_on(path: &Path, cursor: &mut Cursor) -> String {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return String::new();
+    }
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
     };
-    let mut refused = false;
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let id = Some(identity(&meta));
+    if id != cursor.file || meta.len() < cursor.offset {
+        cursor.file = id;
+        cursor.offset = 0;
+    }
+    let skip = meta.len().saturating_sub(DIRECTIVE_TAIL) > cursor.offset;
+    let from = if skip {
+        meta.len() - DIRECTIVE_TAIL
+    } else {
+        cursor.offset
+    };
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(from)).is_err()
+        || file.take(DIRECTIVE_TAIL).read_to_end(&mut bytes).is_err()
+    {
+        return String::new();
+    }
+    // Skipped to, the first line is a part of one.
+    let start = if skip {
+        bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |end| end + 1)
+    } else {
+        0
+    };
+    let end = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(start, |end| end + 1)
+        .max(start);
+    cursor.offset = from + end as u64;
+    String::from_utf8_lossy(&bytes[start..end]).into_owned()
+}
+
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    meta.created()
+        .ok()
+        .and_then(|born| born.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0, 0), |born| {
+            (born.as_secs(), u64::from(born.subsec_nanos()))
+        })
+}
+
+/// The checks the directive log's lines `text` meet, each with its time, none before `since`; and
+/// the stamp of the last validation refusal, `refused` before them.
+fn answer_checks(
+    text: &str,
+    mut refused: Option<u64>,
+    since: u64,
+) -> (Vec<(u64, Check)>, Option<u64>) {
+    let mut found = Vec::new();
     for line in text.lines() {
         let Some((at, rest)) = line
             .split_once(' ')
@@ -643,28 +711,17 @@ fn answer_checks(text: &str, cursor: Cursor, since: u64) -> (Vec<(u64, Check)>, 
         else {
             continue;
         };
-        if at < cursor.at {
+        if rest.starts_with("refused: ") {
+            refused = Some(at);
+        }
+        if at < since {
             continue;
         }
-        if at != next.at {
-            next = Cursor { at, lines: 0 };
-            refused = false;
-        }
-        next.lines += 1;
-        // Seen even on a line read before: the validation's line may have come a firing earlier.
-        refused |= rest.starts_with("refused: ");
-        let read_before = at == cursor.at && next.lines <= cursor.lines;
-        if read_before || at < since {
-            continue;
-        }
-        if let Some(check) = directive_check(rest, refused) {
+        if let Some(check) = directive_check(rest, refused == Some(at)) {
             found.push((at, check));
         }
     }
-    if next.at == cursor.at {
-        next.lines = next.lines.max(cursor.lines);
-    }
-    (found, next)
+    (found, refused)
 }
 
 /// The harness checkout's commit, or `unknown`.

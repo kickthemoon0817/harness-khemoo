@@ -161,7 +161,7 @@ fn the_answers_own_log_lines_meet_their_checks() {
         let _ = crate::answer::run(&env, &paths, &output);
     }
     let log = std::fs::read_to_string(paths.directive_log()).unwrap();
-    let (checks, cursor) = answer_checks(&log, Cursor::default(), 0);
+    let (checks, _) = answer_checks(&log, None, 0);
     let checks: Vec<Check> = checks.into_iter().map(|(_, check)| check).collect();
     assert_eq!(
         checks,
@@ -176,8 +176,6 @@ fn the_answers_own_log_lines_meet_their_checks() {
         ],
         "{log}"
     );
-    // Read again from its cursor, the log gives nothing new.
-    assert!(answer_checks(&log, cursor, 0).0.is_empty());
 }
 
 /// A label name the model chose is quoted in the refusal's line: a line end in it would start a
@@ -201,44 +199,71 @@ fn a_line_end_in_what_the_model_chose_starts_no_line() {
     let _ = crate::answer::run(&|_: &str| None, &paths, &output);
     let log = std::fs::read_to_string(paths.directive_log()).unwrap();
     assert!(!log.contains("\n2099") && !log.contains('\r'), "{log}");
-    let (checks, _) = answer_checks(&log, Cursor::default(), 0);
+    let (checks, _) = answer_checks(&log, None, 0);
     let checks: Vec<Check> = checks.into_iter().map(|(_, check)| check).collect();
     assert_eq!(checks, [Check::SupervisorActions], "{log}");
 }
 
+/// The log is read by place: a line stamped out of order, early or far ahead, neither hides the
+/// lines after it nor is read twice; and a log cut short or replaced is read from its start.
 #[test]
-fn the_cursor_reads_each_line_once_and_keeps_the_validations_line() {
-    let first = "\
-2026-12-03T10:00:00Z answer: none found in the supervisor's output; nothing applied
-2026-12-03T11:00:00Z refused: models: model-z is not configured
-";
-    let (checks, cursor) = answer_checks(first, Cursor::default(), 0);
-    assert_eq!(checks.len(), 1);
-    assert_eq!(
-        cursor,
-        Cursor {
-            at: epoch_of("2026-12-03T11:00:00Z").unwrap(),
-            lines: 1
-        }
+fn the_directive_log_is_read_by_place_not_by_stamp() {
+    let dir = TempDir::new();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("supervisor-20261203T080000Z.log"),
+        "[tick.sh] exit=0 duration=1s agent=claude model=model-s\n",
+    )
+    .unwrap();
+    let log = logs.join("directive.log");
+    let add = |text: &str| crate::dashboard::files::append(&log, text).unwrap();
+    let mut ledger = Ledger::default();
+    let mut scan = || {
+        let mut found = Vec::new();
+        scan_directive(&logs, &mut ledger, &mut found);
+        found
+            .into_iter()
+            .map(|occurrence| occurrence.check)
+            .collect::<Vec<_>>()
+    };
+    add(
+        "2026-12-03T10:00:00Z answer: none found in the supervisor's output; nothing applied\n\
+         2099-01-01T00:00:00Z answer: none found in the supervisor's output; nothing applied\n",
     );
-    let second = format!(
-        "{first}2026-12-03T11:00:00Z answer refused: its directive was refused; no GitHub action taken\n"
-    );
-    let (checks, _) = answer_checks(&second, cursor, 0);
-    assert_eq!(
-        checks,
-        vec![(
-            epoch_of("2026-12-03T11:00:00Z").unwrap(),
-            Check::DirectiveRails
-        )]
-    );
+    assert_eq!(scan(), [Check::SupervisorAnswer, Check::SupervisorAnswer]);
+    assert!(scan().is_empty(), "read once");
+    // Stamped before the last line read, as a writer that started earlier stamps it.
+    add("2026-12-03T09:00:00Z github: refused all 7 actions: over 5\n");
+    assert_eq!(scan(), [Check::SupervisorAnswer]);
+    // The validation's line a firing before the answer's, another writer's line between them.
+    add("2026-12-03T11:00:00Z refused: models: model-z is not configured\n");
+    assert!(scan().is_empty());
+    add("2026-12-03T11:00:01Z stop: slot 2\n\
+         2026-12-03T11:00:00Z answer refused: its directive was refused; no GitHub action taken\n");
+    assert_eq!(scan(), [Check::DirectiveRails]);
+    // A line still being written waits for its end.
+    add("2026-12-03T12:00:00Z answer: none found");
+    assert!(scan().is_empty());
+    add(" in the supervisor's output; nothing applied\n");
+    assert_eq!(scan(), [Check::SupervisorAnswer]);
+    // Cut short: read from its start.
+    std::fs::write(&log, "2026-12-03T13:00:00Z answer refused: no JSON\n").unwrap();
+    assert_eq!(scan(), [Check::SupervisorAnswer]);
+    // Replaced by a longer log: read from its start too.
+    let other = logs.join("directive.log.new");
+    std::fs::write(
+        &other,
+        "2026-12-03T14:00:00Z answer refused: no JSON\n".repeat(3),
+    )
+    .unwrap();
+    std::fs::rename(&other, &log).unwrap();
+    assert_eq!(scan().len(), 3);
+    assert!(scan().is_empty());
     // Before the first firing nothing counts.
     let since = epoch_of("2026-12-03T12:00:00Z").unwrap();
-    assert!(
-        answer_checks(&second, Cursor::default(), since)
-            .0
-            .is_empty()
-    );
+    let early = "2026-12-03T11:00:00Z answer refused: no JSON\n";
+    assert!(answer_checks(early, None, since).0.is_empty());
 }
 
 #[test]
