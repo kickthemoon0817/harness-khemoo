@@ -753,11 +753,8 @@ fn answer_checks(
 
 /// The harness checkout's commit, or `unknown`.
 fn commit(home: &Path) -> String {
-    Command::new("git")
-        .arg("-C")
-        .arg(home)
+    crate::release::hardened(home)
         .args(["rev-parse", "--short=12", "HEAD"])
-        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()

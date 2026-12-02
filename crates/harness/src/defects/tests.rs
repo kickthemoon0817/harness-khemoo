@@ -509,3 +509,24 @@ fn a_supervisor_run_that_ended_on_its_limit_counts_for_no_model() {
     scan_directive(&logs, &mut Ledger::default(), &mut found);
     assert!(found.is_empty());
 }
+
+#[test]
+fn the_commit_is_the_checkouts_own_or_unknown() {
+    let dir = TempDir::new();
+    assert_eq!(commit(dir.path()), "unknown");
+    let git = |args: &[&str]| {
+        assert!(
+            crate::release::hardened(dir.path())
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    let sha = commit(dir.path());
+    assert_eq!(sha.len(), 12, "{sha}");
+    assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+}
