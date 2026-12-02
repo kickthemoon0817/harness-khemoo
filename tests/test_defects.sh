@@ -230,10 +230,11 @@ printf '#!/usr/bin/env bash\necho 0\n' > "$H/fakebin/queue"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$H/fakebin/claude"
 printf '#!/usr/bin/env bash\necho "*/2 * * * * $HARNESS_HOME/bin/tick.sh"\n' > "$H/fakebin/crontab"
 chmod +x "$H/fakebin/"*
+git init -q "$H/target"; echo "Work the queue." > "$I/prompts/tick.md"
 launch() {  # $1 = the state, $2 = the DEFECT_REPO line
     rm -rf "$1"; mkdir -p "$1/locks"; touch "$1/locks/heartbeat.stamp"
     cat > "$I/harness.env" <<EOF
-TARGET_REPO=$H
+TARGET_REPO=$H/target
 WORKTREE_ROOT=$H/worktrees
 GH_REPO=$SECRET
 HARNESS_STATE=$1
