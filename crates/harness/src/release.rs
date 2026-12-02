@@ -1836,6 +1836,10 @@ mod tests {
             );
             assert_eq!(depends_on(&filled), Ok(vec![12, 15]));
         }
+        assert_eq!(
+            depends_on(include_str!("../../../.github/ISSUE_TEMPLATE/ai-defect.md")),
+            Ok(vec![])
+        );
     }
 
     #[test]
