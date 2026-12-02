@@ -544,7 +544,9 @@ pub fn stored_expiry(paths: &Paths) -> Option<u64> {
     epoch_of(&read_stored(paths).ok()??.expires_at)
 }
 
-/// Appends lines to the directive log, each masked once more.
+/// Appends lines to the directive log, each masked once more and kept to one line: a line may
+/// quote what a model chose, a label's name, and a line end in it would start a line of its own,
+/// stamped as the model chose.
 pub(crate) fn log(paths: &Paths, now: u64, lines: &[String]) -> Result<(), String> {
     let path = paths.directive_log();
     if let Some(dir) = path.parent() {
@@ -555,7 +557,7 @@ pub(crate) fn log(paths: &Paths, now: u64, lines: &[String]) -> Result<(), Strin
     for line in lines {
         text.push_str(&stamp);
         text.push(' ');
-        text.push_str(&redact(line));
+        text.push_str(&redact(line).replace(['\n', '\r'], " "));
         text.push('\n');
     }
     files::append(&path, &text).map_err(|error| format!("{}: {error}", path.display()))
