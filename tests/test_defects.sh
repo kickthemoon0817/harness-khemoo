@@ -3,13 +3,14 @@
 # in a JSON file: off unless DEFECT_REPO is set; each check mapped to its kind, an infrastructure
 # failure never filed; one open issue per model and kind, its updates a comment at most once a day,
 # a closed one followed by a new one; the GitHub calls of a firing capped; the lint before posting;
-# and no model output, private repository or path in what is posted.
+# no model output, private repository or path in what is posted; and the launcher running the step.
 set -u
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${HARNESS_BIN:?run through tests/run.sh, which builds the harness binary}"
 H=$(mktemp -d)
 trap 'rm -rf "$H"' EXIT
 I="$H/instance"; S="$H/state"; L="$S/logs"
-mkdir -p "$I/prompts" "$H/fakebin" "$H/bodies"
+mkdir -p "$I/prompts" "$H/fakebin" "$H/bin" "$H/lib" "$H/prompts" "$H/bodies" "$H/worktrees"
 DB="$H/issues.json"; LABELS="$H/labels.json"; CALLS="$H/gh.calls"
 # gh: lists, files and comments on the issues of $FAKE_GH_DB, [{number, state, title, labels}], and
 # makes the labels of $FAKE_GH_LABELS, refusing one that exists as GitHub does. Each call is logged
@@ -218,6 +219,35 @@ check "a body the lint blocks is not posted, and waits" \
 rm "$I/lint_rules.json"
 out=$(defects)
 check "once the lint passes it, it is filed" '[ -n "$(issue_of model-c "$IGN")" ]' "$out"
+
+# --- the launcher runs it -------------------------------------------------------------------------
+cp "$here/bin/tick.sh" "$H/bin/"; cp "$here/lib/instance.sh" "$H/lib/"
+echo "Core rules." > "$H/prompts/tick-core.md"
+printf '#!/usr/bin/env bash\necho 0\n' > "$H/fakebin/queue"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$H/fakebin/claude"
+printf '#!/usr/bin/env bash\necho "*/2 * * * * $HARNESS_HOME/bin/tick.sh"\n' > "$H/fakebin/crontab"
+chmod +x "$H/fakebin/"*
+launch() {  # $1 = the state, $2 = the DEFECT_REPO line
+    rm -rf "$1"; mkdir -p "$1/locks"; touch "$1/locks/heartbeat.stamp"
+    cat > "$I/harness.env" <<EOF
+TARGET_REPO=$H
+WORKTREE_ROOT=$H/worktrees
+GH_REPO=$SECRET
+HARNESS_STATE=$1
+QUEUE_DEPTH_CMD=$H/fakebin/queue
+AGENT_BIN_claude=$H/fakebin/claude
+TICK_MODELS=claude:model-a
+USAGE_SOURCE_claude=none
+HEARTBEAT_INTERVAL=999999
+$2
+EOF
+    ( export HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$I" HARNESS_PATH="$H/fakebin:$PATH"; "$H/bin/tick.sh" ) >/dev/null 2>&1
+}
+launch "$H/on" "DEFECT_REPO=example-org/ai-defects"
+check "with DEFECT_REPO, the launcher runs the step at its firing" '[ -f "$H/on/defects/ledger.json" ]' \
+    "$(ls -R "$H/on") $(cat "$H/on/logs/allocator.log" 2>&1)"
+launch "$H/off" ""
+check "without it, the same firing runs no step" '[ ! -e "$H/off/defects" ] && [ ! -e "$H/off/locks/defects.lock" ]' "$(ls -R "$H/off")"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

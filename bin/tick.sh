@@ -1593,6 +1593,18 @@ if [ -n "${QUEUED_LABEL:-}" ] && [ -z "$light" ]; then
     fi
     rm -f "$err"
 fi
+# Model defects (#94): what the harness caught a model doing, filed on DEFECT_REPO as AI defect
+# issues (`harness defects`). From cron's launcher only, as the release: its gh holds the config's
+# token.
+if [ -n "${DEFECT_REPO:-}" ] && [ -z "$light" ]; then
+    err=$(mktemp)
+    if out=$( [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN; with_timeout -k 10 120 "$HARNESS_BIN" defects 2>"$err" ); then
+        printf '%s\n' "$out" | sed -n 's/^note: //p' | while IFS= read -r line; do log_changed "defects: $line"; done
+    else
+        log_changed "ERROR harness defects failed ($(tail -n 1 "$err" | cut -c1-200)); nothing filed"
+    fi
+    rm -f "$err"
+fi
 
 # The supervisor runs outside the slots, so it is weighed before them: a stop whose grace ended is
 # sent, a supervisor tick starts when one is due, and a directive's quiet ends the firing here.
