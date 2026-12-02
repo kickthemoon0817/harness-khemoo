@@ -333,7 +333,9 @@ infrastructure's: an attempt that ended on one printed the error or exited other
 action GitHub failed, a park over the day's cap or a directive that could not be written counts as
 none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer. The
 runner starts no attempt after one that exited 0, so only a log's last trailer, with nothing after
-it, can end a silent one: a trailer the agent printed is always followed by the runner's own. The
+it, can end a silent one: a trailer the agent printed is always followed by the runner's own. A
+slot's newest log stays unread while the slot's lock is held, by its runner or by anything its tick
+left running, so such a line is never read as the last before the runner's follows it. The
 supervisor's answer lines in `logs/directive.log` belong to the run whose `supervisor-*.log` started
 last before them. An occurrence counts only for an agent and model the configuration runs
 (`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), and nothing from
