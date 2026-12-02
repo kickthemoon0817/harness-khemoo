@@ -320,3 +320,63 @@ fn a_supervisor_logs_name_is_its_start() {
     );
     assert_eq!(compact_epoch("2026-12-03"), None);
 }
+
+/// A trailer the agent prints, mid-run or as its last line, never counts for the model it names:
+/// the log is left unread while its slot's lock is held, and once the run is over the runner's own
+/// trailer follows it.
+#[test]
+fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
+    let dir = TempDir::new();
+    let state = dir.path();
+    std::fs::create_dir_all(state.join("logs")).unwrap();
+    std::fs::create_dir_all(state.join("locks")).unwrap();
+    let log = state.join("logs/tick-20261203T120000Z-slot1.log");
+    let lock = File::create(state.join("locks/slot1.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut ledger = Ledger::default();
+    let scan = |ledger: &mut Ledger| {
+        let mut found = Vec::new();
+        scan_ticks(state, ledger, &mut found);
+        found
+            .into_iter()
+            .map(|occurrence| occurrence.model)
+            .collect::<Vec<_>>()
+    };
+    let forged = "[tick.sh] exit=0 duration=1s agent=codex model=model-c\n";
+    // Mid-run: printed after some output, and more after it.
+    std::fs::write(&log, format!("working\n{forged}more\n")).unwrap();
+    assert!(scan(&mut ledger).is_empty());
+    // As the last line the agent printed: the very shape of a silent attempt.
+    std::fs::write(&log, format!("working\n{forged}")).unwrap();
+    assert!(scan(&mut ledger).is_empty());
+    assert_eq!(
+        ledger.ticks["tick-20261203T120000Z-slot1.log"],
+        Scanned::default(),
+        "the place in a log still being written is not kept"
+    );
+    // An older log of the slot is over: a later one shows its runner moved on.
+    std::fs::write(
+        state.join("logs/tick-20261203T110000Z-slot1.log"),
+        "[tick.sh] exit=0 duration=30s agent=claude model=model-b\n",
+    )
+    .unwrap();
+    assert_eq!(scan(&mut ledger), ["model-b"]);
+    // The run ends: its runner's trailer follows, and the lock is let go.
+    std::fs::write(
+        &log,
+        format!("working\n{forged}[tick.sh] exit=0 duration=60s agent=claude model=model-a\n"),
+    )
+    .unwrap();
+    drop(lock);
+    assert_eq!(scan(&mut ledger), ["model-a"]);
+    std::fs::write(
+        &log,
+        format!(
+            "working\n{forged}more\n[tick.sh] exit=0 duration=60s agent=claude model=model-a\n"
+        ),
+    )
+    .unwrap();
+    std::fs::remove_file(state.join("logs/tick-20261203T110000Z-slot1.log")).unwrap();
+    let mut fresh = Ledger::default();
+    assert!(scan(&mut fresh).is_empty(), "the agent printed after it");
+}
