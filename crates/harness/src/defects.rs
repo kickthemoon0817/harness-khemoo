@@ -457,30 +457,53 @@ struct Occurrence {
     check: Check,
 }
 
-/// The tick logs' new silent attempts, each log read again only once it grew.
-fn scan_ticks(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
-    let mut present = BTreeSet::new();
-    for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !(name.starts_with("tick-")
-            && Path::new(&name).extension().is_some_and(|ext| ext == "log"))
-        {
+/// The tick logs' new silent attempts, each log read again only once it grew. A log its runner may
+/// still write is left unread: the agent's output reaches it too, and a line the agent printed in
+/// the trailer's form would read as the last trailer until the runner's own followed it.
+fn scan_ticks(state: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
+    let mut logs: Vec<(String, PathBuf)> = std::fs::read_dir(state.join("logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            (name.starts_with("tick-")
+                && Path::new(&name).extension().is_some_and(|ext| ext == "log"))
+            .then(|| (name, entry.path()))
+        })
+        .collect();
+    // Names sort by start: a slot's last is the one its runner may be writing.
+    logs.sort();
+    let mut newest: BTreeMap<u32, &str> = BTreeMap::new();
+    for (name, _) in &logs {
+        if let Some(slot) = slot_of(name) {
+            newest.insert(slot, name);
+        }
+    }
+    let running: BTreeSet<&str> = newest
+        .iter()
+        .filter(|(slot, _)| slot_held(&state.join("locks"), **slot))
+        .map(|(_, name)| *name)
+        .collect();
+    let mut scanned = BTreeMap::new();
+    for (name, path) in &logs {
+        let known = ledger.ticks.get(name).copied().unwrap_or_default();
+        scanned.insert(name.clone(), known);
+        if running.contains(name.as_str()) {
             continue;
         }
-        present.insert(name.clone());
-        let path = entry.path();
-        let (Some(at), Ok(size)) = (modified_s(&path), entry.metadata().map(|m| m.len())) else {
+        let (Some(at), Ok(size)) = (
+            modified_s(path),
+            std::fs::metadata(path).map(|meta| meta.len()),
+        ) else {
             continue;
         };
-        let known = ledger.ticks.get(&name).copied().unwrap_or_default();
         if at < ledger.since || size == known.size {
             continue;
         }
-        let Ok(text) = files::read_text_limited(&path, TICK_LOG_LIMIT) else {
-            ledger.ticks.insert(
-                name,
+        let Ok(text) = files::read_text_limited(path, TICK_LOG_LIMIT) else {
+            scanned.insert(
+                name.clone(),
                 Scanned {
                     size,
                     trailers: known.trailers,
@@ -497,15 +520,33 @@ fn scan_ticks(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
                 check: Check::TickSummary,
             });
         }
-        ledger.ticks.insert(
-            name,
+        scanned.insert(
+            name.clone(),
             Scanned {
                 size,
                 trailers: attempts.len().max(known.trailers),
             },
         );
     }
-    ledger.ticks.retain(|name, _| present.contains(name));
+    ledger.ticks = scanned;
+}
+
+/// The slot of `tick-<UTC>-slot<n>.log`.
+fn slot_of(name: &str) -> Option<u32> {
+    name.strip_suffix(".log")?
+        .rsplit_once("-slot")?
+        .1
+        .parse()
+        .ok()
+}
+
+/// Whether slot `slot`'s lock is held: by its runner, or by anything the tick it started left
+/// running, which inherited the lock's descriptor.
+fn slot_held(locks: &Path, slot: u32) -> bool {
+    let Ok(file) = File::open(locks.join(format!("slot{slot}.lock"))) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// The supervisor runs whose logs are kept, by start, each with its trailer's agent and model.
@@ -733,7 +774,7 @@ fn defects(settings: &Settings, now: u64) -> Result<Vec<String>, String> {
     let logs = settings.state.join("logs");
     let mut ledger = Ledger::read(&dir, now);
     let mut found = Vec::new();
-    scan_ticks(&logs, &mut ledger, &mut found);
+    scan_ticks(&settings.state, &mut ledger, &mut found);
     scan_directive(&logs, &mut ledger, &mut found);
     let mut out = Vec::new();
     let mut unknown = 0;
