@@ -1806,6 +1806,20 @@ pub fn fleet_idle(
 mod tests {
     use super::*;
 
+    // The body GitHub writes from .github/ISSUE_TEMPLATE's forms: each field under a `###` heading,
+    // and `_No response_` for one left empty. Neither may hold an issue.
+    #[test]
+    fn an_issue_form_body_reads_its_dependencies() {
+        let form = |dependencies: &str| {
+            format!(
+                "### Goal\n\nFaster.\n\n### Done when\n\n- it is\n\n### Dependencies\n\n{dependencies}\n\n### Notes\n\n_No response_"
+            )
+        };
+        assert_eq!(depends_on(&form("_No response_")), Ok(vec![]));
+        assert_eq!(depends_on(&form("Depends on: #12, #15")), Ok(vec![12, 15]));
+        assert!(depends_on(&form("Depends on: #12 and the parser")).is_err());
+    }
+
     #[test]
     fn depends_on_reads_only_issue_numbers() {
         assert_eq!(
