@@ -6,6 +6,7 @@ pub mod claim;
 pub mod claimable;
 pub mod config;
 pub mod dashboard;
+pub mod defects;
 pub mod directive;
 mod gh;
 pub mod health;

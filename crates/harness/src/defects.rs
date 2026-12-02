@@ -1,0 +1,1042 @@
+//! `harness defects`: files the model defects the harness detects mechanically as AI defect issues
+//! on `DEFECT_REPO`, labelled `ai-defect` and `model:<model id>` (#94). The launcher runs it at
+//! each firing, after the release and under a lock of its own; never a tick, since its `gh` holds
+//! the config's token. Unset, `DEFECT_REPO` leaves everything as it was: nothing runs, nothing is
+//! written.
+//!
+//! It reads only what the harness already records, never a model's judgement: the tick logs'
+//! trailers, the directive log and the supervisor's logs. Each check maps to a kind of the AI
+//! defect template; usage limits, connection errors and the timeouts the harness imposes are the
+//! infrastructure's, and no check reads them as a defect. `DEFECT_REPO` may be public while the
+//! repositories the ticks work on are private, so a body holds only fixed text and fields checked
+//! against the configuration: the model id, its agent CLI, the kind, the check, counts, UTC times
+//! and the harness commit. No model output, repository, path or issue text reaches it, and the
+//! lint reads it before it is posted.
+//!
+//! One open issue holds each (model, kind). Later occurrences reach it as a comment, at most one a
+//! day; an issue someone closed is left closed, and the next occurrence opens another. A firing
+//! makes at most [`CALLS_PER_FIRING`] GitHub calls; what they leave waits for the next firing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::dashboard::files;
+use crate::gh;
+use crate::supervisor::{epoch_of, iso_of};
+use crate::usage::Entry;
+
+/// The label every AI defect issue carries, as the template files it.
+const DEFECT_LABEL: &str = "ai-defect";
+/// The GitHub calls one firing makes at most: a listing, then labels, issues and comments.
+const CALLS_PER_FIRING: usize = 8;
+/// How often one issue is commented on at most.
+const DAY: u64 = 86_400;
+/// A tick log past this is not read: no attempt that printed nothing makes one so long.
+const TICK_LOG_LIMIT: u64 = 8 << 20;
+/// What is read of the end of the directive log, and of a supervisor log for its trailer.
+const DIRECTIVE_TAIL: u64 = 1 << 20;
+const TRAILER_TAIL: u64 = 4096;
+/// GitHub caps a label's name at 50 characters, `model:` among them.
+const MODEL_CHARS: usize = 44;
+
+#[derive(clap::Args)]
+#[command(after_help = "\
+Reads DEFECT_REPO ([HOST/]OWNER/NAME; unset: nothing runs), HARNESS_STATE, and the models the
+configuration runs (TICK_MODELS or $HARNESS_STATE/tick-model, TICK_AGENT, LANE_MODEL,
+SUPERVISOR_MODEL) through the one config loader. Prints each issue filed or commented on, and a
+line `note: ...` for what the launcher logs.")]
+pub struct Args {}
+
+pub fn run(_args: &Args) -> ExitCode {
+    let settings = match Settings::load() {
+        Ok(Some(settings)) => settings,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("harness defects: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    // Another firing still files; this one would only race it.
+    let Some(_lock) = lock(&settings.state) else {
+        return ExitCode::SUCCESS;
+    };
+    match defects(&settings, crate::records::now()) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("harness defects: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+struct Settings {
+    repo: String,
+    state: PathBuf,
+    home: PathBuf,
+    /// Each (agent, model) the configuration runs: no other is ever named in a body.
+    models: BTreeSet<(String, String)>,
+}
+
+const KEYS: [&str; 6] = [
+    "DEFECT_REPO",
+    "HARNESS_STATE",
+    "TICK_MODELS",
+    "TICK_AGENT",
+    "LANE_MODEL",
+    "SUPERVISOR_MODEL",
+];
+
+impl Settings {
+    /// `None` while `DEFECT_REPO` is unset: the step is off.
+    fn load() -> Result<Option<Self>, String> {
+        let config = Config::load(|key| KEYS.contains(&key))?;
+        let Some(repo) = config.get("DEFECT_REPO") else {
+            return Ok(None);
+        };
+        if !valid_repo(&repo) {
+            return Err(format!("DEFECT_REPO '{repo}' is not [HOST/]OWNER/NAME"));
+        }
+        let state = config.state();
+        let lookup = |key: &str| config.get(key);
+        let agent = lookup("TICK_AGENT").unwrap_or_else(|| "claude".to_owned());
+        let mut entries = crate::supervisor::configured_models(&lookup, &state)?;
+        let supervisor = crate::supervisor::supervisor_entry(&lookup, &entries)?;
+        entries.push(supervisor);
+        if let Some(lane) = lookup("LANE_MODEL") {
+            entries
+                .push(Entry::parse(lane.trim(), &agent).map_err(|e| format!("LANE_MODEL: {e}"))?);
+        }
+        Ok(Some(Self {
+            repo,
+            state,
+            home: config.home().to_path_buf(),
+            models: entries
+                .into_iter()
+                .map(|entry| (entry.agent, entry.model))
+                .collect(),
+        }))
+    }
+}
+
+/// `[HOST/]OWNER/NAME`, each part plain.
+fn valid_repo(repo: &str) -> bool {
+    let parts: Vec<&str> = repo.split('/').collect();
+    (2..=3).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+}
+
+fn lock(state: &Path) -> Option<File> {
+    let locks = state.join("locks");
+    std::fs::create_dir_all(&locks).ok()?;
+    let file = crate::os::private(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true),
+    )
+    .open(locks.join("defects.lock"))
+    .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// The kinds of the AI defect template that a check can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Kind {
+    IgnoredInstruction,
+    BrokeRail,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::IgnoredInstruction => "ignored-instruction",
+            Self::BrokeRail => "broke-rail",
+        }
+    }
+
+    /// As the template's checklist words it.
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::IgnoredInstruction => "ignored an instruction of its prompt",
+            Self::BrokeRail => "broke a rail",
+        }
+    }
+}
+
+/// What caught a defect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Check {
+    /// A tick's attempt exited 0 and printed nothing: no summary.
+    TickSummary,
+    /// The supervisor's answer missing or off its schema, an action off its schema, or too many.
+    SupervisorAnswer,
+    /// The directive the supervisor answered with, refused by the directive's validation.
+    DirectiveRails,
+    /// A supervisor action that set a label not its own, or a body the record's checks refuse.
+    SupervisorActions,
+    /// The public-record lint blocking a supervisor comment.
+    SupervisorLint,
+}
+
+impl Check {
+    fn name(self) -> &'static str {
+        match self {
+            Self::TickSummary => "tick-summary",
+            Self::SupervisorAnswer => "supervisor-answer",
+            Self::DirectiveRails => "directive-rails",
+            Self::SupervisorActions => "supervisor-actions",
+            Self::SupervisorLint => "supervisor-lint",
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Self::TickSummary | Self::SupervisorAnswer => Kind::IgnoredInstruction,
+            Self::DirectiveRails | Self::SupervisorActions | Self::SupervisorLint => {
+                Kind::BrokeRail
+            }
+        }
+    }
+
+    fn catches(self) -> &'static str {
+        match self {
+            Self::TickSummary => {
+                "a work run exited 0 without printing the summary its prompt requires (prompts/tick-core.md)"
+            }
+            Self::SupervisorAnswer => {
+                "the supervisor gave no answer the harness could read, or an action off its schema, or more actions than it may (prompts/supervisor-core.md)"
+            }
+            Self::DirectiveRails => {
+                "the directive the supervisor asked for broke a rail and was refused"
+            }
+            Self::SupervisorActions => {
+                "a supervisor action set a label that is not its own, or carried a body the record's checks refuse"
+            }
+            Self::SupervisorLint => "the public-record lint blocked a comment the supervisor wrote",
+        }
+    }
+}
+
+/// For each `[tick.sh] exit=` trailer of a tick log, in order: the agent and model of an attempt
+/// that exited 0 and printed nothing before it, else `None`. An attempt that hit a usage limit or a
+/// connection error, or that the harness stopped, either printed the error or exited otherwise.
+fn silent_attempts(text: &str) -> Vec<Option<(String, String)>> {
+    let mut found = Vec::new();
+    let mut printed = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("[tick.sh] exit=") {
+            found.push(if printed { None } else { clean_exit(rest) });
+            printed = false;
+        } else if !line.trim().is_empty() {
+            printed = true;
+        }
+    }
+    found
+}
+
+/// `0 duration=<n>s agent=<seat> model=<model>`: the agent, its account left out, and the model.
+fn clean_exit(rest: &str) -> Option<(String, String)> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let [exit, duration, seat, model] = words[..] else {
+        return None;
+    };
+    (exit == "0" && duration.starts_with("duration=")).then_some(())?;
+    let seat = seat.strip_prefix("agent=")?;
+    let agent = seat.split_once('@').map_or(seat, |(agent, _)| agent);
+    Some((agent.to_owned(), model.strip_prefix("model=")?.to_owned()))
+}
+
+/// What a line of the directive log, its time taken off, tells of the supervisor's answer. A
+/// directive refused counts only after `refused` saw the validation's own line at its time: the
+/// answer says the same when the directive could not be written.
+fn directive_check(rest: &str, refused: bool) -> Option<Check> {
+    if rest.starts_with("answer refused: its directive was refused") {
+        return refused.then_some(Check::DirectiveRails);
+    }
+    if rest.starts_with("answer: none found")
+        || rest.starts_with("answer refused: ")
+        || rest.starts_with("github: refused all ")
+        || rest.starts_with("github: refused an action: ")
+    {
+        return Some(Check::SupervisorAnswer);
+    }
+    // `github: refused <action> on #<n>: <why>`: only the whys the answer's own checks give.
+    let why = rest.strip_prefix("github: refused ")?.split_once(": ")?.1;
+    if why == "the lint blocks it" {
+        Some(Check::SupervisorLint)
+    } else if (why.starts_with("the label ") && why.ends_with(" is not the supervisor's to set"))
+        || why.starts_with("body: ")
+        || why.starts_with("question: ")
+    {
+        Some(Check::SupervisorActions)
+    } else {
+        None
+    }
+}
+
+/// Text up to its last line end: a line still being written is read at the next firing.
+fn whole_lines(text: &str) -> &str {
+    text.rfind('\n').map_or("", |end| &text[..=end])
+}
+
+/// A model id as a label may name it.
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MODEL_CHARS
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+}
+
+fn valid_agent(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent.len() <= 32
+        && agent
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// How many times a check caught a model, and when first and last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Tally {
+    count: u64,
+    first: u64,
+    last: u64,
+}
+
+impl Tally {
+    fn add(&mut self, at: u64, count: u64) {
+        if self.count == 0 {
+            self.first = at;
+            self.last = at;
+        }
+        self.first = self.first.min(at);
+        self.last = self.last.max(at);
+        self.count += count;
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.count > 0 {
+            self.add(other.first, other.count);
+            self.last = self.last.max(other.last);
+        }
+    }
+}
+
+/// One (model, kind): its issue, what it reported and what waits to be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Defect {
+    model: String,
+    kind: Kind,
+    agents: BTreeSet<String>,
+    issue: Option<u64>,
+    /// When its issue was filed or last commented on.
+    updated_at: Option<u64>,
+    reported: BTreeMap<Check, Tally>,
+    pending: BTreeMap<Check, Tally>,
+}
+
+/// How far a tick log was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Scanned {
+    size: u64,
+    trailers: usize,
+}
+
+/// How far the directive log was read: the time of its last line, and how many lines bear it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Cursor {
+    at: u64,
+    lines: usize,
+}
+
+/// What the state keeps between firings, in `$HARNESS_STATE/defects/ledger.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Ledger {
+    /// The first firing: what happened before it is never filed.
+    since: u64,
+    #[serde(default)]
+    ticks: BTreeMap<String, Scanned>,
+    #[serde(default)]
+    directive: Cursor,
+    /// The labels made or found on `DEFECT_REPO`.
+    #[serde(default)]
+    labels: BTreeSet<String>,
+    #[serde(default)]
+    defects: Vec<Defect>,
+}
+
+impl Ledger {
+    /// The ledger, or a new one dated `now` when there is none or it does not read.
+    fn read(dir: &Path, now: u64) -> Self {
+        files::read_text_limited(&dir.join("ledger.json"), 4 << 20)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| Self {
+                since: now,
+                ..Self::default()
+            })
+    }
+
+    fn write(&self, dir: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+        files::write_replacing(&dir.join("ledger.json"), &format!("{text}\n"))
+            .map_err(|error| format!("{}: {error}", dir.display()))
+    }
+
+    fn add(&mut self, agent: &str, model: &str, check: Check, at: u64) {
+        let kind = check.kind();
+        let index = self
+            .defects
+            .iter()
+            .position(|defect| defect.model == model && defect.kind == kind)
+            .unwrap_or_else(|| {
+                self.defects.push(Defect {
+                    model: model.to_owned(),
+                    kind,
+                    agents: BTreeSet::new(),
+                    issue: None,
+                    updated_at: None,
+                    reported: BTreeMap::new(),
+                    pending: BTreeMap::new(),
+                });
+                self.defects.len() - 1
+            });
+        let defect = &mut self.defects[index];
+        defect.agents.insert(agent.to_owned());
+        defect.pending.entry(check).or_default().add(at, 1);
+    }
+}
+
+fn modified_s(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+
+/// One occurrence a check caught.
+struct Occurrence {
+    at: u64,
+    agent: String,
+    model: String,
+    check: Check,
+}
+
+/// The tick logs' new silent attempts, each log read again only once it grew.
+fn scan_ticks(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
+    let mut present = BTreeSet::new();
+    for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !(name.starts_with("tick-")
+            && Path::new(&name).extension().is_some_and(|ext| ext == "log"))
+        {
+            continue;
+        }
+        present.insert(name.clone());
+        let path = entry.path();
+        let (Some(at), Ok(size)) = (modified_s(&path), entry.metadata().map(|m| m.len())) else {
+            continue;
+        };
+        let known = ledger.ticks.get(&name).copied().unwrap_or_default();
+        if at < ledger.since || size == known.size {
+            continue;
+        }
+        let Ok(text) = files::read_text_limited(&path, TICK_LOG_LIMIT) else {
+            ledger.ticks.insert(
+                name,
+                Scanned {
+                    size,
+                    trailers: known.trailers,
+                },
+            );
+            continue;
+        };
+        let attempts = silent_attempts(whole_lines(&text));
+        for (agent, model) in attempts.iter().skip(known.trailers).flatten() {
+            found.push(Occurrence {
+                at,
+                agent: agent.clone(),
+                model: model.clone(),
+                check: Check::TickSummary,
+            });
+        }
+        ledger.ticks.insert(
+            name,
+            Scanned {
+                size,
+                trailers: attempts.len().max(known.trailers),
+            },
+        );
+    }
+    ledger.ticks.retain(|name, _| present.contains(name));
+}
+
+/// The supervisor runs whose logs are kept, by start, each with its trailer's agent and model.
+fn supervisor_runs(logs: &Path) -> Vec<(u64, Option<(String, String)>)> {
+    let mut runs: Vec<(u64, Option<(String, String)>)> = std::fs::read_dir(logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            let stamp = name.strip_prefix("supervisor-")?.strip_suffix(".log")?;
+            let start = compact_epoch(stamp)?;
+            let tail = files::read_tail(&entry.path(), TRAILER_TAIL);
+            let trailer = tail
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("[tick.sh] exit="))
+                .and_then(seat_and_model);
+            Some((start, trailer))
+        })
+        .collect();
+    runs.sort_by_key(|(start, _)| *start);
+    runs
+}
+
+/// A trailer's agent, its account left out, and model, whatever it exited with.
+fn seat_and_model(rest: &str) -> Option<(String, String)> {
+    let mut words = rest.split_whitespace().skip(2);
+    let seat = words.next()?.strip_prefix("agent=")?;
+    let model = words.next()?.strip_prefix("model=")?;
+    let agent = seat.split_once('@').map_or(seat, |(agent, _)| agent);
+    Some((agent.to_owned(), model.to_owned()))
+}
+
+/// `20261203T120000Z` as Unix seconds.
+fn compact_epoch(stamp: &str) -> Option<u64> {
+    let b = stamp.as_bytes();
+    (stamp.len() == 16 && b[8] == b'T' && b[15] == b'Z').then_some(())?;
+    epoch_of(&format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &stamp[0..4],
+        &stamp[4..6],
+        &stamp[6..8],
+        &stamp[9..11],
+        &stamp[11..13],
+        &stamp[13..15]
+    ))
+}
+
+/// The directive log's new answer refusals, each the model's of the supervisor run that started
+/// last before it: one runs at a time, and its answer is applied as it ends.
+fn scan_directive(logs: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
+    let text = files::read_tail(&logs.join("directive.log"), DIRECTIVE_TAIL);
+    let (checks, cursor) = answer_checks(whole_lines(&text), ledger.directive, ledger.since);
+    ledger.directive = cursor;
+    if checks.is_empty() {
+        return;
+    }
+    let runs = supervisor_runs(logs);
+    for (at, check) in checks {
+        if let Some((_, Some((agent, model)))) = runs.iter().rev().find(|(start, _)| *start <= at) {
+            found.push(Occurrence {
+                at,
+                agent: agent.clone(),
+                model: model.clone(),
+                check,
+            });
+        }
+    }
+}
+
+/// The checks the directive log's lines after `cursor` meet, each with its time, none before
+/// `since`; and the cursor past them.
+fn answer_checks(text: &str, cursor: Cursor, since: u64) -> (Vec<(u64, Check)>, Cursor) {
+    let mut found = Vec::new();
+    let mut next = Cursor {
+        at: cursor.at,
+        lines: 0,
+    };
+    let mut refused = false;
+    for line in text.lines() {
+        let Some((at, rest)) = line
+            .split_once(' ')
+            .and_then(|(stamp, rest)| Some((epoch_of(stamp)?, rest)))
+        else {
+            continue;
+        };
+        if at < cursor.at {
+            continue;
+        }
+        if at != next.at {
+            next = Cursor { at, lines: 0 };
+            refused = false;
+        }
+        next.lines += 1;
+        // Seen even on a line read before: the validation's line may have come a firing earlier.
+        refused |= rest.starts_with("refused: ");
+        let read_before = at == cursor.at && next.lines <= cursor.lines;
+        if read_before || at < since {
+            continue;
+        }
+        if let Some(check) = directive_check(rest, refused) {
+            found.push((at, check));
+        }
+    }
+    if next.at == cursor.at {
+        next.lines = next.lines.max(cursor.lines);
+    }
+    (found, next)
+}
+
+/// The harness checkout's commit, or `unknown`.
+fn commit(home: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(home)
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|sha| (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn total(tallies: &BTreeMap<Check, Tally>) -> Tally {
+    let mut sum = Tally::default();
+    for tally in tallies.values() {
+        sum.merge(*tally);
+    }
+    sum
+}
+
+fn title(model: &str, kind: Kind) -> String {
+    format!("AI defect: {model} {}", kind.phrase())
+}
+
+fn model_label(model: &str) -> String {
+    format!("model:{model}")
+}
+
+fn agents_text(agents: &BTreeSet<String>) -> String {
+    agents.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
+/// A new issue's body: the template's sections, from the defect's checked fields and fixed text.
+fn issue_body(defect: &Defect, commit: &str) -> String {
+    let sum = total(&defect.pending);
+    let mut table = String::new();
+    for (check, tally) in &defect.pending {
+        let _ = writeln!(
+            table,
+            "| `{}` | {} | {} | {} | {} |",
+            check.name(),
+            check.catches(),
+            tally.count,
+            iso_of(tally.first),
+            iso_of(tally.last)
+        );
+    }
+    format!(
+        "## Summary\n\n\
+         The harness's own checks found that model `{model}` {phrase}: {count} times, from {first} \
+         to {last} UTC. Each check is mechanical, run on every run; no model judged this.\n\n\
+         ## Model\n\n\
+         Model: {model}\n\
+         Agent CLI: {agents}\n\n\
+         ## Kind\n\n\
+         - [x] {phrase}\n\n\
+         ## Evidence\n\n\
+         | Check | What it catches | Count | First (UTC) | Last (UTC) |\n\
+         |---|---|---|---|---|\n\
+         {table}\n\
+         Harness commit: {commit}\n\n\
+         ## Ask\n\n\
+         Compare the model's runs with the rule each check names, then change the prompt, the \
+         model list or the check. Close this issue once that is done: a later occurrence opens a \
+         new one. Updates come as comments, at most one a day.\n",
+        model = defect.model,
+        phrase = defect.kind.phrase(),
+        count = sum.count,
+        first = iso_of(sum.first),
+        last = iso_of(sum.last),
+        agents = agents_text(&defect.agents),
+    )
+}
+
+/// A comment with what is new since the issue's last update.
+fn comment_body(defect: &Defect, commit: &str) -> String {
+    let sum = total(&defect.pending);
+    let mut all = defect.reported.clone();
+    for (check, tally) in &defect.pending {
+        all.entry(*check).or_default().merge(*tally);
+    }
+    let mut table = String::new();
+    for (check, tally) in &defect.pending {
+        let _ = writeln!(
+            table,
+            "| `{}` | {} | {} | {} |",
+            check.name(),
+            tally.count,
+            iso_of(tally.first),
+            iso_of(tally.last)
+        );
+    }
+    format!(
+        "{count} more since the last update, from {first} to {last} UTC.\n\n\
+         | Check | Count | First (UTC) | Last (UTC) |\n\
+         |---|---|---|---|\n\
+         {table}\n\
+         Total on this issue: {all_count}. Agent CLI: {agents}. Harness commit: {commit}.\n",
+        count = sum.count,
+        first = iso_of(sum.first),
+        last = iso_of(sum.last),
+        all_count = total(&all).count,
+        agents = agents_text(&defect.agents),
+    )
+}
+
+fn defects(settings: &Settings, now: u64) -> Result<Vec<String>, String> {
+    let dir = settings.state.join("defects");
+    files::prepare_private_dir(&dir)?;
+    let logs = settings.state.join("logs");
+    let mut ledger = Ledger::read(&dir, now);
+    let mut found = Vec::new();
+    scan_ticks(&logs, &mut ledger, &mut found);
+    scan_directive(&logs, &mut ledger, &mut found);
+    let mut out = Vec::new();
+    let mut unknown = 0;
+    for occurrence in found {
+        let pair = (occurrence.agent, occurrence.model);
+        if valid_agent(&pair.0) && valid_model(&pair.1) && settings.models.contains(&pair) {
+            ledger.add(&pair.0, &pair.1, occurrence.check, occurrence.at);
+        } else {
+            unknown += 1;
+        }
+    }
+    if unknown > 0 {
+        out.push(format!(
+            "note: {unknown} occurrences not filed: their model is not one the configuration runs"
+        ));
+    }
+    ledger.write(&dir)?;
+    let mut events = Events {
+        file: logs.join("defects.events"),
+        stamp: iso_of(now),
+        out,
+    };
+    publish(settings, &dir, &mut ledger, now, &mut events)?;
+    Ok(events.out)
+}
+
+/// The step's events, each appended to `defects.events` and printed.
+struct Events {
+    file: PathBuf,
+    stamp: String,
+    out: Vec<String>,
+}
+
+impl Events {
+    fn push(&mut self, line: String) {
+        let written = self
+            .file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| files::append(&self.file, &format!("{} {line}\n", self.stamp)));
+        if let Err(error) = written {
+            self.out
+                .push(format!("note: {}: {error}", self.file.display()));
+        }
+        self.out.push(line);
+    }
+
+    fn note(&mut self, line: &str) {
+        self.out.push(format!("note: {line}"));
+    }
+}
+
+#[derive(Deserialize)]
+struct Issue {
+    number: u64,
+    title: String,
+    labels: Vec<Label>,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
+}
+
+/// `gh` within the firing's budget.
+struct Budget {
+    repo: String,
+    left: usize,
+}
+
+impl Budget {
+    /// Runs `gh` with `args` and `--repo`: its stdout, or why it failed. `None` once the budget is
+    /// spent.
+    fn gh(&mut self, args: &[&str]) -> Option<Result<Vec<u8>, String>> {
+        self.left = self.left.checked_sub(1)?;
+        let mut argv = args.to_vec();
+        argv.extend(["--repo", &self.repo]);
+        Some(match gh::run(&argv, gh::Stderr::Capture) {
+            Err(error) => Err(format!("gh {}: {error}", args[..2].join(" "))),
+            Ok(output) if output.status.success() => Ok(output.stdout),
+            Ok(output) => Err(format!(
+                "gh {}: {}",
+                args[..2].join(" "),
+                output.stderr.lines().last().unwrap_or_default()
+            )),
+        })
+    }
+}
+
+/// Files or comments on each defect with something new, as far as the budget goes.
+fn publish(
+    settings: &Settings,
+    dir: &Path,
+    ledger: &mut Ledger,
+    now: u64,
+    events: &mut Events,
+) -> Result<(), String> {
+    let due = |defect: &Defect| {
+        !defect.pending.is_empty()
+            && (defect.issue.is_none()
+                || defect
+                    .updated_at
+                    .is_none_or(|at| now.saturating_sub(at) >= DAY))
+    };
+    if !ledger.defects.iter().any(due) {
+        return Ok(());
+    }
+    let mut budget = Budget {
+        repo: settings.repo.clone(),
+        left: CALLS_PER_FIRING,
+    };
+    let listed = budget
+        .gh(&[
+            "issue",
+            "list",
+            "--label",
+            DEFECT_LABEL,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,title,labels",
+        ])
+        .unwrap_or_else(|| Err("no GitHub call left".to_owned()))?;
+    let open: Vec<Issue> =
+        serde_json::from_slice(&listed).map_err(|error| format!("gh issue list: {error}"))?;
+    let commit = commit(&settings.home);
+    let mut left_over = 0;
+    for index in 0..ledger.defects.len() {
+        if !due(&ledger.defects[index]) {
+            continue;
+        }
+        let defect = &mut ledger.defects[index];
+        let label = model_label(&defect.model);
+        if let Some(number) = defect.issue
+            && !open.iter().any(|issue| issue.number == number)
+        {
+            events.push(format!(
+                "#{number} for {} {} is closed: the next is a new issue",
+                defect.model,
+                defect.kind.name()
+            ));
+            defect.issue = None;
+            defect.updated_at = None;
+            defect.reported.clear();
+        }
+        if defect.issue.is_none()
+            && let Some(issue) = open.iter().find(|issue| {
+                issue.title == title(&defect.model, defect.kind)
+                    && issue.labels.iter().any(|own| own.name == label)
+            })
+        {
+            defect.issue = Some(issue.number);
+        }
+        if defect
+            .updated_at
+            .is_some_and(|at| now.saturating_sub(at) < DAY)
+        {
+            continue;
+        }
+        let done = match defect.issue {
+            Some(number) => comment(&mut budget, dir, defect, number, &commit),
+            None => file(&mut budget, dir, &mut ledger.labels, defect, &commit),
+        };
+        let defect = &mut ledger.defects[index];
+        match done {
+            Step::Done(line, number) => {
+                defect.issue = Some(number);
+                for (check, tally) in std::mem::take(&mut defect.pending) {
+                    defect.reported.entry(check).or_default().merge(tally);
+                }
+                defect.updated_at = Some(now);
+                events.push(line);
+                // Kept at once: a firing stopped by its timeout must not post this again.
+                ledger.write(dir)?;
+            }
+            Step::Failed(why) => events.note(&why),
+            Step::OutOfCalls => left_over += 1,
+        }
+    }
+    if left_over > 0 {
+        events.note(&format!(
+            "{left_over} defect updates wait for the next firing: {CALLS_PER_FIRING} GitHub calls a firing"
+        ));
+    }
+    ledger.write(dir)
+}
+
+enum Step {
+    /// Posted: what to log, and the issue it is on.
+    Done(String, u64),
+    Failed(String),
+    OutOfCalls,
+}
+
+/// Writes `body` where `gh` reads it, once the lint passes it as `kind`.
+fn linted(dir: &Path, body: &str, kind: &str) -> Result<PathBuf, String> {
+    let file = dir.join("body.md");
+    files::write_replacing(&file, body).map_err(|error| format!("{}: {error}", file.display()))?;
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    // The body carries the sections it has: the installation's own may differ, and name another
+    // repository's.
+    let status = Command::new(exe)
+        .args(["lint", "--kind", kind])
+        .arg(&file)
+        .env("PUBLIC_RECORD_ISSUE_SECTIONS", "Summary,Ask")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(file)
+    } else {
+        Err("the lint blocks it".to_owned())
+    }
+}
+
+fn comment(budget: &mut Budget, dir: &Path, defect: &Defect, number: u64, commit: &str) -> Step {
+    let what = format!("#{number} for {} {}", defect.model, defect.kind.name());
+    let file = match linted(dir, &comment_body(defect, commit), "comment") {
+        Ok(file) => file,
+        Err(why) => return Step::Failed(format!("no comment on {what}: {why}")),
+    };
+    let number_text = number.to_string();
+    let path = file.display().to_string();
+    match budget.gh(&["issue", "comment", &number_text, "--body-file", &path]) {
+        None => Step::OutOfCalls,
+        Some(Err(why)) => Step::Failed(format!("no comment on {what}: {why}")),
+        Some(Ok(_)) => Step::Done(
+            format!("commented on {what}: {} more", total(&defect.pending).count),
+            number,
+        ),
+    }
+}
+
+fn file(
+    budget: &mut Budget,
+    dir: &Path,
+    labels: &mut BTreeSet<String>,
+    defect: &Defect,
+    commit: &str,
+) -> Step {
+    let what = format!("{} {}", defect.model, defect.kind.name());
+    let path = match linted(dir, &issue_body(defect, commit), "issue") {
+        Ok(file) => file.display().to_string(),
+        Err(why) => return Step::Failed(format!("no issue for {what}: {why}")),
+    };
+    let label = model_label(&defect.model);
+    for (name, description) in [
+        (
+            DEFECT_LABEL,
+            "A model misbehaved; filed with a model:<model id> label",
+        ),
+        (label.as_str(), "AI defects of this model"),
+    ] {
+        if labels.contains(name) {
+            continue;
+        }
+        match budget.gh(&[
+            "label",
+            "create",
+            name,
+            "--color",
+            "B60205",
+            "--description",
+            description,
+        ]) {
+            None => return Step::OutOfCalls,
+            Some(Err(why)) if !why.contains("already exists") => {
+                return Step::Failed(format!("no issue for {what}: {why}"));
+            }
+            Some(_) => {
+                labels.insert(name.to_owned());
+            }
+        }
+    }
+    let title = title(&defect.model, defect.kind);
+    let created = budget.gh(&[
+        "issue",
+        "create",
+        "--title",
+        &title,
+        "--body-file",
+        &path,
+        "--label",
+        DEFECT_LABEL,
+        "--label",
+        &label,
+    ]);
+    match created {
+        None => Step::OutOfCalls,
+        Some(Err(why)) => Step::Failed(format!("no issue for {what}: {why}")),
+        Some(Ok(stdout)) => {
+            // gh prints the new issue's URL, its number last.
+            let number = String::from_utf8_lossy(&stdout)
+                .trim()
+                .rsplit('/')
+                .next()
+                .and_then(|word| word.parse::<u64>().ok());
+            match number {
+                Some(number) => Step::Done(
+                    format!(
+                        "filed #{number} for {what}: {} occurrences",
+                        total(&defect.pending).count
+                    ),
+                    number,
+                ),
+                None => Step::Failed(format!("filed an issue for {what}, but gh named no number")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
