@@ -35,6 +35,8 @@ use crate::usage::Entry;
 const DEFECT_LABEL: &str = "ai-defect";
 /// The GitHub calls one firing makes at most: a listing, then labels, issues and comments.
 const CALLS_PER_FIRING: usize = 8;
+/// The most occurrences one firing counts.
+const NEW_PER_FIRING: usize = 50;
 /// How often one issue is commented on at most.
 const DAY: u64 = 86_400;
 /// A tick log past this is not read: no attempt that printed nothing makes one so long.
@@ -86,10 +88,12 @@ struct Settings {
     home: PathBuf,
     /// Each (agent, model) the configuration runs: no other is ever named in a body.
     models: BTreeSet<(String, String)>,
+    max_slots: u32,
 }
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "DEFECT_REPO",
+    "MAX_SLOTS",
     "HARNESS_STATE",
     "TICK_MODELS",
     "TICK_AGENT",
@@ -117,8 +121,14 @@ impl Settings {
             entries
                 .push(Entry::parse(lane.trim(), &agent).map_err(|e| format!("LANE_MODEL: {e}"))?);
         }
+        let max_slots = config.get("MAX_SLOTS").map_or(Ok(8), |text| {
+            text.trim()
+                .parse()
+                .map_err(|_| format!("MAX_SLOTS: '{text}' is not a whole number"))
+        })?;
         Ok(Some(Self {
             repo,
+            max_slots,
             state,
             home: config.home().to_path_buf(),
             models: entries
@@ -457,53 +467,46 @@ struct Occurrence {
     check: Check,
 }
 
-/// The tick logs' new silent attempts, each log read again only once it grew. A log its runner may
-/// still write is left unread: the agent's output reaches it too, and a line the agent printed in
-/// the trailer's form would read as the last trailer until the runner's own followed it.
-fn scan_ticks(state: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
-    let mut logs: Vec<(String, PathBuf)> = std::fs::read_dir(state.join("logs"))
+/// The tick logs' new silent attempts, each log read again only once it grew. A slot's logs are
+/// left unread while its lock is held: the agent's output reaches its log too, and a line the agent
+/// printed in the trailer's form would read as the last trailer until the runner's own followed it.
+/// Only a regular file named as the runner names its logs, for a slot the configuration has, is
+/// read.
+fn scan_ticks(state: &Path, max_slots: u32, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
+    let held: BTreeSet<u32> = (1..=max_slots)
+        .filter(|slot| slot_held(&state.join("locks"), *slot))
+        .collect();
+    let mut scanned = BTreeMap::new();
+    for entry in std::fs::read_dir(state.join("logs"))
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_owned();
-            (name.starts_with("tick-")
-                && Path::new(&name).extension().is_some_and(|ext| ext == "log"))
-            .then(|| (name, entry.path()))
-        })
-        .collect();
-    // Names sort by start: a slot's last is the one its runner may be writing.
-    logs.sort();
-    let mut newest: BTreeMap<u32, &str> = BTreeMap::new();
-    for (name, _) in &logs {
-        if let Some(slot) = slot_of(name) {
-            newest.insert(slot, name);
-        }
-    }
-    let running: BTreeSet<&str> = newest
-        .iter()
-        .filter(|(slot, _)| slot_held(&state.join("locks"), **slot))
-        .map(|(_, name)| *name)
-        .collect();
-    let mut scanned = BTreeMap::new();
-    for (name, path) in &logs {
-        let known = ledger.ticks.get(name).copied().unwrap_or_default();
-        scanned.insert(name.clone(), known);
-        if running.contains(name.as_str()) {
+    {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(slot) = tick_slot(&name).filter(|slot| (1..=max_slots).contains(slot)) else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
-        let (Some(at), Ok(size)) = (
-            modified_s(path),
-            std::fs::metadata(path).map(|meta| meta.len()),
-        ) else {
+        let known = ledger.ticks.get(&name).copied().unwrap_or_default();
+        scanned.insert(name.clone(), known);
+        if held.contains(&slot) {
+            continue;
+        }
+        let path = entry.path();
+        let (Some(at), Ok(size)) = (modified_s(&path), entry.metadata().map(|meta| meta.len()))
+        else {
             continue;
         };
         if at < ledger.since || size == known.size {
             continue;
         }
-        let Ok(text) = files::read_text_limited(path, TICK_LOG_LIMIT) else {
+        let Ok(text) = files::read_text_limited(&path, TICK_LOG_LIMIT) else {
             scanned.insert(
-                name.clone(),
+                name,
                 Scanned {
                     size,
                     trailers: known.trailers,
@@ -521,7 +524,7 @@ fn scan_ticks(state: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
             });
         }
         scanned.insert(
-            name.clone(),
+            name,
             Scanned {
                 size,
                 trailers: attempts.len().max(known.trailers),
@@ -531,13 +534,16 @@ fn scan_ticks(state: &Path, ledger: &mut Ledger, found: &mut Vec<Occurrence>) {
     ledger.ticks = scanned;
 }
 
-/// The slot of `tick-<UTC>-slot<n>.log`.
-fn slot_of(name: &str) -> Option<u32> {
-    name.strip_suffix(".log")?
-        .rsplit_once("-slot")?
-        .1
-        .parse()
-        .ok()
+/// The slot of `tick-<YYYYMMDDTHHMMSSZ>-slot<n>.log`, the runner's own names only.
+fn tick_slot(name: &str) -> Option<u32> {
+    let (stamp, slot) = name
+        .strip_prefix("tick-")?
+        .strip_suffix(".log")?
+        .split_once("-slot")?;
+    compact_epoch(stamp)?;
+    (!slot.is_empty() && slot.len() <= 3 && slot.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| slot.parse().ok())
+        .flatten()
 }
 
 /// Whether slot `slot`'s lock is held: by its runner, or by anything the tick it started left
@@ -559,6 +565,7 @@ fn supervisor_runs(logs: &Path) -> Vec<(u64, Option<(String, String)>)> {
             let name = entry.file_name().to_str()?.to_owned();
             let stamp = name.strip_prefix("supervisor-")?.strip_suffix(".log")?;
             let start = compact_epoch(stamp)?;
+            entry.file_type().ok()?.is_file().then_some(())?;
             let tail = files::read_tail(&entry.path(), TRAILER_TAIL);
             let trailer = tail
                 .lines()
@@ -584,7 +591,9 @@ fn seat_and_model(rest: &str) -> Option<(String, String)> {
 /// `20261203T120000Z` as Unix seconds.
 fn compact_epoch(stamp: &str) -> Option<u64> {
     let b = stamp.as_bytes();
-    (stamp.len() == 16 && b[8] == b'T' && b[15] == b'Z').then_some(())?;
+    let digits = |range: std::ops::Range<usize>| b[range].iter().all(u8::is_ascii_digit);
+    (b.len() == 16 && b[8] == b'T' && b[15] == b'Z' && digits(0..8) && digits(9..15))
+        .then_some(())?;
     epoch_of(&format!(
         "{}-{}-{}T{}:{}:{}Z",
         &stamp[0..4],
@@ -774,9 +783,17 @@ fn defects(settings: &Settings, now: u64) -> Result<Vec<String>, String> {
     let logs = settings.state.join("logs");
     let mut ledger = Ledger::read(&dir, now);
     let mut found = Vec::new();
-    scan_ticks(&settings.state, &mut ledger, &mut found);
+    scan_ticks(&settings.state, settings.max_slots, &mut ledger, &mut found);
     scan_directive(&logs, &mut ledger, &mut found);
     let mut out = Vec::new();
+    // Ticks run as the harness's user and could write logs of their own: a flood counts no more.
+    if found.len() > NEW_PER_FIRING {
+        out.push(format!(
+            "note: {} occurrences not counted: at most {NEW_PER_FIRING} a firing",
+            found.len() - NEW_PER_FIRING
+        ));
+        found.truncate(NEW_PER_FIRING);
+    }
     let mut unknown = 0;
     for occurrence in found {
         let pair = (occurrence.agent, occurrence.model);

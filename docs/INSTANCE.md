@@ -336,7 +336,12 @@ only a log's last trailer, with nothing after it, can end a silent one. The agen
 the log too, so a line it prints in the trailer's form reads as one: before it writes an attempt's
 trailer, the runner stops everything left in the tick's process group, so nothing the tick started
 writes after the runner's own, and a slot's newest log stays unread while the slot's lock is held.
-A process the tick moved out of its group (`setsid`) is beyond that. The
+A process the tick moved out of its group (`setsid`) is beyond that. Only regular files named as
+the runner names them are read (`tick-<UTC>-slot<n>.log` for a slot up to `MAX_SLOTS`,
+`supervisor-<UTC>.log`), and a firing counts at most 50 occurrences. What remains: a tick runs as
+the harness's own user and can write `$HARNESS_STATE` ([ARCHITECTURE.md](ARCHITECTURE.md)), so one
+that ignored its prompt could plant or edit a log this step reads, or its ledger; only a separate
+user for ticks would close it. The
 supervisor's answer lines in `logs/directive.log` belong to the run whose `supervisor-*.log` started
 last before them. An occurrence counts only for an agent and model the configuration runs
 (`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), and nothing from

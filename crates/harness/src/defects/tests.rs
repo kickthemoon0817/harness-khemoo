@@ -336,7 +336,7 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
     let mut ledger = Ledger::default();
     let scan = |ledger: &mut Ledger| {
         let mut found = Vec::new();
-        scan_ticks(state, ledger, &mut found);
+        scan_ticks(state, 8, ledger, &mut found);
         found
             .into_iter()
             .map(|occurrence| occurrence.model)
@@ -354,13 +354,13 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
         Scanned::default(),
         "the place in a log still being written is not kept"
     );
-    // An older log of the slot is over: a later one shows its runner moved on.
+    // An older log of the slot waits too: a log named later could be the agent's own.
     std::fs::write(
         state.join("logs/tick-20261203T110000Z-slot1.log"),
         "[tick.sh] exit=0 duration=30s agent=claude model=model-b\n",
     )
     .unwrap();
-    assert_eq!(scan(&mut ledger), ["model-b"]);
+    assert!(scan(&mut ledger).is_empty());
     // The run ends: its runner's trailer follows, and the lock is let go.
     std::fs::write(
         &log,
@@ -368,7 +368,9 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
     )
     .unwrap();
     drop(lock);
-    assert_eq!(scan(&mut ledger), ["model-a"]);
+    let mut models = scan(&mut ledger);
+    models.sort();
+    assert_eq!(models, ["model-a", "model-b"]);
     std::fs::write(
         &log,
         format!(
@@ -379,4 +381,38 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
     std::fs::remove_file(state.join("logs/tick-20261203T110000Z-slot1.log")).unwrap();
     let mut fresh = Ledger::default();
     assert!(scan(&mut fresh).is_empty(), "the agent printed after it");
+}
+
+#[test]
+fn only_the_runners_own_logs_are_read() {
+    let dir = TempDir::new();
+    let state = dir.path();
+    let logs = state.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let silent = "[tick.sh] exit=0 duration=30s agent=claude model=model-a\n";
+    for name in [
+        "tick-x.log",
+        "tick-20261203T120000Z-slot42.log",
+        "tick-20261203T120000Z-slot0.log",
+        "tick-2026120XT120000Z-slot1.log",
+        "tick-20261203T120000Z-slot1.log.bak",
+        "tick-20261203T120000Z-slot01x.log",
+    ] {
+        std::fs::write(logs.join(name), silent).unwrap();
+    }
+    std::fs::write(state.join("planted"), silent).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        state.join("planted"),
+        logs.join("tick-20261203T120000Z-slot2.log"),
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    scan_ticks(state, 8, &mut Ledger::default(), &mut found);
+    assert!(found.is_empty());
+    std::fs::write(logs.join("tick-20261203T120000Z-slot8.log"), silent).unwrap();
+    scan_ticks(state, 8, &mut Ledger::default(), &mut found);
+    assert_eq!(found.len(), 1);
+    assert_eq!(tick_slot("tick-20261203T120000Z-slot8.log"), Some(8));
+    assert_eq!(compact_epoch("20261203T1200éZ"), None);
 }

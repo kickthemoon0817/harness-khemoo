@@ -77,9 +77,10 @@ calls() { [ -f "$CALLS" ] && wc -l < "$CALLS" | tr -d ' ' || echo 0; }
 issue_of() {  # $1 = model, $2 = the kind's phrase: the open issue's number
     jq -r --arg t "AI defect: $1 $2" '[.[] | select(.title == $t and .state == "OPEN")] | last | .number // empty' "$DB"
 }
-tick_log() {  # $1 = name, then its text
-    printf '%s' "$2" > "$L/tick-$1-slot1.log"
+tick_log() {  # $1 = the log's number, then its text: each number its own minute
+    printf '%s' "$2" > "$L/tick-$(log_name "$1")"
 }
+log_name() { printf '20261203T%02d%02d00Z-slot1.log' $(( $1 / 60 )) $(( $1 % 60 )); }
 silent() {  # $1 = name, $2 = seat, $3 = model: an attempt that exited 0 and printed nothing
     tick_log "$1" "[tick.sh] exit=0 duration=30s agent=$2 model=$3"$'\n'
 }
@@ -97,7 +98,7 @@ check "unset, DEFECT_REPO leaves everything as it was: no call, no state" \
 
 # --- the first firing files nothing from before it ------------------------------------------------
 config "DEFECT_REPO=example-org/ai-defects"
-touch -t 202001010000 "$L/tick-1-slot1.log"
+touch -t 202001010000 "$L/tick-$(log_name 1)"
 out=$(defects); rc=$?
 check "the first firing counts nothing from before it" \
     '[ "$rc" -eq 0 ] && [ "$(calls)" -eq 0 ] && [ -f "$ledger" ] && [ "$(jq ".defects | length" "$ledger")" -eq 0 ]' \
@@ -204,7 +205,7 @@ S2="$H/state2"; mkdir -p "$S2/logs"
 sed "s|^HARNESS_STATE=.*|HARNESS_STATE=$S2|" "$I/harness.env" > "$H/harness2.env"
 defects2() { HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$I" HARNESS_ENV="$H/harness2.env" "$HARNESS_BIN" defects 2>&1; }
 defects2 >/dev/null
-printf '[tick.sh] exit=0 duration=30s agent=claude model=model-b\n' > "$S2/logs/tick-9-slot1.log"
+printf '[tick.sh] exit=0 duration=30s agent=claude model=model-b\n' > "$S2/logs/tick-$(log_name 9)"
 out=$(defects2)
 check "one open issue per model and kind: another state finds it and comments" \
     '[ "$(jq length "$DB")" -eq 5 ] && [ -f "$H/bodies/comment-$b-1.md" ]' "$out $(cat "$DB")"
@@ -222,6 +223,20 @@ check "a body the lint blocks is not posted, and waits" \
 rm "$I/lint_rules.json"
 out=$(defects)
 check "once the lint passes it, it is filed" '[ -n "$(issue_of model-c "$IGN")" ]' "$out"
+
+# --- a flood of occurrences ---------------------------------------------------------------------
+S3="$H/state3"; mkdir -p "$S3/logs"
+sed "s|^HARNESS_STATE=.*|HARNESS_STATE=$S3|" "$I/harness.env" > "$H/harness3.env"
+defects3() { HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$I" HARNESS_ENV="$H/harness3.env" "$HARNESS_BIN" defects 2>&1; }
+defects3 >/dev/null
+for m in $(seq 0 59); do
+    printf '[tick.sh] exit=0 duration=30s agent=claude model=model-a\n' > "$S3/logs/tick-$(printf '20261203T13%02d00Z' "$m")-slot1.log"
+done
+touch "$S3"/logs/tick-*.log
+out=$(defects3)
+check "a firing counts at most 50 occurrences" \
+    'grep -q "^note: 10 occurrences not counted: at most 50 a firing" <<<"$out" && [ "$(jq "[.defects[] | .reported[], .pending[] | .count] | add" "$S3/defects/ledger.json")" -eq 50 ]' \
+    "$out $(cat "$S3/defects/ledger.json")"
 
 # --- the launcher runs it -------------------------------------------------------------------------
 cp "$here/bin/tick.sh" "$H/bin/"; cp "$here/lib/instance.sh" "$H/lib/"
