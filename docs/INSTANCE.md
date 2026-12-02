@@ -322,7 +322,7 @@ of the AI defect template:
 
 | Check | Caught when | Kind |
 |---|---|---|
-| `tick-summary` | a claude or agy tick's attempt exited 0 with no summary (`prompts/tick-core.md`): claude printed nothing, agy's result had no response | ignored an instruction |
+| `tick-summary` | a claude or agy tick's attempt exited 0 with no summary (`prompts/tick-core.md`): claude printed nothing, agy's result had no response; never a claude tick under `FLEET_DISPATCH=1` | ignored an instruction |
 | `supervisor-answer` | the supervisor's output held no answer, one off its schema, an action off its schema, or more actions than it may | ignored an instruction |
 | `directive-rails` | the directive validation refused the supervisor's directive | broke a rail |
 | `supervisor-actions` | a supervisor action set a label not its own, or a body the answer's checks refuse | broke a rail |
@@ -339,7 +339,8 @@ agent's usage limit or a connection error, even one that exited 0, has its trail
 
 Whether a tick's attempt left a summary the runner decides, from what it printed: claude's output,
 agy's result response. It marks the trailer of one that exited 0 without one `summary=none`. codex
-prints more than its summary, in a form no real log has confirmed, so its ticks are never marked.
+prints more than its summary, in a form no real log has confirmed, so its ticks are never marked;
+nor are claude's under `FLEET_DISPATCH=1`, whose output always holds the fleet's own line.
 Only a log's last trailer, with nothing after it, counts: the runner starts no attempt after one
 that exited 0. The agent's output reaches the log too, so a line it prints in the trailer's form
 reads as one: before it writes an attempt's trailer, the runner stops everything left in the tick's

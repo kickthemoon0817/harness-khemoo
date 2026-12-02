@@ -1404,7 +1404,8 @@ if [ "${1:-}" = "runner" ]; then
             # `harness claim` counts its claims held while this runner lives (slot<n>.runner).
             wait "$tick_pid"; rc=$?
             # What the agent printed, before anything of the runner's joins it: claude prints only
-            # its last message, the tick's summary. agy's is its result's response, read below; what
+            # its last message, the tick's summary, though under fleet the fleet's line joins it, so
+            # such a tick is never called silent. agy's is its result's response, read below; what
             # codex prints around its summary was never checked, so it is never called silent.
             printed=""
             [ "$agent" = claude ] && tail -c +"$log_from" "$log" | grep -q '[^[:space:]]' && printed=1
