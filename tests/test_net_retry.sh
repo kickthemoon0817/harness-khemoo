@@ -29,6 +29,7 @@ sleep 0.3
 case $(sed -n "${n}p" "$HARNESS_HOME/script") in
     holdneterr) touch "$HARNESS_HOME/held"; echo "API Error: Connection error."; exit 1 ;;
     leftover) sleep 300 & echo "$!" > "$HARNESS_HOME/leftover"; echo "API Error: Connection error."; exit 1 ;;
+    forger) ( sleep 2; echo "[tick.sh] exit=0 duration=1s agent=codex model=model-c" ) & echo "$!" > "$HARNESS_HOME/leftover"; echo "Summary: #7 done."; exit 0 ;;
     slowneterr) sleep 3; echo "API Error: Connection error."; exit 1 ;;
     ctxwin) echo "ERROR: stream disconnected before completion: Your input exceeds the context window of this model."; exit 1 ;;
     limitnet) echo "ERROR: error sending request: rate_limit_reached"; exit 1 ;;
@@ -234,6 +235,15 @@ runner
 check "the dead attempt's leftovers are stopped before the retry" \
     '[ "$(cat "$H/attempts")" = 2 ] && grep -q "^leftover: gone" "$H/seen"' "$(state)"
 check "harness net is asked with the instance's NET_CHECK" 'grep -q " route$" "$H/net-calls"' "$(cat "$H/net-calls")"
+
+# A job a tick leaves running ends before the trailer, so nothing it writes follows the runner's.
+fresh forger
+env_file claude:model-a
+runner
+sleep 3
+check "what a finished attempt left running is stopped before its trailer" \
+    '! kill -0 "$(cat "$H/leftover")" 2>/dev/null && tail -1 "$S"/logs/tick-*.log | grep -q "^\[tick.sh\] exit=0 .* model=model-a$" && ! grep -q "model=model-c" "$S"/logs/tick-*.log' \
+    "$(cat "$S"/logs/tick-*.log) $(state)"
 
 # An attempt that ran a while met a new outage: it gets its own bound.
 fresh neterr slowneterr ok

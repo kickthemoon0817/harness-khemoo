@@ -331,11 +331,12 @@ of the AI defect template:
 Usage limits, connection errors and the timeouts and stops the harness imposes are the
 infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
 action GitHub failed, a park over the day's cap or a directive that could not be written counts as
-none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer. The
-runner starts no attempt after one that exited 0, so only a log's last trailer, with nothing after
-it, can end a silent one: a trailer the agent printed is always followed by the runner's own. A
-slot's newest log stays unread while the slot's lock is held, by its runner or by anything its tick
-left running, so such a line is never read as the last before the runner's follows it. The
+none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer, and
+only a log's last trailer, with nothing after it, can end a silent one. The agent's output reaches
+the log too, so a line it prints in the trailer's form reads as one: before it writes an attempt's
+trailer, the runner stops everything left in the tick's process group, so nothing the tick started
+writes after the runner's own, and a slot's newest log stays unread while the slot's lock is held.
+A process the tick moved out of its group (`setsid`) is beyond that. The
 supervisor's answer lines in `logs/directive.log` belong to the run whose `supervisor-*.log` started
 last before them. An occurrence counts only for an agent and model the configuration runs
 (`TICK_MODELS` or `$HARNESS_STATE/tick-model`, `LANE_MODEL`, `SUPERVISOR_MODEL`), and nothing from

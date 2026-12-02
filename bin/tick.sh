@@ -1086,13 +1086,6 @@ net_retry() {
     # The slot file names the runner now, so a stop meant for the tick (TERM to its group) reaches
     # it: the tick ends as a stopped one, its claims released.
     trap 'net_release; echo "[tick.sh] exit=143 duration=$(( $(date +%s) - since ))s agent=$seat model=$model" >>"$log"; exit 143' TERM
-    # What the dead attempt left running, a build or a session, would run on into the retry.
-    if kill -0 -- "-$tick_pid" 2>/dev/null; then
-        kill -TERM -- "-$tick_pid" 2>/dev/null
-        n=0
-        while kill -0 -- "-$tick_pid" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$(( n + 1 )); done
-        kill -KILL -- "-$tick_pid" 2>/dev/null
-    fi
     net_tries=$(( net_tries + 1 ))
     echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry ended on a connection error; retry $net_tries in ${net_wait}s, until $(utc_date "$end" +%Y%m%dT%H%M%SZ)${net_claims:+, holding$(issue_refs "$net_claims")}" \
         >>"$LOGS/allocator.log"
@@ -1412,6 +1405,15 @@ if [ "${1:-}" = "runner" ]; then
             wait "$tick_pid"; rc=$?
             # A command the tick left running under a lease ends with the tick, and its lease goes back.
             [ -d "$HARNESS_STATE/leases/slot$slot" ] && "$HARNESS_BIN" lease release --slot "$slot" >>"$log" 2>&1
+            # Whatever else it left running, a build, a session or a job that still holds the log,
+            # ends before the trailer: it would run on into a retry, and could write after the
+            # trailer what reads as the runner's own.
+            if kill -0 -- "-$tick_pid" 2>/dev/null; then
+                kill -TERM -- "-$tick_pid" 2>/dev/null
+                n=0
+                while kill -0 -- "-$tick_pid" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$(( n + 1 )); done
+                kill -KILL -- "-$tick_pid" 2>/dev/null
+            fi
             limited=""; neterr=""
             short=""; [ $(( $(date +%s) - run_s )) -lt "${CHAIN_MIN_TICK_S:-180}" ] && short=1
             if [ "$agent" = agy ]; then
