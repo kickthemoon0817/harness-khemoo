@@ -467,3 +467,31 @@ fn only_the_runners_own_logs_are_read() {
     assert_eq!(tick_slot("tick-20261203T120000Z-slot8.log"), Some(8));
     assert_eq!(compact_epoch("20261203T1200éZ"), None);
 }
+
+#[test]
+fn only_a_ledger_entry_of_a_configured_model_and_its_own_checks_is_filed() {
+    let models: BTreeSet<(String, String)> = [("claude".to_owned(), "model-a".to_owned())].into();
+    let mut ledger = Ledger::default();
+    ledger.add("claude", "model-a", Check::TickSummary, 1);
+    let good = ledger.defects[0].clone();
+    assert!(fileable(&good, &models));
+    let edited = |change: &dyn Fn(&mut Defect)| {
+        let mut defect = good.clone();
+        change(&mut defect);
+        fileable(&defect, &models)
+    };
+    assert!(!edited(&|defect| defect.model = "model-z".to_owned()));
+    assert!(!edited(
+        &|defect| defect.model = "acme/secret repo".to_owned()
+    ));
+    assert!(!edited(&|defect| {
+        defect.agents.insert("codex".to_owned());
+    }));
+    assert!(!edited(&|defect| defect.agents.clear()));
+    assert!(!edited(&|defect| defect.kind = Kind::BrokeRail));
+    assert!(!edited(&|defect| {
+        defect
+            .pending
+            .insert(Check::SupervisorLint, Tally::default());
+    }));
+}

@@ -875,6 +875,21 @@ fn defects(settings: &Settings, now: u64) -> Result<Vec<String>, String> {
     Ok(events.out)
 }
 
+/// Whether every name `defect` would put in a title, label or body is one the configuration runs,
+/// and each of its checks is one of its kind.
+fn fileable(defect: &Defect, models: &BTreeSet<(String, String)>) -> bool {
+    valid_model(&defect.model)
+        && !defect.agents.is_empty()
+        && defect.agents.iter().all(|agent| {
+            valid_agent(agent) && models.contains(&(agent.clone(), defect.model.clone()))
+        })
+        && defect
+            .reported
+            .keys()
+            .chain(defect.pending.keys())
+            .all(|check| check.kind() == defect.kind)
+}
+
 /// The step's events, each appended to `defects.events` and printed.
 struct Events {
     file: PathBuf,
@@ -946,6 +961,18 @@ fn publish(
     now: u64,
     events: &mut Events,
 ) -> Result<(), String> {
+    // The ledger is a file in the state, which a tick can write as well as this step.
+    let kept = ledger.defects.len();
+    ledger
+        .defects
+        .retain(|defect| fileable(defect, &settings.models));
+    if ledger.defects.len() < kept {
+        events.note(&format!(
+            "{} ledger entries dropped: not a model, agent and check this step files",
+            kept - ledger.defects.len()
+        ));
+        ledger.write(dir)?;
+    }
     let due = |defect: &Defect| {
         !defect.pending.is_empty()
             && (defect.issue.is_none()
@@ -1094,6 +1121,9 @@ fn file(
     commit: &str,
 ) -> Step {
     let what = format!("{} {}", defect.model, defect.kind.name());
+    if let Err(why) = linted(dir, &title(&defect.model, defect.kind), "comment") {
+        return Step::Failed(format!("no issue for {what}: its title: {why}"));
+    }
     let path = match linted(dir, &issue_body(defect, commit), "issue") {
         Ok(file) => file.display().to_string(),
         Err(why) => return Step::Failed(format!("no issue for {what}: {why}")),

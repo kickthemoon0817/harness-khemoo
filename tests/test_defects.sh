@@ -220,9 +220,31 @@ out=$(defects)
 check "a body the lint blocks is not posted, and waits" \
     '! grep -q "issue create" "$CALLS" && grep -q "^note: no issue for model-c ignored-instruction: the lint blocks it" <<<"$out" && [ -z "$(issue_of model-c "$IGN")" ]' \
     "$out $(cat "$CALLS")"
+cat > "$I/lint_rules.json" <<'EOF'
+{"rules": [{"id": "no-prompt", "pattern": "of its prompt$", "hint": "test", "blocking": true}]}
+EOF
+: > "$CALLS"
+out=$(defects)
+check "a title the lint blocks is not posted either" \
+    '! grep -q "issue create" "$CALLS" && grep -q "^note: no issue for model-c ignored-instruction: its title: the lint blocks it" <<<"$out"' \
+    "$out $(cat "$CALLS")"
 rm "$I/lint_rules.json"
 out=$(defects)
 check "once the lint passes it, it is filed" '[ -n "$(issue_of model-c "$IGN")" ]' "$out"
+
+# --- the ledger is read again before posting ------------------------------------------------------
+jq '.defects += [
+      {"model": "model-z", "kind": "ignored-instruction", "agents": ["claude"], "issue": null, "updated_at": null,
+       "reported": {}, "pending": {"tick-summary": {"count": 1, "first": 1, "last": 1}}},
+      {"model": "model-a", "kind": "ignored-instruction", "agents": ["claude"], "issue": null, "updated_at": null,
+       "reported": {}, "pending": {"supervisor-lint": {"count": 1, "first": 1, "last": 1}}}]' "$ledger" > "$H/ledger.json"
+mv "$H/ledger.json" "$ledger"
+: > "$CALLS"
+out=$(defects)
+dropped='[.defects[] | select(.model == "model-z" or (.kind == "ignored-instruction" and .pending["supervisor-lint"]))] | length'
+check "a ledger entry for a model or check the step does not file is dropped, never posted" \
+    '[ ! -s "$CALLS" ] && grep -q "^note: 2 ledger entries dropped" <<<"$out" && [ "$(jq "$dropped" "$ledger")" -eq 0 ]' \
+    "$out $(cat "$CALLS")"
 
 # --- a flood of occurrences ---------------------------------------------------------------------
 S3="$H/state3"; mkdir -p "$S3/logs"
