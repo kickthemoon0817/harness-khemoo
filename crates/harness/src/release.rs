@@ -1820,6 +1820,24 @@ mod tests {
         assert!(depends_on(&form("Depends on: #12 and the parser")).is_err());
     }
 
+    // The agents' templates are filed through `gh issue create --template`, comments and all: an
+    // unfilled one must hold no issue, and its Dependencies section, once filled, is read.
+    #[test]
+    fn the_agent_issue_templates_read_their_dependencies() {
+        for template in [
+            include_str!("../../../.github/ISSUE_TEMPLATE/ai-task.md"),
+            include_str!("../../../.github/ISSUE_TEMPLATE/ai-bug.md"),
+        ] {
+            assert_eq!(depends_on(template), Ok(vec![]));
+            let filled = template.replacen(
+                "## Dependencies\n",
+                "## Dependencies\n\nDepends on: #12, #15\n",
+                1,
+            );
+            assert_eq!(depends_on(&filled), Ok(vec![12, 15]));
+        }
+    }
+
     #[test]
     fn depends_on_reads_only_issue_numbers() {
         assert_eq!(
