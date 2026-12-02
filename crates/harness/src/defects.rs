@@ -402,7 +402,10 @@ struct Cursor {
 /// What the state keeps between firings, in `$HARNESS_STATE/defects/ledger.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Ledger {
-    /// The first firing: what happened before it is never filed.
+    /// The `DEFECT_REPO` its labels and issues are on.
+    #[serde(default)]
+    repo: String,
+    /// The first firing on `repo`: what happened before it is never filed.
     since: u64,
     #[serde(default)]
     ticks: BTreeMap<String, Scanned>,
@@ -416,15 +419,27 @@ struct Ledger {
 }
 
 impl Ledger {
-    /// The ledger, or a new one dated `now` when there is none or it does not read.
-    fn read(dir: &Path, now: u64) -> Self {
-        files::read_text_limited(&dir.join("ledger.json"), 4 << 20)
+    /// The ledger of `repo`, or a new one dated `now` when there is none, it does not read, or it
+    /// is another repository's: its labels and issue numbers name nothing on `repo`, and what it
+    /// saw before is no backlog to file there. Where the logs were read stays.
+    fn read(dir: &Path, now: u64, repo: &str) -> Self {
+        let read: Option<Self> = files::read_text_limited(&dir.join("ledger.json"), 4 << 20)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| Self {
-                since: now,
-                ..Self::default()
-            })
+            .and_then(|text| serde_json::from_str(&text).ok());
+        match read {
+            Some(ledger) if ledger.repo == repo => ledger,
+            read => {
+                let (ticks, directive) =
+                    read.map_or_else(Default::default, |old| (old.ticks, old.directive));
+                Self {
+                    repo: repo.to_owned(),
+                    since: now,
+                    ticks,
+                    directive,
+                    ..Self::default()
+                }
+            }
+        }
     }
 
     fn write(&self, dir: &Path) -> Result<(), String> {
@@ -840,7 +855,7 @@ fn defects(settings: &Settings, now: u64) -> Result<Vec<String>, String> {
     let dir = settings.state.join("defects");
     files::prepare_private_dir(&dir)?;
     let logs = settings.state.join("logs");
-    let mut ledger = Ledger::read(&dir, now);
+    let mut ledger = Ledger::read(&dir, now, &settings.repo);
     let mut found = Vec::new();
     scan_ticks(&settings.state, settings.max_slots, &mut ledger, &mut found);
     scan_directive(&logs, &mut ledger, &mut found);
@@ -1013,11 +1028,17 @@ fn publish(
         }
         let defect = &mut ledger.defects[index];
         let label = model_label(&defect.model);
+        let own = |issue: &Issue| {
+            issue.title == title(&defect.model, defect.kind)
+                && issue.labels.iter().any(|named| named.name == label)
+        };
         if let Some(number) = defect.issue
-            && !open.iter().any(|issue| issue.number == number)
+            && !open
+                .iter()
+                .any(|issue| issue.number == number && own(issue))
         {
             events.push(format!(
-                "#{number} for {} {} is closed: the next is a new issue",
+                "#{number} for {} {} is closed or no longer its own: the next is a new issue",
                 defect.model,
                 defect.kind.name()
             ));
@@ -1026,10 +1047,7 @@ fn publish(
             defect.reported.clear();
         }
         if defect.issue.is_none()
-            && let Some(issue) = open.iter().find(|issue| {
-                issue.title == title(&defect.model, defect.kind)
-                    && issue.labels.iter().any(|own| own.name == label)
-            })
+            && let Some(issue) = open.iter().find(|issue| own(issue))
         {
             defect.issue = Some(issue.number);
         }
@@ -1174,7 +1192,12 @@ fn file(
     ]);
     match created {
         None => Step::OutOfCalls,
-        Some(Err(why)) => Step::Failed(format!("no issue for {what}: {why}")),
+        Some(Err(why)) => {
+            // A label someone deleted since it was made fails the create: made again next time.
+            labels.remove(DEFECT_LABEL);
+            labels.remove(&label);
+            Step::Failed(format!("no issue for {what}: {why}"))
+        }
         Some(Ok(stdout)) => {
             // gh prints the new issue's URL, its number last.
             let number = String::from_utf8_lossy(&stdout)

@@ -13,8 +13,9 @@ I="$H/instance"; S="$H/state"; L="$S/logs"
 mkdir -p "$I/prompts" "$H/fakebin" "$H/bin" "$H/lib" "$H/prompts" "$H/bodies" "$H/worktrees"
 DB="$H/issues.json"; LABELS="$H/labels.json"; CALLS="$H/gh.calls"
 # gh: lists, files and comments on the issues of $FAKE_GH_DB, [{number, state, title, labels}], and
-# makes the labels of $FAKE_GH_LABELS, refusing one that exists as GitHub does. Each call is logged
-# to $FAKE_GH_CALLS and each body posted kept under $FAKE_GH_BODIES.
+# makes the labels of $FAKE_GH_LABELS, refusing one that exists, and an issue with a label that does
+# not, as GitHub does. example-org/other-defects keeps its own, in `.other` beside them. Each call is
+# logged to $FAKE_GH_CALLS and each body posted kept under $FAKE_GH_BODIES.
 cat > "$H/fakebin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE_GH_CALLS"
@@ -31,16 +32,25 @@ while [ $# -gt 0 ]; do
         *) shift ;;
     esac
 done
-[ "$repo" = example-org/ai-defects ] || { echo "no repository $repo" >&2; exit 1; }
+known=$FAKE_GH_LABELS
+case $repo in
+    example-org/ai-defects) ;;
+    example-org/other-defects)
+        db=$FAKE_GH_DB.other; known=$FAKE_GH_LABELS.other
+        [ -f "$db" ] || echo '[]' > "$db"; [ -f "$known" ] || echo '[]' > "$known" ;;
+    *) echo "no repository $repo" >&2; exit 1 ;;
+esac
 case $cmd in
     "label create")
-        if jq -e --arg n "$number" 'index($n) != null' "$FAKE_GH_LABELS" >/dev/null; then
+        if jq -e --arg n "$number" 'index($n) != null' "$known" >/dev/null; then
             echo "label with name \"$number\" already exists; use \`--force\` to update its color and description" >&2; exit 1
         fi
-        jq --arg n "$number" '. + [$n]' "$FAKE_GH_LABELS" > "$FAKE_GH_LABELS.new" && mv "$FAKE_GH_LABELS.new" "$FAKE_GH_LABELS" ;;
+        jq --arg n "$number" '. + [$n]' "$known" > "$known.new" && mv "$known.new" "$known" ;;
     "issue list")
         jq -c '[.[] | select(.state == "OPEN" and (.labels | index("ai-defect"))) | {number, title, labels: [.labels[] | {name: .}]}]' "$db" ;;
     "issue create")
+        missing=$(jq -r --argjson l "$labels" '$l - . | first // empty' "$known")
+        [ -z "$missing" ] || { echo "could not add label: '$missing' not found" >&2; exit 1; }
         n=$(( $(jq 'map(.number) | max // 100' "$db") + 1 ))
         jq --argjson n "$n" --arg t "$title" --argjson l "$labels" '. + [{number: $n, state: "OPEN", title: $t, labels: $l}]' "$db" > "$db.new" && mv "$db.new" "$db"
         cp "$body" "$FAKE_GH_BODIES/issue-$n.md"
@@ -268,6 +278,57 @@ out=$(defects3)
 check "a firing counts at most 50 occurrences" \
     'grep -q "^note: 10 occurrences not counted: at most 50 a firing" <<<"$out" && [ "$(jq "[.defects[] | .reported[], .pending[] | .count] | add" "$S3/defects/ledger.json")" -eq 50 ]' \
     "$out $(cat "$S3/defects/ledger.json")"
+
+# --- an issue number that names another issue now -----------------------------------------------
+silent 12 claude model-a
+back_a_day model-a
+: > "$CALLS"
+jq --argjson n "$a2" 'map(if .number == $n then .title = "Something else" else . end)' "$DB" > "$DB.new" && mv "$DB.new" "$DB"
+out=$(defects)
+a3=$(issue_of model-a "$IGN")
+check "a stored issue whose title is no longer the defect's gets no comment: a new one is filed" \
+    '[ -n "$a3" ] && [ "$a3" != "$a2" ] && ! grep -q "issue comment" "$CALLS" && grep -q "#$a2 for model-a ignored-instruction is closed or no longer its own" <<<"$out"' \
+    "$out $(cat "$DB")"
+
+# --- a label someone deleted ----------------------------------------------------------------------
+jq 'map(select(. != "model:model-a"))' "$LABELS" > "$LABELS.new" && mv "$LABELS.new" "$LABELS"
+jq --argjson n "$a3" 'map(if .number == $n then .state = "CLOSED" else . end)' "$DB" > "$DB.new" && mv "$DB.new" "$DB"
+silent 13 claude model-a
+back_a_day model-a
+out=$(defects)
+check "a create that fails on a deleted label drops it from what the ledger knows" \
+    'grep -q "^note: no issue for model-a ignored-instruction: .*not found" <<<"$out" && [ "$(jq "[.labels[] | select(. == \"model:model-a\")] | length" "$ledger")" -eq 0 ]' \
+    "$out $(cat "$ledger")"
+: > "$CALLS"
+out=$(defects)
+a4=$(issue_of model-a "$IGN")
+check "the next firing makes the label again and files the issue" \
+    'grep -q "^label create model:model-a" "$CALLS" && [ -n "$a4" ] && [ "$a4" != "$a3" ]' "$out $(cat "$CALLS")"
+
+# --- DEFECT_REPO changes --------------------------------------------------------------------------
+S4="$H/state4"; mkdir -p "$S4/logs"
+env4() { sed -e "s|^HARNESS_STATE=.*|HARNESS_STATE=$S4|" -e "s|^DEFECT_REPO=.*|DEFECT_REPO=$1|" "$I/harness.env" > "$H/harness4.env"; }
+defects4() { HARNESS_HOME="$H" HARNESS_INSTANCE_DIR="$I" HARNESS_ENV="$H/harness4.env" "$HARNESS_BIN" defects 2>&1; }
+log4() { printf '[tick.sh] exit=0 duration=30s agent=claude model=model-b\n' > "$S4/logs/tick-$(log_name "$1")"; }
+env4 example-org/ai-defects
+defects4 >/dev/null
+log4 1
+back_a_day4() { jq '.defects[].updated_at -= 86400' "$S4/defects/ledger.json" > "$H/l4" && mv "$H/l4" "$S4/defects/ledger.json"; }
+defects4 >/dev/null
+log4 2
+back_a_day4
+sleep 1
+env4 example-org/other-defects
+: > "$CALLS"
+out=$(defects4)
+check "on another DEFECT_REPO the ledger starts again: what waited for the old one is not filed there" \
+    '[ ! -s "$CALLS" ] && [ "$(jq -r .repo "$S4/defects/ledger.json")" = example-org/other-defects ] && [ "$(jq ".defects | length" "$S4/defects/ledger.json")" -eq 0 ] && [ "$(jq ".labels | length" "$S4/defects/ledger.json")" -eq 0 ]' \
+    "$out $(cat "$CALLS") $(cat "$S4/defects/ledger.json")"
+log4 3
+out=$(defects4)
+check "and its labels and issue are made there, not taken from the old one" \
+    'grep -q "^label create ai-defect .*--repo example-org/other-defects" "$CALLS" && grep -q "^issue create .*--repo example-org/other-defects" "$CALLS" && ! grep -q "issue comment" "$CALLS"' \
+    "$out $(cat "$CALLS")"
 
 # --- the launcher runs it -------------------------------------------------------------------------
 cp "$here/bin/tick.sh" "$H/bin/"; cp "$here/lib/instance.sh" "$H/lib/"

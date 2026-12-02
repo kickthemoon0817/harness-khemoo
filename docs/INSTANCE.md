@@ -356,8 +356,10 @@ repository name, path or issue text reaches it, and `harness lint` passes it bef
 One open issue holds each model and kind, titled `AI defect: <model id> <kind>` and labelled
 `ai-defect` and `model:<model id>`, each label made when `DEFECT_REPO` lacks it. Later occurrences
 reach it as a comment, what is new since the last update and the total, at most one a day. An issue
-someone closed stays closed: the next occurrence opens a new one. An open issue of that title and
-label is found and used, so two projects that share `DEFECT_REPO` file on one issue. A firing makes
+someone closed stays closed, as does one no longer of that title and label: the next occurrence
+opens a new one. An open issue of that title and label is found and used, so two projects that share
+`DEFECT_REPO` file on one issue. Set to another repository, `DEFECT_REPO` starts afresh: what was
+counted for the old one is not filed on the new, and its labels are made there again. A firing makes
 at most 8 GitHub calls; what they leave waits for the next firing.
 
 | Key | Default | Meaning |
