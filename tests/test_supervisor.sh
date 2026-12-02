@@ -226,9 +226,9 @@ for ended in limit neterr; do
     check "a run that ended on its $ended says so in its trailer" \
         'grep -h "^\[tick.sh\] exit=" "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)" | grep -q " ended=$ended$"' \
         "$(tail -n 3 "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)")"
+    # The limit cools the supervisor's model, which the runs after it need.
+    rm -rf "$S/model-cooldown"
 done
-# The limit cooled the supervisor's model, which the runs below need.
-rm -rf "$S/model-cooldown"
 echo '{"directive": null, "github": [], "shell": "rm -rf /"}' > "$H/answer.json"
 "$H/bin/tick.sh" supervisor manual
 check "an answer with an unknown key is refused as such, nothing applied" \
