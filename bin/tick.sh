@@ -1542,8 +1542,13 @@ if [ "${1:-}" = supervisor ]; then
     wait "$tick_pid"; rc=$?
     dur=$(( $(date +%s) - run_s ))
     cat "$answer" >>"$log"
-    echo "[tick.sh] exit=$rc duration=${dur}s agent=$seat model=$model" >>"$log"
-    if [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && tail -n 40 "$log" | grep -qE -- "$(agent_limit_re "$agent")"; then
+    # An agent that exits 0 on its usage limit or a connection error leaves no answer through no
+    # fault of its model: the trailer says how it ended, so `harness defects` counts it as none.
+    ended=""
+    if tail -n 40 "$log" | grep -qE -- "$(agent_limit_re "$agent")"; then ended=limit
+    elif tail -n 40 "$log" | grep -qE -- "$(agent_neterr_re "$agent")"; then ended=neterr; fi
+    echo "[tick.sh] exit=$rc duration=${dur}s agent=$seat model=$model${ended:+ ended=$ended}" >>"$log"
+    if [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && [ "$ended" = limit ]; then
         mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
         echo "$(date -u +%Y%m%dT%H%M%SZ) supervisor $entry hit its usage limit; cooling ${MODEL_COOLDOWN_S}s" >>"$LOGS/allocator.log"
     fi

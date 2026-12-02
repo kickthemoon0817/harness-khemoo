@@ -217,6 +217,16 @@ echo 'I would rather not answer.' > "$H/answer.json"
 "$H/bin/tick.sh" supervisor manual
 check "an output with no answer applies nothing and counts as a failed run" \
     'grep -q "answer: none found" "$DLOG" && tail -n 1 "$SUP/runs.log" | grep -q "exit=1 "' "$(tail -n 2 "$SUP/runs.log")"
+for ended in limit neterr; do
+    case $ended in
+        limit) echo "You've hit your usage limit · resets 3pm" ;;
+        neterr) echo "API Error: Connection error." ;;
+    esac > "$H/answer.json"
+    "$H/bin/tick.sh" supervisor manual
+    check "a run that ended on its $ended says so in its trailer" \
+        'grep -h "^\[tick.sh\] exit=" "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)" | grep -q " ended=$ended$"' \
+        "$(tail -n 3 "$(ls -1t "$S"/logs/supervisor-*.log | head -n 1)")"
+done
 echo '{"directive": null, "github": [], "shell": "rm -rf /"}' > "$H/answer.json"
 "$H/bin/tick.sh" supervisor manual
 check "an answer with an unknown key is refused as such, nothing applied" \

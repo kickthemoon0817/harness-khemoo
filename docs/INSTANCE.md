@@ -331,7 +331,9 @@ of the AI defect template:
 Usage limits, connection errors and the timeouts and stops the harness imposes are the
 infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
 action GitHub failed, a park over the day's cap or a directive that could not be written counts as
-none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer, and
+none. A supervisor run whose output ends on its agent's usage limit or connection error, even one
+that exited 0, has the trailer say so (`ended=limit`, `ended=neterr`), and its answer's lines count
+as none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer, and
 only a log's last trailer, with nothing after it, can end a silent one. The agent's output reaches
 the log too, so a line it prints in the trailer's form reads as one: before it writes an attempt's
 trailer, the runner stops everything left in the tick's process group, so nothing the tick started

@@ -495,3 +495,25 @@ fn only_a_ledger_entry_of_a_configured_model_and_its_own_checks_is_filed() {
             .insert(Check::SupervisorLint, Tally::default());
     }));
 }
+
+/// An agent that exits 0 on its usage limit still has its answer read, and none found: the
+/// launcher's trailer says how the run ended, and its lines count for no model.
+#[test]
+fn a_supervisor_run_that_ended_on_its_limit_counts_for_no_model() {
+    let dir = TempDir::new();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("supervisor-20261203T080000Z.log"),
+        "You've hit your usage limit\n[tick.sh] exit=0 duration=3s agent=claude model=model-s ended=limit\n",
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("directive.log"),
+        "2026-12-03T08:00:05Z answer: none found in the supervisor's output; nothing applied\n",
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    scan_directive(&logs, &mut Ledger::default(), &mut found);
+    assert!(found.is_empty());
+}

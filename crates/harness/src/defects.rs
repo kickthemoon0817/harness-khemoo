@@ -590,10 +590,17 @@ fn supervisor_runs(logs: &Path) -> Vec<(u64, Option<(String, String)>)> {
             let start = compact_epoch(stamp)?;
             entry.file_type().ok()?.is_file().then_some(())?;
             let tail = files::read_tail(&entry.path(), TRAILER_TAIL);
+            // A run that ended on its agent's usage limit or a connection error left no answer
+            // through no fault of its model.
             let trailer = tail
                 .lines()
                 .rev()
                 .find_map(|line| line.strip_prefix("[tick.sh] exit="))
+                .filter(|rest| {
+                    !rest
+                        .split_whitespace()
+                        .any(|word| word.starts_with("ended="))
+                })
                 .and_then(seat_and_model);
             Some((start, trailer))
         })
