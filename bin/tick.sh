@@ -1403,6 +1403,11 @@ if [ "${1:-}" = "runner" ]; then
             # The slot file still records the dead tick until the runner decides on a retry:
             # `harness claim` counts its claims held while this runner lives (slot<n>.runner).
             wait "$tick_pid"; rc=$?
+            # What the agent printed, before anything of the runner's joins it: claude prints only
+            # its last message, the tick's summary. agy's is its result's response, read below; what
+            # codex prints around its summary was never checked, so it is never called silent.
+            printed=""
+            [ "$agent" = claude ] && tail -c +"$log_from" "$log" | grep -q '[^[:space:]]' && printed=1
             # A command the tick left running under a lease ends with the tick, and its lease goes back.
             [ -d "$HARNESS_STATE/leases/slot$slot" ] && "$HARNESS_BIN" lease release --slot "$slot" >>"$log" 2>&1
             # Whatever else it left running, a build, a session or a job that still holds the log,
@@ -1425,14 +1430,19 @@ if [ "${1:-}" = "runner" ]; then
                 [ "$(jq -r '.status // ""' <<<"$result" 2>/dev/null)" = SUCCESS ] || { [ "$rc" -eq 0 ] && rc=1; }
                 [ -n "$short" ] && agy_limited "$result" && limited=1
                 [ -z "$limited" ] && agy_neterr "$result" && neterr=1
-                jq -r '.response // empty | tostring' <<<"$result" 2>/dev/null >>"$log"
+                response=$(jq -r '.response // empty | tostring' <<<"$result" 2>/dev/null)
+                [ -n "$response" ] && printf '%s\n' "$response" >>"$log"
+                grep -q '[^[:space:]]' <<<"$response" && printed=1
             else
                 [ -n "$short" ] && limit_message "$log_from" "$agent" && limited=1
                 [ -z "$limited" ] && [ "$rc" -ne 0 ] && neterr_message "$log_from" "$agent" && neterr=1
             fi
             [ -n "$neterr" ] || rm -f "$slot_file"
-            # The trailer makes a silently dead tick distinguishable from a quiet one.
-            echo "[tick.sh] exit=$rc duration=$(( $(date +%s) - run_s ))s agent=$seat model=$model" >>"$log"
+            # The trailer makes a silently dead tick distinguishable from a quiet one, and names an
+            # attempt that ended well with no summary (`harness defects`).
+            silent=""
+            [ "$rc" -eq 0 ] && [ -z "$printed" ] && { [ "$agent" = claude ] || [ "$agent" = agy ]; } && silent=" summary=none"
+            echo "[tick.sh] exit=$rc duration=$(( $(date +%s) - run_s ))s agent=$seat model=$model$silent" >>"$log"
             if [ -n "$limited" ]; then
                 mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
                 echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry hit its usage limit; cooling ${MODEL_COOLDOWN_S}s" >>"$LOGS/allocator.log"

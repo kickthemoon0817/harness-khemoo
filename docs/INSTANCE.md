@@ -322,7 +322,7 @@ of the AI defect template:
 
 | Check | Caught when | Kind |
 |---|---|---|
-| `tick-summary` | a tick's attempt exited 0 and printed nothing: no summary (`prompts/tick-core.md`) | ignored an instruction |
+| `tick-summary` | a claude or agy tick's attempt exited 0 with no summary (`prompts/tick-core.md`): claude printed nothing, agy's result had no response | ignored an instruction |
 | `supervisor-answer` | the supervisor's output held no answer, one off its schema, an action off its schema, or more actions than it may | ignored an instruction |
 | `directive-rails` | the directive validation refused the supervisor's directive | broke a rail |
 | `supervisor-actions` | a supervisor action set a label not its own, or a body the answer's checks refuse | broke a rail |
@@ -333,9 +333,11 @@ infrastructure's: an attempt that ended on one printed the error or exited other
 action GitHub failed, a park over the day's cap or a directive that could not be written counts as
 none. A supervisor run whose output ends on its agent's usage limit or connection error, even one
 that exited 0, has the trailer say so (`ended=limit`, `ended=neterr`), and its answer's lines count
-as none. A tick's attempt is the tick log's output since the previous `[tick.sh] exit=` trailer, and
-only a log's last trailer, with nothing after it, can end a silent one. The agent's output reaches
-the log too, so a line it prints in the trailer's form reads as one: before it writes an attempt's
+as none. The runner decides, from what the attempt printed, and marks its trailer `summary=none`;
+codex prints more than its summary, in a form no real log has confirmed, so its ticks are never
+marked. Only a log's last trailer, with nothing after it, can end a silent attempt: the runner
+starts none after one that exited 0. The agent's output reaches the log too, so a line it prints in
+the trailer's form reads as one: before it writes an attempt's
 trailer, the runner stops everything left in the tick's process group, so nothing the tick started
 writes after the runner's own, and a slot's newest log stays unread while the slot's lock is held.
 A process the tick moved out of its group (`setsid`) is beyond that. Only regular files named as

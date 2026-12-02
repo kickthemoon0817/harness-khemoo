@@ -250,37 +250,40 @@ impl Check {
 }
 
 /// For each `[tick.sh] exit=` trailer of a tick log, in order: the agent and model of an attempt
-/// that exited 0 and printed nothing before it, else `None`. An attempt that hit a usage limit or a
-/// connection error, or that the harness stopped, either printed the error or exited otherwise.
+/// the runner marked as one that exited 0 with no summary, else `None`. The runner decides that
+/// from what the attempt printed, for the agents whose output it knows (`bin/tick.sh`); an attempt
+/// that hit a usage limit or a connection error, or that the harness stopped, printed the error or
+/// exited otherwise.
 ///
 /// The runner starts no attempt after one that exited 0, so such an attempt's trailer ends its log.
 /// One with anything after it is a line the agent printed in the runner's form, which names any
 /// model it likes: never counted.
 fn silent_attempts(text: &str) -> Vec<Option<(String, String)>> {
     let mut found = Vec::new();
-    let mut printed = false;
+    let mut after = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("[tick.sh] exit=") {
-            found.push((!printed).then(|| clean_exit(rest)).flatten());
-            printed = false;
+            found.push(marked_silent(rest));
+            after = false;
         } else if !line.trim().is_empty() {
-            printed = true;
-            if let Some(last) = found.last_mut() {
-                *last = None;
-            }
+            after = true;
         }
     }
     let ends = found.len();
     for earlier in found.iter_mut().take(ends.saturating_sub(1)) {
         *earlier = None;
     }
+    if after && let Some(last) = found.last_mut() {
+        *last = None;
+    }
     found
 }
 
-/// `0 duration=<n>s agent=<seat> model=<model>`: the agent, its account left out, and the model.
-fn clean_exit(rest: &str) -> Option<(String, String)> {
+/// `0 duration=<n>s agent=<seat> model=<model> summary=none`: the agent, its account left out, and
+/// the model.
+fn marked_silent(rest: &str) -> Option<(String, String)> {
     let words: Vec<&str> = rest.split_whitespace().collect();
-    let [exit, duration, seat, model] = words[..] else {
+    let [exit, duration, seat, model, "summary=none"] = words[..] else {
         return None;
     };
     (exit == "0" && duration.starts_with("duration=")).then_some(())?;

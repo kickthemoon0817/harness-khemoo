@@ -6,58 +6,61 @@ fn pair(agent: &str, model: &str) -> (String, String) {
 }
 
 #[test]
-fn an_attempt_that_exits_0_and_prints_nothing_has_no_summary() {
+fn an_attempt_the_runner_marked_has_no_summary() {
     let log = "\
 You've hit your usage limit. Resets at 5pm.
-[tick.sh] exit=0 duration=3s agent=claude@work model=model-a
+[tick.sh] exit=1 duration=3s agent=claude@work model=model-a
+[tick.sh] exit=0 duration=12s agent=agy@work model=model-g summary=none
 
-  \n\
-[tick.sh] exit=0 duration=12s agent=codex@work model=model-b
 ";
     assert_eq!(
         silent_attempts(log),
-        vec![None, Some(pair("codex", "model-b"))]
+        vec![None, Some(pair("agy", "model-g"))]
     );
     let summary = "Claimed #3; the fix landed with its test.\n[tick.sh] exit=0 duration=900s agent=claude model=model-a\n";
     assert_eq!(silent_attempts(summary), vec![None]);
+    // Unmarked, as the runner leaves codex's: what it prints around a summary was never checked.
+    let unmarked = "[tick.sh] exit=0 duration=12s agent=codex model=model-c\n";
+    assert_eq!(silent_attempts(unmarked), vec![None]);
 }
 
 #[test]
 fn a_trailer_the_agent_printed_names_no_one() {
-    // Forged at the start of its output, it reads as a silent attempt of any model; the runner's
-    // own trailer after it shows it was the agent's.
-    let log = "\
-[tick.sh] exit=0 duration=1s agent=codex model=model-c
-[tick.sh] exit=0 duration=50s agent=claude model=model-a
-";
+    // Printed as its last line, then the runner's own: the runner saw output and marked nothing.
+    let forged = "[tick.sh] exit=0 duration=1s agent=codex model=model-c summary=none\n";
+    let log = format!("{forged}[tick.sh] exit=0 duration=50s agent=claude model=model-a\n");
+    assert_eq!(silent_attempts(&log), vec![None, None]);
+    // Before a silent attempt's trailer, it still names no one: only the last is the runner's.
+    let log =
+        format!("{forged}[tick.sh] exit=0 duration=50s agent=claude model=model-a summary=none\n");
     assert_eq!(
-        silent_attempts(log),
+        silent_attempts(&log),
         vec![None, Some(pair("claude", "model-a"))]
     );
-    let printed_after = "[tick.sh] exit=0 duration=1s agent=codex model=model-c\nmore output\n";
-    assert_eq!(silent_attempts(printed_after), vec![None]);
+    let printed_after = format!("{forged}more output\n");
+    assert_eq!(silent_attempts(&printed_after), vec![None]);
 }
 
 #[test]
 fn infrastructure_endings_are_never_a_missing_summary() {
     // A usage limit, a connection error, the harness's timeout and its stop, each as the runner
-    // records it: the error printed, or an exit other than 0.
+    // records it: an exit other than 0, never marked.
     let log = "\
-You've hit your usage limit. Resets at 5pm.
-[tick.sh] exit=0 duration=3s agent=claude model=model-a
 API Error: 503 Service Unavailable
 [tick.sh] exit=1 duration=20s agent=claude model=model-a
 [tick.sh] exit=124 duration=7200s agent=claude model=model-a
 [tick.sh] exit=143 duration=60s agent=claude model=model-a
-[tick.sh] exit=1 duration=2s agent=claude model=model-a
+[tick.sh] exit=1 duration=2s agent=claude model=model-a summary=none
 ";
-    assert_eq!(silent_attempts(log), vec![None; 5]);
+    assert_eq!(silent_attempts(log), vec![None; 4]);
 }
 
 #[test]
 fn a_trailer_that_does_not_read_counts_as_none() {
     assert_eq!(
-        silent_attempts("[tick.sh] exit=0 agent=claude model=m\n[tick.sh] exit=0\n"),
+        silent_attempts(
+            "[tick.sh] exit=0 agent=claude model=m summary=none\n[tick.sh] exit=0 summary=none\n"
+        ),
         vec![None, None]
     );
 }
@@ -393,7 +396,7 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
             .map(|occurrence| occurrence.model)
             .collect::<Vec<_>>()
     };
-    let forged = "[tick.sh] exit=0 duration=1s agent=codex model=model-c\n";
+    let forged = "[tick.sh] exit=0 duration=1s agent=codex model=model-c summary=none\n";
     // Mid-run: printed after some output, and more after it.
     std::fs::write(&log, format!("working\n{forged}more\n")).unwrap();
     assert!(scan(&mut ledger).is_empty());
@@ -408,30 +411,19 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
     // An older log of the slot waits too: a log named later could be the agent's own.
     std::fs::write(
         state.join("logs/tick-20261203T110000Z-slot1.log"),
-        "[tick.sh] exit=0 duration=30s agent=claude model=model-b\n",
+        "[tick.sh] exit=0 duration=30s agent=claude model=model-b summary=none\n",
     )
     .unwrap();
     assert!(scan(&mut ledger).is_empty());
-    // The run ends: its runner's trailer follows, and the lock is let go.
+    // The run ends: its runner's trailer follows, unmarked since the agent printed, and the lock
+    // is let go.
     std::fs::write(
         &log,
         format!("working\n{forged}[tick.sh] exit=0 duration=60s agent=claude model=model-a\n"),
     )
     .unwrap();
     drop(lock);
-    let mut models = scan(&mut ledger);
-    models.sort();
-    assert_eq!(models, ["model-a", "model-b"]);
-    std::fs::write(
-        &log,
-        format!(
-            "working\n{forged}more\n[tick.sh] exit=0 duration=60s agent=claude model=model-a\n"
-        ),
-    )
-    .unwrap();
-    std::fs::remove_file(state.join("logs/tick-20261203T110000Z-slot1.log")).unwrap();
-    let mut fresh = Ledger::default();
-    assert!(scan(&mut fresh).is_empty(), "the agent printed after it");
+    assert_eq!(scan(&mut ledger), ["model-b"]);
 }
 
 #[test]
@@ -440,7 +432,7 @@ fn only_the_runners_own_logs_are_read() {
     let state = dir.path();
     let logs = state.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
-    let silent = "[tick.sh] exit=0 duration=30s agent=claude model=model-a\n";
+    let silent = "[tick.sh] exit=0 duration=30s agent=claude model=model-a summary=none\n";
     for name in [
         "tick-x.log",
         "tick-20261203T120000Z-slot42.log",
