@@ -739,7 +739,9 @@ fn answer_checks(
             continue;
         };
         if let Some(why) = rest.strip_prefix("refused: ") {
-            // A tick that ended between the supervisor's look and its answer: a race, not a rail.
+            // A tick that ended between the supervisor's look and its answer is refused so: a
+            // race, not a rail. Which pids were ticks during the run is not recorded, so a pid the
+            // model made up is let go with it.
             let race = why.starts_with("stop: pid ")
                 && why.ends_with(" is not a live tick of this installation");
             refused = (!race).then_some(at);
