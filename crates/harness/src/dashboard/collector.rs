@@ -1693,7 +1693,7 @@ impl Collector {
                     .collect()
             })
             .unwrap_or_default();
-        let hosts = if from_lease.is_empty() {
+        let hosts: Vec<String> = if from_lease.is_empty() {
             self.read_host_health()
                 .iter()
                 .map(|row| row.host.clone())
@@ -1702,12 +1702,23 @@ impl Collector {
             from_lease
         };
         let mut unique = Vec::new();
-        for host in hosts {
+        for host in hosts.into_iter().chain(self.lane_hosts()) {
             if !unique.contains(&host) {
                 unique.push(host);
             }
         }
         unique
+    }
+
+    /// The compile lanes `state/locks/cpu-lanes` names, one `user@host` a line: hosts that compile
+    /// and run card-less suites for the harness but never take a kit.
+    pub fn lane_hosts(&self) -> Vec<String> {
+        read_text_or_empty(&self.config.state_dir().join("locks/cpu-lanes"))
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// `host_health.tsv`'s rows, re-read only when it changed.

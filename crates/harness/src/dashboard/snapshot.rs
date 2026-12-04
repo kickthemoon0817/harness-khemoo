@@ -754,7 +754,9 @@ impl Collector {
             machine_signals(&local, waiting_count, lease_waits, card_note.is_empty());
         machines.push(local);
 
+        let lanes = self.lane_hosts();
         for host in self.remote_hosts() {
+            let host_note = remote_card_note(&host, lease_status, &lanes);
             let host_rows: Vec<&HostHealthRow> =
                 all_rows.iter().filter(|row| row.host == host).collect();
             let latest = host_rows.last().copied();
@@ -814,7 +816,7 @@ impl Collector {
                 "probe_stale": latest.is_none_or(|latest| now - latest.epoch > self.config.host_health_stale_s),
                 "streak": streaks.get(&host).map(to_value),
                 "preferred_rank": preferred_rank,
-                "card_note": "",
+                "card_note": host_note,
                 "slots": slot_views(&host),
                 "slot_count": slot_count(&host),
                 "history": {
@@ -838,7 +840,8 @@ impl Collector {
                 view.extend(fields);
             }
             let mut view = Value::Object(view);
-            view["signals"] = machine_signals(&view, waiting_count, lease_waits, true);
+            view["signals"] =
+                machine_signals(&view, waiting_count, lease_waits, host_note.is_empty());
             machines.push(view);
         }
         machines
@@ -1050,6 +1053,31 @@ fn source_value_view(meta: Option<&Meta>, value: Option<i64>, now: f64) -> Value
 }
 
 /// A machine's notable conditions, each a level (critical, serious, warning, info) and text.
+/// Why the harness places no kit on a remote host, or nothing when it does: a compile lane that
+/// is no card takes none, and with a harness-only list a card left out of it is held by someone
+/// else or not yet in use.
+fn remote_card_note(
+    host: &str,
+    lease_status: Option<&LeaseStatus>,
+    lanes: &[String],
+) -> &'static str {
+    let is_card =
+        lease_status.is_some_and(|status| status.remote_cards.iter().any(|card| card.host == host));
+    if !is_card && lanes.iter().any(|lane| lane == host) {
+        return "compile lane: no kit runs";
+    }
+    match lease_status {
+        Some(status)
+            if is_card
+                && !status.harness_only_hosts.is_empty()
+                && !status.harness_only_hosts.iter().any(|only| only == host) =>
+        {
+            "outside harness rotation (reserved or not yet in use)"
+        }
+        _ => "",
+    }
+}
+
 fn machine_signals(
     view: &Value,
     waiting_count: usize,
