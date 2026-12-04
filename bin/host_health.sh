@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Probes every remote card's host and keeps the harness's host order to the healthy ones.
+# Probes every remote card's host and every compile lane (state/locks/cpu-lanes), and keeps the
+# harness's host order to the healthy cards.
 # Scheduled from cron every 3 minutes; one run at a time.
 #
 # Each run appends one row a host to state/host_health.tsv (kept to the last
@@ -42,7 +43,9 @@ mkdir -p "$LOCKS" "$HARNESS_STATE/logs"
 exec 9>"$LOCKS/host_health.lock"; flock -n 9 || exit 0
 
 mapfile -t hosts < <(grep -v '^[[:space:]]*$' "$LOCKS/remote-card" 2>/dev/null)
-[ "${#hosts[@]}" -gt 0 ] || exit 0
+# A compile lane gets a row like a card's host, but never a place in the harness-only order.
+mapfile -t probed < <({ printf '%s\n' ${hosts[@]+"${hosts[@]}"}; grep -v '^[[:space:]]*$' "$LOCKS/cpu-lanes" 2>/dev/null; } | grep -v '^$' | awk '!seen[$0]++')
+[ "${#probed[@]}" -gt 0 ] || exit 0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 head -c "$HOST_UPLOAD_BYTES" /dev/urandom > "$work/payload"
 ts=$(date -u +%FT%TZ)
@@ -81,7 +84,7 @@ probe() {
     "${load:--}" "${cores:--}" "${util:--}" "${mem:--}" "$status" > "$work/row.$i"
 }
 
-for i in "${!hosts[@]}"; do probe "${hosts[$i]}" "$i" & done
+for i in "${!probed[@]}"; do probe "${probed[$i]}" "$i" & done
 wait
 
 [ -s "$TSV" ] || printf 'time\thost\tconnect_s\tupload_mb_s\tload1\tnproc\tgpu_util_pct\tgpu_mem_used_mb\tstatus\n' > "$TSV"
@@ -94,7 +97,7 @@ fi
 
 # The hosts harness ticks use now, read as lease.sh reads them: an empty list is the first remote card.
 current=$(grep -v '^[[:space:]]*$' "$ONLY" 2>/dev/null | paste -sd' ' -)
-[ -n "$current" ] || current=${hosts[0]}
+[ -n "$current" ] || current=${hosts[0]:-}
 if [ -e "$ONLY" ] && [ ! -e "$PREF" ]; then
   tr ' ' '\n' <<< "$current" > "$PREF"
   echo "$ts preference seeded from harness-first-remote-only: $current" >> "$LOG"

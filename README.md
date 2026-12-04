@@ -77,6 +77,14 @@ harness-only --on` and logs it to `state/host_health.log`; a running tick keeps 
 To change the preferred order, edit the preference file: an order set with `lease.sh
 harness-only --on` alone is replaced on the next probe.
 
+**Compile lanes.** `state/locks/cpu-lanes` (one `user@host` a line) names hosts that compile and
+run card-less host suites but never take a kit: no lease names them, and `bin/build_host.sh` offers
+them before the card hosts, so compiles stay off the hosts whose cards are being timed. A cost read
+never leaves one out. They are locked and named like card hosts (`BUILD_LOCK_NAMES`), need
+`worv-builder:isaac6` on the host, and `bin/host_health.sh` probes them into
+`state/host_health.tsv` without ever placing them in the harness-only order. Suited to a host
+whose card is not the one the kernels are built for, or that has none.
+
 **Stall alarm.** `bin/stall_watch.sh` (cron, every 5 minutes) appends `<UTC> STALL <kind>
 <key> <detail>` lines to `state/stalls.log`: `lock_wait`, a process waiting `STALL_LOCK_MIN`
 (15) minutes on a remote build or suite lock in `/tmp`, with what the holder is running;
