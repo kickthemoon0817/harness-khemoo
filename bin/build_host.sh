@@ -63,6 +63,7 @@ held=$("$H/bin/lease.sh" status < /dev/null 2>/dev/null | awk '
 waited=$("$H/bin/cost_wait_hosts.sh" | awk '{ print $1 }')
 cands=(${cpu_lanes[@]+"${cpu_lanes[@]}"})
 for h in ${hosts[@]+"${hosts[@]}"}; do
+  printf '%s\n' ${cpu_lanes[@]+"${cpu_lanes[@]}"} | grep -qxF "$h" && continue
   grep -qxF "$h" <<< "$held" && continue
   grep -qxF "$h" <<< "$waited" && continue
   cands+=("$h")
