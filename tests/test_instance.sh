@@ -573,8 +573,8 @@ agents_env "TICK_MODELS=codex:model-x"
 touch "$FAKE_AGENTS/codex.orphan"
 launch
 orphan=$(cat "$FAKE_AGENTS/codex.orphan")
-check "a tool child that outlives its tick is no tick" \
-    'kill -0 "$orphan" 2>/dev/null && [ -z "$("$HARNESS_BIN" ticks --state "$H/state")" ] && [ ! -e "$H/state/locks/slot1.tick" ]' \
+check "a tool child its tick left running ends with it, and is no tick" \
+    '! kill -0 "$orphan" 2>/dev/null && [ -z "$("$HARNESS_BIN" ticks --state "$H/state")" ] && [ ! -e "$H/state/locks/slot1.tick" ]' \
     "orphan=$orphan ticks=$("$HARNESS_BIN" ticks --state "$H/state")"
 kill "$orphan" 2>/dev/null; rm -f "$FAKE_AGENTS/codex.orphan"
 

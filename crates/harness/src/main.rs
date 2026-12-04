@@ -64,6 +64,8 @@ enum Command {
     PauseEdits(harness::pause::Args),
     /// Release queued issues whose dependencies closed, under the cap, that overlap no work.
     Release(harness::release::Args),
+    /// File the model defects the harness detects as AI defect issues on `DEFECT_REPO`.
+    Defects(harness::defects::Args),
     /// Show the projects this host serves, its pause, and split the next ticks among them.
     Host(harness::host::Args),
 }
@@ -111,5 +113,6 @@ fn main() -> ExitCode {
         Command::PauseEdits(args) => harness::pause::run(&args),
         Command::Host(args) => harness::host::run(&args),
         Command::Release(args) => harness::release::run(&args),
+        Command::Defects(args) => harness::defects::run(&args),
     }
 }

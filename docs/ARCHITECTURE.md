@@ -72,7 +72,8 @@ The runner starts every tick as its own child and records it in its slot's
 `state/locks/slot<n>.tick`: pid, start time, agent (with its account, when it runs on one), model
 and kind (work, lane or landing). A tick is
 live while its pid has that start time, so a reused pid is never mistaken for one, and a slot holds
-one tick at most, so a tool child that outlives its tick is never a second. `harness ticks` counts
+one tick at most, so a tool child that outlives its tick is never a second. Only one that left the
+tick's process group (`setsid`) can: the runner stops the rest of the group when the tick ends. `harness ticks` counts
 live ticks from these files, and `harness tick-pid` gives a claim to the first ancestor a slot
 file records; on a device, to the process fleetd started. Both read only a process's start time
 (`/proc/<pid>/stat` on Linux), which stays readable for an agent CLI that marks itself

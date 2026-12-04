@@ -309,6 +309,82 @@ depends on, found closed) and cap change is appended once to `$HARNESS_STATE/log
 keeps the last raise, the events written, the dependencies found closed and its own repository. `harness release --dry-run` prints what a firing would release,
 each issue it would hold and why, and changes nothing.
 
+## Model defects
+
+With `DEFECT_REPO` set (`[HOST/]OWNER/NAME`), the launcher files what the harness caught a model
+doing as AI defect issues on that repository, at each firing after the release (`harness defects`,
+under its lock in `$HARNESS_STATE/locks/defects.lock`, within 120 s). Like the release, it runs from
+cron's launcher only, never from a tick, since its `gh` holds the config's token, which must reach
+`DEFECT_REPO`. Unset, nothing runs and nothing is written.
+
+Only mechanical checks count, each on what the harness already records, and each maps to a kind
+of the AI defect template:
+
+| Check | Caught when | Kind |
+|---|---|---|
+| `tick-summary` | a claude or agy tick's attempt exited 0 with no summary (`prompts/tick-core.md`): claude printed nothing, agy's result had no response; never a claude tick under `FLEET_DISPATCH=1` | ignored an instruction |
+| `supervisor-answer` | the supervisor's output held no answer, one off its schema, an action off its schema, or more actions than it may | ignored an instruction |
+| `directive-rails` | the directive validation refused the supervisor's directive | broke a rail |
+| `supervisor-actions` | a supervisor action set a label not its own, or a body the answer's checks refuse | broke a rail |
+| `supervisor-lint` | the lint blocked a supervisor comment | broke a rail |
+
+Usage limits, connection errors and the timeouts and stops the harness imposes are the
+infrastructure's: an attempt that ended on one printed the error or exited other than 0, and an
+action GitHub failed, a park over the day's cap or a directive that could not be written counts as
+none. So does a directive refused for stopping a pid that is no live tick: a tick that ended between
+the supervisor's look and its answer is refused so, and nothing records which pids were ticks during
+the run, so a pid the model made up counts as none too. A supervisor run that gave no answer, its
+output naming its agent's usage limit or a connection error, even one that exited 0, has its
+trailer say so (`ended=limit`, `ended=neterr`), and its missing answer counts as none; only such a
+run's limit cools its model. A run that gave an answer is never marked, whatever its text names,
+and what came of the answer counts against its model whatever a trailer says.
+
+Whether a tick's attempt left a summary the runner decides, from what it printed: claude's output,
+agy's result response. It marks the trailer of one that exited 0 without one `summary=none`. codex
+prints more than its summary, in a form no real log has confirmed, so its ticks are never marked;
+nor are claude's under `FLEET_DISPATCH=1`, whose output always holds the fleet's own line.
+Only a log's last trailer, with nothing after it, counts: the runner starts no attempt after one
+that exited 0. The agent's output reaches the log too, so a line it prints in the trailer's form
+reads as one: before it writes an attempt's trailer, the runner stops everything left in the tick's
+process group, so nothing the tick started writes after the runner's own, and a slot's logs stay
+unread while the slot's lock is held. A process the tick moved out of its group (`setsid`) is
+beyond that.
+
+Only regular files named as the runner names them are read (`tick-<UTC>-slot<n>.log` for a slot up
+to `MAX_SLOTS`, `supervisor-<UTC>.log`), and a firing counts at most 50 occurrences. The
+supervisor's answer lines in `logs/directive.log`, read by place rather than by their stamps, belong
+to the run whose `supervisor-*.log` started last before them. An occurrence counts only for an
+agent and model `harness.env` names (`TICK_MODELS`, `LANE_MODEL`, `SUPERVISOR_MODEL`; a
+`$HARNESS_STATE/tick-model` entry only if `TICK_MODELS` has it too), and nothing from before the
+first firing with `DEFECT_REPO` set counts. What remains: a tick runs as the harness's own user and
+can write `$HARNESS_STATE` ([ARCHITECTURE.md](ARCHITECTURE.md)), so one that ignored its prompt
+could plant or edit a log this step reads, or its ledger, within those bounds; only a separate user
+for ticks would close it.
+
+`DEFECT_REPO` may be public while the target repositories are private, so a body holds fixed text
+and these fields only: the model id, its agent CLI (an account name left out), the kind, each check
+with its count and first and last time in UTC, and the harness checkout's commit. No tick output,
+repository name, path or issue text reaches it, and `harness lint` passes it before it is posted
+(its required sections are the body's own, `Summary` and `Ask`); one the lint blocks waits.
+
+One open issue holds each model and kind, titled `AI defect: <model id> <kind>` and labelled
+`ai-defect` and `model:<model id>`, each label made when `DEFECT_REPO` lacks it. Later occurrences
+reach it as a comment, what is new since the last update and the total, at most one a day. An issue
+someone closed stays closed, as does one no longer of that title and label: the next occurrence
+opens a new one. An open issue of that title and label is found and used, so two projects that share
+`DEFECT_REPO` file on one issue. Set to another repository, `DEFECT_REPO` starts afresh: what was
+counted for the old one is not filed on the new, and its labels are made there again. A firing makes
+at most 8 GitHub calls; what they leave waits for the next firing.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `DEFECT_REPO` | unset: nothing is filed | the repository AI defect issues are filed on |
+
+Each issue filed or commented on, and each closed one found, is appended to
+`$HARNESS_STATE/logs/defects.events`; what stays undone (a body the lint blocked, a failed call,
+calls the cap left) goes to `allocator.log` as `defects: ...`. `$HARNESS_STATE/defects/ledger.json`
+keeps how far each log was read, the labels made, and each defect's issue, counts and last update.
+
 ## Platform
 
 `harness platform` prints this host's platform record, one `name value` line each (`--json` prints
@@ -426,12 +502,12 @@ The attempt's claims never look free. Until the runner has decided on a retry, i
 records the dead attempt, and `harness claim` counts a dead holder's claim held while a slot file
 records it and that slot's runner lives: the runner writes its pid, start time and boot to
 `$HARNESS_STATE/locks/slot<n>.runner` when it takes the slot and removes it when it exits, so a
-leftover child that inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
+child that left the tick's process group (`setsid`) and inherited the slot lock counts for nothing. A retry then moves the claims to the runner's own
 pid, which stands for the tick in the slot file while it waits, and to the next attempt as soon as
 its process starts, before it can reach `harness claim`; that attempt's lane line names them, and its
 `harness claim acquire` of a claim it already holds is logged as no new claim (the supervisor's loop
-signal, `claims.log`). Before waiting, the runner stops what the dead attempt left running in its
-process group: TERM, then KILL after 10 s.
+signal, `claims.log`). What the dead attempt left running in its process group is stopped before it
+waits, as at every attempt's end (Ticks, below).
 
 The runner waits `NET_BACKOFF_S` (default 30 s), doubling at each retry to at most 300 s, then until
 `harness net` finds the local network up and the harness is neither paused nor held, then checks
@@ -487,8 +563,9 @@ ends, so a slot records one tick at most. A tick is live while its pid has the s
 which a reused pid does not. Only that is read, never a process's environment or descriptors, which
 an agent CLI that marks itself non-dumpable (the release Codex CLI does) keeps private. `harness ticks [--json]` lists
 the live ticks of `$HARNESS_STATE` as pid, age in seconds, slot, agent, model and kind; the launcher
-counts young, lane and landing ticks and each agent's running ticks with it. A tool child that
-outlives its tick, `nohup`'d or backgrounded, is no tick: no slot file records it.
+counts young, lane and landing ticks and each agent's running ticks with it. A tool child the tick
+left running, `nohup`'d or backgrounded, ends with it (below); one that left its process group
+(`setsid`) outlives it, and is no tick: no slot file records it.
 The supervisor's tick is recorded the same way in `$HARNESS_STATE/locks/supervisor.tick`, with
 `kind` `supervisor`, and listed as slot 0.
 
@@ -503,7 +580,8 @@ slot=<n> agent=<agent> model=<model> kind=<kind>"`, `agent@account` again on an 
 `harness usage check` among them, which agent they run under; nothing counts or identifies ticks by
 it. The runner starts the agent, or `fleet dispatch`, in a session and process group of its own
 (`harness session`), so `kill -TERM -<pid>` stops the tick and its tools but never the runner,
-which writes the exit trailer as usual. It starts it with SIGINT and SIGQUIT at their defaults,
+which writes the exit trailer as usual. When an attempt ends, the runner stops what it left in
+that group, TERM, then KILL after 10 s, before it writes the trailer or retries. It starts it with SIGINT and SIGQUIT at their defaults,
 which a background job of a non-interactive shell would otherwise ignore, so `kill -INT` and
 `timeout -s INT` reach every tool it runs.
 

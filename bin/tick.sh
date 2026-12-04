@@ -1086,13 +1086,6 @@ net_retry() {
     # The slot file names the runner now, so a stop meant for the tick (TERM to its group) reaches
     # it: the tick ends as a stopped one, its claims released.
     trap 'net_release; echo "[tick.sh] exit=143 duration=$(( $(date +%s) - since ))s agent=$seat model=$model" >>"$log"; exit 143' TERM
-    # What the dead attempt left running, a build or a session, would run on into the retry.
-    if kill -0 -- "-$tick_pid" 2>/dev/null; then
-        kill -TERM -- "-$tick_pid" 2>/dev/null
-        n=0
-        while kill -0 -- "-$tick_pid" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$(( n + 1 )); done
-        kill -KILL -- "-$tick_pid" 2>/dev/null
-    fi
     net_tries=$(( net_tries + 1 ))
     echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry ended on a connection error; retry $net_tries in ${net_wait}s, until $(utc_date "$end" +%Y%m%dT%H%M%SZ)${net_claims:+, holding$(issue_refs "$net_claims")}" \
         >>"$LOGS/allocator.log"
@@ -1410,8 +1403,23 @@ if [ "${1:-}" = "runner" ]; then
             # The slot file still records the dead tick until the runner decides on a retry:
             # `harness claim` counts its claims held while this runner lives (slot<n>.runner).
             wait "$tick_pid"; rc=$?
+            # What the agent printed, before anything of the runner's joins it: claude prints only
+            # its last message, the tick's summary, though under fleet the fleet's line joins it, so
+            # such a tick is never called silent. agy's is its result's response, read below; what
+            # codex prints around its summary was never checked, so it is never called silent.
+            printed=""
+            [ "$agent" = claude ] && tail -c +"$log_from" "$log" | grep -q '[^[:space:]]' && printed=1
             # A command the tick left running under a lease ends with the tick, and its lease goes back.
             [ -d "$HARNESS_STATE/leases/slot$slot" ] && "$HARNESS_BIN" lease release --slot "$slot" >>"$log" 2>&1
+            # Whatever else it left running, a build, a session or a job that still holds the log,
+            # ends before the trailer: it would run on into a retry, and could write after the
+            # trailer what reads as the runner's own.
+            if kill -0 -- "-$tick_pid" 2>/dev/null; then
+                kill -TERM -- "-$tick_pid" 2>/dev/null
+                n=0
+                while kill -0 -- "-$tick_pid" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$(( n + 1 )); done
+                kill -KILL -- "-$tick_pid" 2>/dev/null
+            fi
             limited=""; neterr=""
             short=""; [ $(( $(date +%s) - run_s )) -lt "${CHAIN_MIN_TICK_S:-180}" ] && short=1
             if [ "$agent" = agy ]; then
@@ -1423,14 +1431,19 @@ if [ "${1:-}" = "runner" ]; then
                 [ "$(jq -r '.status // ""' <<<"$result" 2>/dev/null)" = SUCCESS ] || { [ "$rc" -eq 0 ] && rc=1; }
                 [ -n "$short" ] && agy_limited "$result" && limited=1
                 [ -z "$limited" ] && agy_neterr "$result" && neterr=1
-                jq -r '.response // empty | tostring' <<<"$result" 2>/dev/null >>"$log"
+                response=$(jq -r '.response // empty | tostring' <<<"$result" 2>/dev/null)
+                [ -n "$response" ] && printf '%s\n' "$response" >>"$log"
+                grep -q '[^[:space:]]' <<<"$response" && printed=1
             else
                 [ -n "$short" ] && limit_message "$log_from" "$agent" && limited=1
                 [ -z "$limited" ] && [ "$rc" -ne 0 ] && neterr_message "$log_from" "$agent" && neterr=1
             fi
             [ -n "$neterr" ] || rm -f "$slot_file"
-            # The trailer makes a silently dead tick distinguishable from a quiet one.
-            echo "[tick.sh] exit=$rc duration=$(( $(date +%s) - run_s ))s agent=$seat model=$model" >>"$log"
+            # The trailer makes a silently dead tick distinguishable from a quiet one, and names an
+            # attempt that ended well with no summary (`harness defects`).
+            silent=""
+            [ "$rc" -eq 0 ] && [ -z "$printed" ] && { [ "$agent" = claude ] || [ "$agent" = agy ]; } && silent=" summary=none"
+            echo "[tick.sh] exit=$rc duration=$(( $(date +%s) - run_s ))s agent=$seat model=$model$silent" >>"$log"
             if [ -n "$limited" ]; then
                 mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
                 echo "$(date -u +%Y%m%dT%H%M%SZ) slot$slot $entry hit its usage limit; cooling ${MODEL_COOLDOWN_S}s" >>"$LOGS/allocator.log"
@@ -1522,6 +1535,8 @@ if [ "${1:-}" = supervisor ]; then
     trap 'rm -f "$slot_file" "$answer"; rm -rf "$work"' EXIT
     harness_supervisor supervisor begin --reason "${2:-}" >/dev/null 2>>"$log"
     run_s=$(date +%s)
+    # Two runs in one second share a log: only this run's output tells how it ended.
+    log_from=$(( $(wc -c 2>/dev/null <"$log" || echo 0) + 1 ))
     sup_env=("HOME=$HOME" "PATH=$PATH")
     # On an account, its folder is the only way it signs in: the variables `harness accounts env`
     # unsets or sets are not taken from here.
@@ -1539,16 +1554,32 @@ if [ "${1:-}" = supervisor ]; then
     record_tick "$tick_pid" "$seat" "$model" supervisor
     wait "$tick_pid"; rc=$?
     dur=$(( $(date +%s) - run_s ))
+    # The answer is applied only from a run that ended well; one that finds none counts as failed.
+    # It is applied before the trailer is written, which says whether the run gave one.
+    answered=""; applied=""; arc=$rc
+    if [ "$rc" -eq 0 ]; then
+        dlog_from=$(( $(wc -c 2>/dev/null <"$LOGS/directive.log" || echo 0) + 1 ))
+        applied=$(harness_supervisor --gh supervisor answer "$answer" 2>&1); arc=$?
+        tail -c +"$dlog_from" "$LOGS/directive.log" 2>/dev/null | grep -q '^[^ ]* answer: none found' || answered=1
+    fi
+    # An agent that exits 0 on its usage limit or a connection error leaves no answer through no
+    # fault of its model: the trailer says how such a run ended, so `harness defects` excuses its
+    # missing answer, and a limit cools its model. The model writes this output too, so only a run
+    # that gave no answer is read for either: one that did is never marked, whatever its text says.
+    ended=""
+    if [ -z "$answered" ]; then
+        own=$( { tail -c +"$log_from" "$log"; cat "$answer"; } | tail -n 40)
+        if grep -qE -- "$(agent_limit_re "$agent")" <<<"$own"; then ended=limit
+        elif grep -qE -- "$(agent_neterr_re "$agent")" <<<"$own"; then ended=neterr; fi
+    fi
     cat "$answer" >>"$log"
-    echo "[tick.sh] exit=$rc duration=${dur}s agent=$seat model=$model" >>"$log"
-    if [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && tail -n 40 "$log" | grep -qE -- "$(agent_limit_re "$agent")"; then
+    echo "[tick.sh] exit=$rc duration=${dur}s agent=$seat model=$model${ended:+ ended=$ended}" >>"$log"
+    if [ "$dur" -lt "${CHAIN_MIN_TICK_S:-180}" ] && [ "$ended" = limit ]; then
         mkdir -p "$MODEL_COOL"; touch "$MODEL_COOL/$entry"
         echo "$(date -u +%Y%m%dT%H%M%SZ) supervisor $entry hit its usage limit; cooling ${MODEL_COOLDOWN_S}s" >>"$LOGS/allocator.log"
     fi
-    # The answer is applied only from a run that ended well; one that finds none counts as failed.
-    if [ "$rc" -eq 0 ]; then
-        harness_supervisor --gh supervisor answer "$answer" >>"$log" 2>&1; rc=$?
-    fi
+    [ -n "$applied" ] && printf '%s\n' "$applied" >>"$log"
+    rc=$arc
     harness_supervisor supervisor end --exit "$rc" --duration "$dur" >/dev/null 2>>"$log"
     ls -1t "$LOGS"/supervisor-* 2>/dev/null | tail -n +21 | while read -r old; do rm -f "$old"; done
     exit 0
@@ -1590,6 +1621,18 @@ if [ -n "${QUEUED_LABEL:-}" ] && [ -z "$light" ]; then
         printf '%s\n' "$out" | sed -n 's/^note: //p' | while IFS= read -r line; do log_changed "release: $line"; done
     else
         log_changed "ERROR harness release failed ($(tail -n 1 "$err" | cut -c1-200)); nothing released"
+    fi
+    rm -f "$err"
+fi
+# Model defects (#94): what the harness caught a model doing, filed on DEFECT_REPO as AI defect
+# issues (`harness defects`). From cron's launcher only, as the release: its gh holds the config's
+# token.
+if [ -n "${DEFECT_REPO:-}" ] && [ -z "$light" ]; then
+    err=$(mktemp)
+    if out=$( [ -n "${GH_TOKEN:-}" ] && export GH_TOKEN; with_timeout -k 10 120 "$HARNESS_BIN" defects 2>"$err" ); then
+        printf '%s\n' "$out" | sed -n 's/^note: //p' | while IFS= read -r line; do log_changed "defects: $line"; done
+    else
+        log_changed "ERROR harness defects failed ($(tail -n 1 "$err" | cut -c1-200)); nothing filed"
     fi
     rm -f "$err"
 fi

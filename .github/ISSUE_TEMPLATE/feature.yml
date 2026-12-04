@@ -1,0 +1,38 @@
+name: Feature request
+description: Something you want the harness, fleet or dashboard to do (for people; agents use the AI task template)
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What you want
+      description: What should be possible, and why it matters to you.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today
+      description: How you do it now, or what stops you.
+    validations:
+      required: false
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      # The release reads `Depends on:` lines strictly, and holds an issue whose line is near the
+      # form but not in it; a placeholder never reaches the body, so the example stays here.
+      description: >-
+        Leave empty if none. Otherwise one line, exactly `Depends on: #12, #15`: issue numbers only,
+        no bold, no other words. The release holds this issue until each one is closed, and holds
+        it too on any line that is close to that form but not in it.
+      placeholder: "Depends on: #12, #15"
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything else. No tokens, hosts or private names; the repository is public.
+    validations:
+      required: false

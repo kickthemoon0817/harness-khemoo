@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Install and settings
+    url: https://github.com/kickthemoon0817/harness-khemoo/blob/main/docs/INSTALL.md
+    about: Setting up a host, the settings home, fleetd and the dashboard.
