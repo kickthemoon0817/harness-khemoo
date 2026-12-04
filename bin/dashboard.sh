@@ -3,7 +3,7 @@
 #   dashboard.sh [harness dashboard options]   start it, or print the URL of the one already running
 #   dashboard.sh open [options]           the same, then open the page in the default browser
 #   dashboard.sh mock [status|stop]       open a dashboard of sample data, for work on its look, beside
-#                                         the real one (port 8788)
+#                                         the real one (port DASHBOARD_MOCK_PORT, default 8788)
 #   dashboard.sh status                   print its pid and URL (exit 1 when it is not running)
 #   dashboard.sh stop                     stop it
 # HARNESS_HOME names the harness it reads (default: this script's repo), DASHBOARD_PORT its port (8787,
@@ -29,11 +29,14 @@ DATA="${DASHBOARD_DATA_DIR:-}"
 # real dashboard; editing the file changes the page on its next refresh.
 if [ "${1:-}" = mock ]; then
   shift
+  sample="$H/tests/fixtures/dashboard/mock.json"
   case "${1:-}" in
     status | stop) set -- "$1" ;;
-    *) set -- open --snapshot "$H/tests/fixtures/dashboard/mock.json" --refresh 3 "$@" ;;
+    *)
+      [ -r "$sample" ] || { echo "dashboard.sh: no sample snapshot at $sample: the mock needs a checkout with tests/" >&2; exit 1; }
+      set -- open --snapshot "$sample" --refresh 3 "$@" ;;
   esac
-  DASHBOARD_DATA_DIR="$DATA/mock" DASHBOARD_PORT="${DASHBOARD_PORT:-8788}" exec "$0" "$@"
+  DASHBOARD_DATA_DIR="$DATA/mock" DASHBOARD_PORT="${DASHBOARD_MOCK_PORT:-8788}" exec "$0" "$@"
 fi
 PORT="${DASHBOARD_PORT:-8787}"
 PIDFILE="$DATA/dashboard.pid"
