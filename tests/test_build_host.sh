@@ -107,10 +107,16 @@ out=$($B); rc=$?
 check "compile lanes alone are enough to name a host" '[ "$rc" -eq 0 ] && [[ "$out" == *"ssh://c@three "* ]]' "rc=$rc $out"
 mv "$T/h/state/locks/only.saved" "$T/h/state/locks/harness-first-remote-only"
 kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.3
-printf '%s\n' "b@two" > "$T/h/state/locks/cpu-lanes"; hold "$T/lk/worv-dev-build-remote-two.lock"; wait_on "$T/lk/worv-dev-build-remote-two.lock"; hold "$T/lk/worv-dev-build-remote-one.lock"
-out=$($B)
-check "a host listed as both a lane and a card is one lane, counted once" '[[ "$out" == *"ssh://a@one "* ]]' "$out"
-kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.3
+printf '%s\n' "b@two" > "$T/h/state/locks/cpu-lanes"; echo "b@two $(date +%s)" > "$T/h/state/locks/cost-wait.2464"
+out=$($B --free-only); rc=$?
+check "a card host also listed as a lane stays a card, left out for a cost read that waits for it" '[[ "$out" == *"ssh://a@one "* ]]' "rc=$rc $out"
+rm -f "$T/h/state/locks/cost-wait."*
+{ printf 'time\thost\tconnect_s\tupload_mb_s\tload1\tnproc\tgpu_util_pct\tgpu_mem_used_mb\tstatus\n'
+  printf 't\ta@one\t0.2\t80\t3.0\t16\t0\t20\tok\n'; printf 't\tb@two\t0.2\t80\t2.0\t24\t0\t20\tok\n'; printf 't\tc@three\t0.2\t80\t0.2\t32\t0\t20\tok\n'; } > "$T/h/state/host_health.tsv"
+echo "c@three" > "$T/h/state/locks/cpu-lanes"; echo "any $(date +%s)" > "$T/h/state/locks/cost-wait.2600"
+out=$(bash "$T/h/bin/cost_wait_hosts.sh")
+check "a wait for any card names the quietest card host, never an idler compile lane" '[ "$out" = "b@two 2600" ]' "$out"
+rm -f "$T/h/state/locks/cost-wait."*
 rm -f "$T/h/state/locks/cpu-lanes"
 out=$($B)
 check "without the file the card hosts are the lanes, as before" '[[ "$out" == *"ssh://a@one "* ]]' "$out"

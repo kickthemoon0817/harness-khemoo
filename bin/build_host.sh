@@ -35,7 +35,9 @@ S="${HARNESS_STATE:-$H/state}"
 : "${BUILD_LOCK_NAMES:=}"
 : "${BUILD_LOCK_DIR:=/tmp}"
 mapfile -t hosts < <(grep -v '^[[:space:]]*$' "$S/locks/harness-first-remote-only" 2>/dev/null)
-mapfile -t cpu_lanes < <(grep -v '^[[:space:]]*$' "$S/locks/cpu-lanes" 2>/dev/null)
+# A host that is also a card stays a card, so a cost read can still keep compiles off it.
+mapfile -t cpu_lanes < <(grep -v '^[[:space:]]*$' "$S/locks/cpu-lanes" 2>/dev/null \
+  | grep -vxF -f <(cat "$S/locks/remote-card" "$S/locks/harness-first-remote-only" 2>/dev/null | grep -v '^[[:space:]]*$'))
 [ "${#hosts[@]}" -gt 0 ] || [ "${#cpu_lanes[@]}" -gt 0 ] || { echo "build_host: no harness host is named" >&2; exit 1; }
 LOCAL_LANE_FILE="$S/local-cpu-lane"
 local_image=""
@@ -63,7 +65,6 @@ held=$("$H/bin/lease.sh" status < /dev/null 2>/dev/null | awk '
 waited=$("$H/bin/cost_wait_hosts.sh" | awk '{ print $1 }')
 cands=(${cpu_lanes[@]+"${cpu_lanes[@]}"})
 for h in ${hosts[@]+"${hosts[@]}"}; do
-  printf '%s\n' ${cpu_lanes[@]+"${cpu_lanes[@]}"} | grep -qxF "$h" && continue
   grep -qxF "$h" <<< "$held" && continue
   grep -qxF "$h" <<< "$waited" && continue
   cands+=("$h")

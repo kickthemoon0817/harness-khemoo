@@ -946,7 +946,8 @@ exit 0
         lease_result: SourceResult | None = self._result("lease")
         if lease_result and lease_result.data and lease_result.data.remote_cards:
             return list(dict.fromkeys(card.host for card in lease_result.data.remote_cards))
-        return list(dict.fromkeys(row.host for row in self._read_host_health()))
+        lanes: set[str] = set(self._lane_hosts())
+        return list(dict.fromkeys(row.host for row in self._read_host_health() if row.host not in lanes))
 
     def _lane_hosts(self) -> list[str]:
         """

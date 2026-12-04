@@ -196,8 +196,10 @@ if [ -z "$nucleus_down" ] && [ -r "$S/host_health.tsv" ] && { [ "$waiters_total"
   cutoff=$(date -u -d "@$(( now - STALL_GPU_IDLE_MIN * 60 ))" +%FT%TZ)
   half=$(date -u -d "@$(( now - STALL_GPU_IDLE_MIN * 30 ))" +%FT%TZ)
   # A host counts when every row in the window reads its card at 0 % and its load under a
-  # quarter of its cores, and the rows reach back over half of the window.
+  # quarter of its cores, and the rows reach back over half of the window. A compile lane
+  # (state/locks/cpu-lanes) takes no kit, so its card never counts.
   while read -r h n mem; do
+    grep -qxF "$h" "$S/locks/cpu-lanes" 2>/dev/null && continue
     [ -n "${demoted[$h]:-}" ] && continue
     alert gpu_idle "$h" "card 0 % and load under a quarter of the cores on all $n probes of the last $STALL_GPU_IDLE_MIN min (memory used ${mem} MiB) while $waiters_total lock waiter(s) and allocator line '${alloc:-none}'"
   done < <(awk -F'\t' -v c="$cutoff" -v half="$half" '
@@ -216,8 +218,9 @@ if [ -z "$nucleus_down" ] && [ -r "$S/host_health.tsv" ]; then
         /^slot [0-9]+ HELD / && /\(alive\)$/ { held[$2] = 1 }
         END { for (h in lo) for (s in held) if (s + 0 >= lo[h] && s + 0 <= hi[h]) { print h; break } }')
   fi
-  idle_cards=$(awk -F'\t' -v held=" $(echo $held_hosts) " '
-      $1 != "time" { gpu[$2] = $7; load[$2] = $5; cores[$2] = $6 }
+  lanes=" $(grep -v '^[[:space:]]*$' "$S/locks/cpu-lanes" 2>/dev/null | paste -sd' ' -) "
+  idle_cards=$(awk -F'\t' -v held=" $(echo $held_hosts) " -v lanes="$lanes" '
+      $1 != "time" && index(lanes, " " $2 " ") == 0 { gpu[$2] = $7; load[$2] = $5; cores[$2] = $6 }
       END { for (h in gpu) if (gpu[h] == "0" && index(held, " " h " ") == 0) printf "%s (load %s of %s cores) ", h, load[h], cores[h] }' "$S/host_health.tsv")
   if [ -n "$idle_cards" ]; then
     for lg in $STALL_QUEUE_LOGS; do
