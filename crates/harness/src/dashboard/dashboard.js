@@ -10,6 +10,36 @@
     let timer;
     let polling = false;
 
+    // With site data blocked every localStorage call throws; a choice then lasts this page only.
+    const stored = {
+        get(name) {
+            try {
+                return localStorage.getItem(name);
+            } catch {
+                return null;
+            }
+        },
+        set(name, value) {
+            try {
+                if (value) localStorage.setItem(name, value);
+                else localStorage.removeItem(name);
+            } catch {
+                // The choice then holds until the page reloads.
+            }
+        },
+    };
+
+    // Each step runs whatever the others do: one that throws must not stop the rest, or the page.
+    function runEach(...steps) {
+        for (const step of steps) {
+            try {
+                step();
+            } catch (error) {
+                console.warn("Dashboard step failed", error);
+            }
+        }
+    }
+
     function url(path) {
         const address = new URL(path, location.origin);
         address.searchParams.set("t", token);
@@ -100,12 +130,16 @@
     const picker = document.querySelector(".tz");
     const zoneKey = "harness.dashboard.zone";
     const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    // Browsers that cannot list zones offer only Local and UTC.
+    const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
     const sources = new WeakMap();
-    const utcClock = /(?<![\w:-])(?:(\d\d)-(\d\d) )?(\d\d):(\d\d)(?::(\d\d))?Z(?!\w)/g;
+    // The first group stands in for a lookbehind, which older Safari cannot parse: a clock starts
+    // the text or follows a character that is not a word character, colon or hyphen.
+    const utcClock = /(^|[^\w:-])(?:(\d\d)-(\d\d) )?(\d\d):(\d\d)(?::(\d\d))?Z(?!\w)/g;
 
     function zone() {
-        const saved = localStorage.getItem(zoneKey);
-        return saved && (saved === "UTC" || Intl.supportedValuesOf("timeZone").includes(saved)) ? saved : localZone;
+        const saved = stored.get(zoneKey);
+        return saved && (saved === "UTC" || zones.includes(saved)) ? saved : localZone;
     }
 
     function inZone(date, timeZone, seconds) {
@@ -129,12 +163,12 @@
             const source = known && known.shown === node.data ? known.source : node.data;
             if (!known && !utcClock.test(source)) continue;
             utcClock.lastIndex = 0;
-            const shown = source.replace(utcClock, (_, month, day, hour, minute, second) => {
+            const shown = source.replace(utcClock, (_, before, month, day, hour, minute, second) => {
                 const date = new Date(Date.UTC(now.getUTCFullYear(), month ? month - 1 : now.getUTCMonth(),
                     day ? Number(day) : now.getUTCDate(), Number(hour), Number(minute), Number(second || 0)));
                 // A month-day ahead of today is last year's: the server prints no year.
                 if (date - now > 2 * 86400000) date.setUTCFullYear(date.getUTCFullYear() - 1);
-                return inZone(date, timeZone, second !== undefined);
+                return before + inZone(date, timeZone, second !== undefined);
             });
             sources.set(node, {source, shown});
             if (node.data !== shown) node.data = shown;
@@ -144,17 +178,19 @@
     function fillPicker() {
         if (!picker) return;
         const option = (value, label) => new Option(label, value);
-        const others = document.createElement("optgroup");
-        others.label = "All zones";
-        others.append(...Intl.supportedValuesOf("timeZone").map(name => option(name, name.replaceAll("_", " "))));
-        picker.append(option(localZone, `Local (${localZone.replaceAll("_", " ")})`), option("UTC", "UTC"), others);
+        picker.append(option(localZone, `Local (${localZone.replaceAll("_", " ")})`), option("UTC", "UTC"));
+        if (zones.length) {
+            const others = document.createElement("optgroup");
+            others.label = "All zones";
+            others.append(...zones.map(name => option(name, name.replaceAll("_", " "))));
+            picker.append(others);
+        }
         const name = () => { picker.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`; };
         picker.value = zone();
         name();
         picker.hidden = false;
         picker.addEventListener("change", () => {
-            if (picker.value === localZone) localStorage.removeItem(zoneKey);
-            else localStorage.setItem(zoneKey, picker.value);
+            stored.set(zoneKey, picker.value === localZone ? "" : picker.value);
             name();
             convertClocks();
         });
@@ -256,15 +292,14 @@
             }));
         }
         filter.hidden = false;
-        const kept = localStorage.getItem(projectKey) || "";
+        const kept = stored.get(projectKey) || "";
         showProject(names.includes(kept) ? kept : "");
     }
 
     document.addEventListener("click", event => {
         const button = event.target.closest?.(".filter button");
         if (!button) return;
-        if (button.value) localStorage.setItem(projectKey, button.value);
-        else localStorage.removeItem(projectKey);
+        stored.set(projectKey, button.value);
         showProject(button.value);
     });
 
@@ -279,12 +314,11 @@
 
     function fillPin() {
         if (!pin) return;
-        setPinned(localStorage.getItem(pinKey) === "pinned");
+        setPinned(stored.get(pinKey) === "pinned");
         pin.hidden = false;
         pin.addEventListener("click", () => {
             const pinned = !document.documentElement.classList.contains("pinned");
-            if (pinned) localStorage.setItem(pinKey, "pinned");
-            else localStorage.removeItem(pinKey);
+            stored.set(pinKey, pinned ? "pinned" : "");
             setPinned(pinned);
         });
     }
@@ -383,15 +417,9 @@
             console.warn("Dashboard update deferred", error.message);
         } finally {
             polling = false;
-            showView(false);
-            markScrollers();
-            convertClocks();
-            foldAlerts();
-            fillFilter();
-            if (!document.hidden) {
-                updateAges();
-                timer = setTimeout(poll, interval);
-            }
+            if (!document.hidden) timer = setTimeout(poll, interval);
+            runEach(() => showView(false), markScrollers, convertClocks, foldAlerts, fillFilter);
+            if (!document.hidden) runEach(updateAges);
         }
     }
 
@@ -402,13 +430,7 @@
     addEventListener("resize", markScrollers);
     addEventListener("hashchange", () => showView(true));
     document.documentElement.classList.add("views");
-    showView(false);
-    markScrollers();
-    updateAges();
-    fillPicker();
-    fillPin();
-    convertClocks();
-    foldAlerts();
-    fillFilter();
     if (!document.hidden) timer = setTimeout(poll, interval);
+    runEach(() => showView(false), markScrollers, updateAges, fillPicker, fillPin, convertClocks, foldAlerts,
+        fillFilter);
 })();
