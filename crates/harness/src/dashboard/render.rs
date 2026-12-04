@@ -2000,6 +2000,22 @@ fn queue_section(snapshot: &Value) -> String {
     } else {
         "issues not read yet".to_owned()
     };
+    // Another project's failing read keeps its last rows, or none, with nothing else to say so.
+    let failing = list(&queue["projects"])
+        .iter()
+        .filter(|project| !truthy(&project["own"]) && truthy(&project["error"]))
+        .map(|project| {
+            let read = if truthy(&project["fetched_at"]) {
+                format!("issues read {}", sample_time(&project["fetched_at"]))
+            } else {
+                "issues not read yet".to_owned()
+            };
+            format!(
+                r#"<span class="err">{}: GitHub: {}; {read}</span>"#,
+                e(or(&project["project"], &project["repo"])),
+                e(&project["error"])
+            )
+        });
     let github = github_mark("gh-github");
     let repo = repo_name(snapshot);
     // Filled and shown by the page script from the projects the rows name.
@@ -2010,7 +2026,11 @@ fn queue_section(snapshot: &Value) -> String {
     };
     format!(
         r#"<section><div class="note lede">{}</div>{filter}{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
-        lines([format!("{github}Issue queue {repo}"), age]),
+        lines(
+            [format!("{github}Issue queue {repo}"), age]
+                .into_iter()
+                .chain(failing)
+        ),
         panel("running"),
         panel("claimable"),
         panel("signoff"),
@@ -2892,6 +2912,43 @@ mod tests {
         );
         assert_eq!(repo("o/<b>"), "o/&lt;b&gt;");
         assert_eq!(repo(""), "");
+    }
+
+    #[test]
+    fn the_queue_lede_names_each_other_projects_failing_read_and_its_age() {
+        let snapshot = json!({"generated_epoch": 0, "queue": {"error": "own read failed",
+            "fetched_at": "2026-11-29T10:00:00Z", "projects": [
+            {"project": "api", "repo": "o/api", "own": true, "error": "own read failed"},
+            {"project": "web", "repo": "o/web", "own": false, "error": "<b>rate limited</b>",
+             "fetched_at": "2026-11-29T09:00:00Z"},
+            {"project": null, "repo": "o/<i>", "own": false, "error": "GH_REPO is empty",
+             "fetched_at": null},
+            {"project": "ok", "repo": "o/ok", "own": false, "error": null,
+             "fetched_at": "2026-11-29T10:00:00Z"}]}});
+        let (_, section) = sections(&snapshot, "")
+            .into_iter()
+            .find(|(name, _)| name == "queue")
+            .expect("a queue section");
+        let lede = section
+            .split(r#"<div class="note lede">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</div>").next())
+            .expect("a lede");
+        let web = format!(
+            r#"<span><span class="err">web: GitHub: &lt;b&gt;rate limited&lt;/b&gt;; issues read {}</span></span>"#,
+            sample_time(&json!("2026-11-29T09:00:00Z"))
+        );
+        assert!(lede.contains(&web), "{lede}");
+        assert!(
+            lede.contains(r#"<span class="err">o/&lt;i&gt;: GitHub: GH_REPO is empty; issues not read yet</span>"#),
+            "{lede}"
+        );
+        assert!(
+            !lede.contains("own read failed"),
+            "its own error has a line of its own"
+        );
+        assert!(!lede.contains("ok: GitHub"), "{lede}");
+        assert!(section.contains(r#"<div class="err">GitHub: own read failed</div>"#));
     }
 
     fn records_snapshot(device: &str, resource: &str, used_s: &Value) -> Value {
