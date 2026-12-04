@@ -296,7 +296,7 @@ exit 0
         Probes each remote host once over ssh, read-only, all hosts at once.
         """
         started: float = self.clock()
-        hosts: list[str] = self._remote_hosts()
+        hosts: list[str] = self._probed_hosts()
         previous_result: SourceResult | None = self._result("remote")
         previous_probes: dict[str, SourceResult] = previous_result.data if previous_result and previous_result.data \
             else {}
@@ -579,7 +579,7 @@ exit 0
             run_queues: tuple[RunQueue, ...] = self.run_queue_reader.read_queues(self._processes, now)
             try:
                 build_lanes: tuple[BuildLane, ...] = self.build_lock_reader.read_lanes(
-                    self._remote_hosts(), self._processes,
+                    self._probed_hosts(), self._processes,
                     {tick.pid: tick.issue for tick in ticks if tick.issue is not None})
             except (OSError, subprocess.TimeoutExpired) as error:
                 self._store_failure("activity", self._describe_error(error), started)
@@ -642,7 +642,10 @@ exit 0
 
         remote_result: SourceResult | None = self._result("remote")
         remote_probes: dict[str, SourceResult] = remote_result.data if remote_result and remote_result.data else {}
-        for host in self._remote_hosts():
+        cards: list[str] = self._remote_hosts()
+        lanes: set[str] = set(self._lane_hosts())
+        rotation: list[str] = list(lease_status.harness_only_hosts) if lease_status else []
+        for host in self._probed_hosts():
             host_rows: list[HostHealthRow] = [row for row in all_rows if row.host == host]
             latest: HostHealthRow | None = host_rows[-1] if host_rows else None
             probe_result: SourceResult | None = remote_probes.get(host)
@@ -674,7 +677,7 @@ exit 0
                 "streak": asdict(streak) if streak else None,
                 "preferred_rank": (lease_status.harness_only_hosts.index(host) + 1)
                 if lease_status and host in lease_status.harness_only_hosts else None,
-                "card_note": "",
+                "card_note": self._remote_card_note(host, cards, lanes, rotation),
                 "slots": [asdict(slot) for slot in slots if slot.host == host and slot.state != "free"],
                 "slot_count": sum(1 for slot in slots if slot.host == host),
                 "history": {
@@ -689,9 +692,30 @@ exit 0
                 "age_s": self._age(probe_result.fetched_at if probe_result else None, now),
                 "probe_error": probe_result.error if probe_result else None,
             })
-            view["signals"] = self._machine_signals(view, waiting_count, lease_waits, harness_uses_card=True)
+            view["signals"] = self._machine_signals(view, waiting_count, lease_waits,
+                                                    harness_uses_card=not view["card_note"])
             machines.append(view)
         return machines
+
+    @staticmethod
+    def _remote_card_note(host: str, cards: list[str], lanes: set[str], rotation: list[str]) -> str:
+        """
+        Says why the harness does not place kits on a remote host, or nothing when it does.
+
+        Args:
+            host: The remote host.
+            cards: The lease's remote cards.
+            lanes: The compile lanes (state/locks/cpu-lanes).
+            rotation: The harness-only hosts; empty when harness-only is off.
+
+        Returns:
+            The note, or an empty string.
+        """
+        if host in lanes and host not in cards:
+            return "compile lane: no kit runs"
+        if rotation and host not in rotation:
+            return "outside harness rotation (reserved or not yet in use)"
+        return ""
 
     def _machine_signals(self, view: JsonDict, waiting_count: int, lease_waits: int,
                          harness_uses_card: bool) -> list[JsonDict]:
@@ -923,6 +947,25 @@ exit 0
         if lease_result and lease_result.data and lease_result.data.remote_cards:
             return list(dict.fromkeys(card.host for card in lease_result.data.remote_cards))
         return list(dict.fromkeys(row.host for row in self._read_host_health()))
+
+    def _lane_hosts(self) -> list[str]:
+        """
+        Lists the compile lanes, state/locks/cpu-lanes: hosts that compile but never take a kit.
+
+        Returns:
+            Hosts in the file's order.
+        """
+        text: str = self._read_text(self.config.state_dir / "locks" / "cpu-lanes")
+        return list(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))
+
+    def _probed_hosts(self) -> list[str]:
+        """
+        Lists every remote host the page shows: the remote cards, then the compile lanes.
+
+        Returns:
+            Hosts, each once.
+        """
+        return list(dict.fromkeys(self._remote_hosts() + self._lane_hosts()))
 
     def _read_host_health(self) -> tuple[HostHealthRow, ...]:
         """

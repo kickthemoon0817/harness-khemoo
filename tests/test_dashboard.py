@@ -809,6 +809,20 @@ class CollectorAndPageTest(unittest.TestCase):
         self.collector.refresh_claimable_in_place()
         self.snapshot: dict[str, Any] = self.collector.snapshot()
 
+    @linux_only
+    def test_compile_lanes_and_cards_outside_the_rotation_are_shown_with_a_note(self) -> None:
+        (self.harness.state / "locks" / "cpu-lanes").write_text("ci@lane.local\nci@worker-a.local\n")
+        (self.harness.home / "lease_override.txt").write_text((FIXTURES / "lease_status.txt").read_text().replace(
+            "harness ticks: ci@192.0.2.6 ci@worker-a.local only", "harness ticks: ci@worker-a.local only"))
+        collector: Collector = self.harness.collector()
+        collector.refresh_local_sample_in_place()
+        machines = {machine["key"]: machine for machine in collector.snapshot()["machines"]}
+        self.assertEqual(list(machines), ["local", "ci@worker-a.local", "ci@192.0.2.6", "ci@lane.local"])
+        self.assertEqual(machines["ci@lane.local"]["card_note"], "compile lane: no kit runs")
+        self.assertEqual(machines["ci@192.0.2.6"]["card_note"],
+                         "outside harness rotation (reserved or not yet in use)")
+        self.assertEqual(machines["ci@worker-a.local"]["card_note"], "")
+
     def test_publisher_keeps_its_own_cadence_whatever_the_source_intervals(self) -> None:
         collector: Collector = self.harness.collector(local_interval_s=0, github_interval_s=0,
                                                       claimable_interval_s=3600)
