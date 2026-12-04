@@ -4191,3 +4191,77 @@ fn a_snapshot_file_is_served_as_of_now_and_a_broken_one_keeps_the_last_page() {
             .expect("state JSON");
     assert_eq!(after["pulls"], mock["pulls"]);
 }
+
+#[test]
+fn compile_lanes_and_cards_outside_the_rotation_are_shown_with_a_note() {
+    let harness = FixtureHarness::new();
+    // worker-a is a card left out of the harness-only list; lane-b is a compile lane, no card.
+    let lease = fixture_text("lease_status.txt").replace(
+        "harness ticks: ci@192.0.2.6 ci@worker-a.local only",
+        "harness ticks: ci@192.0.2.6 only",
+    );
+    std::fs::write(harness.home.join("lease_override.txt"), lease).ok();
+    std::fs::create_dir_all(harness.state.join("locks")).ok();
+    std::fs::write(
+        harness.state.join("locks/cpu-lanes"),
+        "ci@lane-b.local\n\n# a comment\n",
+    )
+    .ok();
+
+    let collector = harness.collector();
+    let snapshot = collector.snapshot();
+    let notes: HashMap<String, String> = snapshot["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|machine| machine["kind"] == "remote")
+        .map(|machine| {
+            (
+                machine["name"].as_str().unwrap_or_default().to_owned(),
+                machine["card_note"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(notes["ci@192.0.2.6"], "");
+    assert_eq!(
+        notes["ci@worker-a.local"],
+        "outside harness rotation (reserved or not yet in use)"
+    );
+    assert_eq!(notes["ci@lane-b.local"], "compile lane: no kit runs");
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    let lane = snapshot["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|machine| machine["name"] == "ci@lane-b.local")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        lane["signals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|signal| !signal["text"].as_str().unwrap_or_default().contains("idle")),
+        "{lane}"
+    );
+    let rendered = page(&snapshot);
+    assert!(rendered.contains("compile lane: no kit runs"));
+    assert!(rendered.contains("outside harness rotation (reserved or not yet in use)"));
+}
+
+#[test]
+fn a_lane_the_flow_diagram_draws_carries_its_note() {
+    let harness = FixtureHarness::new();
+    std::fs::create_dir_all(harness.state.join("locks")).ok();
+    std::fs::write(harness.state.join("locks/cpu-lanes"), "ci@lane-b.local\n").ok();
+    let snapshot = harness.collector().snapshot();
+    let lane = snapshot["flow"]["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|device| device["key"] == "ci@lane-b.local")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(lane["note"], "compile lane: no kit runs", "{lane}");
+    assert_eq!(lane["idle_with_queue"], false);
+}

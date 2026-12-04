@@ -585,9 +585,16 @@ impl FlowBuilder {
                         .as_deref()
                         .is_some_and(|want| want == key || want == "any")
             });
+            // A host the harness places no kit on (a compile lane, a card held outside its
+            // rotation) is never flagged idle for its queue.
+            let harness_places_kits = machine
+                .get("card_note")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
             let idle_with_queue = gpu.get("util_pct").and_then(Value::as_f64) == Some(0.0)
                 && queue_waiting
-                && key != "local";
+                && key != "local"
+                && harness_places_kits;
             let name = match machine.get("name") {
                 Some(Value::String(name)) => name.clone(),
                 Some(Value::Null) | None => key.to_owned(),
@@ -615,6 +622,7 @@ impl FlowBuilder {
                 "compile_waiters": lane.map_or(0, |lane| lane.waiters.len()),
                 "idle_with_queue": idle_with_queue,
                 "idle_flag": idle_flag,
+                "note": machine.get("card_note").cloned().unwrap_or(Value::Null),
                 "x": GAP + i64::try_from(index).unwrap_or_default() * (width + GAP),
                 "y": DEVICE_TOP,
                 "w": width,
