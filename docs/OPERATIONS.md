@@ -204,7 +204,8 @@ one, create its folder, sign in to it once by hand, and name it in `TICK_MODELS`
 ```bash
 mkdir -p "$HOME/.agents-accounts/claude/claude-work" && chmod 700 "$HOME/.agents-accounts/claude/claude-work"
 CLAUDE_CONFIG_DIR="$HOME/.agents-accounts/claude/claude-work" claude auth login
-target/release/harness accounts            # each folder: signed in or out, how, until when, its cap
+# harness accounts reads the environment only, so export harness.env's keys first
+(set -a; . "$HARNESS_INSTANCE_DIR/harness.env"; target/release/harness accounts)   # each folder: signed in or out, how, until when, its cap
 ```
 
 A claude account also needs its own `USAGE_FETCH_claude_<account>`, a script that reads that
