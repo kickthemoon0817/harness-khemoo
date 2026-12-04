@@ -529,9 +529,17 @@ live ticks are the host's, every project's, and the host's share and cap of a se
 | Source | Reading | Default for |
 |---|---|---|
 | `json:<path>` | `{"timestamp": <ms>, "windows": [{"name": "<name>", "used_pct": <n>, "window_minutes": <n>, "resets_at": ...}]}`, any number of windows; a name is 1 to 32 of `A-Z`, `a-z`, `0-9` and `_` | |
-| `claude-cache:<path>` | Claude Code's `{"timestamp": <ms>, "data": {"fiveHourPercent": <n>, "weeklyPercent": <n>}}`, as windows `five_hour` (300 min) and `weekly` (10080 min) | `claude`, at `USAGE_CACHE` (default `~/.claude/usage-cache.json`) |
+| `claude-cache:<path>` | Claude Code's `{"timestamp": <ms>, "data": {"fiveHourPercent": <n>, "weeklyPercent": <n>}}`, as windows `five_hour` (300 min) and `weekly` (10080 min); either figure missing or null is unreadable | `claude`, at `USAGE_CACHE` (default `~/.claude/usage-cache.json`) |
+| `claude-cache-weekly:<path>` | the same cache, of a plan with no five-hour limit: window `weekly` alone, and `fiveHourPercent` is not read | |
 | `codex-sessions[:<dir>]` | the last `rate_limits` of the newest `rollout-*.jsonl` that has one under `<dir>/YYYY/MM/DD/` (default `${CODEX_HOME:-~/.codex}/sessions`), walked newest first by name and given up after 16 rollouts or a directory of more than 10000 entries, as windows `primary` and `secondary` from `used_percent`, `window_minutes` and `resets_at`; a null window is absent | `codex` |
 | `none` | no windows: only the usage-limit cooldown gates the agent | |
+
+A Claude plan without a five-hour limit is never inferred from the cache: the usual fetch writes
+`fiveHourPercent` 0 for it, and a figure that is missing could as well be a broken fetch, which must
+start nothing. Name such a plan's source `claude-cache-weekly:<path>`, per account
+(`USAGE_SOURCE_claude_<account>=claude-cache-weekly:<folder>/usage-cache.json`) or for the default
+entry (`USAGE_SOURCE_claude`). It is refreshed as `claude-cache:` is, and on an account it too
+needs the account's own fetch.
 
 Only claude and codex have a reading by default. agy's default is `none`: its quota shows only in
 an interactive panel, so its usage-limit cooldown gates it, unless `USAGE_SOURCE_agy` names a

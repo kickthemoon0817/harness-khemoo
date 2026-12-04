@@ -419,7 +419,11 @@ impl AgentSource {
             None => Source::CodexSessions(sessions.clone()),
         };
         let fetch = env(&fetch_key).map(PathBuf::from);
-        if matches!(source, Source::ClaudeCache(_)) && fetch.is_none() {
+        if matches!(
+            source,
+            Source::ClaudeCache(_) | Source::ClaudeCacheWeekly(_)
+        ) && fetch.is_none()
+        {
             refusal = Some(format!("no usage fetch for this account: set {fetch_key}"));
         }
         Ok(Self {
@@ -446,7 +450,7 @@ impl AgentSource {
         )];
         let mut remove = crate::accounts::credentials().to_vec();
         match &self.source {
-            Source::ClaudeCache(path) | Source::Json(path) => {
+            Source::ClaudeCache(path) | Source::ClaudeCacheWeekly(path) | Source::Json(path) => {
                 set.push(("USAGE_CACHE".to_owned(), path.display().to_string()));
             }
             _ => remove.push("USAGE_CACHE"),
@@ -963,8 +967,10 @@ fn shared_sources<'a>(
                 Err(_) => continue,
             },
         };
-        let (Source::Json(path) | Source::ClaudeCache(path) | Source::CodexSessions(path)) =
-            &source.source
+        let (Source::Json(path)
+        | Source::ClaudeCache(path)
+        | Source::ClaudeCacheWeekly(path)
+        | Source::CodexSessions(path)) = &source.source
         else {
             continue;
         };
@@ -1890,6 +1896,20 @@ mod tests {
             (of(&codex).source, of(&codex).fetch),
             (Source::CodexSessions(codex.dir.join("sessions")), None),
             "an account never takes its agent's source or fetch"
+        );
+        let weekly = env_of(&[(
+            "USAGE_SOURCE_claude_work",
+            "claude-cache-weekly:/w/usage-cache.json",
+        )]);
+        let source = AgentSource::for_account(&weekly, claude.clone()).unwrap();
+        assert_eq!(
+            source.source,
+            Source::ClaudeCacheWeekly("/w/usage-cache.json".into())
+        );
+        assert_eq!(
+            source.refusal.as_deref(),
+            Some("no usage fetch for this account: set USAGE_FETCH_claude_work"),
+            "a weekly-only cache needs its own fetch as any Claude cache does"
         );
         let bad = env_of(&[("USAGE_SOURCE_claude_work", "s3://x")]);
         assert!(

@@ -30,6 +30,8 @@ pub enum Source {
     Json(PathBuf),
     /// Claude Code's usage cache.
     ClaudeCache(PathBuf),
+    /// Claude Code's usage cache of a plan with no five-hour limit: its weekly window alone.
+    ClaudeCacheWeekly(PathBuf),
     /// Codex's session rollouts, which record the account's limits as codex last saw them.
     CodexSessions(PathBuf),
     /// No window: only the usage-limit cooldown gates the agent.
@@ -55,13 +57,14 @@ impl Source {
         match kind {
             "json" => Ok(Self::Json(need(path)?)),
             "claude-cache" => Ok(Self::ClaudeCache(need(path)?)),
+            "claude-cache-weekly" => Ok(Self::ClaudeCacheWeekly(need(path)?)),
             "codex-sessions" => path
                 .or_else(codex_default)
                 .map(Self::CodexSessions)
                 .ok_or_else(|| "codex-sessions needs a directory, or HOME set".to_owned()),
             "none" if path.is_none() => Ok(Self::None),
             _ => Err(format!(
-                "'{value}' is not json:<path>, claude-cache:<path>, codex-sessions[:<dir>] or none"
+                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>] or none"
             )),
         }
     }
@@ -70,6 +73,7 @@ impl Source {
         match self {
             Self::Json(path) => format!("json:{}", path.display()),
             Self::ClaudeCache(path) => format!("claude-cache:{}", path.display()),
+            Self::ClaudeCacheWeekly(path) => format!("claude-cache-weekly:{}", path.display()),
             Self::CodexSessions(dir) => format!("codex-sessions:{}", dir.display()),
             Self::None => "none".to_owned(),
             Self::Unset => "unset".to_owned(),
@@ -108,7 +112,8 @@ pub struct Reading {
 pub fn read(source: &Source) -> Result<Reading, String> {
     match source {
         Source::Json(path) => parse_normalized(&read_file(path)?),
-        Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?),
+        Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?, true),
+        Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
         Source::CodexSessions(dir) => read_codex_sessions(dir),
         Source::None | Source::Unset => Err("no source".to_owned()),
     }
@@ -173,9 +178,11 @@ pub fn parse_normalized(bytes: &[u8]) -> Result<Reading, String> {
 }
 
 /// Claude Code's cache: `{"timestamp": <ms>, "data": {"fiveHourPercent": n, "weeklyPercent": n}}`,
-/// with optional `fiveHourResetsAt` and `weeklyResetsAt`. The weekly window must be there; a missing
-/// or null `fiveHourPercent` is a plan without a five-hour limit, read as the weekly window alone.
-pub fn parse_claude_cache(bytes: &[u8]) -> Result<Reading, String> {
+/// with optional `fiveHourResetsAt` and `weeklyResetsAt`. Each window read must be a number: one
+/// missing is an error, never a plan without that limit, since these windows gate the ticks. The
+/// usual fetch writes a five-hour figure of 0 for a plan without one, so `five_hour` says whether
+/// the plan has that window at all, and without it the figure is not read.
+pub fn parse_claude_cache(bytes: &[u8], five_hour: bool) -> Result<Reading, String> {
     let doc: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("not a usage cache: {error}"))?;
     let taken_ms = doc
@@ -193,10 +200,7 @@ pub fn parse_claude_cache(bytes: &[u8]) -> Result<Reading, String> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let taken_ms = taken_ms as u64;
     let mut windows = Vec::with_capacity(2);
-    if data
-        .get("fiveHourPercent")
-        .is_some_and(|value| !value.is_null())
-    {
+    if five_hour {
         windows.push(window(
             "five_hour".to_owned(),
             pct("fiveHourPercent")?,
@@ -416,6 +420,10 @@ mod tests {
             Ok(Source::ClaudeCache("/u/c.json".into()))
         );
         assert_eq!(
+            Source::parse("claude-cache-weekly:/u/c.json", none),
+            Ok(Source::ClaudeCacheWeekly("/u/c.json".into()))
+        );
+        assert_eq!(
             Source::parse("codex-sessions", || Some("/h/.codex/sessions".into())),
             Ok(Source::CodexSessions("/h/.codex/sessions".into()))
         );
@@ -428,6 +436,8 @@ mod tests {
             "json",
             "json:",
             "claude-cache",
+            "claude-cache-weekly",
+            "claude-cache-weekly:",
             "none:/x",
             "http://x",
             "",
@@ -485,9 +495,10 @@ mod tests {
     }
 
     #[test]
-    fn the_claude_cache_gives_its_windows_and_weekly_alone_without_a_five_hour_limit() {
+    fn the_claude_cache_gives_both_windows() {
         let reading = parse_claude_cache(
             br#"{"timestamp": 1700000000000, "data": {"fiveHourPercent": 61, "weeklyPercent": 12.5, "weeklyResetsAt": "2026-12-01T00:00:00Z"}}"#,
+            true,
         )
         .unwrap();
         let names: Vec<_> = reading.windows.iter().map(|w| w.name.as_str()).collect();
@@ -499,29 +510,49 @@ mod tests {
             reading.windows[1].resets_at,
             Some(Value::from("2026-12-01T00:00:00Z"))
         );
-        for weekly_only in [
-            &br#"{"timestamp": 1, "data": {"weeklyPercent": 40}}"#[..],
-            br#"{"timestamp": 1, "data": {"fiveHourPercent": null, "weeklyPercent": 40}}"#,
-        ] {
-            let reading = parse_claude_cache(weekly_only).unwrap();
-            let names: Vec<_> = reading.windows.iter().map(|w| w.name.as_str()).collect();
-            assert_eq!(
-                names,
-                ["weekly"],
-                "{}",
-                String::from_utf8_lossy(weekly_only)
-            );
-        }
+    }
+
+    #[test]
+    fn a_claude_cache_missing_its_five_hour_figure_is_an_error() {
         for bad in [
             &b"{}"[..],
+            br#"{"timestamp": 1, "data": {"weeklyPercent": 40}}"#,
+            br#"{"timestamp": 1, "data": {"fiveHourPercent": null, "weeklyPercent": 40}}"#,
             br#"{"timestamp": 1, "data": {"fiveHourPercent": 1}}"#,
             br#"{"timestamp": 1, "data": {"fiveHourPercent": 1, "weeklyPercent": null}}"#,
             br#"{"timestamp": 1, "data": {"fiveHourPercent": "1", "weeklyPercent": 1}}"#,
+            br#"{"timestamp": 1, "data": {}}"#,
             br#"{"data": {"fiveHourPercent": 1, "weeklyPercent": 1}}"#,
             b"[1, 2]",
         ] {
             assert!(
-                parse_claude_cache(bad).is_err(),
+                parse_claude_cache(bad, true).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn a_weekly_only_claude_cache_reads_the_weekly_window_alone() {
+        // The usual fetch writes 0 for the five-hour figure of a plan without one.
+        for cache in [
+            &br#"{"timestamp": 1, "data": {"fiveHourPercent": 0, "fiveHourResetsAt": "", "weeklyPercent": 40}}"#[..],
+            br#"{"timestamp": 1, "data": {"weeklyPercent": 40}}"#,
+        ] {
+            let reading = parse_claude_cache(cache, false).unwrap();
+            let names: Vec<_> = reading.windows.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["weekly"], "{}", String::from_utf8_lossy(cache));
+            assert!((reading.windows[0].used_pct - 40.0).abs() < f64::EPSILON);
+        }
+        for bad in [
+            &br#"{"timestamp": 1, "data": {"fiveHourPercent": 1}}"#[..],
+            br#"{"timestamp": 1, "data": {"weeklyPercent": null}}"#,
+            br#"{"timestamp": 1, "data": {}}"#,
+            br#"{"data": {"weeklyPercent": 1}}"#,
+        ] {
+            assert!(
+                parse_claude_cache(bad, false).is_err(),
                 "{}",
                 String::from_utf8_lossy(bad)
             );
