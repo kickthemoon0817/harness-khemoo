@@ -622,6 +622,7 @@ impl FlowBuilder {
                 "compile_waiters": lane.map_or(0, |lane| lane.waiters.len()),
                 "idle_with_queue": idle_with_queue,
                 "idle_flag": idle_flag,
+                "note": machine.get("card_note").cloned().unwrap_or(Value::Null),
                 "x": GAP + i64::try_from(index).unwrap_or_default() * (width + GAP),
                 "y": DEVICE_TOP,
                 "w": width,

@@ -2643,7 +2643,7 @@ fn flow_section(snapshot: &Value) -> String {
 }
 
 /// One device node: device use and memory when probed, load, lease holders and compile lane
-/// when the instance has them, and the idle flag.
+/// when the instance has them, why the harness places no kit on it, and the idle flag.
 fn flow_device(device: &Value) -> String {
     let util = &device["gpu_util_pct"];
     let flagged = truthy(&device["idle_with_queue"]);
@@ -2718,6 +2718,14 @@ fn flow_device(device: &Value) -> String {
             anchors,
             r#"<span style="left:{:.0}px">▾ compile</span>"#,
             device_width * 0.75
+        )
+        .ok();
+    }
+    if truthy(&device["note"]) {
+        write!(
+            compile_line,
+            r#"<div class="sub">{}</div>"#,
+            e(&device["note"])
         )
         .ok();
     }

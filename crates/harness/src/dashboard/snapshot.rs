@@ -1052,7 +1052,6 @@ fn source_value_view(meta: Option<&Meta>, value: Option<i64>, now: f64) -> Value
     })
 }
 
-/// A machine's notable conditions, each a level (critical, serious, warning, info) and text.
 /// Why the harness places no kit on a remote host, or nothing when it does: a compile lane that
 /// is no card takes none, and with a harness-only list a card left out of it is held by someone
 /// else or not yet in use.
@@ -1061,8 +1060,11 @@ fn remote_card_note(
     lease_status: Option<&LeaseStatus>,
     lanes: &[String],
 ) -> &'static str {
-    let is_card =
-        lease_status.is_some_and(|status| status.remote_cards.iter().any(|card| card.host == host));
+    // A host that is also a card or on the harness-only list stays a card, as build_host.sh has it.
+    let is_card = lease_status.is_some_and(|status| {
+        status.remote_cards.iter().any(|card| card.host == host)
+            || status.harness_only_hosts.iter().any(|only| only == host)
+    });
     if !is_card && lanes.iter().any(|lane| lane == host) {
         return "compile lane: no kit runs";
     }
@@ -1078,6 +1080,7 @@ fn remote_card_note(
     }
 }
 
+/// A machine's notable conditions, each a level (critical, serious, warning, info) and text.
 fn machine_signals(
     view: &Value,
     waiting_count: usize,

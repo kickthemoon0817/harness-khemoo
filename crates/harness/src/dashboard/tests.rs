@@ -4248,3 +4248,20 @@ fn compile_lanes_and_cards_outside_the_rotation_are_shown_with_a_note() {
     assert!(rendered.contains("compile lane: no kit runs"));
     assert!(rendered.contains("outside harness rotation (reserved or not yet in use)"));
 }
+
+#[test]
+fn a_lane_the_flow_diagram_draws_carries_its_note() {
+    let harness = FixtureHarness::new();
+    std::fs::create_dir_all(harness.state.join("locks")).ok();
+    std::fs::write(harness.state.join("locks/cpu-lanes"), "ci@lane-b.local\n").ok();
+    let snapshot = harness.collector().snapshot();
+    let lane = snapshot["flow"]["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|device| device["key"] == "ci@lane-b.local")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(lane["note"], "compile lane: no kit runs", "{lane}");
+    assert_eq!(lane["idle_with_queue"], false);
+}
