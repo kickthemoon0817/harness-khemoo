@@ -211,7 +211,7 @@ check "usage-ok.sh in the tick checks its own account's reading" \
     'grep -q "^usage=claude@work: five_hour=10% weekly=10% .*: go on$" "$H/seen/claude.ticks"' "$(cat "$H/seen/claude.ticks")"
 check "the allocator's line counts each account on its own" \
     'grep -q "claude@work=1\[five_hour:10%,weekly:10%\] claude@home=1\[five_hour:40%,weekly:10%\] codex@work=1\[primary:30%\] pool=1" "$LOG"' "$(cat "$LOG")"
-check "the trailer names the account" 'grep -q "^\[tick.sh\] exit=0 .*agent=claude@work model=model-a$" "$S"/logs/tick-*.log' "$(cat "$S"/logs/tick-*.log)"
+check "the trailer names the account" 'grep -qE "^\[tick.sh\] exit=0 .*agent=claude@work model=model-a( summary=none)?$" "$S"/logs/tick-*.log' "$(cat "$S"/logs/tick-*.log)"
 check "a tick on an account gets none of the default account's credential variables" \
     'grep -qx "keys=unset unset unset unset unset unset unset" "$H/seen/claude.ticks"' "$(cat "$H/seen/claude.ticks")"
 check "nor does its sign-in check, another agent's key and the default credentials file included" \

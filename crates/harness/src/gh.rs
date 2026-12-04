@@ -1,6 +1,6 @@
 //! Runs `gh` with an argv, never through a shell, and reads what it prints up to a bound.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::process::{Command, ExitStatus, Stdio};
 
 /// What `gh` printed on stdout, at most this much. A hundred issue bodies, each at GitHub's
@@ -28,9 +28,18 @@ pub struct Output {
 
 /// Runs `gh` with `args`. Fails when it cannot be started or prints more than [`STDOUT_LIMIT`].
 pub fn run(args: &[&str], stderr: Stderr) -> io::Result<Output> {
+    run_with_input(args, stderr, None)
+}
+
+/// Runs `gh` with `args`, and `input` on its stdin when there is one.
+pub fn run_with_input(args: &[&str], stderr: Stderr, input: Option<&[u8]>) -> io::Result<Output> {
     let mut child = Command::new("gh")
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(match stderr {
             Stderr::Capture => Stdio::piped(),
@@ -38,6 +47,13 @@ pub fn run(args: &[&str], stderr: Stderr) -> io::Result<Output> {
             Stderr::Inherit => Stdio::inherit(),
         })
         .spawn()?;
+    // Written on its own thread, as stderr is drained: gh may print before it reads all of it.
+    let writer = input.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        })
+    });
     // Drained on its own thread: a full stderr pipe would stall gh while stdout is read.
     let reader = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
@@ -60,6 +76,9 @@ pub fn run(args: &[&str], stderr: Stderr) -> io::Result<Output> {
         let _ = child.kill();
     }
     let status = child.wait()?;
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
     let stderr = reader
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();

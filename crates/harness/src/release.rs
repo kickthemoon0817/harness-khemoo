@@ -1067,7 +1067,7 @@ struct Code {
 
 /// git from an empty environment, but for what it needs: no system or user config, no replace
 /// refs, no fsmonitor, no prompt, no protocol and no token reaches it.
-fn hardened(dir: &Path) -> Command {
+pub(crate) fn hardened(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .args([

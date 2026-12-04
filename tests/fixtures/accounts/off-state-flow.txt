@@ -73,8 +73,8 @@ state/supervisor/runs.log
 --- logs
 TS claude=1[five_hour:10%,weekly:20%] codex=1[primary:30%] pool=1 room=1 busy=0 claimable=2 -> spawning 1
 TS slot1 chains tick 2 after Ns: claude=1[five_hour:10%,weekly:20%] codex=1[primary:30%] pool=1 room=1 claimable=2 young=0
-[tick.sh] exit=0 duration=Ns agent=claude model=model-l@20250514
-[tick.sh] exit=0 duration=Ns agent=claude model=model-a
-[tick.sh] exit=0 duration=Ns agent=claude model=model-a
+[tick.sh] exit=0 duration=Ns agent=claude model=model-l@20250514 summary=none
+[tick.sh] exit=0 duration=Ns agent=claude model=model-a summary=none
+[tick.sh] exit=0 duration=Ns agent=claude model=model-a summary=none
 [tick.sh] exit=0 duration=Ns agent=claude model=model-s@20250514
 exit=0 duration=Ns reason=manual

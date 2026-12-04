@@ -594,6 +594,7 @@ const KNOWN: &[(&str, &str)] = &[
         "RELEASE_VERSION_FILES",
         "Cargo.toml package.json pyproject.toml VERSION",
     ),
+    ("DEFECT_REPO", ""),
     ("LOG_RETENTION", "200"),
     ("AGENT_ACCOUNTS_DIR", ""),
     ("SUPERVISOR", ""),

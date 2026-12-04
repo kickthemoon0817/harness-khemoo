@@ -152,17 +152,22 @@ fn number(env: Lookup, key: &str, default: u64) -> Result<u64, String> {
 /// The model list the configuration allows: `<state>/tick-model` when it holds any, else
 /// `TICK_MODELS`, a bare model run by `TICK_AGENT`. A directive may only narrow or reorder it.
 pub fn configured_models(env: Lookup, state: &Path) -> Result<Vec<Entry>, String> {
-    let agent = env("TICK_AGENT").unwrap_or_else(|| "claude".to_owned());
     let listed = files::read_text_limited(&state.join("tick-model"), SMALL_FILE)
         .unwrap_or_default()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let text = if listed.is_empty() {
-        env("TICK_MODELS").unwrap_or_else(|| "claude-opus-5-5".to_owned())
-    } else {
-        listed
-    };
+    if listed.is_empty() {
+        return tick_models(env);
+    }
+    let agent = env("TICK_AGENT").unwrap_or_else(|| "claude".to_owned());
+    Entry::list(&listed, &agent).map_err(|message| format!("TICK_MODELS: {message}"))
+}
+
+/// `TICK_MODELS`, a bare model run by `TICK_AGENT`.
+pub fn tick_models(env: Lookup) -> Result<Vec<Entry>, String> {
+    let agent = env("TICK_AGENT").unwrap_or_else(|| "claude".to_owned());
+    let text = env("TICK_MODELS").unwrap_or_else(|| "claude-opus-5-5".to_owned());
     Entry::list(&text, &agent).map_err(|message| format!("TICK_MODELS: {message}"))
 }
 
