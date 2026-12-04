@@ -696,6 +696,7 @@ impl Collector {
                     .unwrap_or_default(),
             )
         };
+        let remote_memory = lock(&self.remote_memory).clone();
         let local_rows: Vec<[Option<f64>; 8]> = lock(&self.history)
             .iter()
             .filter(|row| row[0].is_some_and(|epoch| epoch >= window_start))
@@ -822,6 +823,10 @@ impl Collector {
                         let (load, cores) = (row.load1?, row.nproc.filter(|cores| *cores != 0)?);
                         Some(json!([row.epoch, load / cores as f64]))
                     }).collect::<Vec<_>>(),
+                    "mem_pct": remote_memory.get(&host).into_iter().flatten()
+                        .filter(|[epoch, _, total]| *epoch >= window_start && *total != 0.0)
+                        .map(|[epoch, used, total]| json!([epoch, used / total * 100.0]))
+                        .collect::<Vec<_>>(),
                     "upload": window_rows.iter().filter_map(|row| Some(json!([row.epoch, row.upload_mb_s?]))).collect::<Vec<_>>(),
                     "down": window_rows.iter().filter(|row| row.status == "down").map(|row| row.epoch).collect::<Vec<_>>(),
                 },

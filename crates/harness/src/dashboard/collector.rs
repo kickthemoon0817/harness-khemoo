@@ -544,6 +544,9 @@ pub struct Collector {
     outages: Mutex<Outages>,
     fast_lock: Mutex<()>,
     pub history: Mutex<Vec<HistoryRow>>,
+    /// Each remote host's memory readings over the history window, `[epoch, used MB, total MB]`:
+    /// its host health rows carry none.
+    pub remote_memory: Mutex<HashMap<String, Vec<[f64; 3]>>>,
     activity_lock: Mutex<()>,
     host_health_cache: Mutex<HostHealthCache>,
     /// A dependency's state and when it was read, by repository and number.
@@ -597,6 +600,7 @@ impl Collector {
             outages: Mutex::new(Outages::default()),
             fast_lock: Mutex::new(()),
             history: Mutex::new(Vec::new()),
+            remote_memory: Mutex::new(HashMap::new()),
             activity_lock: Mutex::new(()),
             host_health_cache: Mutex::new(None),
             dependency_cache: Mutex::new(HashMap::new()),
@@ -1084,8 +1088,37 @@ impl Collector {
                 }
             }
             let duration = self.now() - started;
-            lock(&self.results).remote = Some(Slot::fresh(probes, started, Some(duration)));
+            self.store_remote_probes_in_place(probes, started, Some(duration));
         });
+    }
+
+    /// Stores one round of remote probes, adding each fresh probe's memory reading to its
+    /// host's history.
+    pub fn store_remote_probes_in_place(
+        &self,
+        probes: HashMap<String, Slot<MachineProbe>>,
+        started: f64,
+        duration_s: Option<f64>,
+    ) {
+        let window_start = started - self.config.history_hours * 3600.0;
+        {
+            let mut memory = lock(&self.remote_memory);
+            memory.retain(|host, _| probes.contains_key(host));
+            for (host, slot) in &probes {
+                if let (None, Some(epoch), Some(probe)) = (&slot.error, slot.fetched_at, &slot.data)
+                    && let (Some(used), Some(total)) = (probe.mem_used_mb, probe.mem_total_mb)
+                {
+                    memory
+                        .entry(host.clone())
+                        .or_default()
+                        .push([epoch, used, total]);
+                }
+            }
+            for readings in memory.values_mut() {
+                readings.retain(|reading| reading[0] >= window_start);
+            }
+        }
+        lock(&self.results).remote = Some(Slot::fresh(probes, started, duration_s));
     }
 
     pub fn probe_host(&self, host: &str, script: &str) -> Result<MachineProbe, String> {

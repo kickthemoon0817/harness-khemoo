@@ -1107,6 +1107,60 @@ fn local_history_survives_a_restart() {
     assert_eq!(history[0][0], Some(PINNED_EPOCH));
 }
 
+#[test]
+fn a_remote_machine_charts_memory_from_its_probes() {
+    use super::collector::Slot;
+    use super::models::MachineProbe;
+    let harness = FixtureHarness::new();
+    let collector = harness.collector();
+    let host = "ci@worker-a.local";
+    let probe = |used: f64, total: Option<f64>| MachineProbe {
+        mem_used_mb: Some(used),
+        mem_total_mb: total,
+        ..MachineProbe::default()
+    };
+    let round = |epoch: f64, slot: Slot<MachineProbe>| {
+        collector.store_remote_probes_in_place(
+            HashMap::from([(host.to_owned(), slot)]),
+            epoch,
+            None,
+        );
+    };
+    let old = PINNED_EPOCH - 7.0 * 3600.0;
+    round(old, Slot::fresh(probe(1.0, Some(2.0)), old, None));
+    round(
+        PINNED_EPOCH - 240.0,
+        Slot::fresh(probe(8192.0, Some(32768.0)), PINNED_EPOCH - 240.0, None),
+    );
+    round(
+        PINNED_EPOCH - 120.0,
+        Slot::fresh(probe(9000.0, None), PINNED_EPOCH - 120.0, None),
+    );
+    let mut failed = Slot::fresh(probe(1.0, Some(1.0)), PINNED_EPOCH - 60.0, None);
+    failed.error = Some("ssh exited 255".to_owned());
+    round(PINNED_EPOCH - 60.0, failed);
+    round(
+        PINNED_EPOCH,
+        Slot::fresh(probe(16384.0, Some(32768.0)), PINNED_EPOCH, None),
+    );
+    let snapshot = collector.snapshot();
+    let remote = snapshot["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|machine| machine["key"] == host)
+        .expect("the remote machine");
+    assert_eq!(
+        remote["history"]["mem_pct"],
+        json!([[PINNED_EPOCH - 240.0, 25.0], [PINNED_EPOCH, 50.0]])
+    );
+    let card = page(&snapshot);
+    assert!(
+        card.contains(r#"<span class="v"><b>50%</b><br>peak 50%</span>"#),
+        "{card}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn finds_a_live_tick_with_slot_log_issue_and_tool_call() {

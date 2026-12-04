@@ -945,6 +945,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
             None,
             "%",
             &down,
+            gpu["util_pct"].as_f64(),
         ));
     }
     sparks.push_str(&spark_row(
@@ -957,6 +958,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         Some(1.0),
         "",
         &down,
+        ratio(&machine["load1"], &machine["nproc"]),
     ));
     sparks.push_str(&spark_row(
         "Memory",
@@ -968,6 +970,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         None,
         "%",
         &down,
+        ratio(&machine["mem_used_mb"], &machine["mem_total_mb"]).map(|share| share * 100.0),
     ));
     let mut slot_chips: String = list(&machine["slots"])
         .iter()
@@ -1093,7 +1096,14 @@ fn points(series: &Value) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// One labelled sparkline with its current value and peak.
+/// `part` over `whole`; none when either is missing or the whole is zero.
+fn ratio(part: &Value, whole: &Value) -> Option<f64> {
+    Some(part.as_f64()? / whole.as_f64().filter(|whole| *whole != 0.0)?)
+}
+
+/// One labelled sparkline with its current value and peak; with no points, the probe's
+/// `reading` stands as the current value, so a host whose history has not built up yet still
+/// shows one.
 #[allow(clippy::too_many_arguments)]
 fn spark_row(
     label: &str,
@@ -1105,20 +1115,22 @@ fn spark_row(
     reference: Option<f64>,
     unit: &str,
     down: &[f64],
+    reading: Option<f64>,
 ) -> String {
     let decimals = if unit.is_empty() { 2 } else { 0 };
-    let current = points.last().map_or_else(
-        || "-".to_owned(),
-        |(_, value)| format!("{}{unit}", number_of(*value, decimals)),
-    );
-    let peak = points
-        .iter()
+    let current = points
+        .last()
         .map(|(_, value)| *value)
-        .reduce(f64::max)
+        .or(reading)
         .map_or_else(
-            || "no data".to_owned(),
-            |peak| format!("peak {}{unit}", number_of(peak, decimals)),
+            || "-".to_owned(),
+            |value| format!("{}{unit}", number_of(value, decimals)),
         );
+    let peak = match points.iter().map(|(_, value)| *value).reduce(f64::max) {
+        Some(peak) => format!("peak {}{unit}", number_of(peak, decimals)),
+        None if reading.is_some() => "no history yet".to_owned(),
+        None => "no data".to_owned(),
+    };
     let svg = sparkline(points, now, hours, fixed_max, reference, unit, down);
     format!(
         r#"<div class="spark"><span class="k">{label}<br>{window_text}</span>{svg}<span class="v"><b>{current}</b><br>{peak}</span></div>"#
@@ -2949,6 +2961,23 @@ mod tests {
         );
         assert!(!lede.contains("ok: GitHub"), "{lede}");
         assert!(section.contains(r#"<div class="err">GitHub: own read failed</div>"#));
+    }
+
+    #[test]
+    fn a_machine_with_no_history_yet_shows_its_probes_reading() {
+        let snapshot = json!({"generated_epoch": 0, "machines": [{"key": "ci@b", "name": "ci@b",
+            "kind": "remote", "load1": 4.0, "nproc": 16, "mem_used_mb": 8192.0,
+            "mem_total_mb": 32768.0, "history": {"load_per_core": [], "mem_pct": []}}]});
+        let page = render(&snapshot, 30, "");
+        assert!(
+            page.contains(r#"<span class="v"><b>0.25</b><br>no history yet</span>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<span class="v"><b>25%</b><br>no history yet</span>"#),
+            "{page}"
+        );
+        assert!(!page.contains("no data"), "{page}");
     }
 
     fn records_snapshot(device: &str, resource: &str, used_s: &Value) -> Value {
