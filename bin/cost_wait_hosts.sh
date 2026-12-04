@@ -3,7 +3,8 @@
 # waiting by `lease.sh acquire --all-remote` writes state/locks/cost-wait.<issue> =
 # "<wanted host or any> <epoch>", refreshed every 30 s while its runner asks. A marker older than
 # COST_WAIT_FRESH_S (120) belongs to no live runner and is skipped. A wait for any card names the
-# remote host no live lease holds with the lowest load in state/host_health.tsv.
+# remote host no live lease holds with the lowest load in state/host_health.tsv; a compile lane
+# (state/locks/cpu-lanes) has no card, so it is never the one named.
 #
 #   cost_wait_hosts.sh [--except-issue <n>]   leave out that issue's own wait
 set -u
@@ -26,8 +27,9 @@ for f in "$S"/locks/cost-wait.*; do
         /^slot [0-9]+ HELD / && /\(alive\)$/ { held[$2] = 1 }
         END { for (h in lo) for (s in held) if (s + 0 >= lo[h] && s + 0 <= hi[h]) { print h; break } }')
   fi
-  quiet=$(awk -F'\t' -v held=" $(echo $any_held) " '
-      $1 != "time" && index(held, " " $2 " ") == 0 && $5 ~ /^[0-9.]+$/ { load[$2] = $5 }
+  lanes=" $(grep -v '^[[:space:]]*$' "$S/locks/cpu-lanes" 2>/dev/null | paste -sd' ' -) "
+  quiet=$(awk -F'\t' -v held=" $(echo $any_held) " -v lanes="$lanes" '
+      $1 != "time" && index(held, " " $2 " ") == 0 && index(lanes, " " $2 " ") == 0 && $5 ~ /^[0-9.]+$/ { load[$2] = $5 }
       END { best = ""; for (h in load) if (best == "" || load[h] + 0 < load[best] + 0) best = h; print best }' \
       "$S/host_health.tsv" 2>/dev/null)
   [ -n "$quiet" ] && echo "$quiet $issue"

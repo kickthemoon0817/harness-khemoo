@@ -110,6 +110,15 @@ FAKE_SLOW=fast@one "$HH"; FAKE_SLOW=fast@one "$HH"
 check "with harness-only off nothing is applied or seeded" '[ "$(calls)" -eq 3 ] && [ ! -e "$L/harness-first-remote-only" ] && [ ! -e "$L/harness-host-preference" ]' "$(ls "$L")"
 check "with harness-only off the probe still records rows and streaks" 'grep -q "^fast@one demoted 2 0 " "$S/host_health.streaks" && [ "$(tail -2 "$S/host_health.tsv" | grep -c slow$)" -eq 1 ]' "$(cat "$S/host_health.streaks")"
 
+printf 'cpu@three\n' > "$L/cpu-lanes"; : > "$H/lease.calls"
+printf 'slow@two\nfast@one\n' > "$L/harness-first-remote-only"; printf 'slow@two\nfast@one\n' > "$L/harness-host-preference"; rm -f "$S/host_health.streaks"
+"$HH"
+check "a compile lane gets a row of its own" 'tail -3 "$S/host_health.tsv" | awk -F"\t" "\$2 == \"cpu@three\" && \$9 == \"ok\" { f = 1 } END { exit !f }"' "$(tail -3 "$S/host_health.tsv")"
+check "a compile lane never enters the harness-only order" '[ "$(only)" = "slow@two fast@one" ] && ! grep -q cpu@three "$H/lease.calls"' "$(only) / $(cat "$H/lease.calls")"
+FAKE_SLOW=slow@two "$HH"; FAKE_SLOW=slow@two "$HH"
+check "a reorder of the cards still leaves the compile lane out" '[ "$(only)" = "fast@one slow@two" ]' "$(only)"
+rm -f "$L/cpu-lanes" "$L/harness-first-remote-only" "$L/harness-host-preference" "$S/host_health.streaks"
+
 HOST_HEALTH_KEEP_ROWS=4 "$HH"
 check "the table keeps its header and the last rows only" '[ "$(wc -l < "$S/host_health.tsv")" -eq 5 ] && [ "$(head -1 "$S/host_health.tsv" | cut -f1)" = time ]' "$(cat "$S/host_health.tsv")"
 

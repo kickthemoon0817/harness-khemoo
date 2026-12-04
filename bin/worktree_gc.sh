@@ -27,8 +27,9 @@ git -C "$REPO" fetch -q origin ai/manure-mpm 2>/dev/null
 recent=$( { git -C "$REPO" rev-list --first-parent --since="$KEEP_HOURS hours ago" origin/ai/manure-mpm
             git -C "$REPO" rev-list --first-parent -n 1 --until="$KEEP_HOURS hours ago" origin/ai/manure-mpm
             git -C "$REPO" rev-list --first-parent -n "$KEEP_HEADS" origin/ai/manure-mpm; } | cut -c1-8 | sort -u)
-# Each remote host holds a copy of every worktree a run there mounted; its containers count too.
-remotes=$(grep -v '^[[:space:]]*$' "$H/state/locks/remote-card" 2>/dev/null)
+# Each remote host, card or compile lane, holds a copy of every worktree a run there mounted; its
+# containers count too.
+remotes=$(cat "$H/state/locks/remote-card" "$H/state/locks/cpu-lanes" 2>/dev/null | grep -v '^[[:space:]]*$' | awk '!seen[$0]++')
 rdocker() { local host=$1; shift; DOCKER_HOST="ssh://$host" command docker "$@"; }
 # This host's own daemon, whatever DOCKER_HOST the caller carries (bin/remote-env.sh points it at a missing socket).
 ldocker() { DOCKER_HOST= command docker "$@"; }

@@ -7,6 +7,10 @@
 # free and unwaited, under the host's own dev build lock (shared with the owner's own builds) and
 # the builder image the file names:
 #   export DOCKER_HOST=unix:///var/run/docker.sock WORV_DEV_BUILD_LOCK=<lock dir>/worv-dev-build.lock WORV_BUILDER_IMAGE=<image>
+# Hosts listed in state/locks/cpu-lanes (one user@host a line) are compile lanes and never cards: no
+# lease names them, so no kit runs there, and their compiles and host suites keep the cards' hosts
+# quiet for the runs that time them. They come before the card hosts, are never left out for a cost
+# read (none holds or waits for them), and are named and locked as a card host is.
 # Each host compiles one build at a time under its lock. Hosts are read in the harness order
 # (state/locks/harness-first-remote-only). A host that a live cost read holds whole is left out,
 # unless every host is; a hold marked no-cost does not count. A host a waiting cost read asks for
@@ -31,7 +35,10 @@ S="${HARNESS_STATE:-$H/state}"
 : "${BUILD_LOCK_NAMES:=}"
 : "${BUILD_LOCK_DIR:=/tmp}"
 mapfile -t hosts < <(grep -v '^[[:space:]]*$' "$S/locks/harness-first-remote-only" 2>/dev/null)
-[ "${#hosts[@]}" -gt 0 ] || { echo "build_host: no harness host is named" >&2; exit 1; }
+# A host that is also a card stays a card, so a cost read can still keep compiles off it.
+mapfile -t cpu_lanes < <(grep -v '^[[:space:]]*$' "$S/locks/cpu-lanes" 2>/dev/null \
+  | grep -vxF -f <(cat "$S/locks/remote-card" "$S/locks/harness-first-remote-only" 2>/dev/null | grep -v '^[[:space:]]*$'))
+[ "${#hosts[@]}" -gt 0 ] || [ "${#cpu_lanes[@]}" -gt 0 ] || { echo "build_host: no harness host is named" >&2; exit 1; }
 LOCAL_LANE_FILE="$S/local-cpu-lane"
 local_image=""
 # BUILD_HOST_REMOTE_ONLY=1 leaves the local lane out (the scheduled suites run on remote hosts only).
@@ -56,8 +63,8 @@ held=$("$H/bin/lease.sh" status < /dev/null 2>/dev/null | awk '
     /^slot [0-9]+ HELD / && / remote-all / && !/ no-cost / && /\(alive\)$/ { held[$2] = 1 }
     END { for (h in lo) for (s in held) if (s + 0 >= lo[h] && s + 0 <= hi[h]) { print h; break } }')
 waited=$("$H/bin/cost_wait_hosts.sh" | awk '{ print $1 }')
-cands=()
-for h in "${hosts[@]}"; do
+cands=(${cpu_lanes[@]+"${cpu_lanes[@]}"})
+for h in ${hosts[@]+"${hosts[@]}"}; do
   grep -qxF "$h" <<< "$held" && continue
   grep -qxF "$h" <<< "$waited" && continue
   cands+=("$h")

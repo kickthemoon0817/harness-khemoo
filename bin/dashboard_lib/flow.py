@@ -342,7 +342,8 @@ class FlowBuilder:
                 compile_text = f"compile: {holder_text}" + (f", {len(lane.waiters)} waiting" if lane.waiters else "")
             queue_waiting: bool = any(queue.alive and queue.state == "waiting_card" and queue.want in (key, "any")
                                       for queue in inputs.queues)
-            idle_with_queue: bool = gpu.get("util_pct") == 0 and queue_waiting and key != "local"
+            idle_with_queue: bool = (gpu.get("util_pct") == 0 and queue_waiting and key != "local"
+                                     and not machine.get("card_note"))
             devices.append({
                 "key": key,
                 "tag": self._tag(key),

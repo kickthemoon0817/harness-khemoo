@@ -99,6 +99,10 @@ rm -f "$S/stall_watch.seen"
 STALL_LOCK_MIN=15 "$W"
 check "a card on a host the probe moved last raises no gpu_idle" '[ "$(count "STALL gpu_idle idle@a ")" -eq 2 ]' "$(stalls)"
 rm -f "$S/host_health.streaks"
+echo "idle@a" > "$S/locks/cpu-lanes"; rm -f "$S/stall_watch.seen"
+STALL_LOCK_MIN=15 "$W"
+check "a compile lane's card, never used, raises no gpu_idle" '[ "$(count "STALL gpu_idle idle@a ")" -eq 2 ]' "$(stalls)"
+rm -f "$S/locks/cpu-lanes"
 
 # host_degraded reads bin/host_health.sh's streaks.
 rm -f "$S/stalls.log" "$S/stall_watch.seen"
@@ -132,6 +136,9 @@ busy_log() {  # <minutes of BUSY lines, one a minute, up to now>
 probe idle@five 0 21.3; busy_log 12; qrun
 line=$(qstalls)
 check "a queue BUSY 10+ min beside an idle card raises queue_wait with its reason and the card" '[[ "$line" == *"STALL queue_wait 2026-11-26-2502-push/runs-render BUSY 12 min on end: no remote card is free, alone and quiet; idle card(s) no lease holds: idle@five (load 21.3 of 24 cores)"* ]]' "$(cat "$Q/stalls.log")"
+mkdir -p "$Q/locks"; echo "idle@five" > "$Q/locks/cpu-lanes"; qrun
+check "a compile lane is never named as an idle card for a waiting queue" '! qstalls' "$(qstalls)"
+rm -f "$Q/locks/cpu-lanes"
 busy_log 6; qrun
 check "a queue BUSY under STALL_QUEUE_MIN raises nothing" '! qstalls' "$(qstalls)"
 busy_log 12; probe idle@five 87 21.3; qrun
