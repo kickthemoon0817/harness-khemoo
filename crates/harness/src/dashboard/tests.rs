@@ -3827,7 +3827,7 @@ fn without_a_projects_folder_every_item_carries_the_repository_and_the_page_is_a
 }
 
 #[test]
-fn a_projects_folder_reads_every_projects_github_and_one_failing_keeps_the_rest() {
+fn a_projects_folder_reads_every_projects_github_in_turn_and_one_failing_keeps_the_rest() {
     let harness = FixtureHarness::new();
     let folder = harness.home.join("projects");
     for (name, env) in [
@@ -3860,6 +3860,27 @@ fn a_projects_folder_reads_every_projects_github_and_one_failing_keeps_the_rest(
         folder.display().to_string(),
     )];
     let collector = harness.collector_with(config, pinned());
+    // Its own project every refresh, the others one a refresh in turn: api first, broken next.
+    collector.refresh_github_in_place();
+    let first = collector.snapshot();
+    let first_projects = first["queue"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(first_projects[0]["error"], Value::Null);
+    assert!(
+        first_projects[0]["fetched_at"].is_string(),
+        "api is read first"
+    );
+    assert_eq!(
+        first_projects[1]["error"],
+        Value::Null,
+        "broken waits its turn"
+    );
+    assert!(
+        first_projects[1]["fetched_at"].is_null(),
+        "broken waits its turn"
+    );
     collector.refresh_github_in_place();
     let snapshot = collector.snapshot();
 
@@ -3984,7 +4005,9 @@ fn a_projects_folder_reads_every_projects_github_and_one_failing_keeps_the_rest(
     assert!(!api_view["fetched_at"].is_null());
     assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
 
-    // The own project's read failing is the source's failure; the others' reads still land.
+    // The own project's read failing is the source's failure, and no other project is read that
+    // time: each keeps its last read, error and all, until its turn comes with the own read back.
+    let api_fetched = api_view["fetched_at"].clone();
     std::fs::remove_file(harness.home.join("gh-fail-api")).ok();
     std::fs::write(harness.home.join("gh-fail-repo"), "").ok();
     collector.refresh_github_in_place();
@@ -3994,7 +4017,12 @@ fn a_projects_folder_reads_every_projects_github_and_one_failing_keeps_the_rest(
             .as_str()
             .is_some_and(|error| error.contains("Bad credentials"))
     );
-    assert_eq!(snapshot["queue"]["projects"][0]["error"], Value::Null);
+    assert_eq!(snapshot["queue"]["projects"][0]["fetched_at"], api_fetched);
+    assert!(
+        snapshot["queue"]["projects"][0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Bad credentials"))
+    );
     assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
     assert!(
         !tagged_numbers(&snapshot, "operator")

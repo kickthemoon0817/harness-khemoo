@@ -552,6 +552,8 @@ pub struct Collector {
     /// A dependency's state and when it was read, by repository and number.
     dependency_cache: Mutex<HashMap<(String, i64), (String, f64)>>,
     pub github_issue_by_pid: Mutex<HashMap<i64, i64>>,
+    /// The next other project a GitHub refresh reads: one a refresh, in turn.
+    github_turn: Mutex<usize>,
     pid_lookup_attempts: Mutex<HashMap<i64, f64>>,
     pub processes: Mutex<Arc<ProcessTable>>,
     stopped: Mutex<bool>,
@@ -605,6 +607,7 @@ impl Collector {
             host_health_cache: Mutex::new(None),
             dependency_cache: Mutex::new(HashMap::new()),
             github_issue_by_pid: Mutex::new(HashMap::new()),
+            github_turn: Mutex::new(0),
             pid_lookup_attempts: Mutex::new(HashMap::new()),
             processes: Mutex::new(Arc::new(HashMap::new())),
             stopped: Mutex::new(false),
@@ -1160,8 +1163,10 @@ impl Collector {
 
     /// Reads, for each project the dashboard serves, the open issues, their dependencies' states,
     /// the last day's merges, the open PRs and the issues closed lately, and any unmapped tick's
-    /// issue for its own. A project whose read fails keeps its last read with the error; the
-    /// source fails only with its own project's read.
+    /// issue for its own. Its own project is read every refresh; the other projects one a refresh,
+    /// in turn, and none while its own read fails, so the read stays within the token's hourly
+    /// budget however many projects the folder holds. A project not read this time, or whose read
+    /// fails, keeps its last read; the source fails only with its own project's read.
     pub fn refresh_github_in_place(&self) {
         let started = self.now();
         let Some(github) = &self.github else {
@@ -1174,10 +1179,47 @@ impl Collector {
             .and_then(|slot| slot.data.clone())
             .unwrap_or_default();
         let mut reads = self.github_projects();
-        for read in &mut reads {
+        let keep_last = |read: &mut ProjectRead| {
+            if let Some(last) = previous
+                .iter()
+                .find(|last| last.project == read.project && last.repo == read.repo)
+            {
+                read.payload = last.payload.clone();
+                read.fetched_at = last.fetched_at;
+                read.error = last.error.clone();
+            }
+        };
+        let others = reads.iter().filter(|read| !read.own).count();
+        let turn = {
+            let mut next = lock(&self.github_turn);
+            let turn = if others == 0 { 0 } else { *next % others };
+            *next = turn + 1;
+            turn
+        };
+        let mut own_failed = false;
+        let mut other_index = 0;
+        // Its own project first: the others wait on its outcome.
+        let order: Vec<usize> = (0..reads.len())
+            .filter(|&i| reads[i].own)
+            .chain((0..reads.len()).filter(|&i| !reads[i].own))
+            .collect();
+        for i in order {
+            let read = &mut reads[i];
             let outcome = if read.own {
-                self.read_github(github, read, started)
+                let outcome = self.read_github(github, read, started);
+                own_failed = outcome.is_err();
+                outcome
             } else {
+                let index = other_index;
+                other_index += 1;
+                if index != turn || own_failed {
+                    keep_last(read);
+                    continue;
+                }
+                if read.repo.is_empty() {
+                    read.error = Some("no GH_REPO is named for this project".to_owned());
+                    continue;
+                }
                 github
                     .for_repo(&read.repo)
                     .map_err(GitHubError)
@@ -1272,7 +1314,15 @@ impl Collector {
                 project.state,
             ));
         }
-        if let Some(own) = own {
+        if let Some(mut own) = own {
+            // Outside the folder it still needs a name, or the project filter has no button for
+            // it: its repository's, when that is a valid project name.
+            own.project = own
+                .repo
+                .rsplit('/')
+                .next()
+                .map(str::to_ascii_lowercase)
+                .filter(|name| crate::host::valid_name(name));
             reads.insert(0, own);
         }
         reads
