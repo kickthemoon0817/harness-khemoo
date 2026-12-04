@@ -1,0 +1,2643 @@
+{
+ "accounts": {
+  "accounts": [
+   {
+    "account": "work",
+    "age_s": 42,
+    "agent": "claude",
+    "cap": 4,
+    "reading": {
+     "state": "fresh"
+    },
+    "sign_in": {
+     "expires_at": "2026-12-25T10:40:00Z",
+     "method": "oauth",
+     "state": "signed_in"
+    },
+    "sign_in_days_left": 26
+   },
+   {
+    "account": "home",
+    "age_s": 75,
+    "agent": "claude",
+    "cap": 2,
+    "reading": {
+     "state": "fresh"
+    },
+    "sign_in": {
+     "expires_at": "2026-12-01T07:40:00Z",
+     "method": "oauth",
+     "state": "signed_in"
+    },
+    "sign_in_days_left": 1
+   },
+   {
+    "age_s": 1260,
+    "agent": "codex",
+    "cap": 2,
+    "reading": {
+     "state": "stale"
+    },
+    "sign_in": {
+     "expires_at": null,
+     "method": "api key",
+     "state": "signed_in"
+    },
+    "sign_in_days_left": null
+   },
+   {
+    "age_s": null,
+    "agent": "agy",
+    "cap": 1,
+    "reading": {
+     "state": "unmetered"
+    },
+    "sign_in": {
+     "state": "unknown"
+    },
+    "sign_in_days_left": null
+   }
+  ],
+  "error": null
+ },
+ "fleet": {
+  "age_s": 20,
+  "available": true,
+  "devices": [
+   {
+    "adapters": [
+     {
+      "max_concurrent": 4,
+      "models": [
+       "claude-opus-5-5",
+       "claude-sonnet-5-2"
+      ],
+      "name": "claude",
+      "running": 3
+     },
+     {
+      "max_concurrent": 2,
+      "models": [
+       "gpt-5-3-codex"
+      ],
+      "name": "codex",
+      "running": 0
+     }
+    ],
+    "arch": "arm64",
+    "cpu_percent": 38.0,
+    "cpus": 10,
+    "error": null,
+    "family": "unix",
+    "gpus": [
+     {
+      "mem_total_bytes": 17179869184.0,
+      "mem_used_bytes": 1073741824.0,
+      "name": "Example Device",
+      "util_pct": 12.0
+     }
+    ],
+    "hostname": "build-host.local",
+    "load": [
+     3.48,
+     3.1,
+     2.9
+    ],
+    "mem_total_bytes": 34359738368.0,
+    "mem_used_bytes": 20401094656.0,
+    "name": "build-host",
+    "os": "macOS 16.1",
+    "transport": "local"
+   },
+   {
+    "adapters": [
+     {
+      "max_concurrent": 2,
+      "models": [
+       "claude-opus-5-5"
+      ],
+      "name": "claude",
+      "running": 1
+     },
+     {
+      "max_concurrent": 0,
+      "models": [],
+      "name": "watcher",
+      "running": 0
+     }
+    ],
+    "arch": "x86_64",
+    "cpu_percent": 61.0,
+    "cpus": 16,
+    "error": null,
+    "family": "unix",
+    "gpus": [
+     {
+      "mem_total_bytes": 25769803776.0,
+      "mem_used_bytes": 6227702579.2,
+      "name": "Example GPU 24G",
+      "util_pct": 63.0
+     }
+    ],
+    "hostname": "worker-a.local",
+    "load": [
+     5.5,
+     5.2,
+     4.8
+    ],
+    "mem_total_bytes": 68719476736.0,
+    "mem_used_bytes": 44560285696.0,
+    "name": "worker-a",
+    "os": "Ubuntu 26.04",
+    "transport": "ssh"
+   },
+   {
+    "arch": "",
+    "error": "unreachable: connect to 192.0.2.6 port 22: connection timed out",
+    "family": null,
+    "hostname": "192.0.2.6",
+    "name": "worker-b",
+    "os": "",
+    "transport": "ssh"
+   }
+  ],
+  "error": null,
+  "errors": [],
+  "fetched_at": "2026-11-29T10:39:40Z",
+  "local_network_down": false,
+  "sessions": [
+   {
+    "adapter": "claude",
+    "age_s": 2140,
+    "cwd": "/home/ci/work/repo-2490",
+    "device": "build-host",
+    "id": "s-7f3a91",
+    "issue": 2490,
+    "issue_source": "worktree",
+    "labels": {},
+    "model": "claude-opus-5-5",
+    "origin": "dispatched",
+    "pid": 51234,
+    "running": true,
+    "state": "running",
+    "summary": "tick 1 on #2490",
+    "title": "perf: run this material at two substeps",
+    "url": "https://github.com/example/repo/issues/2490"
+   },
+   {
+    "adapter": "claude",
+    "age_s": 760,
+    "cwd": "/home/ci/work/repo-2464",
+    "device": "build-host",
+    "id": "s-82c0d4",
+    "issue": 2464,
+    "issue_source": "label",
+    "labels": {
+     "issue": "2464"
+    },
+    "model": "claude-opus-5-5",
+    "origin": "dispatched",
+    "pid": 51877,
+    "running": true,
+    "state": "running",
+    "summary": "tick 2 on #2464",
+    "title": "feat: give each region of material a persistent rest state",
+    "url": "https://github.com/example/repo/issues/2464"
+   },
+   {
+    "adapter": "claude",
+    "age_s": 1330,
+    "cwd": "/home/ci/work/docs-site-118",
+    "device": "worker-a",
+    "id": "s-19be77",
+    "issue": null,
+    "issue_source": "",
+    "labels": {},
+    "model": "claude-opus-5-5",
+    "origin": "discovered",
+    "pid": 88412,
+    "running": true,
+    "state": "running",
+    "summary": "docs-site tick",
+    "title": "",
+    "url": ""
+   },
+   {
+    "adapter": "codex",
+    "age_s": 3300,
+    "cwd": "/home/ci/work/repo-2492",
+    "device": "build-host",
+    "id": "s-55d102",
+    "issue": 2492,
+    "issue_source": "worktree",
+    "labels": {},
+    "model": "gpt-5-3-codex",
+    "origin": "dispatched",
+    "pid": null,
+    "running": false,
+    "state": "exited 0",
+    "summary": "landed #2492",
+    "title": "fix: the solver's first substep",
+    "url": "https://github.com/example/repo/issues/2492"
+   },
+   {
+    "adapter": "claude",
+    "age_s": 5400,
+    "cwd": "/home/ci/work/repo-2495",
+    "device": "worker-a",
+    "id": "s-0a4e3c",
+    "issue": 2495,
+    "issue_source": "worktree",
+    "labels": {},
+    "model": "claude-sonnet-5-2",
+    "origin": "dispatched",
+    "pid": null,
+    "running": false,
+    "state": "exited 1",
+    "summary": "usage limit reached",
+    "title": "fix: a free body on material holds only near a node plane",
+    "url": "https://github.com/example/repo/issues/2495"
+   }
+  ],
+  "truncated": []
+ },
+ "fleet_leases": {
+  "available": true,
+  "devices": [
+   {
+    "error": null,
+    "leases": [
+     {
+      "expires_at": "2026-11-29T12:04:00Z",
+      "expires_in_s": 5040,
+      "holder": "a3f9c2e1b47d5f60e8a1",
+      "issue": 2490,
+      "kept": false,
+      "project": "repo",
+      "resource": "gpu0",
+      "slot": 0
+     },
+     {
+      "expires_at": "2026-11-29T12:04:00Z",
+      "expires_in_s": 5040,
+      "holder": "a3f9c2e1b47d5f60e8a1",
+      "issue": 2490,
+      "kept": false,
+      "project": "repo",
+      "resource": "gpu0",
+      "slot": 1
+     },
+     {
+      "expires_at": "2026-11-29T11:01:00Z",
+      "expires_in_s": 1260,
+      "holder": "5be08d7713c4a9e2f061",
+      "issue": null,
+      "kept": false,
+      "project": null,
+      "resource": "build",
+      "slot": 0
+     }
+    ],
+    "name": "worker-a",
+    "resources": [
+     {
+      "held": 2,
+      "kind": "gpu",
+      "max_hold_s": 7200,
+      "name": "gpu0",
+      "slots": 2,
+      "waiting": 1
+     },
+     {
+      "held": 1,
+      "kind": "cpu",
+      "max_hold_s": 3600,
+      "name": "build",
+      "slots": 4,
+      "waiting": 0
+     }
+    ]
+   },
+   {
+    "error": null,
+    "leases": [
+     {
+      "expires_at": "2026-11-29T10:28:00Z",
+      "expires_in_s": -720,
+      "holder": "c71d04ae9f3b28e65d10",
+      "issue": 118,
+      "kept": true,
+      "project": "docs-site",
+      "resource": "gpu0",
+      "slot": 0
+     }
+    ],
+    "name": "build-host",
+    "resources": [
+     {
+      "held": 1,
+      "kind": "gpu",
+      "max_hold_s": 3600,
+      "name": "gpu0",
+      "slots": 1,
+      "waiting": 0
+     }
+    ]
+   },
+   {
+    "error": "unreachable: connection timed out",
+    "leases": [],
+    "name": "worker-b",
+    "resources": []
+   }
+  ],
+  "error": null,
+  "fetched_at": "2026-11-29T10:39:35Z"
+ },
+ "flow": {
+  "cards": [
+   {
+    "chips": [
+     "lane",
+     "first"
+    ],
+    "column": "waiting",
+    "detail": "ready to claim",
+    "fresh": false,
+    "h": 58,
+    "issue": 2495,
+    "label": "claimable",
+    "moved": false,
+    "title": "fix: a free body on material holds only near a node plane",
+    "url": "https://github.com/example/repo/issues/2495",
+    "w": 146,
+    "x": 8,
+    "y": 228
+   },
+   {
+    "chips": [],
+    "column": "waiting",
+    "detail": "ready to claim",
+    "fresh": false,
+    "h": 58,
+    "issue": 2501,
+    "label": "claimable",
+    "moved": false,
+    "title": "test: a claim held by a live helper",
+    "url": "https://github.com/example/repo/issues/2501",
+    "w": 146,
+    "x": 8,
+    "y": 294
+   },
+   {
+    "chips": [],
+    "column": "waiting",
+    "detail": "ready to claim",
+    "fresh": false,
+    "h": 58,
+    "issue": 2502,
+    "label": "claimable",
+    "moved": false,
+    "title": "fix: escape issue titles in the flow cards",
+    "url": "https://github.com/example/repo/issues/2502",
+    "w": 146,
+    "x": 8,
+    "y": 360
+   },
+   {
+    "chips": [],
+    "column": "waiting",
+    "detail": "ready to claim",
+    "fresh": false,
+    "h": 58,
+    "issue": 2505,
+    "label": "claimable",
+    "moved": false,
+    "title": "feat: show each substep's residual in the solver log",
+    "url": "https://github.com/example/repo/issues/2505",
+    "w": 146,
+    "x": 8,
+    "y": 426
+   },
+   {
+    "chips": [
+     "lane"
+    ],
+    "column": "waiting",
+    "detail": "ready to claim",
+    "fresh": false,
+    "h": 58,
+    "issue": 2506,
+    "label": "claimable",
+    "moved": false,
+    "title": "test: cover a rest state restored after a crash",
+    "url": "https://github.com/example/repo/issues/2506",
+    "w": 146,
+    "x": 8,
+    "y": 492
+   },
+   {
+    "chips": [
+     "low"
+    ],
+    "column": "waiting",
+    "detail": "ai:low waits while a ai:first issue is claimable",
+    "fresh": false,
+    "h": 58,
+    "issue": 2503,
+    "label": "held back by the gate",
+    "moved": false,
+    "title": "chore: tidy the low-priority probe names",
+    "url": "https://github.com/example/repo/issues/2503",
+    "w": 146,
+    "x": 8,
+    "y": 558
+   },
+   {
+    "chips": [
+     "lane"
+    ],
+    "column": "waiting",
+    "detail": "a new ai:lane issue waits while a ai:first issue is claimable",
+    "fresh": false,
+    "h": 58,
+    "issue": 2504,
+    "label": "held back by the gate",
+    "moved": false,
+    "title": "design: a new round on the face law",
+    "url": "https://github.com/example/repo/issues/2504",
+    "w": 146,
+    "x": 8,
+    "y": 624
+   },
+   {
+    "chips": [],
+    "column": "running",
+    "detail": "holding laptop, slot 6 remote render (host down)",
+    "fresh": false,
+    "h": 58,
+    "issue": 2488,
+    "label": "holding laptop",
+    "moved": false,
+    "title": "",
+    "url": "",
+    "w": 146,
+    "x": 624,
+    "y": 228
+   },
+   {
+    "chips": [],
+    "column": "running",
+    "detail": "holding wa, slot 4, 5 remote-all render; tick pid 51234",
+    "fresh": false,
+    "h": 58,
+    "issue": 2490,
+    "label": "holding wa",
+    "moved": false,
+    "title": "perf: run this material at two substeps",
+    "url": "https://github.com/example/repo/issues/2490",
+    "w": 146,
+    "x": 624,
+    "y": 294
+   },
+   {
+    "chips": [],
+    "column": "held",
+    "detail": "on the operator",
+    "fresh": false,
+    "h": 58,
+    "issue": 2063,
+    "label": "on the operator",
+    "moved": false,
+    "title": "app: field lateral law",
+    "url": "https://github.com/example/repo/issues/2063",
+    "w": 146,
+    "x": 932,
+    "y": 228
+   },
+   {
+    "chips": [],
+    "column": "held",
+    "detail": "on the operator",
+    "fresh": false,
+    "h": 58,
+    "issue": 2467,
+    "label": "on the operator",
+    "moved": false,
+    "title": "perf: pay the host's per-tick bookkeeping per active body",
+    "url": "https://github.com/example/repo/issues/2467",
+    "w": 146,
+    "x": 932,
+    "y": 294
+   },
+   {
+    "chips": [],
+    "column": "held",
+    "detail": "waiting for sign-off",
+    "fresh": false,
+    "h": 58,
+    "issue": 2200,
+    "label": "waiting for sign-off",
+    "moved": false,
+    "title": "fix: stop the crate creeping",
+    "url": "https://github.com/example/repo/issues/2200",
+    "w": 146,
+    "x": 932,
+    "y": 360
+   },
+   {
+    "chips": [
+     "low"
+    ],
+    "column": "held",
+    "detail": "waits on #2063",
+    "fresh": false,
+    "h": 58,
+    "issue": 2388,
+    "label": "low priority",
+    "moved": false,
+    "title": "feat: let the field beside converted material give",
+    "url": "https://github.com/example/repo/issues/2388",
+    "w": 146,
+    "x": 932,
+    "y": 426
+   },
+   {
+    "chips": [],
+    "column": "done",
+    "detail": "closed 10:00Z",
+    "fresh": false,
+    "h": 58,
+    "issue": 2492,
+    "label": "done",
+    "moved": false,
+    "title": "test: the whole doctest set",
+    "url": "https://github.com/example/repo/issues/2492",
+    "w": 146,
+    "x": 1086,
+    "y": 228
+   },
+   {
+    "chips": [
+     "first"
+    ],
+    "column": "claimed",
+    "detail": "tick pid 51877, editing",
+    "fresh": false,
+    "h": 58,
+    "issue": 2464,
+    "label": "claimed by slot 2",
+    "moved": false,
+    "title": "feat: give each region of material a persistent rest state",
+    "url": "https://github.com/example/repo/issues/2464",
+    "w": 146,
+    "x": 162,
+    "y": 228
+   },
+   {
+    "chips": [],
+    "column": "landing",
+    "detail": "PR #2509 checks green, merging",
+    "fresh": false,
+    "h": 58,
+    "issue": 2486,
+    "label": "landing",
+    "moved": false,
+    "title": "docs: describe the rest-state file format",
+    "url": "https://github.com/example/repo/issues/2486",
+    "w": 146,
+    "x": 778,
+    "y": 228
+   }
+  ],
+  "columns": [
+   {
+    "count": 7,
+    "hidden": 0,
+    "key": "waiting",
+    "more_y": 690,
+    "title": "Waiting",
+    "w": 146,
+    "x": 8,
+    "y": 200
+   },
+   {
+    "count": 1,
+    "hidden": 0,
+    "key": "claimed",
+    "more_y": 294,
+    "title": "Claimed",
+    "w": 146,
+    "x": 162,
+    "y": 200
+   },
+   {
+    "count": 0,
+    "hidden": 0,
+    "key": "compiling",
+    "more_y": 228,
+    "title": "Compiling",
+    "w": 146,
+    "x": 316,
+    "y": 200
+   },
+   {
+    "count": 0,
+    "hidden": 0,
+    "key": "waiting_device",
+    "more_y": 228,
+    "title": "Waiting for a device",
+    "w": 146,
+    "x": 470,
+    "y": 200
+   },
+   {
+    "count": 2,
+    "hidden": 0,
+    "key": "running",
+    "more_y": 360,
+    "title": "Running on a device",
+    "w": 146,
+    "x": 624,
+    "y": 200
+   },
+   {
+    "count": 1,
+    "hidden": 0,
+    "key": "landing",
+    "more_y": 294,
+    "title": "Landing",
+    "w": 146,
+    "x": 778,
+    "y": 200
+   },
+   {
+    "count": 4,
+    "hidden": 0,
+    "key": "held",
+    "more_y": 492,
+    "title": "Held",
+    "w": 146,
+    "x": 932,
+    "y": 200
+   },
+   {
+    "count": 1,
+    "hidden": 0,
+    "key": "done",
+    "more_y": 294,
+    "title": "Done",
+    "w": 146,
+    "x": 1086,
+    "y": 200
+   }
+  ],
+  "devices": [
+   {
+    "compile": "no compile lane",
+    "compile_waiters": 0,
+    "gpu_mem_total_mb": 16384.0,
+    "gpu_mem_used_mb": 1024.0,
+    "gpu_name": "Example Device",
+    "gpu_util_pct": 12.0,
+    "h": 136,
+    "holders": [
+     "owner slot 2 render",
+     "#2401 slot 3 (orphan)"
+    ],
+    "idle_flag": "",
+    "idle_with_queue": false,
+    "key": "local",
+    "load1": 3.48,
+    "name": "build-host.local",
+    "nproc": 10,
+    "status": "ok",
+    "tag": "local",
+    "w": 402,
+    "x": 8,
+    "y": 8
+   },
+   {
+    "compile": "no compile lane",
+    "compile_waiters": 0,
+    "gpu_mem_total_mb": null,
+    "gpu_mem_used_mb": 5940.0,
+    "gpu_name": "",
+    "gpu_util_pct": 63.0,
+    "h": 136,
+    "holders": [
+     "#2490 slots 4, 5 remote-all render"
+    ],
+    "idle_flag": "",
+    "idle_with_queue": false,
+    "key": "ci@worker-a.local",
+    "load1": 5.5,
+    "name": "ci@worker-a.local",
+    "nproc": 16,
+    "status": "ok",
+    "tag": "wa",
+    "w": 402,
+    "x": 418,
+    "y": 8
+   },
+   {
+    "compile": "no compile lane",
+    "compile_waiters": 0,
+    "gpu_mem_total_mb": null,
+    "gpu_mem_used_mb": null,
+    "gpu_name": "",
+    "gpu_util_pct": null,
+    "h": 136,
+    "holders": [
+     "#2488 slot 6 remote render"
+    ],
+    "idle_flag": "",
+    "idle_with_queue": false,
+    "key": "ci@192.0.2.6",
+    "load1": null,
+    "name": "ci@192.0.2.6",
+    "nproc": null,
+    "status": "down",
+    "tag": "laptop",
+    "w": 402,
+    "x": 828,
+    "y": 8
+   }
+  ],
+  "edges": [
+   {
+    "device": "ci@192.0.2.6",
+    "fresh": false,
+    "issue": 2488,
+    "kind": "holds",
+    "lane": "device",
+    "x1": 697.0,
+    "x2": 948.6,
+    "y1": 228,
+    "y2": 144
+   },
+   {
+    "device": "ci@worker-a.local",
+    "fresh": false,
+    "issue": 2490,
+    "kind": "holds",
+    "lane": "device",
+    "x1": 697.0,
+    "x2": 538.6,
+    "y1": 294,
+    "y2": 144
+   }
+  ],
+  "height": 698,
+  "lanes": [
+   "device",
+   "compile"
+  ],
+  "overflow": [],
+  "transitions": [
+   {
+    "from": "running",
+    "issue": 2486,
+    "time": "2026-11-29T10:36:00Z",
+    "to": "landing"
+   },
+   {
+    "from": "waiting",
+    "issue": 2464,
+    "time": "2026-11-29T10:27:00Z",
+    "to": "claimed"
+   },
+   {
+    "from": "waiting_device",
+    "issue": 2490,
+    "time": "2026-11-29T10:04:00Z",
+    "to": "running"
+   },
+   {
+    "from": "compiling",
+    "issue": 2490,
+    "time": "2026-11-29T10:02:00Z",
+    "to": "waiting_device"
+   },
+   {
+    "from": "landing",
+    "issue": 2492,
+    "time": "2026-11-29T10:00:00Z",
+    "to": "done"
+   }
+  ],
+  "width": 1240
+ },
+ "generated_at": "2026-11-29T10:40:00Z",
+ "generated_epoch": 1795948800.0,
+ "harness": {
+  "cooling_models": [
+   {
+    "agent": "codex",
+    "entry": "codex:gpt-5-3-codex",
+    "label": "codex gpt-5-3-codex",
+    "model": "gpt-5-3-codex",
+    "remaining_s": 1520
+   }
+  ],
+  "labels": {
+   "all_issues": "ai",
+   "first": "ai:first",
+   "lane": "ai:lane",
+   "low": "ai:low",
+   "operator": "ai:operator",
+   "queue": "ai:plan",
+   "ready": "ai:ready",
+   "signoff": "ai:signoff",
+   "wip": "ai:wip"
+  },
+  "lane_model": "",
+  "last_allowed": 6,
+  "last_allowed_at": "2026-11-29T10:38:00Z",
+  "live_ticks": 3,
+  "paused": false,
+  "paused_reason": "",
+  "queue_label": "ai:plan",
+  "tick_models": [
+   "claude:claude-opus-5-5",
+   "claude:claude-sonnet-5-2",
+   "codex:gpt-5-3-codex"
+  ],
+  "waiting_count": 5,
+  "waiting_count_from_failing_read": false,
+  "work_waiting": true
+ },
+ "harness_home": "/home/ci/.harness",
+ "health": {
+  "allocator": [
+   {
+    "claimable_unverified": false,
+    "fields": {
+     "allowed": "10",
+     "claimable": "1",
+     "young": "0"
+    },
+    "kind": "chain",
+    "slot": "slot2",
+    "text": "slot2 chains tick 4 after 4521s: claude=10[five_hour:49%,weekly:20%] allowed=10 claimable=1 young=0",
+    "time": "2026-11-29T10:00:13Z",
+    "usage": [
+     {
+      "agent": "claude",
+      "cap": 10,
+      "windows": [
+       {
+        "name": "five_hour",
+        "used_pct": 49.0
+       },
+       {
+        "name": "weekly",
+        "used_pct": 20.0
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "claimable_unverified": false,
+    "fields": {
+     "allowed": "10",
+     "busy": "5",
+     "claimable": "1",
+     "spawning": "1"
+    },
+    "kind": "spawn",
+    "slot": null,
+    "text": "claude=10[five_hour:0%,weekly:50%] codex=2[primary:71.5%] allowed=10 busy=5 claimable=1 -> spawning 1",
+    "time": "2026-11-29T10:10:02Z",
+    "usage": [
+     {
+      "agent": "claude",
+      "cap": 10,
+      "windows": [
+       {
+        "name": "five_hour",
+        "used_pct": 0.0
+       },
+       {
+        "name": "weekly",
+        "used_pct": 50.0
+       }
+      ]
+     },
+     {
+      "agent": "codex",
+      "cap": 2,
+      "windows": [
+       {
+        "name": "primary",
+        "used_pct": 71.5
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "claimable_unverified": false,
+    "fields": {},
+    "kind": "cooldown",
+    "slot": "slot3",
+    "text": "slot3 claude:claude-sonnet-5-2 hit its usage limit; cooling 1800s",
+    "time": "2026-11-29T10:15:00Z",
+    "usage": []
+   },
+   {
+    "claimable_unverified": false,
+    "fields": {},
+    "kind": "usage",
+    "slot": null,
+    "text": "no fresh usage reading for agy; none of its ticks start",
+    "time": "2026-11-29T10:20:00Z",
+    "usage": []
+   },
+   {
+    "claimable_unverified": false,
+    "fields": {
+     "allowed": "10",
+     "busy": "6",
+     "ready": "1",
+     "spawning": "1"
+    },
+    "kind": "landing",
+    "slot": null,
+    "text": "claude=10[five_hour:0%,weekly:51%] agy=0[unknown] allowed=10 busy=6 ready=1 -> spawning 1 landing tick",
+    "time": "2026-11-29T10:26:04Z",
+    "usage": [
+     {
+      "agent": "claude",
+      "cap": 10,
+      "windows": [
+       {
+        "name": "five_hour",
+        "used_pct": 0.0
+       },
+       {
+        "name": "weekly",
+        "used_pct": 51.0
+       }
+      ]
+     },
+     {
+      "agent": "agy",
+      "cap": 0,
+      "windows": null
+     }
+    ]
+   },
+   {
+    "claimable_unverified": false,
+    "fields": {
+     "allowed": "10",
+     "claimable": "2",
+     "young": "0"
+    },
+    "kind": "chain",
+    "slot": "slot5",
+    "text": "slot5 chains tick 3 after 4193s: claude=10[five_hour:52%,weekly:30%] allowed=10 claimable=2 young=0",
+    "time": "2026-11-29T10:32:06Z",
+    "usage": [
+     {
+      "agent": "claude",
+      "cap": 10,
+      "windows": [
+       {
+        "name": "five_hour",
+        "used_pct": 52.0
+       },
+       {
+        "name": "weekly",
+        "used_pct": 30.0
+       }
+      ]
+     }
+    ]
+   }
+  ],
+  "stalls": [
+   {
+    "detail": "holder runs git push https://[redacted]@example.com/r.git with GH_TOKEN=[redacted]",
+    "key": "/tmp/dev-x.lock",
+    "kind": "lock_wait",
+    "time": "2026-11-28T20:00:01Z"
+   },
+   {
+    "detail": "moved last at 2026-11-25T12:06:02Z, 3 bad probes in a row now; last probe: slow, upload 0.31 MB/s, connect 0.16 s",
+    "key": "ci@192.0.2.6",
+    "kind": "host_degraded",
+    "time": "2026-11-28T21:06:11Z"
+   },
+   {
+    "detail": "2 waiting (pids 3056785 3052674), 2 of them 15+ min, longest 15 min; holder pid 3032812, up 16 min (bash tools/dev/build.sh app)",
+    "key": "/tmp/dev-build-remote-dev-a.lock",
+    "kind": "lock_wait",
+    "time": "2026-11-28T22:05:01Z"
+   },
+   {
+    "detail": "device 0 % and load under a quarter of the cores on all 10 probes of the last 30 min (memory used 31 MiB) while 0 lock waiter(s) and allocator line '20261125T190721Z slot2 chains tick 4 after 3401s: pct=42% allowed=10 claimable=1 young=0'",
+    "key": "ci@worker-a.local",
+    "kind": "device_idle",
+    "time": "2026-11-29T04:25:01Z"
+   }
+  ]
+ },
+ "history_hours": 6.0,
+ "jobs": {
+  "configured": true,
+  "error": null,
+  "errors": [],
+  "fetched_at": "2026-11-29T10:39:30Z",
+  "jobs": [
+   {
+    "collected": false,
+    "device": "worker-a",
+    "exit_code": null,
+    "here": true,
+    "id": "j-2490-bench-3",
+    "issue": 2490,
+    "phase": "queued",
+    "project": "repo",
+    "run_s": null,
+    "runner": "bench",
+    "state": "",
+    "submitted_at": "2026-11-29T10:39:00Z",
+    "wait_s": 55
+   },
+   {
+    "collected": false,
+    "device": "worker-a",
+    "exit_code": null,
+    "here": false,
+    "id": "j-118-build-1",
+    "issue": 118,
+    "phase": "queued",
+    "project": "docs-site",
+    "run_s": null,
+    "runner": "build",
+    "state": "",
+    "submitted_at": "2026-11-29T10:37:00Z",
+    "wait_s": 170
+   },
+   {
+    "collected": false,
+    "device": "worker-a",
+    "exit_code": null,
+    "here": true,
+    "id": "j-2490-render-2",
+    "issue": 2490,
+    "phase": "running",
+    "project": "repo",
+    "run_s": 1940,
+    "runner": "render",
+    "state": "",
+    "submitted_at": "2026-11-29T10:07:00Z",
+    "wait_s": 40
+   },
+   {
+    "collected": false,
+    "device": "build-host",
+    "exit_code": null,
+    "here": true,
+    "id": "j-2464-test-1",
+    "issue": 2464,
+    "phase": "running",
+    "project": "repo",
+    "run_s": 236,
+    "runner": "test",
+    "state": "",
+    "submitted_at": "2026-11-29T10:36:00Z",
+    "wait_s": 2
+   },
+   {
+    "collected": true,
+    "device": "worker-a",
+    "exit_code": 0,
+    "here": true,
+    "id": "j-2490-render-1",
+    "issue": 2490,
+    "phase": "ended",
+    "project": "repo",
+    "run_s": 1820,
+    "runner": "render",
+    "state": "exited 0",
+    "submitted_at": "2026-11-29T09:30:00Z",
+    "wait_s": 95
+   },
+   {
+    "collected": true,
+    "device": "build-host",
+    "exit_code": 0,
+    "here": true,
+    "id": "j-2492-test-4",
+    "issue": 2492,
+    "phase": "ended",
+    "project": "repo",
+    "run_s": 412,
+    "runner": "test",
+    "state": "exited 0",
+    "submitted_at": "2026-11-29T09:42:00Z",
+    "wait_s": 5
+   },
+   {
+    "collected": true,
+    "device": "worker-a",
+    "exit_code": 101,
+    "here": true,
+    "id": "j-2495-bench-1",
+    "issue": 2495,
+    "phase": "ended",
+    "project": "repo",
+    "run_s": 760,
+    "runner": "bench",
+    "state": "exited 101",
+    "submitted_at": "2026-11-29T09:05:00Z",
+    "wait_s": 310
+   },
+   {
+    "collected": true,
+    "device": "worker-a",
+    "exit_code": 0,
+    "here": false,
+    "id": "j-117-build-2",
+    "issue": 117,
+    "phase": "ended",
+    "project": "docs-site",
+    "run_s": 300,
+    "runner": "build",
+    "state": "exited 0",
+    "submitted_at": "2026-11-29T08:20:00Z",
+    "wait_s": 20
+   }
+  ]
+ },
+ "landings": [
+  {
+   "author": {
+    "login": "someone"
+   },
+   "baseRefName": "ai/app-work",
+   "mergedAt": "2026-11-29T10:24:00Z",
+   "number": 2496,
+   "title": "docs: add the reading of the offers",
+   "url": "https://github.com/example/repo/pull/2496",
+   "project": "web",
+   "repo": "example/web"
+  },
+  {
+   "author": {
+    "login": "someone"
+   },
+   "baseRefName": "ai/app-work",
+   "mergedAt": "2026-11-29T10:20:00Z",
+   "number": 2499,
+   "title": "test: refresh the device record",
+   "url": "https://github.com/example/repo/pull/2499",
+   "project": "api",
+   "repo": "example/api"
+  }
+ ],
+ "leases": {
+  "age_s": 0,
+  "available": true,
+  "device": {
+   "domain": 0,
+   "held_s": 2400,
+   "holder": "2466",
+   "holder_kind": "dead",
+   "host": "local",
+   "issue": 2466,
+   "pid": 555,
+   "since": "2026-11-29T10:00:00Z",
+   "slot": null,
+   "state": "held",
+   "tags": [
+    "device"
+   ]
+  },
+  "error": null,
+  "harness_only_hosts": [
+   "ci@192.0.2.6",
+   "ci@worker-a.local"
+  ],
+  "local_card_off": true,
+  "operator_priority": [
+   "2490",
+   "2488"
+  ],
+  "remote_cards": [
+   {
+    "first_slot": 4,
+    "host": "ci@worker-a.local",
+    "last_slot": 5
+   },
+   {
+    "first_slot": 6,
+    "host": "ci@192.0.2.6",
+    "last_slot": 7
+   }
+  ],
+  "slots": [
+   {
+    "domain": null,
+    "held_s": null,
+    "holder": null,
+    "holder_kind": "",
+    "host": "local",
+    "issue": null,
+    "pid": null,
+    "since": null,
+    "slot": 1,
+    "state": "free",
+    "tags": []
+   },
+   {
+    "domain": 78,
+    "held_s": 6000,
+    "holder": "owner",
+    "holder_kind": "dead",
+    "host": "local",
+    "issue": null,
+    "pid": 4242,
+    "since": "2026-11-29T09:00:00Z",
+    "slot": 2,
+    "state": "held",
+    "tags": [
+     "render"
+    ]
+   },
+   {
+    "domain": 79,
+    "held_s": 20400,
+    "holder": "2401",
+    "holder_kind": "dead",
+    "host": "local",
+    "issue": 2401,
+    "pid": 999999,
+    "since": "2026-11-29T05:00:00Z",
+    "slot": 3,
+    "state": "orphan",
+    "tags": []
+   },
+   {
+    "domain": 80,
+    "held_s": 2160,
+    "holder": "2490",
+    "holder_kind": "tick",
+    "host": "ci@worker-a.local",
+    "issue": 2490,
+    "pid": 51234,
+    "since": "2026-11-29T10:04:00Z",
+    "slot": 4,
+    "state": "held",
+    "tags": [
+     "remote-all",
+     "render"
+    ]
+   },
+   {
+    "domain": 81,
+    "held_s": 2160,
+    "holder": "2490",
+    "holder_kind": "tick",
+    "host": "ci@worker-a.local",
+    "issue": 2490,
+    "pid": 51234,
+    "since": "2026-11-29T10:04:00Z",
+    "slot": 5,
+    "state": "held",
+    "tags": [
+     "remote-all",
+     "render"
+    ]
+   },
+   {
+    "domain": 82,
+    "held_s": 5306,
+    "holder": "2488",
+    "holder_kind": "dead",
+    "host": "ci@192.0.2.6",
+    "issue": 2488,
+    "pid": 3313733,
+    "since": "2026-11-29T09:11:34Z",
+    "slot": 6,
+    "state": "held",
+    "tags": [
+     "remote",
+     "render"
+    ]
+   },
+   {
+    "domain": null,
+    "held_s": null,
+    "holder": null,
+    "holder_kind": "",
+    "host": "ci@192.0.2.6",
+    "issue": null,
+    "pid": null,
+    "since": null,
+    "slot": 7,
+    "state": "free",
+    "tags": []
+   }
+  ],
+  "unparsed": [],
+  "waits": [
+   {
+    "issue": 2467,
+    "kind": "whole-device",
+    "minutes": 35,
+    "tag": "priority"
+   },
+   {
+    "issue": 2470,
+    "kind": "single-slot",
+    "minutes": 12,
+    "tag": "first in line"
+   }
+  ],
+  "whole_card_holds": [
+   {
+    "domain": 80,
+    "held_s": 2160,
+    "holder": "2490",
+    "holder_kind": "tick",
+    "host": "ci@worker-a.local",
+    "issue": 2490,
+    "pid": 51234,
+    "reserving": false,
+    "since": "2026-11-29T10:04:00Z",
+    "slot": 4,
+    "slots": [
+     4,
+     5
+    ],
+    "state": "held",
+    "tags": [
+     "remote-all",
+     "render"
+    ]
+   }
+  ]
+ },
+ "machines": [
+  {
+   "age_s": 0,
+   "card_note": "harness off (left to its owner)",
+   "connect_s": null,
+   "containers": [
+    {
+     "container_id": "693311f104c1",
+     "image": "couchdb:3",
+     "name": "vault-couchdb",
+     "status": "Up 8 hours"
+    }
+   ],
+   "gpu": {
+    "mem_total_mb": 16384.0,
+    "mem_used_mb": 1024.0,
+    "name": "Example Device",
+    "util_pct": 12.0
+   },
+   "gpu_processes": [
+    {
+     "container": null,
+     "name": "python3",
+     "pid": 4242,
+     "used_mb": 512.0
+    }
+   ],
+   "history": {
+    "gpu_util": [
+     [
+      1795948800.0,
+      12.0
+     ]
+    ],
+    "load_per_core": [
+     [
+      1795948800.0,
+      0.348
+     ]
+    ],
+    "mem_pct": [
+     [
+      1795948800.0,
+      59.14311408996582
+     ]
+    ]
+   },
+   "key": "local",
+   "kind": "local",
+   "load1": 3.48,
+   "mem_total_mb": 32768.0,
+   "mem_used_mb": 19380.015625,
+   "name": "build-host.local",
+   "nproc": 10,
+   "probe_error": null,
+   "sampled_at": "2026-11-29T10:40:00Z",
+   "signals": [],
+   "slot_count": 3,
+   "slots": [
+    {
+     "domain": 78,
+     "holder": "owner",
+     "host": "local",
+     "issue": null,
+     "pid": 4242,
+     "since": "2026-11-29T09:00:00Z",
+     "slot": 2,
+     "state": "held",
+     "tags": [
+      "render"
+     ]
+    },
+    {
+     "domain": 79,
+     "holder": "2401",
+     "host": "local",
+     "issue": 2401,
+     "pid": 999999,
+     "since": "2026-11-29T05:00:00Z",
+     "slot": 3,
+     "state": "orphan",
+     "tags": []
+    }
+   ],
+   "status": "ok",
+   "streak": null,
+   "upload_mb_s": null
+  },
+  {
+   "age_s": null,
+   "card_note": "",
+   "connect_s": 0.14,
+   "containers": [],
+   "gpu": {
+    "mem_total_mb": null,
+    "mem_used_mb": 5940.0,
+    "name": "",
+    "util_pct": 63.0
+   },
+   "gpu_processes": [],
+   "history": {
+    "down": [],
+    "gpu_util": [
+     [
+      1795948201.0,
+      0.0
+     ],
+     [
+      1795948381.0,
+      32.0
+     ],
+     [
+      1795948561.0,
+      63.0
+     ]
+    ],
+    "load_per_core": [
+     [
+      1795948201.0,
+      0.251875
+     ],
+     [
+      1795948381.0,
+      0.31125
+     ],
+     [
+      1795948561.0,
+      0.34375
+     ]
+    ],
+    "upload": [
+     [
+      1795948201.0,
+      65.68
+     ],
+     [
+      1795948381.0,
+      65.69
+     ],
+     [
+      1795948561.0,
+      64.1
+     ]
+    ]
+   },
+   "key": "ci@worker-a.local",
+   "kind": "remote",
+   "load1": 5.5,
+   "mem_total_mb": null,
+   "mem_used_mb": null,
+   "name": "ci@worker-a.local",
+   "nproc": 16,
+   "preferred_rank": 2,
+   "probe_age_s": 239,
+   "probe_error": null,
+   "probe_stale": false,
+   "probed_at": "2026-11-29T10:36:01Z",
+   "sampled_at": null,
+   "signals": [
+    {
+     "level": "warning",
+     "text": "load 9.1 on 8 cores"
+    },
+    {
+     "level": "serious",
+     "text": "disk 94% full"
+    },
+    {
+     "level": "warning",
+     "text": "clock 4s off"
+    }
+   ],
+   "slot_count": 2,
+   "slots": [
+    {
+     "domain": 80,
+     "holder": "2490",
+     "host": "ci@worker-a.local",
+     "issue": 2490,
+     "pid": 51234,
+     "since": "2026-11-29T10:04:00Z",
+     "slot": 4,
+     "state": "held",
+     "tags": [
+      "remote-all",
+      "render"
+     ]
+    },
+    {
+     "domain": 81,
+     "holder": "2490",
+     "host": "ci@worker-a.local",
+     "issue": 2490,
+     "pid": 51234,
+     "since": "2026-11-29T10:04:00Z",
+     "slot": 5,
+     "state": "held",
+     "tags": [
+      "remote-all",
+      "render"
+     ]
+    }
+   ],
+   "status": "ok",
+   "streak": {
+    "bad_probes": 0,
+    "good_probes": 275,
+    "host": "ci@worker-a.local",
+    "since_epoch": 0,
+    "state": "ok"
+   },
+   "upload_mb_s": 64.1,
+   "upload_timed_out": false
+  },
+  {
+   "age_s": null,
+   "card_note": "",
+   "connect_s": null,
+   "containers": [],
+   "gpu": {
+    "mem_total_mb": null,
+    "mem_used_mb": null,
+    "name": "",
+    "util_pct": null
+   },
+   "gpu_processes": [],
+   "history": {
+    "down": [
+     1795948561.0
+    ],
+    "gpu_util": [
+     [
+      1795948201.0,
+      0.0
+     ],
+     [
+      1795948381.0,
+      0.0
+     ]
+    ],
+    "load_per_core": [
+     [
+      1795948201.0,
+      0.33916666666666667
+     ],
+     [
+      1795948381.0,
+      0.34041666666666665
+     ]
+    ],
+    "upload": [
+     [
+      1795948201.0,
+      21.82
+     ]
+    ]
+   },
+   "key": "ci@192.0.2.6",
+   "kind": "remote",
+   "load1": null,
+   "mem_total_mb": null,
+   "mem_used_mb": null,
+   "name": "ci@192.0.2.6",
+   "nproc": null,
+   "preferred_rank": 1,
+   "probe_age_s": 239,
+   "probe_error": null,
+   "probe_stale": false,
+   "probed_at": "2026-11-29T10:36:01Z",
+   "sampled_at": null,
+   "signals": [
+    {
+     "level": "serious",
+     "text": "moved last (3 bad probes)"
+    }
+   ],
+   "slot_count": 2,
+   "slots": [
+    {
+     "domain": 82,
+     "holder": "2488",
+     "host": "ci@192.0.2.6",
+     "issue": 2488,
+     "pid": 3313733,
+     "since": "2026-11-29T09:11:34Z",
+     "slot": 6,
+     "state": "held",
+     "tags": [
+      "remote",
+      "render"
+     ]
+    }
+   ],
+   "status": "down",
+   "streak": {
+    "bad_probes": 3,
+    "good_probes": 0,
+    "host": "ci@192.0.2.6",
+    "since_epoch": 1795912097,
+    "state": "demoted"
+   },
+   "upload_mb_s": null,
+   "upload_timed_out": false
+  }
+ ],
+ "projects": {
+  "error": null,
+  "errors": [],
+  "paused": false,
+  "projects": [
+   {
+    "claimable": 5,
+    "held": null,
+    "name": "repo",
+    "own": true,
+    "paused": false,
+    "release": {
+     "at": "2026-11-29T10:34:00Z",
+     "cap": 3,
+     "held": [
+      {
+       "issue": 2504,
+       "reason": "waits on the cap (2 implementing)"
+      },
+      {
+       "issue": 2503,
+       "reason": "waits on #2490"
+      }
+     ],
+     "implementing": 2,
+     "queued": 4
+    },
+    "running": 3,
+    "weight": "2"
+   },
+   {
+    "claimable": 2,
+    "held": null,
+    "name": "docs-site",
+    "own": false,
+    "paused": false,
+    "release": {
+     "at": "2026-11-29T10:31:00Z",
+     "cap": 2,
+     "held": [],
+     "implementing": 1,
+     "queued": 1
+    },
+    "running": 1,
+    "weight": "1"
+   },
+   {
+    "claimable": 0,
+    "held": null,
+    "name": "tools",
+    "own": false,
+    "paused": true,
+    "release": null,
+    "running": 0,
+    "weight": "0.5"
+   }
+  ],
+  "refused": []
+ },
+ "queue": {
+  "age_s": 0,
+  "allocator_claimable": {
+   "at": "2026-11-29T10:38:00Z",
+   "unverified": false,
+   "value": "5"
+  },
+  "claimable_count": 5,
+  "claimable_sh": {
+   "age_s": 0,
+   "error": null,
+   "fetched_at": "2026-11-29T10:40:00Z",
+   "unverified": false,
+   "value": 5
+  },
+  "counts": {
+   "claimable": 5,
+   "held": 2,
+   "operator": 2,
+   "other": 2,
+   "running": 3,
+   "signoff": 1
+  },
+  "error": null,
+  "fetched_at": "2026-11-29T10:40:00Z",
+  "github_outages": [],
+  "groups": {
+   "claimable": [
+    {
+     "comment_count": 0,
+     "depends_on": [
+      2499
+     ],
+     "group": "claimable",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:lane",
+      "ai:first"
+     ],
+     "last_comment_at": null,
+     "number": 2495,
+     "open_dependencies": [],
+     "reason": "ready to claim",
+     "tick_pid": null,
+     "title": "fix: a free body on material holds only near a node plane",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2495",
+     "project": "web",
+     "repo": "example/web"
+    },
+    {
+     "comment_count": 0,
+     "depends_on": [],
+     "group": "claimable",
+     "labels": [
+      "ai",
+      "ai:plan"
+     ],
+     "last_comment_at": null,
+     "number": 2501,
+     "open_dependencies": [],
+     "reason": "ready to claim",
+     "tick_pid": null,
+     "title": "test: a claim held by a live helper",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2501",
+     "project": "api",
+     "repo": "example/api"
+    },
+    {
+     "comment_count": 0,
+     "depends_on": [],
+     "group": "claimable",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:long"
+     ],
+     "last_comment_at": null,
+     "number": 2502,
+     "open_dependencies": [],
+     "reason": "ready to claim",
+     "tick_pid": null,
+     "title": "fix: escape issue titles in the flow cards",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2502",
+     "project": "web",
+     "repo": "example/web"
+    },
+    {
+     "comment_count": 0,
+     "depends_on": [],
+     "group": "claimable",
+     "labels": [
+      "ai",
+      "ai:plan"
+     ],
+     "last_comment_at": "2026-11-29T09:05:00Z",
+     "number": 2505,
+     "open_dependencies": [],
+     "reason": "ready to claim",
+     "tick_pid": null,
+     "title": "feat: show each substep's residual in the solver log",
+     "updated_at": "2026-11-29T09:05:00Z",
+     "url": "https://github.com/example/repo/issues/2505",
+     "project": "api",
+     "repo": "example/api"
+    },
+    {
+     "comment_count": 2,
+     "depends_on": [],
+     "group": "claimable",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:lane"
+     ],
+     "last_comment_at": "2026-11-29T10:00:00Z",
+     "number": 2506,
+     "open_dependencies": [],
+     "reason": "ready to claim",
+     "tick_pid": null,
+     "title": "test: cover a rest state restored after a crash",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2506",
+     "project": "web",
+     "repo": "example/web"
+    }
+   ],
+   "held": [
+    {
+     "comment_count": 0,
+     "depends_on": [],
+     "group": "held",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:low"
+     ],
+     "last_comment_at": null,
+     "number": 2503,
+     "open_dependencies": [],
+     "reason": "held: ai:low waits while a ai:first issue is claimable",
+     "tick_pid": null,
+     "title": "chore: tidy the low-priority probe names",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2503",
+     "project": "web",
+     "repo": "example/web"
+    },
+    {
+     "comment_count": 1,
+     "depends_on": [],
+     "group": "held",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:lane"
+     ],
+     "last_comment_at": "2026-11-29T09:50:00Z",
+     "number": 2504,
+     "open_dependencies": [],
+     "reason": "held: a new ai:lane issue waits while a ai:first issue is claimable",
+     "tick_pid": null,
+     "title": "design: a new round on the face law",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2504",
+     "project": "api",
+     "repo": "example/api"
+    }
+   ],
+   "operator": [
+    {
+     "comment_count": 5,
+     "depends_on": [],
+     "group": "operator",
+     "labels": [
+      "ai",
+      "ai:wip",
+      "ai:plan",
+      "ai:operator"
+     ],
+     "last_comment_at": "2026-11-29T10:24:31Z",
+     "number": 2467,
+     "open_dependencies": [],
+     "reason": "waits on the operator",
+     "tick_pid": null,
+     "title": "perf: pay the host's per-tick bookkeeping per active body",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2467",
+     "project": "web",
+     "repo": "example/web"
+    },
+    {
+     "comment_count": 30,
+     "depends_on": [],
+     "group": "operator",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:operator"
+     ],
+     "last_comment_at": "2026-11-28T15:28:00Z",
+     "number": 2063,
+     "open_dependencies": [],
+     "reason": "waits on the operator",
+     "tick_pid": null,
+     "title": "app: field lateral law",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2063",
+     "project": "api",
+     "repo": "example/api"
+    }
+   ],
+   "other": [
+    {
+     "comment_count": 4,
+     "depends_on": [
+      2380,
+      2063
+     ],
+     "group": "other",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:low"
+     ],
+     "last_comment_at": "2026-11-29T09:23:08Z",
+     "number": 2388,
+     "open_dependencies": [
+      2063
+     ],
+     "reason": "waits on #2063",
+     "tick_pid": null,
+     "title": "feat: let the field beside converted material give",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2388",
+     "project": "web",
+     "repo": "example/web"
+    },
+    {
+     "comment_count": 2,
+     "depends_on": [
+      1229
+     ],
+     "group": "other",
+     "labels": [
+      "ai"
+     ],
+     "last_comment_at": "2026-11-22T15:34:11Z",
+     "number": 1240,
+     "open_dependencies": [
+      1229
+     ],
+     "reason": "not labelled ai:plan",
+     "tick_pid": null,
+     "title": "gate: state the pre-step budget",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/1240",
+     "project": "api",
+     "repo": "example/api"
+    }
+   ],
+   "running": [
+    {
+     "comment_count": 8,
+     "depends_on": [],
+     "group": "running",
+     "labels": [
+      "ai",
+      "ai:wip",
+      "ai:plan"
+     ],
+     "last_comment_at": "2026-11-29T10:37:00Z",
+     "number": 2490,
+     "open_dependencies": [],
+     "reason": "tick pid 51234",
+     "tick_pid": 51234,
+     "title": "perf: run this material at two substeps",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2490",
+     "project": "web",
+     "repo": "example/web"
+    },
+    {
+     "comment_count": 12,
+     "depends_on": [],
+     "group": "running",
+     "labels": [
+      "ai",
+      "ai:wip",
+      "ai:plan",
+      "ai:first"
+     ],
+     "last_comment_at": "2026-11-29T10:37:00Z",
+     "number": 2464,
+     "open_dependencies": [],
+     "reason": "tick pid 51877",
+     "tick_pid": 51877,
+     "title": "feat: give each region of material a persistent rest state",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2464",
+     "project": "api",
+     "repo": "example/api"
+    },
+    {
+     "comment_count": 6,
+     "depends_on": [],
+     "group": "running",
+     "labels": [
+      "ai",
+      "ai:wip",
+      "ai:plan"
+     ],
+     "last_comment_at": "2026-11-29T10:36:00Z",
+     "number": 2486,
+     "open_dependencies": [],
+     "reason": "tick pid 52410",
+     "tick_pid": 52410,
+     "title": "docs: describe the rest-state file format",
+     "updated_at": "2026-11-29T10:36:00Z",
+     "url": "https://github.com/example/repo/issues/2486",
+     "project": "web",
+     "repo": "example/web"
+    }
+   ],
+   "signoff": [
+    {
+     "comment_count": 3,
+     "depends_on": [],
+     "group": "signoff",
+     "labels": [
+      "ai",
+      "ai:plan",
+      "ai:signoff"
+     ],
+     "last_comment_at": "2026-11-28T19:00:00Z",
+     "number": 2200,
+     "open_dependencies": [],
+     "reason": "waits for sign-off",
+     "tick_pid": null,
+     "title": "fix: stop the crate creeping",
+     "updated_at": "2026-11-29T10:00:00Z",
+     "url": "https://github.com/example/repo/issues/2200",
+     "project": "web",
+     "repo": "example/web"
+    }
+   ]
+  },
+  "projects": [
+   {
+    "project": "web",
+    "repo": "example/web",
+    "own": true,
+    "labels": {
+     "all_issues": "ai",
+     "first": "ai:first",
+     "lane": "ai:lane",
+     "low": "ai:low",
+     "operator": "ai:operator",
+     "queue": "ai:plan",
+     "ready": "ai:ready",
+     "signoff": "ai:signoff",
+     "wip": "ai:wip"
+    },
+    "counts": {
+     "claimable": 3,
+     "held": 1,
+     "operator": 1,
+     "other": 1,
+     "running": 2,
+     "signoff": 1
+    },
+    "fetched_at": "2026-11-29T10:40:00Z",
+    "age_s": 0,
+    "error": null
+   },
+   {
+    "project": "api",
+    "repo": "example/api",
+    "own": false,
+    "labels": {
+     "all_issues": "ai",
+     "first": "ai:first",
+     "lane": "ai:lane",
+     "low": "ai:low",
+     "operator": "ai:operator",
+     "queue": "ai:plan",
+     "ready": "ai:ready",
+     "signoff": "ai:signoff",
+     "wip": "ai:wip"
+    },
+    "counts": {
+     "claimable": 2,
+     "held": 1,
+     "operator": 1,
+     "other": 1,
+     "running": 1
+    },
+    "fetched_at": "2026-11-29T10:40:00Z",
+    "age_s": 0,
+    "error": null
+   }
+  ]
+ },
+ "records": {
+  "days": [
+   {
+    "date": "2026-11-23",
+    "resources": {
+     "build-host/gpu0": 1200,
+     "worker-a/gpu0": 9800
+    }
+   },
+   {
+    "date": "2026-11-24",
+    "resources": {
+     "build-host/gpu0": 0,
+     "worker-a/gpu0": 14200
+    }
+   },
+   {
+    "date": "2026-11-25",
+    "resources": {
+     "build-host/gpu0": 2400,
+     "worker-a/gpu0": 6100
+    }
+   },
+   {
+    "date": "2026-11-26",
+    "resources": {
+     "build-host/gpu0": 900,
+     "worker-a/gpu0": 18400
+    }
+   },
+   {
+    "date": "2026-11-27",
+    "resources": {
+     "build-host/gpu0": 3100,
+     "worker-a/gpu0": 12600
+    }
+   },
+   {
+    "date": "2026-11-28",
+    "resources": {
+     "build-host/gpu0": 600,
+     "worker-a/gpu0": 15900
+    }
+   },
+   {
+    "date": "2026-11-29",
+    "issues": {
+     "docs-site#118": 840,
+     "repo#2490": 5400,
+     "repo#2492": 1700,
+     "repo#2495": 760
+    },
+    "quiet": {
+     "asked": 3,
+     "unserved": 1,
+     "wait_s": 1140
+    },
+    "resources": {
+     "build-host/gpu0": 1500,
+     "worker-a/gpu0": 8700
+    },
+    "runners": {
+     "bench": {
+      "jobs": 1,
+      "run_s": 760,
+      "wait_s": 310
+     },
+     "render": {
+      "jobs": 2,
+      "run_s": 3760,
+      "wait_s": 135
+     },
+     "test": {
+      "jobs": 2,
+      "run_s": 648,
+      "wait_s": 7
+     }
+    }
+   }
+  ],
+  "error": null,
+  "errors": [
+   "worker-b: unreachable: connection timed out"
+  ],
+  "resources": [
+   {
+    "device": "worker-a",
+    "held_s": 14300,
+    "resource": "gpu0",
+    "sampled_s": 21600,
+    "used_s": 11200
+   },
+   {
+    "device": "build-host",
+    "held_s": 2900,
+    "resource": "gpu0",
+    "sampled_s": 21600,
+    "used_s": 1500
+   },
+   {
+    "device": "worker-b",
+    "held_s": 5306,
+    "resource": "gpu0",
+    "sampled_s": 9000,
+    "used_s": 900
+   }
+  ],
+  "window_s": 21600
+ },
+ "repo": "example/repo",
+ "sources": {
+  "activity": {
+   "age_s": null,
+   "duration_s": null,
+   "error": "FileNotFoundError: No such file or directory (os error 2): 'lslocks'",
+   "fetched_at": null,
+   "interval_s": 10.0
+  },
+  "claimable_sh": {
+   "age_s": 0,
+   "duration_s": 0.0,
+   "error": null,
+   "fetched_at": "2026-11-29T10:40:00Z",
+   "interval_s": 300.0
+  },
+  "github": {
+   "age_s": 0,
+   "duration_s": 0.0,
+   "error": null,
+   "fetched_at": "2026-11-29T10:40:00Z",
+   "interval_s": 60.0
+  },
+  "host_health_tsv": {
+   "age_s": 0,
+   "duration_s": null,
+   "error": null,
+   "fetched_at": "2026-11-29T10:28:23Z",
+   "interval_s": 180
+  },
+  "lease": {
+   "age_s": 0,
+   "duration_s": 0.0,
+   "error": null,
+   "fetched_at": "2026-11-29T10:40:00Z",
+   "interval_s": 3.0
+  },
+  "local": {
+   "age_s": 0,
+   "duration_s": 0.0,
+   "error": null,
+   "fetched_at": "2026-11-29T10:40:00Z",
+   "interval_s": 30.0
+  },
+  "paused": {
+   "age_s": 0,
+   "duration_s": null,
+   "error": null,
+   "fetched_at": "2026-11-29T10:40:00Z",
+   "interval_s": 30.0
+  },
+  "procs": {
+   "age_s": null,
+   "duration_s": null,
+   "error": "FileNotFoundError: No such file or directory (os error 2): '/proc'",
+   "fetched_at": null,
+   "interval_s": 3.0
+  },
+  "remote": {
+   "age_s": null,
+   "duration_s": null,
+   "error": null,
+   "fetched_at": null,
+   "interval_s": 0.0
+  }
+ },
+ "supervisor": {
+  "directive": {
+   "directive": {
+    "applied_at": "2026-11-29T10:19:00Z",
+    "expires_at": "2026-11-29T12:19:00Z",
+    "focus": [
+     2464,
+     2490
+    ],
+    "models": [
+     "claude:claude-opus-5-5",
+     "claude:claude-sonnet-5-2"
+    ],
+    "reason": "codex cools down; keep claude on the first issues",
+    "version": 1,
+    "width": 3
+   },
+   "error": null,
+   "status": "active",
+   "stops": [
+    {
+     "due_at": "2026-11-29T10:45:00Z",
+     "pid": 49920,
+     "reason": "loops on #2495 after its usage limit",
+     "sent": false
+    },
+    {
+     "due_at": "2026-11-29T10:10:00Z",
+     "pid": 47731,
+     "reason": "idle for 25 min on #2501",
+     "sent": true
+    }
+   ]
+  },
+  "directive_log": [
+   "2026-11-29T10:19:00Z apply: codex cools down; keep claude on the first issues",
+   "2026-11-29T10:10:00Z stop: pid 47731 idle for 25 min on #2501",
+   "2026-11-29T08:17:00Z expire: width 4 for the morning batch",
+   "2026-11-29T07:16:00Z apply: width 4 for the morning batch"
+  ],
+  "enabled": true,
+  "error": null,
+  "failures": 0,
+  "last_end": "2026-11-29T10:19:00Z",
+  "last_exit": 0,
+  "last_reason": "queue moved",
+  "last_start": "2026-11-29T10:18:00Z",
+  "next_due": {
+   "earliest": "2026-11-29T10:48:00Z",
+   "latest": "2026-11-29T11:18:00Z"
+  },
+  "runs": [
+   "2026-11-29T10:19:00Z exit=0 duration=48s reason=queue moved",
+   "2026-11-29T09:18:00Z exit=0 duration=36s reason=usage window reset",
+   "2026-11-29T08:17:00Z exit=1 duration=12s reason=interval",
+   "2026-11-29T07:16:00Z exit=0 duration=41s reason=interval"
+  ]
+ },
+ "ticks": [
+  {
+   "age_s": 2140,
+   "agent": "claude",
+   "choosing": false,
+   "doing": "cargo test -p material --release -- substeps",
+   "doing_age_s": 48,
+   "issue": 2490,
+   "issue_source": "lease",
+   "kind": "work",
+   "lease_slots": [
+    4,
+    5
+   ],
+   "log": "state/logs/tick-1.log",
+   "model": "claude-opus-5-5",
+   "model_label": "Opus 5.5",
+   "pid": 51234,
+   "slot": 1,
+   "title": "perf: run this material at two substeps",
+   "tool_shells": 1,
+   "url": "https://github.com/example/repo/issues/2490"
+  },
+  {
+   "age_s": 760,
+   "agent": "claude",
+   "choosing": false,
+   "doing": "rg -n 'rest_state' crates/material/src",
+   "doing_age_s": 6,
+   "issue": 2464,
+   "issue_source": "claim",
+   "kind": "work",
+   "lease_slots": [],
+   "log": "state/logs/tick-2.log",
+   "model": "claude-opus-5-5",
+   "model_label": "Opus 5.5",
+   "pid": 51877,
+   "slot": 2,
+   "title": "feat: give each region of material a persistent rest state",
+   "tool_shells": 1,
+   "url": "https://github.com/example/repo/issues/2464"
+  },
+  {
+   "age_s": 215,
+   "agent": "claude",
+   "choosing": false,
+   "doing": null,
+   "doing_age_s": null,
+   "issue": 2486,
+   "issue_source": "github",
+   "kind": "landing",
+   "lease_slots": [],
+   "log": "state/logs/tick-3.log",
+   "model": "claude-sonnet-5-2",
+   "model_label": "Sonnet 5.2",
+   "pid": 52410,
+   "slot": 3,
+   "title": "docs: describe the rest-state file format",
+   "tool_shells": 0,
+   "url": "https://github.com/example/repo/issues/2486"
+  }
+ ],
+ "title": "Harness status",
+ "usage": {
+  "agents": [
+   {
+    "account": "work",
+    "age_s": 42,
+    "agent": "claude",
+    "cap": 4,
+    "cooling": false,
+    "reading": {
+     "state": "fresh"
+    },
+    "running": 3,
+    "sign_in": {
+     "method": "oauth",
+     "state": "signed_in"
+    },
+    "source": "claude-cache:/home/ci/.harness/usage-cache.json",
+    "taken_ms": 1795948807940,
+    "windows": [
+     {
+      "cap": 4,
+      "long": false,
+      "name": "five_hour",
+      "resets_at": "2026-11-29T12:15:00Z",
+      "steps": [
+       60,
+       70,
+       80
+      ],
+      "used_pct": 64.0,
+      "window_minutes": 300
+     },
+     {
+      "cap": 8,
+      "long": true,
+      "name": "weekly",
+      "resets_at": "2026-12-02T14:00:00Z",
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 52.0,
+      "window_minutes": 10080
+     }
+    ]
+   },
+   {
+    "account": "home",
+    "age_s": 75,
+    "agent": "claude",
+    "cap": 2,
+    "cooling": false,
+    "reading": {
+     "state": "fresh"
+    },
+    "running": 1,
+    "seat_cap": 2,
+    "share": "0.5",
+    "sign_in": {
+     "method": "oauth",
+     "state": "signed_in"
+    },
+    "source": "claude-cache:/home/ci/.harness/accounts/claude-home/usage-cache.json",
+    "windows": [
+     {
+      "cap": 2,
+      "long": true,
+      "name": "weekly",
+      "resets_at": "2026-12-04T10:40:00Z",
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 31.0,
+      "window_minutes": 10080
+     }
+    ]
+   },
+   {
+    "age_s": 1260,
+    "agent": "codex",
+    "cap": 2,
+    "cooling": true,
+    "reading": {
+     "state": "stale"
+    },
+    "running": 0,
+    "sign_in": {
+     "method": "api key",
+     "state": "signed_out"
+    },
+    "windows": [
+     {
+      "cap": 2,
+      "long": false,
+      "name": "primary",
+      "resets_at": "2026-11-29T11:05:00Z",
+      "steps": [
+       60,
+       70,
+       80
+      ],
+      "used_pct": 96.0,
+      "window_minutes": 300
+     }
+    ]
+   },
+   {
+    "age_s": null,
+    "agent": "agy",
+    "cap": 1,
+    "cooling": false,
+    "reading": {
+     "state": "unmetered"
+    },
+    "running": 0,
+    "sign_in": {
+     "state": "unknown"
+    },
+    "windows": []
+   }
+  ],
+  "available": true,
+  "cooling": [
+   "codex:gpt-5-3-codex"
+  ],
+  "error": null,
+  "pool_cap": 6,
+  "room": 2,
+  "width": 8
+ },
+ "pulls": [
+  {
+   "number": 2512,
+   "title": "perf: run this material at two substeps",
+   "url": "https://github.com/example/repo/pull/2512",
+   "head": "harness/2490",
+   "fork": false,
+   "draft": false,
+   "updated_at": "2026-11-29T10:40:00Z",
+   "author": "ci",
+   "review": "APPROVED",
+   "checks": "SUCCESS",
+   "project": "web",
+   "repo": "example/web"
+  },
+  {
+   "number": 2511,
+   "title": "feat: give each region of material a persistent rest state",
+   "url": "https://github.com/example/repo/pull/2511",
+   "head": "harness/2464",
+   "fork": false,
+   "draft": true,
+   "updated_at": "2026-11-29T10:40:00Z",
+   "author": "ci",
+   "review": null,
+   "checks": "PENDING",
+   "project": "api",
+   "repo": "example/api"
+  },
+  {
+   "number": 2509,
+   "title": "fix: keep the solver's step inside its bound",
+   "url": "https://github.com/example/repo/pull/2509",
+   "head": "harness/2455",
+   "fork": false,
+   "draft": false,
+   "updated_at": "2026-11-29T10:40:00Z",
+   "author": "ci",
+   "review": "CHANGES_REQUESTED",
+   "checks": "FAILURE",
+   "project": "web",
+   "repo": "example/web"
+  },
+  {
+   "number": 2507,
+   "title": "docs: a contributor's note on the queue",
+   "url": "https://github.com/example/repo/pull/2507",
+   "head": "patch-1",
+   "fork": true,
+   "draft": false,
+   "updated_at": "2026-11-29T10:40:00Z",
+   "author": "contributor",
+   "review": "REVIEW_REQUIRED",
+   "checks": null,
+   "project": "api",
+   "repo": "example/api"
+  }
+ ]
+}

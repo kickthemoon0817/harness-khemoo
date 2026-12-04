@@ -1,0 +1,50 @@
+[
+  {
+    "number": 2512,
+    "title": "perf: run this material at two substeps",
+    "url": "https://github.com/example/repo/pull/2512",
+    "headRefName": "harness/2490",
+    "isCrossRepository": false,
+    "isDraft": false,
+    "updatedAt": "2026-11-26T10:20:00Z",
+    "reviewDecision": "APPROVED",
+    "author": {"login": "ci"},
+    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}
+  },
+  {
+    "number": 2511,
+    "title": "feat: give each region of material a persistent rest state",
+    "url": "https://github.com/example/repo/pull/2511",
+    "headRefName": "harness/2464",
+    "isCrossRepository": false,
+    "isDraft": true,
+    "updatedAt": "2026-11-26T09:40:00Z",
+    "reviewDecision": null,
+    "author": {"login": "ci"},
+    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING"}}}]}
+  },
+  {
+    "number": 2509,
+    "title": "fix: keep the solver's step inside its bound",
+    "url": "https://github.com/example/repo/pull/2509",
+    "headRefName": "harness/2455",
+    "isCrossRepository": false,
+    "isDraft": false,
+    "updatedAt": "2026-11-26T08:05:00Z",
+    "reviewDecision": "CHANGES_REQUESTED",
+    "author": {"login": "ci"},
+    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}
+  },
+  {
+    "number": 2507,
+    "title": "docs: a contributor's note on the queue",
+    "url": "https://github.com/example/repo/pull/2507",
+    "headRefName": "patch-1",
+    "isCrossRepository": true,
+    "isDraft": false,
+    "updatedAt": "2026-11-25T22:15:00Z",
+    "reviewDecision": "REVIEW_REQUIRED",
+    "author": {"login": "contributor"},
+    "commits": {"nodes": [{"commit": null}]}
+  }
+]

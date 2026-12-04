@@ -160,6 +160,22 @@ else
     check "dashboard.sh starts, reports and stops its server" '[ "${out%% *}" = 0 ] && [ "${out##* }" = no ] && [ "$(cut -d" " -f3 <<<"$out")" = 0 ]' "$out"
 fi
 
+# --- dashboard.sh open: the opener gets a private page that forwards, never the URL and its token --
+openers="$H/openers"
+mkdir -p "$openers"
+for name in open xdg-open; do
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "%s/opened"\n' "$openers" > "$openers/$name"
+    chmod +x "$openers/$name"
+done
+data="$H/dash-open"
+PATH="$openers:$PATH" DASHBOARD_DATA_DIR="$data" "$H/bin/dashboard.sh" open --port 0 --remote-interval 0 --claimable-interval 0 >/dev/null 2>&1
+opened=$(cat "$openers/opened" 2>/dev/null)
+url=$(cat "$data/dashboard.url" 2>/dev/null)
+DASHBOARD_DATA_DIR="$data" "$H/bin/dashboard.sh" stop >/dev/null
+check "dashboard.sh open hands the opener a private page that forwards to the URL, not the URL" \
+    '[ "$opened" = "$data/open.html" ] && [ -n "$url" ] && grep -qF "url=$url" "$data/open.html" && [ -z "$(find "$data/open.html" -perm -004)" ]' \
+    "opened=$opened"
+
 # --- each fleet device's own platform -------------------------------------------------------------
 # A fleet status document: a Linux device that can run a tick, a Mac that cannot, and one whose
 # fleetd reports no platform.

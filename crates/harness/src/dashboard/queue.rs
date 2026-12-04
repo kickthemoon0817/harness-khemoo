@@ -23,7 +23,7 @@ use super::text::is_word_char;
 
 /// The label names the harness uses; the defaults are the launcher's and the queue count's. An
 /// empty lane label turns the model lane off.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueLabels {
     pub all_issues: String,
     pub queue: String,
@@ -110,6 +110,9 @@ pub struct QueueIssue {
     pub group: String,
     pub reason: String,
     pub tick_pid: Option<i64>,
+    /// The project and repository the issue is of, set once its project's groups are made.
+    pub project: Option<String>,
+    pub repo: String,
 }
 
 impl QueueIssue {
@@ -336,6 +339,8 @@ impl IssueQueue {
             group,
             reason,
             tick_pid: tick_pid_by_issue.get(&raw.number).copied(),
+            project: None,
+            repo: String::new(),
         }
     }
 

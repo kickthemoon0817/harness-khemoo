@@ -607,9 +607,17 @@ live ticks are the host's, every project's, and the host's share and cap of a se
 | Source | Reading | Default for |
 |---|---|---|
 | `json:<path>` | `{"timestamp": <ms>, "windows": [{"name": "<name>", "used_pct": <n>, "window_minutes": <n>, "resets_at": ...}]}`, any number of windows; a name is 1 to 32 of `A-Z`, `a-z`, `0-9` and `_` | |
-| `claude-cache:<path>` | Claude Code's `{"timestamp": <ms>, "data": {"fiveHourPercent": <n>, "weeklyPercent": <n>}}`, as windows `five_hour` (300 min) and `weekly` (10080 min) | `claude`, at `USAGE_CACHE` (default `~/.claude/usage-cache.json`) |
+| `claude-cache:<path>` | Claude Code's `{"timestamp": <ms>, "data": {"fiveHourPercent": <n>, "weeklyPercent": <n>}}`, as windows `five_hour` (300 min) and `weekly` (10080 min); either figure missing or null is unreadable | `claude`, at `USAGE_CACHE` (default `~/.claude/usage-cache.json`) |
+| `claude-cache-weekly:<path>` | the same cache, of a plan with no five-hour limit: window `weekly` alone, and `fiveHourPercent` is not read | |
 | `codex-sessions[:<dir>]` | the last `rate_limits` of the newest `rollout-*.jsonl` that has one under `<dir>/YYYY/MM/DD/` (default `${CODEX_HOME:-~/.codex}/sessions`), walked newest first by name and given up after 16 rollouts or a directory of more than 10000 entries, as windows `primary` and `secondary` from `used_percent`, `window_minutes` and `resets_at`; a null window is absent | `codex` |
 | `none` | no windows: only the usage-limit cooldown gates the agent | |
+
+A Claude plan without a five-hour limit is never inferred from the cache: the usual fetch writes
+`fiveHourPercent` 0 for it, and a figure that is missing could as well be a broken fetch, which must
+start nothing. Name such a plan's source `claude-cache-weekly:<path>`, per account
+(`USAGE_SOURCE_claude_<account>=claude-cache-weekly:<folder>/usage-cache.json`) or for the default
+entry (`USAGE_SOURCE_claude`). It is refreshed as `claude-cache:` is, and on an account it too
+needs the account's own fetch.
 
 Only claude and codex have a reading by default. agy's default is `none`: its quota shows only in
 an interactive panel, so its usage-limit cooldown gates it, unless `USAGE_SOURCE_agy` names a
@@ -1337,7 +1345,19 @@ With `HARNESS_PROJECTS_DIR` set, its live ticks are the host's, every project's,
 panel lists each project of the folder: its live work ticks against its weight, its pause and
 hold, its claimable count as its allocator last logged it, and its issue release's last decision
 (the issues queued, implementing of the cap, and each held issue with why), which the release
-keeps in `$HARNESS_STATE/release/last.json` at each firing. The Jobs panel lists this host's job
+keeps in `$HARNESS_STATE/release/last.json` at each firing. With `HARNESS_PROJECTS_DIR` set, the
+dashboard also reads every project's GitHub, each with the repository and labels its own
+`harness.env` names (`GH_REPO`, else derived from `TARGET_REPO`) through the dashboard's own `gh`
+and token, the same queries a single instance makes; its own project keeps the options it was
+started with. A project's queue is grouped by its labels against the claims and live ticks of its
+own state. A project whose read fails keeps its last read with its error, and the others' reads
+are kept; only its own project's failure fails the GitHub source. Every issue of
+`queue.groups`, every landing, PR and flow card carries its `project` (null without a projects
+folder) and `repo`; `queue.groups`, `queue.counts`, `queue.claimable_count`, `landings` and
+`pulls` hold every project's, and `queue.projects` lists each project's repository, labels,
+counts, read time and error. The flow board, `harness.waiting_count` and the ticks stay the own
+project's. On the page each such row and card carries `data-project`, and with more than one
+project its number shows after the project's name. The Jobs panel lists this host's job
 files (`$HARNESS_STATE/jobs`), never their cancel tokens, queued, running and recent, each with
 its exit, wait and run once fleet reports them. A snapshot key appears only with its source:
 `projects`, `fleet_leases` and `jobs` with theirs, `release` once the release has fired, `hold`

@@ -4,14 +4,15 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
-use super::collector::{Collector, Meta, Source, lock};
+use super::collector::{Collector, GithubPayload, Meta, ProjectRead, Source, lock};
 use super::files::{read_tail, read_text_or_empty};
 use super::flow::FlowInputs;
 use super::models::{
-    AllocatorLine, HostHealthRow, LeaseSlot, LeaseStatus, MachineProbe, TickProcess,
+    AllocatorLine, ClaimRecord, HostHealthRow, LeaseSlot, LeaseStatus, MachineProbe, TickProcess,
 };
 use super::parsers::{self, issue_from_path};
-use super::procs::ProcessScanner;
+use super::procs::{ProcessScanner, ProcessTable};
+use super::queue::{GROUP_ORDER, Groups, IssueQueue};
 use super::redact::redact;
 use super::text::{age, clean, iso, parse_iso};
 
@@ -45,6 +46,42 @@ pub fn clean_value(value: &mut Value) {
     }
 }
 
+/// A project's open issues grouped by its labels, against the live ticks and claims of its
+/// state, each tagged with its project and repository.
+fn project_groups(
+    read: &ProjectRead,
+    ticks: &[TickProcess],
+    claims: &[ClaimRecord],
+    processes: &ProcessTable,
+) -> Groups {
+    let tick_pid_by_issue: HashMap<i64, i64> = ticks
+        .iter()
+        .filter_map(|tick| Some((tick.issue?, tick.pid)))
+        .collect();
+    let live_claim_pid_by_issue: HashMap<i64, i64> = claims
+        .iter()
+        .filter(|claim| {
+            processes.contains_key(&claim.pid) && !tick_pid_by_issue.contains_key(&claim.issue)
+        })
+        .map(|claim| (claim.issue, claim.pid))
+        .collect();
+    let mut groups = IssueQueue {
+        labels: read.labels.clone(),
+    }
+    .classify(
+        &read.payload.issues,
+        &read.payload.dependency_states,
+        &live_claim_pid_by_issue,
+        &tick_pid_by_issue,
+        &read.payload.first_only_issues,
+    );
+    for issue in groups.values_mut().flatten() {
+        issue.project.clone_from(&read.project);
+        issue.repo.clone_from(&read.repo);
+    }
+    groups
+}
+
 impl Collector {
     /// Refreshes the fast sources when due and assembles the current snapshot: the JSON-ready
     /// state every panel renders from.
@@ -63,7 +100,7 @@ impl Collector {
             lease_meta,
             candidates,
             procs_read,
-            github_payload,
+            reads,
             github_meta,
             claimable_meta,
             claimable_value,
@@ -99,7 +136,7 @@ impl Collector {
             .map(LeaseStatus::slots_and_device)
             .unwrap_or_default();
         let processes = self.process_table();
-        let claims = self.read_claims(now);
+        let claims = self.read_claims(&state_dir, now);
         let github_issue_by_pid = lock(&self.github_issue_by_pid).clone();
         let ticks: Vec<TickProcess> = if procs_read {
             ProcessScanner::describe_ticks(
@@ -114,17 +151,6 @@ impl Collector {
             Vec::new()
         };
         let tick_pids: Vec<i64> = ticks.iter().map(|tick| tick.pid).collect();
-        let tick_pid_by_issue: HashMap<i64, i64> = ticks
-            .iter()
-            .filter_map(|tick| Some((tick.issue?, tick.pid)))
-            .collect();
-        let live_claim_pid_by_issue: HashMap<i64, i64> = claims
-            .iter()
-            .filter(|claim| {
-                processes.contains_key(&claim.pid) && !tick_pid_by_issue.contains_key(&claim.issue)
-            })
-            .map(|claim| (claim.issue, claim.pid))
-            .collect();
 
         let stalls_path = state_dir.join("stalls.log");
         let allocator_lines = parsers::parse_allocator(
@@ -136,14 +162,48 @@ impl Collector {
         );
         let usage = self.usage_view(now);
 
-        let groups = self.queue.classify(
-            &github_payload.issues,
-            &github_payload.dependency_states,
-            &live_claim_pid_by_issue,
-            &tick_pid_by_issue,
-            &github_payload.first_only_issues,
-        );
-        let issue_titles: HashMap<i64, (String, String)> = github_payload
+        let project_groups: Vec<Groups> = reads
+            .iter()
+            .map(|read| {
+                if read.own {
+                    project_groups(read, &ticks, &claims, &processes)
+                } else {
+                    let claims = self.read_claims(&read.state, now);
+                    let candidates = ProcessScanner::new(&read.state)
+                        .find_ticks(&processes, now)
+                        .unwrap_or_default();
+                    let ticks = ProcessScanner::describe_ticks(
+                        &candidates,
+                        &processes,
+                        &claims,
+                        &[],
+                        &HashMap::new(),
+                        now,
+                    );
+                    project_groups(read, &ticks, &claims, &processes)
+                }
+            })
+            .collect();
+        let own_at = reads.iter().position(|read| read.own);
+        let own_read = own_at.map(|at| &reads[at]);
+        let own_payload = own_read
+            .map(|read| &read.payload)
+            .cloned()
+            .unwrap_or_default();
+        let mut groups: Groups = GROUP_ORDER
+            .iter()
+            .map(|name| ((*name).to_owned(), Vec::new()))
+            .collect();
+        let own_groups = own_at.map_or_else(|| groups.clone(), |at| project_groups[at].clone());
+        for project in &project_groups {
+            for (name, issues) in project {
+                groups
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(issues.iter().cloned());
+            }
+        }
+        let issue_titles: HashMap<i64, (String, String)> = own_payload
             .issues
             .iter()
             .map(|issue| {
@@ -157,7 +217,8 @@ impl Collector {
             })
             .collect();
         let claimable_count = groups.get("claimable").map_or(0, Vec::len);
-        let waiting_count = claimable_count;
+        // The work waiting signal weighs its own allocator's allowance, so it counts its own queue.
+        let waiting_count = own_groups.get("claimable").map_or(0, Vec::len);
         let mut claimable_view = source_value_view(claimable_meta.as_ref(), claimable_value, now);
         claimable_view["unverified"] = Value::Bool(
             claimable_meta
@@ -207,18 +268,31 @@ impl Collector {
             .as_ref()
             .map(|status| status.slots.clone())
             .unwrap_or_default();
+        // The devices, run queues and build locks name issues by number alone, so the board is
+        // the own project's.
         let mut flow = self.flow_builder.build(&FlowInputs {
-            groups: &groups,
+            groups: &own_groups,
             ticks: &ticks,
             queues: &run_queues,
             lanes: &build_lanes,
             lease_slots: &status_slots,
-            closed_issues: &github_payload.closed_issues,
+            closed_issues: &own_payload.closed_issues,
             machines: &machines,
             titles: &issue_titles,
             now,
         });
         self.flow_tracker.update_in_place(&mut flow, now);
+        let own_project = own_read.and_then(|read| read.project.clone());
+        let own_repo = own_read.map_or_else(
+            || self.config.repo.clone().unwrap_or_default(),
+            |read| read.repo.clone(),
+        );
+        for key in ["cards", "overflow"] {
+            for card in flow[key].as_array_mut().into_iter().flatten() {
+                card["project"] = json!(own_project);
+                card["repo"] = json!(own_repo);
+            }
+        }
         let live_standard_ticks = ticks.iter().filter(|tick| tick.kind != "landing").count();
         let last_allowed = last_allocator.and_then(|line| {
             super::text::optional_int(line.fields.get("allowed").map_or("", String::as_str))
@@ -262,6 +336,37 @@ impl Collector {
             .iter()
             .map(|(name, issues)| (name.clone(), Value::from(issues.len())))
             .collect();
+        let project_views: Vec<Value> = reads
+            .iter()
+            .zip(&project_groups)
+            .map(|(read, groups)| {
+                let counts: Map<String, Value> = groups
+                    .iter()
+                    .map(|(name, issues)| (name.clone(), Value::from(issues.len())))
+                    .collect();
+                json!({
+                    "project": read.project, "repo": read.repo, "own": read.own,
+                    "labels": to_value(&read.labels), "counts": counts,
+                    "fetched_at": iso_or_null(read.fetched_at), "age_s": age(read.fetched_at, now),
+                    "error": read.error,
+                })
+            })
+            .collect();
+        let tagged = |items: fn(&GithubPayload) -> &Vec<Value>| -> Vec<Value> {
+            reads
+                .iter()
+                .flat_map(|read| {
+                    items(&read.payload).iter().map(|item| {
+                        let mut item = item.clone();
+                        item["project"] = json!(read.project);
+                        item["repo"] = json!(read.repo);
+                        item
+                    })
+                })
+                .collect()
+        };
+        let landings = tagged(|payload| &payload.landings);
+        let pulls = tagged(|payload| &payload.pulls);
         let stalls = stalls_path.exists().then(|| {
             parsers::parse_stalls(
                 &read_tail(&stalls_path, super::collector::TAIL_BYTES),
@@ -316,8 +421,10 @@ impl Collector {
                 "fetched_at": iso_or_null(github_meta.as_ref().and_then(|meta| meta.fetched_at)),
                 "age_s": age(github_meta.as_ref().and_then(|meta| meta.fetched_at), now),
                 "error": github_meta.as_ref().map_or_else(|| Some("not fetched yet".to_owned()), |meta| meta.error.clone()),
+                "projects": project_views,
             },
-            "landings": github_payload.landings,
+            "landings": landings,
+            "pulls": pulls,
             "health": {"stalls": stalls, "allocator": allocator_views},
             "fleet": if self.config.fleet_status_command.is_empty() { Value::Null } else { self.fleet_view(&issue_titles, now) },
             "flow": flow,
@@ -589,6 +696,7 @@ impl Collector {
                     .unwrap_or_default(),
             )
         };
+        let remote_memory = lock(&self.remote_memory).clone();
         let local_rows: Vec<[Option<f64>; 8]> = lock(&self.history)
             .iter()
             .filter(|row| row[0].is_some_and(|epoch| epoch >= window_start))
@@ -628,6 +736,10 @@ impl Collector {
                 "load_per_core": local_rows.iter().filter_map(|row| {
                     let (load, cores) = (row[1]?, row[2].filter(|cores| *cores != 0.0)?);
                     Some(json!([row[0], load / cores]))
+                }).collect::<Vec<_>>(),
+                "mem_pct": local_rows.iter().filter_map(|row| {
+                    let (used, total) = (row[3]?, row[4].filter(|total| *total != 0.0)?);
+                    Some(json!([row[0], used / total * 100.0]))
                 }).collect::<Vec<_>>(),
             },
             "sampled_at": iso_or_null(local_meta.as_ref().and_then(|meta| meta.fetched_at)),
@@ -711,6 +823,10 @@ impl Collector {
                         let (load, cores) = (row.load1?, row.nproc.filter(|cores| *cores != 0)?);
                         Some(json!([row.epoch, load / cores as f64]))
                     }).collect::<Vec<_>>(),
+                    "mem_pct": remote_memory.get(&host).into_iter().flatten()
+                        .filter(|[epoch, _, total]| *epoch >= window_start && *total != 0.0)
+                        .map(|[epoch, used, total]| json!([epoch, used / total * 100.0]))
+                        .collect::<Vec<_>>(),
                     "upload": window_rows.iter().filter_map(|row| Some(json!([row.epoch, row.upload_mb_s?]))).collect::<Vec<_>>(),
                     "down": window_rows.iter().filter(|row| row.status == "down").map(|row| row.epoch).collect::<Vec<_>>(),
                 },

@@ -1,0 +1,29 @@
+[
+  {
+    "number": 41,
+    "title": "feat: page the search results",
+    "url": "https://github.com/example/api/issues/41",
+    "updatedAt": "2026-11-26T01:05:00Z",
+    "body": "",
+    "labels": {"nodes": [{"name": "ai"}]},
+    "comments": {"totalCount": 1, "nodes": [{"createdAt": "2026-11-26T01:06:00Z"}]}
+  },
+  {
+    "number": 42,
+    "title": "fix: keep the session token out of the log",
+    "url": "https://github.com/example/api/issues/42",
+    "updatedAt": "2026-11-26T01:10:00Z",
+    "body": "",
+    "labels": {"nodes": [{"name": "ai"}, {"name": "ai:wip"}]},
+    "comments": {"totalCount": 2, "nodes": [{"createdAt": "2026-11-26T01:11:00Z"}]}
+  },
+  {
+    "number": 2464,
+    "title": "docs: name the <api> limits",
+    "url": "https://github.com/example/api/issues/2464",
+    "updatedAt": "2026-11-26T00:50:00Z",
+    "body": "",
+    "labels": {"nodes": [{"name": "ai"}, {"name": "ai:operator"}]},
+    "comments": {"totalCount": 0, "nodes": []}
+  }
+]

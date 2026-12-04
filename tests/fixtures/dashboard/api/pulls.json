@@ -1,0 +1,14 @@
+[
+  {
+    "number": 43,
+    "title": "feat: page the search results",
+    "url": "https://github.com/example/api/pull/43",
+    "headRefName": "harness/41",
+    "isCrossRepository": false,
+    "isDraft": true,
+    "updatedAt": "2026-11-26T09:00:00Z",
+    "reviewDecision": null,
+    "author": {"login": "ci"},
+    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING"}}}]}
+  }
+]

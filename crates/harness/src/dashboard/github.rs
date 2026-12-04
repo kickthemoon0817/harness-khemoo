@@ -50,7 +50,8 @@ query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     pullRequests(first: 50, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
-        number title url headRefName isCrossRepository
+        number title url headRefName isCrossRepository isDraft updatedAt reviewDecision
+        author { login }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
     }
@@ -147,6 +148,14 @@ impl GitHubClient {
         })
     }
 
+    /// A client for another repository through the same `gh` and token.
+    pub fn for_repo(&self, repo: &str) -> Result<Self, String> {
+        let mut client = Self::new(repo, self.token.as_deref(), &self.gh_binary)?;
+        client.timeout = self.timeout;
+        client.secrets.clone_from(&self.secrets);
+        Ok(client)
+    }
+
     /// The text with the token, the environment's GitHub tokens and every secret-looking value
     /// masked.
     pub fn redact(&self, text: &str) -> String {
@@ -236,8 +245,9 @@ impl GitHubClient {
         Ok(states)
     }
 
-    /// The open PRs whose last commit's checks failed or errored, most recently updated first.
-    pub fn fetch_failing_pulls(&self) -> Result<Vec<Value>, GitHubError> {
+    /// The open PRs, most recently updated first, each with its draft and review state and its last
+    /// commit's checks (null when it has none).
+    pub fn fetch_open_pulls(&self) -> Result<Vec<Value>, GitHubError> {
         let data = self.graphql(
             PULLS_QUERY,
             &[("owner", self.owner.clone()), ("name", self.name.clone())],
@@ -248,20 +258,29 @@ impl GitHubClient {
             .ok_or_else(|| shape("repository.pullRequests.nodes"))?;
         Ok(nodes
             .iter()
-            .filter_map(|node| {
-                let state =
-                    node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str()?;
-                matches!(state, "FAILURE" | "ERROR").then(|| {
-                    serde_json::json!({
-                        "number": node["number"],
-                        "title": node["title"],
-                        "url": node["url"],
-                        "head": node["headRefName"].as_str().unwrap_or_default(),
-                        "fork": node["isCrossRepository"].as_bool().unwrap_or(true),
-                        "checks": state,
-                    })
+            .map(|node| {
+                serde_json::json!({
+                    "number": node["number"],
+                    "title": node["title"],
+                    "url": node["url"],
+                    "head": node["headRefName"].as_str().unwrap_or_default(),
+                    "fork": node["isCrossRepository"].as_bool().unwrap_or(true),
+                    "draft": node["isDraft"].as_bool().unwrap_or(false),
+                    "updated_at": node["updatedAt"],
+                    "author": node["author"]["login"],
+                    "review": node["reviewDecision"],
+                    "checks": node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"],
                 })
             })
+            .collect())
+    }
+
+    /// The open PRs whose last commit's checks failed or errored, most recently updated first.
+    pub fn fetch_failing_pulls(&self) -> Result<Vec<Value>, GitHubError> {
+        Ok(self
+            .fetch_open_pulls()?
+            .into_iter()
+            .filter(|pull| matches!(pull["checks"].as_str(), Some("FAILURE" | "ERROR")))
             .collect())
     }
 

@@ -110,6 +110,37 @@ pub(super) fn list(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
+// Each agent's mark, drawn once and referenced by `agent_mark`. Claude's and OpenAI's (Codex) are
+// from Simple Icons (CC0); Antigravity's (agy) is from LobeHub Icons (MIT, Copyright (c) LobeHub).
+const AGENT_MARKS: &str = concat!(
+    r#"<svg class="sprite" aria-hidden="true">"#,
+    r#"<symbol id="mark-claude" viewBox="0 0 24 24"><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>"#,
+    r#"<symbol id="mark-codex" viewBox="0 0 24 24"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></symbol>"#,
+    r#"<symbol id="mark-agy" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></symbol>"#,
+    "</svg>"
+);
+
+// GitHub's mark and its issue, pull request and merged marks, from Primer Octicons (MIT, Copyright
+// (c) GitHub, Inc.), drawn once and referenced by `issue_link` and the GitHub panels' headings.
+const GITHUB_MARKS: &str = concat!(
+    r#"<svg class="sprite" aria-hidden="true">"#,
+    r#"<symbol id="gh-github" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></symbol>"#,
+    r#"<symbol id="gh-issue" viewBox="0 0 16 16"><path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"/></symbol>"#,
+    r#"<symbol id="gh-pull" viewBox="0 0 16 16"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></symbol>"#,
+    r#"<symbol id="gh-merged" viewBox="0 0 16 16"><path d="M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z"/></symbol>"#,
+    "</svg>"
+);
+
+/// The mark of a known agent, to put before its name; nothing for any other.
+pub(super) fn agent_mark(agent: &str) -> &'static str {
+    match agent {
+        "claude" => r##"<svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>"##,
+        "codex" => r##"<svg class="mark" aria-hidden="true"><use href="#mark-codex"/></svg>"##,
+        "agy" => r##"<svg class="mark" aria-hidden="true"><use href="#mark-agy"/></svg>"##,
+        _ => "",
+    }
+}
+
 pub(super) fn pill(level: &str, text: &str) -> String {
     format!(
         r#"<span class="pill {}"><i></i>{}</span>"#,
@@ -118,26 +149,99 @@ pub(super) fn pill(level: &str, text: &str) -> String {
     )
 }
 
+/// Each non-empty part on a line of its own. Callers escape the parts: they are inserted as HTML.
+pub(super) fn lines(parts: impl IntoIterator<Item = String>) -> String {
+    let parts: String = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| format!("<span>{part}</span>"))
+        .collect();
+    format!(r#"<span class="lines">{parts}</span>"#)
+}
+
+/// An issue's or PR's number, linked, after GitHub's mark for it: a PR's URL holds `/pull/`.
 pub(super) fn issue_link(number: &Value, url: &Value) -> String {
+    let kind = if url.as_str().is_some_and(|url| url.contains("/pull/")) {
+        "gh-pull"
+    } else {
+        "gh-issue"
+    };
+    reference(number, url, kind)
+}
+
+/// True when the GitHub panels read more than one project.
+pub(super) fn many_projects(snapshot: &Value) -> bool {
+    list(&snapshot["queue"]["projects"]).len() > 1
+}
+
+/// The attribute a client-side filter shows or hides an issue's or PR's row by.
+pub(super) fn project_attribute(item: &Value) -> String {
+    format!(r#" data-project="{}""#, e(&item["project"]))
+}
+
+/// An issue's or PR's project before its number, while the page reads more than one.
+pub(super) fn project_prefix(item: &Value, many: bool) -> String {
+    if many && truthy(&item["project"]) {
+        format!(r#"<span class="sub">{}</span> "#, e(&item["project"]))
+    } else {
+        String::new()
+    }
+}
+
+/// The repository the GitHub panels read, linked to its page: `OWNER/NAME` on github.com,
+/// `HOST/OWNER/NAME` on that host; any other value as text. Over several projects, how many.
+fn repo_name(snapshot: &Value) -> String {
+    if many_projects(snapshot) {
+        return format!("{} projects", list(&snapshot["queue"]["projects"]).len());
+    }
+    let repo = s(&snapshot["repo"]);
+    let parts: Vec<&str> = repo.split('/').collect();
+    // Only names of these characters reach a link, so the URL needs no escaping.
+    let plain = parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    });
+    let page = match (plain, parts.as_slice()) {
+        (true, [owner, name]) => format!("https://github.com/{owner}/{name}"),
+        (true, [host, owner, name]) => format!("https://{host}/{owner}/{name}"),
+        _ => return escape(repo),
+    };
+    let name = parts[parts.len() - 2..].join("/");
+    format!(r#"<a href="{page}" target="_blank" rel="noopener noreferrer">{name}</a>"#)
+}
+
+/// A merged PR's number, linked, after GitHub's merged mark.
+fn merged_link(number: &Value, url: &Value) -> String {
+    reference(number, url, "gh-merged")
+}
+
+fn reference(number: &Value, url: &Value, kind: &str) -> String {
     if number.is_null() {
         return String::new();
     }
+    let mark = github_mark(kind);
     // Only an https URL becomes a link: a `javascript:` or `data:` one must not run on a click.
     if url.as_str().is_some_and(|url| url.starts_with("https://")) {
         return format!(
-            r#"<a href="{}" target="_blank" rel="noopener noreferrer">#{}</a>"#,
+            r#"{mark}<a href="{}" target="_blank" rel="noopener noreferrer">#{}</a>"#,
             e(url),
             e(number)
         );
     }
-    format!("#{}", e(number))
+    format!("{mark}#{}", e(number))
+}
+
+pub(super) fn github_mark(kind: &str) -> String {
+    format!(r##"<svg class="mark" aria-hidden="true"><use href="#{kind}"/></svg>"##)
 }
 
 fn issue_ref(issue: &Value, holder: &Value) -> String {
     if issue.is_null() {
         e(or(holder, &Value::String(String::new()))).clone()
     } else {
-        format!("#{}", e(issue))
+        format!("{}#{}", github_mark("gh-issue"), e(issue))
     }
 }
 
@@ -266,7 +370,7 @@ fn query_of(access_token: &str) -> String {
 const VIEWS: [(&str, &str, &[&str]); 13] = [
     ("overview", "Overview", &["header", "attention"]),
     ("ticks", "Ticks", &["ticks"]),
-    ("queue", "Queue", &["queue", "landings"]),
+    ("queue", "Queue", &["queue", "pulls", "landings"]),
     ("projects", "Projects", &["projects"]),
     ("seats", "Seats", &["seats"]),
     (
@@ -301,6 +405,7 @@ pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
         ("fleet_devices".to_owned(), fleet_devices_panel(snapshot)),
         ("fleet_sessions".to_owned(), fleet_sessions_panel(snapshot)),
         ("queue".to_owned(), queue_section(snapshot)),
+        ("pulls".to_owned(), pulls_panel(snapshot)),
         ("landings".to_owned(), landings_panel(snapshot)),
         ("stalls".to_owned(), stalls_panel(snapshot)),
         ("allocator".to_owned(), allocator_panel(snapshot)),
@@ -420,8 +525,12 @@ pub fn document(
             r#"<meta name="referrer" content="no-referrer"><link rel="icon" href="data:,">"#,
             "<title>{title}</title>",
             r#"<style>{style}</style><script defer src="/dashboard.js{query}"></script></head>"#,
-            r##"<body data-refresh="{refresh}"><a class="skip" href="#main">Skip to content</a>"##,
-            r#"<div class="shell"><nav class="side" aria-label="Views">{nav}</nav>"#,
+            r##"<body data-refresh="{refresh}">{marks}{github_marks}<a class="skip" href="#main">Skip to content</a>"##,
+            r#"<div class="shell"><nav class="side" aria-label="Views">"#,
+            // Shown by the page script, which keeps the choice; without it the sidebar opens on hover.
+            r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
+            r#"<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">"#,
+            r#"<path class="head" d="M10 3v6l-3 4h10l-3-4V3z"/><path d="M8 3h8M12 13v8"/></svg></button>{nav}</nav>"#,
             r#"<main id="main" tabindex="-1">{views}</main></div></body></html>"#
         ),
         refresh = refresh_s,
@@ -432,6 +541,8 @@ pub fn document(
             title
         }),
         style = STYLE,
+        marks = AGENT_MARKS,
+        github_marks = GITHUB_MARKS,
         nav = slot("nav"),
         views = views,
     )
@@ -448,14 +559,16 @@ fn figure(label: &str, value: &str, detail: &str) -> String {
 /// The top bar: harness state, tick width, work waiting, usage windows and models.
 fn header(snapshot: &Value) -> String {
     let harness = &snapshot["harness"];
-    let state_pill = if truthy(&harness["paused"]) {
-        pill(
-            "paused",
-            &format!("paused: {}", s(&harness["paused_reason"])),
-        )
+    // The page shows only the state; why it is paused stays in the JSON and the logs.
+    let (level, label) = if truthy(&harness["paused"]) {
+        ("paused", "Paused")
     } else {
-        pill("running", "running")
+        ("running", "Running")
     };
+    let state_pill = format!(
+        r#"<span class="pill {} state" tabindex="0" role="img" aria-label="{label}" data-label="{label}"><i></i></span>"#,
+        status_level(level).unwrap_or(level)
+    );
     let allowed = if harness["last_allowed"].is_null() {
         String::new()
     } else {
@@ -489,9 +602,34 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
+    let (pool, agents) = usage_block(&snapshot["usage"]);
+    format!(
+        concat!(
+            r#"<header><div class="masthead">{state}"#,
+            r#"<span class="sub num updated">updated {updated}</span>"#,
+            // Filled and shown by the page script, which converts every UTC clock on the page into
+            // the zone picked here; without the script the page stays in UTC.
+            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
+            r#"<div class="figures">{ticks}{waiting}{pool}</div>{agents}</header>"#
+        ),
+        state = state_pill,
+        ticks = ticks,
+        waiting = waiting,
+        pool = pool,
+        agents = agents,
+        updated = clock(&snapshot["generated_at"], true),
+    )
+}
+
+/// The model priority list, best first, with the entries cooling down and the lane's model.
+pub(super) fn model_order(harness: &Value) -> String {
     let models: Vec<String> = list(&harness["tick_models"])
         .iter()
-        .map(|entry| entry_label(s(entry)))
+        .map(|entry| {
+            let entry = s(entry);
+            let agent = entry.split([':', '@']).next().unwrap_or_default();
+            format!("{}{}", agent_mark(agent), escape(&entry_label(entry)))
+        })
         .collect();
     let cooling: String = list(&harness["cooling_models"])
         .iter()
@@ -516,37 +654,12 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
-    let title = s(&snapshot["title"]);
-    let repo = s(&snapshot["repo"]);
     let models_text = if models.is_empty() {
         "default".to_owned()
     } else {
-        models.join(" > ")
+        models.join(" &gt; ")
     };
-    format!(
-        concat!(
-            r#"<header><div class="masthead"><h1>{title}</h1>{state}"#,
-            r#"<span class="sub">{repo} &middot; <span class="mono">{home}</span></span>"#,
-            r#"<span class="sub num updated">updated {updated}</span></div>"#,
-            r#"<div class="figures">{ticks}{waiting}{usage}</div>"#,
-            r#"<div class="flag sub">models: {models}{cooling}{lane}</div></header>"#
-        ),
-        title = escape(if title.is_empty() {
-            "Harness status"
-        } else {
-            title
-        }),
-        repo = escape(if repo.is_empty() { "no repo" } else { repo }),
-        home = e(&snapshot["harness_home"]),
-        state = state_pill,
-        ticks = ticks,
-        waiting = waiting,
-        usage = usage_block(&snapshot["usage"]),
-        models = escape(&models_text),
-        cooling = cooling,
-        lane = lane,
-        updated = clock(&snapshot["generated_at"], true),
-    )
+    format!(r#"<p class="flag sub"><span>Model order: {models_text}</span>{cooling}{lane}</p>"#)
 }
 
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.
@@ -579,21 +692,32 @@ pub(super) fn freshness_pill(agent: &Value) -> String {
     }
 }
 
-/// Each agent's usage windows as meters marked at their steps, the ticks each allows, and the
-/// pool's cap.
-fn usage_block(usage: &Value) -> String {
+/// The pool's cap as a figure, and each agent's usage windows as meters marked at their steps with
+/// the ticks each allows: one row of figures per agent, its accounts side by side.
+fn usage_block(usage: &Value) -> (String, String) {
     if !truthy(&usage["available"]) {
-        return format!(
+        let unknown = format!(
             r#"<span class="pill warning"><i></i>usage unknown: {}</span>"#,
             e(&usage["error"])
         );
+        return (unknown, String::new());
     }
-    let mut rows = String::new();
+    let mut groups: Vec<(&str, String)> = Vec::new();
     for agent in list(&usage["agents"]) {
+        let kind = s(&agent["agent"]);
+        let at = groups
+            .iter()
+            .position(|(name, _)| *name == kind)
+            .unwrap_or_else(|| {
+                groups.push((kind, String::new()));
+                groups.len() - 1
+            });
+        let rows = &mut groups[at].1;
         let name = match agent["account"].as_str() {
             Some(account) => escape(&format!("{}@{account}", s(&agent["agent"]))),
             None => e(&agent["agent"]),
         };
+        let name = format!("{}{name}", agent_mark(s(&agent["agent"])));
         let mut cooling = if truthy(&agent["cooling"]) {
             format!(" {}", pill("warning", "every entry cooling"))
         } else {
@@ -607,25 +731,24 @@ fn usage_block(usage: &Value) -> String {
         if windows.is_empty() {
             write!(
                 rows,
-                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">cap {} &middot; {}{cooling}</span></div>"#,
-                t(&agent["cap"]),
-                freshness_pill(agent)
+                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">{}</span></div>"#,
+                lines([
+                    format!("cap {}", t(&agent["cap"])),
+                    format!("{}{cooling}", freshness_pill(agent))
+                ])
             )
             .ok();
             continue;
         }
-        for (index, window) in windows.iter().enumerate() {
+        let mut windows: Vec<&Value> = windows.iter().collect();
+        windows.sort_by_key(|window| window["window_minutes"].as_u64().unwrap_or(u64::MAX));
+        let mut uses = String::new();
+        for window in windows {
             let steps: Vec<f64> = list(&window["steps"])
                 .iter()
                 .filter_map(Value::as_f64)
                 .collect();
             let used = window["used_pct"].as_f64().unwrap_or(0.0);
-            let severity = match steps.as_slice() {
-                [_, _, none] if used >= *none => "critical",
-                [_, one, _] if used >= *one => "serious",
-                [half, _, _] if used >= *half => "warning",
-                _ => "",
-            };
             let ticks: String = steps
                 .iter()
                 .map(|step| format!(r#"<span class="tick" style="left:{step:.0}%"></span>"#))
@@ -634,33 +757,38 @@ fn usage_block(usage: &Value) -> String {
             let resets = if window["resets_at"].is_null() {
                 String::new()
             } else {
-                format!(" &middot; resets {}", reset_text(&window["resets_at"]))
+                format!("<span>resets {}</span>", reset_text(&window["resets_at"]))
             };
-            let tail = if index == 0 {
-                format!(" &middot; {}{cooling}", freshness_pill(agent))
-            } else {
-                String::new()
+            let label = match window["window_minutes"].as_u64() {
+                Some(300) => "5-hour".to_owned(),
+                Some(10_080) => "Weekly".to_owned(),
+                _ => s(&window["name"]).replace('_', " "),
             };
             write!(
-                rows,
+                uses,
                 concat!(
-                    r#"<div class="figure"><span class="k">{name} {window}</span><span class="v num">{percent}</span>"#,
-                    r#"<span class="meter" title="steps {steps} %"><b class="{severity}" style="width:{width:.0}%"></b>{ticks}</span>"#,
-                    r#"<span class="note num">cap {cap}{resets}{tail}</span></div>"#
+                    r#"<div><span class="w">{label}</span>"#,
+                    r#"<span class="meter" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
-                name = name,
-                window = e(&window["name"]),
+                label = escape(&label),
                 steps = step_text.join(", "),
-                severity = severity,
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
                 cap = t(&window["cap"]),
                 resets = resets,
-                tail = tail,
             )
             .ok();
         }
+        // An account's windows sit together, shortest first; a plan without a five-hour limit
+        // reports only its weekly window, and only that shows.
+        write!(
+            rows,
+            r#"<div class="figure usage"><span class="k">{name}</span><div class="uses">{uses}</div><span class="note num">{}{cooling}</span></div>"#,
+            freshness_pill(agent)
+        )
+        .ok();
     }
     let pool = pill(
         if usage["pool_cap"].as_u64().is_some_and(|cap| cap > 0) {
@@ -677,36 +805,26 @@ fn usage_block(usage: &Value) -> String {
             text_of(&usage["room"])
         ),
     );
-    format!(r#"{rows}<div class="figure"><span class="k">Pool</span>{pool}</div>"#)
+    let rows = groups
+        .iter()
+        .map(|(_, figures)| format!(r#"<div class="figures">{figures}</div>"#))
+        .collect();
+    (
+        format!(r#"<div class="figure"><span class="k">Pool</span>{pool}</div>"#),
+        rows,
+    )
 }
 
-pub(super) fn meter_row(
-    label: &str,
-    value: &Value,
-    total: &Value,
-    text: &str,
-    severity_at: (f64, f64, f64),
-) -> String {
+pub(super) fn meter_row(label: &str, value: &Value, total: &Value, text: &str) -> String {
     let fraction = match (value.as_f64(), total.as_f64().filter(|total| *total != 0.0)) {
         (Some(value), Some(total)) => Some(value / total),
         _ => None,
     };
     let bar = match fraction {
-        Some(fraction) => {
-            let severity = if fraction >= severity_at.2 {
-                "critical"
-            } else if fraction >= severity_at.1 {
-                "serious"
-            } else if fraction >= severity_at.0 {
-                "warning"
-            } else {
-                ""
-            };
-            format!(
-                r#"<b class="{severity}" style="width:{:.1}%"></b>"#,
-                (fraction * 100.0).clamp(0.0, 100.0)
-            )
-        }
+        Some(fraction) => format!(
+            r#"<b style="width:{:.1}%"></b>"#,
+            (fraction * 100.0).clamp(0.0, 100.0)
+        ),
         None => r#"<b class="none"></b>"#.to_owned(),
     };
     format!(r#"<span class="k">{label}</span><span class="meter">{bar}</span><em>{text}</em>"#)
@@ -753,38 +871,19 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     if truthy(&machine["slot_count"]) {
         facts.push(format!("{} slots", t(&machine["slot_count"])));
     }
-    let load1 = &machine["load1"];
     let nproc = &machine["nproc"];
     let cores = if truthy(nproc) {
         t(nproc)
     } else {
         "?".to_owned()
     };
-    let mut meters = meter_row(
-        "CPU",
-        load1,
-        nproc,
-        &format!("{} / {cores} cores", number(load1, 1)),
-        (0.85, 1.0, 1.5),
-    );
-    meters.push_str(&meter_row(
-        "Mem",
-        &machine["mem_used_mb"],
-        &machine["mem_total_mb"],
-        &format!(
-            "{} / {} GB",
-            gb(&machine["mem_used_mb"]),
-            gb(&machine["mem_total_mb"])
-        ),
-        (0.85, 0.92, 0.97),
-    ));
+    let mut meters = String::new();
     if has_device {
         meters.push_str(&meter_row(
             "Device",
             &gpu["util_pct"],
             &Value::from(100.0),
             &percent(&gpu["util_pct"]),
-            (2.0, 2.0, 2.0),
         ));
         meters.push_str(&meter_row(
             "Dev mem",
@@ -795,9 +894,13 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
                 gb(&gpu["mem_used_mb"]),
                 gb(&gpu["mem_total_mb"])
             ),
-            (0.85, 0.93, 0.98),
         ));
     }
+    let meters = if meters.is_empty() {
+        meters
+    } else {
+        format!(r#"<div class="meters">{meters}</div>"#)
+    };
     let link = if machine["kind"] == "remote" {
         let upload = if truthy(&machine["upload_timed_out"]) {
             "timeout".to_owned()
@@ -817,7 +920,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     // Time passing by less than one chart pixel need not shift every SVG coordinate.
     let pixel_s = (hours * 3600.0 / SPARK_WIDTH).max(1.0);
     let mut right_edge = now - now.rem_euclid(pixel_s);
-    for series in ["gpu_util", "load_per_core"] {
+    for series in ["gpu_util", "load_per_core", "mem_pct"] {
         if let Some(last) = list(&history[series]).last() {
             right_edge = right_edge.max(last[0].as_f64().unwrap_or(0.0));
         }
@@ -842,11 +945,12 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
             None,
             "%",
             &down,
+            gpu["util_pct"].as_f64(),
         ));
     }
     sparks.push_str(&spark_row(
-        "Load / core",
-        &window_text,
+        "CPU",
+        &format!("{cores} cores<br>{window_text}"),
         &points(&history["load_per_core"]),
         right_edge,
         hours,
@@ -854,6 +958,19 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         Some(1.0),
         "",
         &down,
+        ratio(&machine["load1"], &machine["nproc"]),
+    ));
+    sparks.push_str(&spark_row(
+        "Memory",
+        &format!("{} GB<br>{window_text}", gb(&machine["mem_total_mb"])),
+        &points(&history["mem_pct"]),
+        right_edge,
+        hours,
+        Some(100.0),
+        None,
+        "%",
+        &down,
+        ratio(&machine["mem_used_mb"], &machine["mem_total_mb"]).map(|share| share * 100.0),
     ));
     let mut slot_chips: String = list(&machine["slots"])
         .iter()
@@ -946,7 +1063,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     let facts = if facts.is_empty() {
         "&nbsp;".to_owned()
     } else {
-        facts.join(" &middot; ")
+        lines(facts)
     };
     let slots = if slot_chips.is_empty() {
         String::new()
@@ -956,7 +1073,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><div class="card-head"><b title="{name}">{name}</b><span class="pills">{pills}</span></div>"#,
-            r#"<div class="note">{facts}</div><div class="meters">{meters}</div>{link}{sparks}{slots}"#,
+            r#"<div class="note">{facts}</div>{meters}{link}{sparks}{slots}"#,
             r#"<ul class="list">{details}</ul>{error}{sampled}</article>"#
         ),
         name = e(&machine["name"]),
@@ -979,7 +1096,14 @@ fn points(series: &Value) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// One labelled sparkline with its current value and peak.
+/// `part` over `whole`; none when either is missing or the whole is zero.
+fn ratio(part: &Value, whole: &Value) -> Option<f64> {
+    Some(part.as_f64()? / whole.as_f64().filter(|whole| *whole != 0.0)?)
+}
+
+/// One labelled sparkline with its current value and peak; with no points, the probe's
+/// `reading` stands as the current value, so a host whose history has not built up yet still
+/// shows one.
 #[allow(clippy::too_many_arguments)]
 fn spark_row(
     label: &str,
@@ -991,20 +1115,22 @@ fn spark_row(
     reference: Option<f64>,
     unit: &str,
     down: &[f64],
+    reading: Option<f64>,
 ) -> String {
     let decimals = if unit.is_empty() { 2 } else { 0 };
-    let current = points.last().map_or_else(
-        || "-".to_owned(),
-        |(_, value)| format!("{}{unit}", number_of(*value, decimals)),
-    );
-    let peak = points
-        .iter()
+    let current = points
+        .last()
         .map(|(_, value)| *value)
-        .reduce(f64::max)
+        .or(reading)
         .map_or_else(
-            || "no data".to_owned(),
-            |peak| format!("peak {}{unit}", number_of(peak, decimals)),
+            || "-".to_owned(),
+            |value| format!("{}{unit}", number_of(value, decimals)),
         );
+    let peak = match points.iter().map(|(_, value)| *value).reduce(f64::max) {
+        Some(peak) => format!("peak {}{unit}", number_of(peak, decimals)),
+        None if reading.is_some() => "no history yet".to_owned(),
+        None => "no data".to_owned(),
+    };
     let svg = sparkline(points, now, hours, fixed_max, reference, unit, down);
     format!(
         r#"<div class="spark"><span class="k">{label}<br>{window_text}</span>{svg}<span class="v"><b>{current}</b><br>{peak}</span></div>"#
@@ -1226,8 +1352,9 @@ fn ticks_panel(snapshot: &Value) -> String {
         };
         write!(
             rows,
-            r#"<tr><td>{issue_cell}</td><td>{}</td><td>{slot}</td><td>{}</td>{leases}<td>{doing_cell}</td><td class="sub"><span class="mono">{}</span> <span class="chip">{source}</span></td></tr>"#,
-            pill(kind_level, &model_text),
+            r#"<tr><td>{issue_cell}</td><td><span class="pill {kind_level}"><i></i><span>{}{}</span></span></td><td>{slot}</td><td>{}</td>{leases}<td>{doing_cell}</td><td class="sub"><span class="mono">{}</span> <span class="chip">{source}</span></td></tr>"#,
+            agent_mark(s(&tick["agent"])),
+            escape(&model_text),
             duration(&tick["age_s"]),
             t(&tick["pid"])
         )
@@ -1480,9 +1607,14 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             (
                 pill("good", "reachable"),
                 format!(
-                    r#"<td class="num">{} &middot; load {} / {cpus}</td><td class="num">{} / {} GB</td><td>{gpus}</td><td>{adapters}</td>"#,
-                    percent(&device["cpu_percent"]),
-                    number(load.first().unwrap_or(&Value::Null), 2),
+                    r#"<td class="num">{}</td><td class="num">{} / {} GB</td><td>{gpus}</td><td>{adapters}</td>"#,
+                    lines([
+                        percent(&device["cpu_percent"]),
+                        format!(
+                            "load {} / {cpus}",
+                            number(load.first().unwrap_or(&Value::Null), 2)
+                        )
+                    ]),
                     bytes_gb(&device["mem_used_bytes"]),
                     bytes_gb(&device["mem_total_bytes"])
                 ),
@@ -1503,7 +1635,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             rows,
             r#"<tr><td title="{0}"><b>{0}</b><div class="note">{1}</div></td><td>{2}</td><td>{state}</td>{reading}</tr>"#,
             e(&device["name"]),
-            host.join(" &middot; "),
+            lines(host),
             e(&device["transport"])
         )
         .ok();
@@ -1581,7 +1713,7 @@ fn fleet_sessions_panel(snapshot: &Value) -> String {
             ),
             dim = if running { "" } else { "dim" },
             device = e(&session["device"]),
-            adapter = e(&session["adapter"]),
+            adapter = format!("{}{}", agent_mark(s(&session["adapter"])), e(&session["adapter"])),
             model = model,
             id = e(&session["id"]),
             origin = e(&session["origin"]),
@@ -1666,9 +1798,8 @@ fn records_panel(snapshot: &Value) -> String {
                 .map(|(seconds, span)| (seconds / span * 100.0).clamp(0.0, 100.0))
         };
         let held = share("held_s");
-        let used = share("used_s").map_or_else(String::new, |used| {
-            format!(" &middot; card in use {used:.0} %")
-        });
+        let used =
+            share("used_s").map_or_else(String::new, |used| format!("card in use {used:.0} %"));
         let of = span.map_or_else(String::new, |span| {
             let hours = span / 3600.0;
             if hours.fract() == 0.0 {
@@ -1680,16 +1811,17 @@ fn records_panel(snapshot: &Value) -> String {
         // A device that started inside the window covers less of it than the share implies.
         let short = match (window, sampled) {
             (Some(window), Some(sampled)) if sampled < window => {
-                format!(" &middot; {} sampled", duration(&Value::from(sampled)))
+                format!("{} sampled", duration(&Value::from(sampled)))
             }
             _ => String::new(),
         };
         figures.push_str(&figure(
-            &format!("{} &middot; {}", e(&resource["device"]), e(&resource["resource"])),
+            &lines([e(&resource["device"]), e(&resource["resource"])]),
             &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0} %")),
             &format!(
-                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">slot held{of}{used}{short}</span>"#,
-                held.unwrap_or(0.0)
+                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
+                held.unwrap_or(0.0),
+                lines([format!("slot held{of}"), used, short])
             ),
         ));
     }
@@ -1727,7 +1859,6 @@ fn records_panel(snapshot: &Value) -> String {
                 &busy,
                 &Value::from(most),
                 &duration(&busy),
-                (f64::INFINITY, f64::INFINITY, f64::INFINITY),
             )
         })
         .collect();
@@ -1832,31 +1963,40 @@ fn records_today(day: &Value) -> String {
 fn queue_section(snapshot: &Value) -> String {
     let queue = &snapshot["queue"];
     let groups = &queue["groups"];
-    let labels = &snapshot["harness"]["labels"];
+    let many = many_projects(snapshot);
+    // Each issue's chips leave out its own project's structural labels.
+    let row = |issue: &Value| {
+        let labels = list(&queue["projects"])
+            .iter()
+            .find(|project| project["project"] == issue["project"])
+            .map_or(&snapshot["harness"]["labels"], |project| &project["labels"]);
+        issue_row(issue, labels, many)
+    };
     let mut panels: Vec<(&str, String)> = Vec::new();
     for (name, title) in QUEUE_TITLES {
         let issues = list(&groups[name]);
-        let mut rows: String = issues
-            .iter()
-            .map(|issue| issue_row(issue, labels))
-            .collect();
+        let mut rows: String = issues.iter().map(&row).collect();
         if rows.is_empty() {
             r#"<tr><td class="empty" colspan="2">none</td></tr>"#.clone_into(&mut rows);
         }
-        let mut extra = String::new();
+        let mut sub = issues.len().to_string();
         if name == "claimable" {
-            extra = claimable_counts(queue, s(&snapshot["harness"]["queue_label"]));
+            sub = claimable_counts(
+                queue,
+                s(&snapshot["harness"]["queue_label"]),
+                issues.len(),
+                many,
+            );
             let held = list(&groups["held"]);
             if !held.is_empty() {
                 write!(rows, r#"<tr><td colspan="2" class="note"><b>held back by the first-before-low gate: {}</b></td></tr>"#, held.len()).ok();
-                rows.extend(held.iter().map(|issue| issue_row(issue, labels)));
+                rows.extend(held.iter().map(&row));
             }
         }
         panels.push((
             name,
             format!(
-                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{}{extra}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
-                issues.len()
+                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{sub}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#
             ),
         ));
     }
@@ -1877,8 +2017,37 @@ fn queue_section(snapshot: &Value) -> String {
     } else {
         "issues not read yet".to_owned()
     };
+    // Another project's failing read keeps its last rows, or none, with nothing else to say so.
+    let failing = list(&queue["projects"])
+        .iter()
+        .filter(|project| !truthy(&project["own"]) && truthy(&project["error"]))
+        .map(|project| {
+            let read = if truthy(&project["fetched_at"]) {
+                format!("issues read {}", sample_time(&project["fetched_at"]))
+            } else {
+                "issues not read yet".to_owned()
+            };
+            format!(
+                r#"<span class="err">{}: GitHub: {}; {read}</span>"#,
+                e(or(&project["project"], &project["repo"])),
+                e(&project["error"])
+            )
+        });
+    let github = github_mark("gh-github");
+    let repo = repo_name(snapshot);
+    // Filled and shown by the page script from the projects the rows name.
+    let filter = if many {
+        r#"<nav class="filter" data-keep aria-label="Project" hidden></nav>"#
+    } else {
+        ""
+    };
     format!(
-        r#"<section><div class="note lede">Issue queue &middot; {age}</div>{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        r#"<section><div class="note lede">{}</div>{filter}{status}<div class="grid queue">{}<div class="stack">{}{}</div>{}{}</div></section>"#,
+        lines(
+            [format!("{github}Issue queue {repo}"), age]
+                .into_iter()
+                .chain(failing)
+        ),
         panel("running"),
         panel("claimable"),
         panel("signoff"),
@@ -1890,14 +2059,21 @@ fn queue_section(snapshot: &Value) -> String {
 /// The queue count's and the allocator's counts beside the dashboard's own, each marked
 /// unverified when the dashboard's own GitHub read was failing as it was taken: the queue count
 /// prints 1 when its own read fails.
-fn claimable_counts(queue: &Value, queue_label: &str) -> String {
+/// The claimable count heads the panel; with several projects it covers them all, while the queue
+/// count and the allocator's figure that follow are its own project's.
+fn claimable_counts(queue: &Value, queue_label: &str, count: usize, many: bool) -> String {
     let unverified = pill("warning", "unverified");
-    let mut text = format!(" from this read ({})", escape(queue_label));
+    let scope = if many { " across all projects" } else { "" };
+    let mut parts = vec![format!(
+        "{count} from this read{scope} ({})",
+        escape(queue_label)
+    )];
+
     let claimable = &queue["claimable_sh"];
     if !claimable["value"].is_null() {
-        write!(
-            text,
-            " &middot; queue count {}, {}{}",
+        parts.push(format!(
+            "{}queue count {}, {}{}",
+            if many { "own project's " } else { "" },
             t(&claimable["value"]),
             sample_time(&claimable["fetched_at"]),
             if truthy(&claimable["unverified"]) {
@@ -1905,21 +2081,17 @@ fn claimable_counts(queue: &Value, queue_label: &str) -> String {
             } else {
                 String::new()
             }
-        )
-        .ok();
+        ));
     } else if truthy(&claimable["error"]) {
-        write!(
-            text,
-            r#" &middot; <span class="err">queue count: {}</span>"#,
+        parts.push(format!(
+            r#"<span class="err">queue count: {}</span>"#,
             e(&claimable["error"])
-        )
-        .ok();
+        ));
     }
     let allocator = &queue["allocator_claimable"];
     if truthy(allocator) {
-        write!(
-            text,
-            " &middot; allocator {} at {}{}",
+        parts.push(format!(
+            "allocator {} at {}{}",
             e(&allocator["value"]),
             clock(&allocator["at"], false),
             if truthy(&allocator["unverified"]) {
@@ -1927,15 +2099,14 @@ fn claimable_counts(queue: &Value, queue_label: &str) -> String {
             } else {
                 String::new()
             }
-        )
-        .ok();
+        ));
     }
-    text
+    lines(parts)
 }
 
 /// One issue: number and title, then its labels other than the queue's own and why it is in its
 /// group, then the age of its last comment.
-fn issue_row(issue: &Value, labels: &Value) -> String {
+fn issue_row(issue: &Value, labels: &Value, many: bool) -> String {
     let all_label = labels["all_issues"].as_str().unwrap_or("ai");
     let structural: Vec<&str> = ["all_issues", "queue", "wip", "operator", "signoff"]
         .iter()
@@ -1966,7 +2137,9 @@ fn issue_row(issue: &Value, labels: &Value) -> String {
     let last_comment = or(&issue["last_comment_at"], &issue["updated_at"]);
     let title = e(&issue["title"]);
     format!(
-        r#"<tr><td title="{title}">{} {title}<div class="note">{flags}{}</div></td><td class="sub" title="last comment {}">{}</td></tr>"#,
+        r#"<tr{}><td title="{title}">{}{} {title}<div class="note">{flags}{}</div></td><td class="sub" title="last comment {}">{}</td></tr>"#,
+        project_attribute(issue),
+        project_prefix(issue, many),
         issue_link(&issue["number"], &issue["url"]),
         e(&issue["reason"]),
         e(last_comment),
@@ -1977,15 +2150,18 @@ fn issue_row(issue: &Value, labels: &Value) -> String {
 /// The PRs merged in the last 24 hours.
 fn landings_panel(snapshot: &Value) -> String {
     let landings = list(&snapshot["landings"]);
+    let many = many_projects(snapshot);
     let mut rows: String = landings
         .iter()
         .map(|pull| {
             format!(
-                r#"<tr><td title="{0}">{1} {0}</td><td><span class="chip">{2}</span></td><td class="sub">{3}</td></tr>"#,
+                r#"<tr{4}><td title="{0}">{5}{1} {0}</td><td><span class="chip">{2}</span></td><td class="sub">{3}</td></tr>"#,
                 e(&pull["title"]),
-                issue_link(&pull["number"], &pull["url"]),
+                merged_link(&pull["number"], &pull["url"]),
                 e(&pull["baseRefName"]),
-                sample_time(&pull["mergedAt"])
+                sample_time(&pull["mergedAt"]),
+                project_attribute(pull),
+                project_prefix(pull, many)
             )
         })
         .collect();
@@ -1993,8 +2169,65 @@ fn landings_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">none in the last 24 h</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="landings-h">Landings <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{}</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        github_mark("gh-github"),
+        repo_name(snapshot),
         landings.len()
+    )
+}
+
+/// The open PRs, most recently updated first: draft or review state, the last commit's checks and
+/// when each last changed.
+fn pulls_panel(snapshot: &Value) -> String {
+    let pulls = list(&snapshot["pulls"]);
+    let many = many_projects(snapshot);
+    let mut rows: String = pulls
+        .iter()
+        .map(|pull| {
+            let review = if truthy(&pull["draft"]) {
+                pill("idle", "draft")
+            } else {
+                match s(&pull["review"]) {
+                    "APPROVED" => pill("good", "approved"),
+                    "CHANGES_REQUESTED" => pill("serious", "changes requested"),
+                    "REVIEW_REQUIRED" => pill("idle", "review required"),
+                    _ => r#"<span class="sub">-</span>"#.to_owned(),
+                }
+            };
+            let checks = match s(&pull["checks"]) {
+                "SUCCESS" => pill("good", "passing"),
+                "FAILURE" | "ERROR" => pill("critical", "failing"),
+                "PENDING" | "EXPECTED" => pill("info", "running"),
+                _ => r#"<span class="sub">-</span>"#.to_owned(),
+            };
+            let fork = if pull["fork"] == false {
+                ""
+            } else {
+                r#" <span class="chip">fork</span>"#
+            };
+            format!(
+                r#"<tr{3}><td title="{0}">{4}{1} {0}{fork}</td><td>{review}</td><td>{checks}</td><td class="sub">{2}</td></tr>"#,
+                e(&pull["title"]),
+                issue_link(&pull["number"], &pull["url"]),
+                sample_time(&pull["updated_at"]),
+                project_attribute(pull),
+                project_prefix(pull, many)
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        r#"<tr><td class="empty">no open pull request</td></tr>"#.clone_into(&mut rows);
+    }
+    format!(
+        concat!(
+            r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{}</span> <span class="sub">{} open</span></h2>"#,
+            r#"<div class="scroll" role="region" aria-labelledby="pulls-h"><table>"#,
+            r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
+        ),
+        github_mark("gh-github"),
+        repo_name(snapshot),
+        pulls.len(),
+        rows = rows
     )
 }
 
@@ -2116,6 +2349,17 @@ fn supervisor_panel(snapshot: &Value) -> String {
     )
 }
 
+/// When an account's sign-in ends, warning under 3 days and critical once it has; none when that is
+/// not known.
+pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
+    let ends = clock(&account["sign_in"]["expires_at"], false);
+    Some(match account["sign_in_days_left"].as_i64()? {
+        days if days < 0 => pill("critical", &format!("ended {ends}")),
+        days if days < 3 => pill("warning", &format!("ends {ends}, under 3 days")),
+        _ => format!(r#"<span class="sub">ends {}</span>"#, escape(&ends)),
+    })
+}
+
 /// Each account folder: its sign-in as last checked, when that ends, with a warning under 3 days,
 /// and the ticks its usage allows.
 fn accounts_panel(snapshot: &Value) -> String {
@@ -2134,19 +2378,15 @@ fn accounts_panel(snapshot: &Value) -> String {
                 "unknown" => pill("idle", "unknown"),
                 _ => pill("idle", "not checked yet"),
             };
-            let ends = clock(&sign_in["expires_at"], false);
-            let ends = match account["sign_in_days_left"].as_i64() {
-                Some(days) if days < 0 => pill("critical", &format!("ended {ends}")),
-                Some(days) if days < 3 => pill("warning", &format!("ends {ends}, under 3 days")),
-                Some(_) => format!(r#"<span class="sub">ends {}</span>"#, escape(&ends)),
-                None => r#"<span class="sub">-</span>"#.to_owned(),
-            };
+            let ends = sign_in_ends(account)
+                .unwrap_or_else(|| r#"<span class="sub">-</span>"#.to_owned());
             let key = match account["account"].as_str() {
                 Some(name) => format!("{}@{name}", s(&account["agent"])),
                 None => s(&account["agent"]).to_owned(),
             };
             format!(
-                r#"<tr><td>{}</td><td>{state}</td><td>{ends}</td><td class="num">cap {}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{}{}</td><td>{state}</td><td>{ends}</td><td class="num">cap {}</td><td>{}</td></tr>"#,
+                agent_mark(s(&account["agent"])),
                 escape(&key),
                 t(&account["cap"]),
                 freshness_pill(account)
@@ -2239,6 +2479,23 @@ fn allocator_panel(snapshot: &Value) -> String {
     )
 }
 
+/// A line from a device's anchor down to `track`, across to `gutter`, down to `middle` and into a
+/// card's side at `end`, its corners rounded.
+fn elbow_path(x: f64, y: f64, track: f64, gutter: f64, middle: f64, end: f64) -> String {
+    let across = if gutter < x { -1.0 } else { 1.0 };
+    let turn = 6.0_f64.min((gutter - x).abs() / 2.0);
+    let drop = 6.0_f64.min((middle - track) / 2.0).max(0.0);
+    format!(
+        "M{x:.1},{y:.1} V{:.1} Q{x:.1},{track:.1} {:.1},{track:.1} H{:.1} Q{gutter:.1},{track:.1} {gutter:.1},{:.1} V{:.1} Q{gutter:.1},{middle:.1} {:.1},{middle:.1} H{end:.1}",
+        track - turn,
+        x + across * turn,
+        gutter - across * turn,
+        track + turn,
+        middle - drop,
+        gutter + drop,
+    )
+}
+
 /// The flow diagram: devices on top, issue cards in state columns under them, a line from each
 /// card to each device lane it holds (solid) or waits for (dashed), and the newest transitions
 /// under it. A card that moved since the last diagram starts where it was and slides to its
@@ -2259,8 +2516,15 @@ fn flow_section(snapshot: &Value) -> String {
         .filter(|card| truthy(&card["moved"]))
         .map(|card| &card["issue"])
         .collect();
+    // Each edge runs at right angles: down from its device to a track of its own in the band above
+    // the column titles, along it to the gutter left of its card's column, down that gutter and into
+    // the card's side, so no line crosses a card, a title or another line's track.
+    let titles_y = list(&flow["columns"])
+        .first()
+        .and_then(|column| column["y"].as_f64())
+        .unwrap_or(0.0);
     let mut paths = String::new();
-    for edge in list(&flow["edges"]) {
+    for (index, edge) in list(&flow["edges"]).iter().enumerate() {
         let coordinate = |key: &str| edge[key].as_f64().unwrap_or(0.0);
         let (x1, y1, x2, y2) = (
             coordinate("x1"),
@@ -2268,7 +2532,17 @@ fn flow_section(snapshot: &Value) -> String {
             coordinate("x2"),
             coordinate("y2"),
         );
-        let bend = ((y1 - y2) / 2.0).max(40.0);
+        let card = list(&flow["cards"])
+            .iter()
+            .find(|card| card["issue"] == edge["issue"]);
+        let (card_x, card_middle) = card.map_or((x1, y1), |card| {
+            let number = |key: &str| card[key].as_f64().unwrap_or(0.0);
+            (number("x"), number("y") + number("h") / 2.0)
+        });
+        let tracks = ((titles_y - y2 - 20.0) / 8.0).floor().max(1.0);
+        #[allow(clippy::cast_precision_loss)]
+        let track = y2 + 10.0 + (index as f64 % tracks) * 8.0;
+        let path = elbow_path(x2, y2, track, card_x - 4.0, card_middle, card_x);
         let state = if moved.contains(&&edge["issue"]) {
             "late"
         } else if truthy(&edge["fresh"]) {
@@ -2282,9 +2556,7 @@ fn flow_section(snapshot: &Value) -> String {
             .collect();
         write!(
             paths,
-            r#"<path class="fedge {lane} {kind} {state}" data-key="edge-{key}" d="M{x1:.0},{y1:.0} C{x1:.0},{:.0} {x2:.0},{:.0} {x2:.0},{y2:.0}"><title>#{issue} {kind} the {lane} lane of {device}</title></path>"#,
-            y1 - bend,
-            y2 + bend,
+            r#"<path class="fedge {lane} {kind} {state}" data-key="edge-{key}" d="{path}"><title>#{issue} {kind} the {lane} lane of {device}</title></path>"#,
             lane = e(&edge["lane"]),
             kind = e(&edge["kind"]),
             key = escape(&edge_key.join("|")),
@@ -2317,7 +2589,12 @@ fn flow_section(snapshot: &Value) -> String {
             ));
         }
     }
-    parts.extend(list(&flow["cards"]).iter().map(flow_card));
+    let many = many_projects(snapshot);
+    parts.extend(
+        list(&flow["cards"])
+            .iter()
+            .map(|card| flow_card(card, many)),
+    );
     let mut legend = r#"<div class="flow-legend">"#.to_owned();
     for lane in list(&flow["lanes"]).iter().map(s) {
         let lane_name = if lane == "device" {
@@ -2393,9 +2670,10 @@ fn flow_device(device: &Value) -> String {
     } else {
         "?".to_owned()
     };
-    let mut load = format!("{} / {cores} cores", number(&device["load1"], 1));
+    let load = format!("{} / {cores} cores", number(&device["load1"], 1));
     let probed = !util.is_null() || truthy(&device["gpu_name"]);
     let mut usage = String::new();
+    let mut memory = String::new();
     if probed {
         let width = util.as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
         let name = if truthy(&device["gpu_name"]) {
@@ -2408,13 +2686,11 @@ fn flow_device(device: &Value) -> String {
             percent(util)
         );
         if !device["gpu_mem_total_mb"].is_null() {
-            write!(
-                load,
-                " &middot; device memory {} / {} GB",
+            memory = format!(
+                r#"<div class="sub num">device memory {} / {} GB</div>"#,
                 gb(&device["gpu_mem_used_mb"]),
                 gb(&device["gpu_mem_total_mb"])
-            )
-            .ok();
+            );
         }
     }
     let device_width = device["w"].as_f64().unwrap_or(0.0);
@@ -2449,7 +2725,7 @@ fn flow_device(device: &Value) -> String {
         concat!(
             r#"<div class="fdev{flagged}" data-key="device-{key}" style="left:{x}px;top:{y}px;width:{w}px;height:{h}px">"#,
             r#"<div class="top"><span><b>{tag}</b> <span class="sub">{name}</span></span><span class="pills">{flag}{status}</span></div>"#,
-            r#"{usage}<div class="sub num">load {load}</div>{holders}{compile}<div class="anchors">{anchors}</div></div>"#
+            r#"{usage}<div class="sub num">load {load}</div>{memory}{holders}{compile}<div class="anchors">{anchors}</div></div>"#
         ),
         flagged = if flagged { " flagged" } else { "" },
         key = e(&device["key"]),
@@ -2463,6 +2739,7 @@ fn flow_device(device: &Value) -> String {
         status = status,
         usage = usage,
         load = load,
+        memory = memory,
         holders = holders,
         compile = compile_line,
         anchors = anchors,
@@ -2470,7 +2747,7 @@ fn flow_device(device: &Value) -> String {
 }
 
 /// One issue card at its place; a moved card starts at its old place, a new one fades in.
-fn flow_card(card: &Value) -> String {
+fn flow_card(card: &Value, many: bool) -> String {
     let mut classes = format!("fcard {}", e(&card["column"]));
     let mut motion = String::new();
     if truthy(&card["moved"]) && !card["from_x"].is_null() {
@@ -2498,11 +2775,13 @@ fn flow_card(card: &Value) -> String {
     );
     format!(
         concat!(
-            r#"<div class="{classes}" data-key="issue-{issue}" style="left:{x}px;top:{y}px;width:{w}px;height:{h}px{motion}" title="{hover}">"#,
-            r#"<div class="l1">{link}{chips}</div><div class="l2">{detail}</div><div class="l3">{title}</div></div>"#
+            r#"<div class="{classes}" data-key="issue-{issue}"{project} style="left:{x}px;top:{y}px;width:{w}px;height:{h}px{motion}" title="{hover}">"#,
+            r#"<div class="l1">{prefix}{link}{chips}</div><div class="l2">{detail}</div><div class="l3">{title}</div></div>"#
         ),
         classes = classes,
         issue = card["issue"].as_i64().unwrap_or(0),
+        project = project_attribute(card),
+        prefix = project_prefix(card, many),
         x = t(&card["x"]),
         y = t(&card["y"]),
         w = t(&card["w"]),
@@ -2582,6 +2861,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cpu_and_memory_are_graphs_without_bars() {
+        let snapshot = json!({"generated_epoch": 7200, "machines": [{
+            "key": "local", "name": "box", "kind": "local", "status": "ok", "slots": [],
+            "nproc": 8, "mem_total_mb": 32768,
+            "history": {"load_per_core": [[3600, 0.5], [7200, 0.25]], "mem_pct": [[3600, 40.0], [7200, 62.5]]},
+        }]});
+        let page = render(&snapshot, 30, "");
+        assert!(page.contains(r#"<span class="k">CPU<br>8 cores<br>"#));
+        assert!(page.contains(r#"<span class="k">Memory<br>32.0 GB<br>"#));
+        assert!(page.contains("<b>0.25</b><br>peak 0.50"));
+        assert!(page.contains("<b>62%</b><br>peak 62%"));
+        assert!(!page.contains(r#"<div class="meters">"#));
+    }
+
+    #[test]
     fn containers_fold_into_a_details_list() {
         let snapshot = json!({"generated_epoch": 0, "machines": [{
             "key": "local", "name": "box", "kind": "local", "status": "ok", "history": {}, "slots": [],
@@ -2617,14 +2911,86 @@ mod tests {
         }
         assert!(!page.contains("javascript:"));
         assert!(page.contains("#7 "));
+        let issue = github_mark("gh-issue");
         assert_eq!(
             issue_link(&json!(1), &json!("https://example.com/i/1")),
-            r#"<a href="https://example.com/i/1" target="_blank" rel="noopener noreferrer">#1</a>"#
+            format!(
+                r#"{issue}<a href="https://example.com/i/1" target="_blank" rel="noopener noreferrer">#1</a>"#
+            )
         );
         assert_eq!(
             issue_link(&json!(1), &json!("http://example.com/i/1")),
-            "#1"
+            format!("{issue}#1")
         );
+        assert!(
+            issue_link(&json!(2), &json!("https://example.com/o/r/pull/2"))
+                .starts_with(&github_mark("gh-pull"))
+        );
+        assert!(
+            merged_link(&json!(3), &json!("https://example.com/o/r/pull/3"))
+                .starts_with(&github_mark("gh-merged"))
+        );
+        let repo = |name: &str| repo_name(&json!({"repo": name}));
+        assert!(repo("o/r").contains(r#"href="https://github.com/o/r""#));
+        assert!(
+            repo("git.example.com/o/r").contains(r#"href="https://git.example.com/o/r" target="_blank" rel="noopener noreferrer">o/r</a>"#)
+        );
+        assert_eq!(repo("o/<b>"), "o/&lt;b&gt;");
+        assert_eq!(repo(""), "");
+    }
+
+    #[test]
+    fn the_queue_lede_names_each_other_projects_failing_read_and_its_age() {
+        let snapshot = json!({"generated_epoch": 0, "queue": {"error": "own read failed",
+            "fetched_at": "2026-11-29T10:00:00Z", "projects": [
+            {"project": "api", "repo": "o/api", "own": true, "error": "own read failed"},
+            {"project": "web", "repo": "o/web", "own": false, "error": "<b>rate limited</b>",
+             "fetched_at": "2026-11-29T09:00:00Z"},
+            {"project": null, "repo": "o/<i>", "own": false, "error": "GH_REPO is empty",
+             "fetched_at": null},
+            {"project": "ok", "repo": "o/ok", "own": false, "error": null,
+             "fetched_at": "2026-11-29T10:00:00Z"}]}});
+        let (_, section) = sections(&snapshot, "")
+            .into_iter()
+            .find(|(name, _)| name == "queue")
+            .expect("a queue section");
+        let lede = section
+            .split(r#"<div class="note lede">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</div>").next())
+            .expect("a lede");
+        let web = format!(
+            r#"<span><span class="err">web: GitHub: &lt;b&gt;rate limited&lt;/b&gt;; issues read {}</span></span>"#,
+            sample_time(&json!("2026-11-29T09:00:00Z"))
+        );
+        assert!(lede.contains(&web), "{lede}");
+        assert!(
+            lede.contains(r#"<span class="err">o/&lt;i&gt;: GitHub: GH_REPO is empty; issues not read yet</span>"#),
+            "{lede}"
+        );
+        assert!(
+            !lede.contains("own read failed"),
+            "its own error has a line of its own"
+        );
+        assert!(!lede.contains("ok: GitHub"), "{lede}");
+        assert!(section.contains(r#"<div class="err">GitHub: own read failed</div>"#));
+    }
+
+    #[test]
+    fn a_machine_with_no_history_yet_shows_its_probes_reading() {
+        let snapshot = json!({"generated_epoch": 0, "machines": [{"key": "ci@b", "name": "ci@b",
+            "kind": "remote", "load1": 4.0, "nproc": 16, "mem_used_mb": 8192.0,
+            "mem_total_mb": 32768.0, "history": {"load_per_core": [], "mem_pct": []}}]});
+        let page = render(&snapshot, 30, "");
+        assert!(
+            page.contains(r#"<span class="v"><b>0.25</b><br>no history yet</span>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<span class="v"><b>25%</b><br>no history yet</span>"#),
+            "{page}"
+        );
+        assert!(!page.contains("no data"), "{page}");
     }
 
     fn records_snapshot(device: &str, resource: &str, used_s: &Value) -> Value {
@@ -2662,18 +3028,18 @@ mod tests {
         let snapshot = records_snapshot("dev-a", "gpu0", &json!(9720));
         let panel = records_section(&snapshot).expect("a records section");
         for text in [
-            r#"<span class="k">dev-a &middot; gpu0</span><span class="v num">60 %</span>"#,
+            r#"<span class="k"><span class="lines"><span>dev-a</span><span>gpu0</span></span></span><span class="v num">60 %</span>"#,
             r#"<b style="width:60%"></b>"#,
-            "slot held of 6 h &middot; card in use 45 %</span>",
+            "<span>slot held of 6 h</span><span>card in use 45 %</span></span>",
             r#"<div class="kv">dev-a: not_supported: this fleetd keeps no records</div>"#,
             r#"<h3>Today <span class="sub">2026-11-29</span></h3>"#,
             "<span>busy by issue</span><span>repo#7 <b>50m</b></span><span>repo#42 <b>10m</b></span>",
             r#"<tr><td>arm</td><td class="num">2</td><td>30s</td><td>10m</td></tr>"#,
             "<span><b>2</b> asked</span><span>mean wait <b>5m</b></span><span><b>1</b> got none</span>",
             "<h3>Last 7 days ",
-            r#"<span class="k">11-29</span><span class="meter"><b class="" style="width:100.0%"></b></span><em>1h00m</em>"#,
-            r#"<span class="k">11-28</span><span class="meter"><b class="" style="width:50.0%"></b></span><em>30m</em>"#,
-            r#"<span class="k">11-23</span><span class="meter"><b class="" style="width:0.0%"></b></span><em>0s</em>"#,
+            r#"<span class="k">11-29</span><span class="meter"><b style="width:100.0%"></b></span><em>1h00m</em>"#,
+            r#"<span class="k">11-28</span><span class="meter"><b style="width:50.0%"></b></span><em>30m</em>"#,
+            r#"<span class="k">11-23</span><span class="meter"><b style="width:0.0%"></b></span><em>0s</em>"#,
         ] {
             assert!(panel.contains(text), "{text}\n{panel}");
         }
@@ -2699,7 +3065,9 @@ mod tests {
         snapshot["records"]["resources"][0]["sampled_s"] = json!(7200);
         let panel = records_section(&snapshot).expect("a records section");
         assert!(
-            panel.contains("slot held of 6 h &middot; card in use 0 % &middot; 2h00m sampled"),
+            panel.contains(
+                "<span>slot held of 6 h</span><span>card in use 0 %</span><span>2h00m sampled</span>"
+            ),
             "{panel}"
         );
     }
@@ -2725,7 +3093,7 @@ mod tests {
             assert!(!panel.contains(raw), "{raw}\n{panel}");
         }
         for escaped in [
-            "&lt;script&gt;x&lt;/script&gt; &middot; &lt;img src=y&gt;",
+            "<span>&lt;script&gt;x&lt;/script&gt;</span><span>&lt;img src=y&gt;</span>",
             "<td>&lt;script&gt;x&lt;/script&gt;</td>",
             "<span>&lt;img src=y&gt; <b>1m</b></span>",
             "&lt;script&gt;x&lt;/script&gt;: not_supported",

@@ -1,4 +1,4 @@
-["fleet","flow","generated_at","generated_epoch","harness","harness_home","health","history_hours","landings","leases","machines","queue","repo","sources","ticks","title","usage"]
+["fleet","flow","generated_at","generated_epoch","harness","harness_home","health","history_hours","landings","leases","machines","pulls","queue","repo","sources","ticks","title","usage"]
 state/dashboard/flow_state.json
 state/dashboard/local_history.tsv
 state/locks/claim.7

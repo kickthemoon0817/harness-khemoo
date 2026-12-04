@@ -11,8 +11,9 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    clock, duration, e, escape, freshness_pill, issue_link, list, percent, pill, reset_text, s,
-    sample_time, t, truthy,
+    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, lines, list, many_projects,
+    model_order, percent, pill, project_prefix, reset_text, s, sample_time, sign_in_ends, t,
+    truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -210,12 +211,14 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
             });
         }
     }
+    let many = many_projects(snapshot);
     for issue in list(&snapshot["queue"]["groups"]["operator"]) {
         alerts.push(Alert {
             level: "warning",
             label: "parked".to_owned(),
             text: format!(
-                "{} {}",
+                "{}{} {}",
+                project_prefix(issue, many),
                 issue_link(&issue["number"], &issue["url"]),
                 e(&issue["title"])
             ),
@@ -416,6 +419,14 @@ pub fn seats_panel(snapshot: &Value) -> String {
             "unknown" => pill("idle", "unknown"),
             _ => r#"<span class="sub">-</span>"#.to_owned(),
         };
+        // When the seat's sign-in ends is the account check's, read when the accounts source is on.
+        let ends = list(&snapshot["accounts"]["accounts"])
+            .iter()
+            .find(|account| {
+                account["agent"] == seat["agent"] && account["account"] == seat["account"]
+            })
+            .and_then(sign_in_ends);
+        let sign_in = lines([sign_in].into_iter().chain(ends));
         let mut limits = Vec::new();
         if !seat["share"].is_null() {
             limits.push(format!("share {}", e(&seat["share"])));
@@ -426,7 +437,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
         let limits = if limits.is_empty() {
             r#"<span class="sub">-</span>"#.to_owned()
         } else {
-            limits.join(" &middot; ")
+            lines(limits)
         };
         let windows: String = list(&seat["windows"])
             .iter()
@@ -435,12 +446,18 @@ pub fn seats_panel(snapshot: &Value) -> String {
                 let resets = if window["resets_at"].is_null() {
                     String::new()
                 } else {
-                    format!(" &middot; resets {}", reset_text(&window["resets_at"]))
+                    format!("resets {}", reset_text(&window["resets_at"]))
                 };
                 format!(
-                    r#"<div class="window"><span>{} <b class="num">{}</b>{resets}</span><span class="meter"><b style="width:{:.0}%"></b></span></div>"#,
-                    e(&window["name"]),
-                    percent(&window["used_pct"]),
+                    r#"<div class="window">{}<span class="meter"><b style="width:{:.0}%"></b></span></div>"#,
+                    lines([
+                        format!(
+                            r#"{} <b class="num">{}</b>"#,
+                            e(&window["name"]),
+                            percent(&window["used_pct"])
+                        ),
+                        resets
+                    ]),
                     used.clamp(0.0, 100.0)
                 )
             })
@@ -457,7 +474,8 @@ pub fn seats_panel(snapshot: &Value) -> String {
         };
         write!(
             rows,
-            r#"<tr><td><b>{name}</b>{cooling}</td><td class="num">{} <span class="sub">of cap {}</span></td><td>{limits}</td><td>{windows}</td><td>{sign_in}</td><td>{}</td></tr>"#,
+            r#"<tr><td>{}<b>{name}</b>{cooling}</td><td class="num">{} <span class="sub">of cap {}</span></td><td>{limits}</td><td>{windows}</td><td>{sign_in}</td><td>{}</td></tr>"#,
+            agent_mark(s(&seat["agent"])),
             t(&seat["running"]),
             t(&seat["cap"]),
             freshness_pill(seat)
@@ -470,7 +488,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
         format!(
             concat!(
                 r#"<table><colgroup><col style="width:18%"><col style="width:120px"><col style="width:190px">"#,
-                r#"<col><col style="width:110px"><col style="width:130px"></colgroup>"#,
+                r#"<col><col style="width:200px"><col style="width:130px"></colgroup>"#,
                 "<tr><th>Seat</th><th>Running</th><th>Host limits</th><th>Usage windows</th>",
                 "<th>Sign-in</th><th>Reading</th></tr>{}</table>"
             ),
@@ -478,10 +496,11 @@ pub fn seats_panel(snapshot: &Value) -> String {
         )
     };
     format!(
-        r#"<article class="panel"><h2 id="seats-h">Seats <span class="sub">pool at most {} of {}, room for {}</span></h2><div class="hscroll" role="region" aria-labelledby="seats-h">{table}</div></article>"#,
+        r#"<article class="panel"><h2 id="seats-h">Seats <span class="sub">pool at most {} of {}, room for {}</span></h2>{}<div class="hscroll" role="region" aria-labelledby="seats-h">{table}</div></article>"#,
         t(&usage["pool_cap"]),
         t(&usage["width"]),
-        t(&usage["room"])
+        t(&usage["room"]),
+        model_order(&snapshot["harness"])
     )
 }
 
@@ -781,7 +800,7 @@ mod tests {
             "unreachable</span><span class=\"what\">dev-b: unreachable: connection refused",
             "down</span><span class=\"what\">builder",
             "release holds</span><span class=\"what\">#44 #43&#x27;s code cannot be read",
-            "parked</span><span class=\"what\"><a href=\"https://example.com/i/39\"",
+            "parked</span><span class=\"what\"><svg class=\"mark\" aria-hidden=\"true\"><use href=\"#gh-issue\"/></svg><a href=\"https://example.com/i/39\"",
             r##"<a href="#accounts">Accounts</a>"##,
             "10 to look at",
         ] {
@@ -875,9 +894,10 @@ mod tests {
         let panel = seats_panel(&seats_snapshot("work"));
         for text in [
             "Seats <span class=\"sub\">pool at most 3 of 4, room for 1</span>",
+            "<p class=\"flag sub\"><span>Model order: default</span></p>",
             "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
-            "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td>share 0.5 &middot; SEAT_CAP 2</td>",
-            "five_hour <b class=\"num\">42 %</b> &middot; resets",
+            "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td><span class=\"lines\"><span>share 0.5</span><span>SEAT_CAP 2</span></span></td>",
+            "<div class=\"window\"><span class=\"lines\"><span>five_hour <b class=\"num\">42 %</b></span><span>resets ",
             "<b style=\"width:42%\"></b>",
             "<span class=\"pill good\"><i></i>signed in</span>",
             "<b>codex</b></td><td class=\"num\">0 <span class=\"sub\">of cap 1</span></td><td><span class=\"sub\">-</span>",
@@ -889,6 +909,19 @@ mod tests {
         assert!(
             seats_panel(&json!({"usage": {"available": false, "error": "no TICK_MODELS"}}))
                 .contains("usage unknown: no TICK_MODELS")
+        );
+
+        let mut snapshot = seats_snapshot("work");
+        snapshot["accounts"] = json!({"accounts": [
+            {"agent": "claude", "account": "work", "sign_in_days_left": 1,
+             "sign_in": {"state": "signed_in", "expires_at": "2026-12-25T10:40:00Z"}},
+            {"agent": "claude", "account": "home", "sign_in_days_left": 30,
+             "sign_in": {"state": "signed_in", "expires_at": "2027-01-30T10:40:00Z"}}]});
+        let panel = seats_panel(&snapshot);
+        assert!(panel.contains("ends 12-25 10:40Z, under 3 days"), "{panel}");
+        assert!(
+            !panel.contains("01-30"),
+            "another account's sign-in: {panel}"
         );
     }
 

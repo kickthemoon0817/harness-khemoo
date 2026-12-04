@@ -10,6 +10,36 @@
     let timer;
     let polling = false;
 
+    // With site data blocked every localStorage call throws; a choice then lasts this page only.
+    const stored = {
+        get(name) {
+            try {
+                return localStorage.getItem(name);
+            } catch {
+                return null;
+            }
+        },
+        set(name, value) {
+            try {
+                if (value) localStorage.setItem(name, value);
+                else localStorage.removeItem(name);
+            } catch {
+                // The choice then holds until the page reloads.
+            }
+        },
+    };
+
+    // Each step runs whatever the others do: one that throws must not stop the rest, or the page.
+    function runEach(...steps) {
+        for (const step of steps) {
+            try {
+                step();
+            } catch (error) {
+                console.warn("Dashboard step failed", error);
+            }
+        }
+    }
+
     function url(path) {
         const address = new URL(path, location.origin);
         address.searchParams.set("t", token);
@@ -41,7 +71,8 @@
             }
             if (!positioned && current !== cursor) parent.insertBefore(current, cursor);
             cursor = current.nextSibling;
-            if (current.isEqualNode(fresh)) continue;
+            // The script owns these (the zone picker); the server's copy is only their empty start.
+            if (current.isEqualNode(fresh) || current.dataset?.keep !== undefined) continue;
             if (current.nodeType === Node.TEXT_NODE) {
                 current.data = fresh.data;
                 continue;
@@ -90,6 +121,214 @@
                 hours < 24 ? hours + "h" + pad(minutes % 60) + "m" : Math.floor(hours / 24) + "d" + pad(hours % 24) + "h";
             if (stamp.textContent !== age + " ago") stamp.textContent = age + " ago";
         }
+    }
+
+    // The server writes every clock in UTC (HH:MM, HH:MM:SS, MM-DD HH:MM, all ending in Z) in text,
+    // pills and chart tooltips alike, and leaves the date out on the current UTC day; the page
+    // rewrites those in the picked zone. Each text node keeps its UTC source, so the zone can change
+    // again, and a node the refresh rewrote is converted from its new text.
+    const picker = document.querySelector(".tz");
+    const zoneKey = "harness.dashboard.zone";
+    const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    // Browsers that cannot list zones offer only Local and UTC.
+    const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
+    const sources = new WeakMap();
+    // The first group stands in for a lookbehind, which older Safari cannot parse: a clock starts
+    // the text or follows a character that is not a word character, colon or hyphen.
+    const utcClock = /(^|[^\w:-])(?:(\d\d)-(\d\d) )?(\d\d):(\d\d)(?::(\d\d))?Z(?!\w)/g;
+
+    function zone() {
+        const saved = stored.get(zoneKey);
+        return saved && (saved === "UTC" || zones.includes(saved)) ? saved : localZone;
+    }
+
+    function inZone(date, timeZone, seconds) {
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {timeZone, hourCycle: "h23",
+            month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+            second: seconds ? "2-digit" : undefined}).formatToParts(date).map(part => [part.type, part.value]));
+        const today = new Intl.DateTimeFormat("en-CA", {timeZone, month: "2-digit", day: "2-digit"})
+            .format(new Date()) === `${parts.month}-${parts.day}`;
+        const clock = `${parts.hour}:${parts.minute}` + (seconds ? `:${parts.second}` : "") +
+            (timeZone === "UTC" ? "Z" : "");
+        return today ? clock : `${parts.month}-${parts.day} ${clock}`;
+    }
+
+    function convertClocks() {
+        const timeZone = zone();
+        const now = new Date();
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (node.parentElement?.closest("time[datetime],script,style,select")) continue;
+            const known = sources.get(node);
+            const source = known && known.shown === node.data ? known.source : node.data;
+            if (!known && !utcClock.test(source)) continue;
+            utcClock.lastIndex = 0;
+            const shown = source.replace(utcClock, (_, before, month, day, hour, minute, second) => {
+                const date = new Date(Date.UTC(now.getUTCFullYear(), month ? month - 1 : now.getUTCMonth(),
+                    day ? Number(day) : now.getUTCDate(), Number(hour), Number(minute), Number(second || 0)));
+                // The server prints no year. Its clocks are past events and resets at most weeks
+                // ahead, so the month-day is the latest of last, this or next year's that lies no
+                // more than 31 days ahead of now: a weekly reset and a clock across New Year hold.
+                if (month) {
+                    const year = date.getUTCFullYear();
+                    const latest = [year + 1, year, year - 1]
+                        .map(candidate => new Date(date.getTime()).setUTCFullYear(candidate))
+                        .find(time => time - now <= 31 * 86400000);
+                    date.setTime(latest);
+                }
+                return before + inZone(date, timeZone, second !== undefined);
+            });
+            sources.set(node, {source, shown});
+            if (node.data !== shown) node.data = shown;
+        }
+    }
+
+    function fillPicker() {
+        if (!picker) return;
+        const option = (value, label) => new Option(label, value);
+        picker.append(option(localZone, `Local (${localZone.replaceAll("_", " ")})`), option("UTC", "UTC"));
+        if (zones.length) {
+            const others = document.createElement("optgroup");
+            others.label = "All zones";
+            others.append(...zones.map(name => option(name, name.replaceAll("_", " "))));
+            picker.append(others);
+        }
+        const name = () => { picker.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`; };
+        picker.value = zone();
+        name();
+        picker.hidden = false;
+        picker.addEventListener("change", () => {
+            stored.set(zoneKey, picker.value === localZone ? "" : picker.value);
+            name();
+            convertClocks();
+        });
+    }
+
+    // Past two warnings and errors side by side, they fold into their count in the worst one's colour.
+    // Patching puts the server's plain pills back, so this reruns after every patch and reopens the
+    // groups a click left open, known by where they sit in their section.
+    const alertPill = ".pill.warning,.pill.serious,.pill.critical";
+    const pinnedAlerts = new Set();
+
+    function alertKey(parent) {
+        const slot = parent.closest("[data-section]");
+        const path = [];
+        for (let node = parent; node && node !== slot; node = node.parentElement) {
+            path.push(Array.prototype.indexOf.call(node.parentElement.children, node));
+        }
+        return (slot?.dataset.section ?? "") + ":" + path.reverse().join(".");
+    }
+
+    function setAlertsOpen(group, open) {
+        group.classList.toggle("open", open);
+        group.setAttribute("aria-expanded", String(open));
+        if (open) pinnedAlerts.add(group.dataset.key);
+        else pinnedAlerts.delete(group.dataset.key);
+    }
+
+    function foldAlerts() {
+        const parents = new Set();
+        for (const pill of document.querySelectorAll("main :is(" + alertPill + ")")) {
+            if (!pill.closest(".fold")) parents.add(pill.parentElement);
+        }
+        for (const parent of parents) {
+            const pills = [...parent.children].filter(child => child.matches(alertPill));
+            if (pills.length <= 2) continue;
+            const worst = ["critical", "serious", "warning"].find(level => pills.some(pill => pill.classList.contains(level)));
+            const group = document.createElement("span");
+            group.className = "fold";
+            group.dataset.key = alertKey(parent);
+            group.tabIndex = 0;
+            group.setAttribute("role", "button");
+            group.setAttribute("aria-label", pills.length + " warnings and errors");
+            const count = document.createElement("span");
+            count.className = "pill " + worst;
+            count.append(document.createElement("i"), String(pills.length));
+            const list = document.createElement("span");
+            list.className = "fold-list";
+            parent.insertBefore(group, pills[0]);
+            list.append(...pills);
+            group.append(count, list);
+            setAlertsOpen(group, pinnedAlerts.has(group.dataset.key));
+        }
+    }
+
+    document.addEventListener("click", event => {
+        const group = event.target.closest(".fold");
+        for (const open of document.querySelectorAll(".fold.open")) {
+            if (open !== group) setAlertsOpen(open, false);
+        }
+        if (group && !event.target.closest(".fold-list")) setAlertsOpen(group, !group.classList.contains("open"));
+    });
+    document.addEventListener("keydown", event => {
+        const group = event.target.closest?.(".fold");
+        if (!group || (event.key !== "Enter" && event.key !== " ")) return;
+        event.preventDefault();
+        setAlertsOpen(group, !group.classList.contains("open"));
+    });
+
+    // Over several projects, a row of their names narrows the Queue view to one. The choice is kept
+    // per browser and applied by one style rule, which the view's patches leave alone.
+    const projectKey = "harness.dashboard.project";
+    const projectRule = document.head.appendChild(document.createElement("style"));
+
+    function showProject(name) {
+        projectRule.textContent = name
+            ? `#queue [data-project]:not([data-project="${CSS.escape(name)}"]){display:none}` : "";
+        for (const button of document.querySelectorAll(".filter button")) {
+            button.setAttribute("aria-pressed", String(button.value === name));
+        }
+    }
+
+    function fillFilter() {
+        const filter = document.querySelector(".filter");
+        const names = [...new Set([...document.querySelectorAll("#queue [data-project]")]
+            .map(row => row.dataset.project).filter(Boolean))].sort();
+        if (!filter || names.length < 2) {
+            if (filter) filter.hidden = true;
+            showProject("");
+            return;
+        }
+        const choices = ["", ...names];
+        if ([...filter.children].map(button => button.value).join("\n") !== choices.join("\n")) {
+            filter.replaceChildren(...choices.map(name => {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.value = name;
+                button.textContent = name || "All";
+                return button;
+            }));
+        }
+        filter.hidden = false;
+        const kept = stored.get(projectKey) || "";
+        showProject(names.includes(kept) ? kept : "");
+    }
+
+    document.addEventListener("click", event => {
+        const button = event.target.closest?.(".filter button");
+        if (!button) return;
+        stored.set(projectKey, button.value);
+        showProject(button.value);
+    });
+
+    // A pinned sidebar stays open with the content laid out beside it; the choice is kept per browser.
+    const pin = document.querySelector(".pin");
+    const pinKey = "harness.dashboard.sidebar";
+
+    function setPinned(pinned) {
+        document.documentElement.classList.toggle("pinned", pinned);
+        pin.setAttribute("aria-pressed", String(pinned));
+    }
+
+    function fillPin() {
+        if (!pin) return;
+        setPinned(stored.get(pinKey) === "pinned");
+        pin.hidden = false;
+        pin.addEventListener("click", () => {
+            const pinned = !document.documentElement.classList.contains("pinned");
+            stored.set(pinKey, pinned ? "pinned" : "");
+            setPinned(pinned);
+        });
     }
 
     // A scroll area takes the keyboard only while it overflows; a tab stop on one that cannot
@@ -186,12 +425,9 @@
             console.warn("Dashboard update deferred", error.message);
         } finally {
             polling = false;
-            showView(false);
-            markScrollers();
-            if (!document.hidden) {
-                updateAges();
-                timer = setTimeout(poll, interval);
-            }
+            if (!document.hidden) timer = setTimeout(poll, interval);
+            runEach(() => showView(false), markScrollers, convertClocks, foldAlerts, fillFilter);
+            if (!document.hidden) runEach(updateAges);
         }
     }
 
@@ -202,8 +438,7 @@
     addEventListener("resize", markScrollers);
     addEventListener("hashchange", () => showView(true));
     document.documentElement.classList.add("views");
-    showView(false);
-    markScrollers();
-    updateAges();
     if (!document.hidden) timer = setTimeout(poll, interval);
+    runEach(() => showView(false), markScrollers, updateAges, fillPicker, fillPin, convertClocks, foldAlerts,
+        fillFilter);
 })();

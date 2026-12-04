@@ -18,9 +18,9 @@ use super::github::GitHubClient;
 use super::queue::QueueLabels;
 use super::render;
 use super::server::Server;
-#[cfg(target_os = "linux")]
-use super::testkit::fixture_text;
-use super::testkit::{FIXTURES, FLEET_FIXTURES, TempDir, fleet_fixture_text, write_script};
+use super::testkit::{
+    FIXTURES, FLEET_FIXTURES, TempDir, fixture_text, fleet_fixture_text, write_script,
+};
 use super::{App, Args, ENV_KEYS, env_path};
 
 pub const FAKE_TOKEN: &str = "ghp_FAKEtokenFAKEtokenFAKEtoken0123456789";
@@ -419,7 +419,8 @@ fn write_usage_cache(path: &Path, five_hour: u32, weekly: u32) {
     .ok();
 }
 
-/// A fake gh answering the dashboard's read-only queries from the fixtures, logging each call.
+/// A fake gh answering the dashboard's read-only queries from the fixtures, logging each call:
+/// example/api's from `api/`, example/broken's never, every other repository's from the rest.
 fn fake_gh(calls: &str, home: &str) -> String {
     let fixtures = FIXTURES.display();
     format!(
@@ -427,8 +428,7 @@ fn fake_gh(calls: &str, home: &str) -> String {
 fixtures="{fixtures}"
 printf 'gh %s\n' "$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')" >> "{calls}"
 [ "${{GH_TOKEN:-}}" = "{FAKE_TOKEN}" ] || {{ echo "no token" >&2; exit 4; }}
-if [ -e "{home}/gh-fail" ]; then echo "HTTP 401: Bad credentials for token $GH_TOKEN" >&2; exit 1; fi
-query=""; closed=""; first=""; search_issues=""
+query=""; closed=""; first=""; search_issues=""; repo=repo
 for argument in "$@"; do
     case "$argument" in
         query=*) query=${{argument#query=}} ;;
@@ -436,12 +436,22 @@ for argument in "$@"; do
         label=ai:first) first=1 ;;
         search/issues) search_issues=1 ;;
     esac
+    case "$argument" in
+        name=api|*repo:example/api\ *) repo=api ;;
+        name=broken|*repo:example/broken\ *) repo=broken ;;
+    esac
 done
+if [ -e "{home}/gh-fail" ] || [ -e "{home}/gh-fail-$repo" ] || [ "$repo" = broken ]; then
+    echo "HTTP 401: Bad credentials for token $GH_TOKEN" >&2; exit 1
+fi
+[ "$repo" = api ] && fixtures="$fixtures/api"
 if [ -n "$search_issues" ]; then
     echo '{{"items": [{{"number": 2490}}]}}'
 elif [[ "$query" == *"issues("* ]]; then
     name=issues.json; [ -n "$first" ] && name=issues_first.json
     jq -c '{{data: {{repository: {{issues: {{totalCount: length, pageInfo: {{hasNextPage: false, endCursor: null}}, nodes: .}}}}}}}}' "$fixtures/$name"
+elif [[ "$query" == *"pullRequests("* ]]; then
+    jq -c '{{data: {{repository: {{pullRequests: {{nodes: .}}}}}}}}' "$fixtures/pulls.json"
 elif [[ "$query" == *"search("* && -n "$closed" ]]; then
     jq -c '{{data: {{search: {{issueCount: length, nodes: .}}}}}}' "$fixtures/closed.json"
 elif [[ "$query" == *"search("* ]]; then
@@ -548,6 +558,27 @@ fn a_refresh_that_panics_is_stored_as_the_failure_and_the_loop_goes_on() {
 fn every_panel_has_data() {
     let loaded = loaded();
     let snapshot = &loaded.snapshot;
+    let pulls: Vec<(Value, Value, Value)> = snapshot["pulls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|pull| {
+            (
+                pull["number"].clone(),
+                pull["draft"].clone(),
+                pull["checks"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pulls,
+        [
+            (json!(2512), json!(false), json!("SUCCESS")),
+            (json!(2511), json!(true), json!("PENDING")),
+            (json!(2509), json!(false), json!("FAILURE")),
+            (json!(2507), json!(false), json!(null)),
+        ]
+    );
     let keys: Vec<&str> = snapshot["machines"]
         .as_array()
         .into_iter()
@@ -883,6 +914,7 @@ fn page_renders_every_panel_and_escapes() {
     let mut expected = vec![
         "Harness status",
         "<meta http-equiv=\"refresh\" content=\"30;url=/",
+        r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
         "ci@worker-a.local",
         "moved last (3 bad probes)",
         "Resource slots and leases",
@@ -891,13 +923,18 @@ fn page_renders_every_panel_and_escapes() {
         "Running ticks",
         "Claimable",
         "from this read (ai:plan)",
-        "queue count 2",
+        "from this read (ai:plan)</span><span>queue count 2",
         "held back by the first-before-low gate: 2",
         "#2503",
         "Waiting on the operator",
         "Waiting for sign-off",
         "#2200",
         "Landings",
+        r#"Pull requests</span> <span class="sub"><a href="https://github.com/example/repo" target="_blank" rel="noopener noreferrer">example/repo</a></span> <span class="sub">4 open</span>"#,
+        "<span class=\"pill serious\"><i></i>changes requested</span>",
+        "<span class=\"pill critical\"><i></i>failing</span>",
+        "<span class=\"pill idle\"><i></i>draft</span>",
+        "<span class=\"chip\">fork</span>",
         "#2499",
         "Stalls",
         "lock_wait",
@@ -1068,6 +1105,60 @@ fn local_history_survives_a_restart() {
     let history = lock(&restarted.history);
     assert_eq!(history.len(), 1);
     assert_eq!(history[0][0], Some(PINNED_EPOCH));
+}
+
+#[test]
+fn a_remote_machine_charts_memory_from_its_probes() {
+    use super::collector::Slot;
+    use super::models::MachineProbe;
+    let harness = FixtureHarness::new();
+    let collector = harness.collector();
+    let host = "ci@worker-a.local";
+    let probe = |used: f64, total: Option<f64>| MachineProbe {
+        mem_used_mb: Some(used),
+        mem_total_mb: total,
+        ..MachineProbe::default()
+    };
+    let round = |epoch: f64, slot: Slot<MachineProbe>| {
+        collector.store_remote_probes_in_place(
+            HashMap::from([(host.to_owned(), slot)]),
+            epoch,
+            None,
+        );
+    };
+    let old = PINNED_EPOCH - 7.0 * 3600.0;
+    round(old, Slot::fresh(probe(1.0, Some(2.0)), old, None));
+    round(
+        PINNED_EPOCH - 240.0,
+        Slot::fresh(probe(8192.0, Some(32768.0)), PINNED_EPOCH - 240.0, None),
+    );
+    round(
+        PINNED_EPOCH - 120.0,
+        Slot::fresh(probe(9000.0, None), PINNED_EPOCH - 120.0, None),
+    );
+    let mut failed = Slot::fresh(probe(1.0, Some(1.0)), PINNED_EPOCH - 60.0, None);
+    failed.error = Some("ssh exited 255".to_owned());
+    round(PINNED_EPOCH - 60.0, failed);
+    round(
+        PINNED_EPOCH,
+        Slot::fresh(probe(16384.0, Some(32768.0)), PINNED_EPOCH, None),
+    );
+    let snapshot = collector.snapshot();
+    let remote = snapshot["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|machine| machine["key"] == host)
+        .expect("the remote machine");
+    assert_eq!(
+        remote["history"]["mem_pct"],
+        json!([[PINNED_EPOCH - 240.0, 25.0], [PINNED_EPOCH, 50.0]])
+    );
+    let card = page(&snapshot);
+    assert!(
+        card.contains(r#"<span class="v"><b>50%</b><br>peak 50%</span>"#),
+        "{card}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1632,6 +1723,8 @@ fn the_collector_reads_no_optional_source_and_the_page_leaves_their_panels_out()
     let commands: Vec<String> = lock(&collector.recorded)
         .iter()
         .map(|argv| argv[0].clone())
+        // macOS reads load and memory through these, having no /proc; they are not sources.
+        .filter(|program| !["/usr/sbin/sysctl", "/usr/bin/vm_stat"].contains(&program.as_str()))
         .collect();
     assert!(snapshot["leases"].is_null());
     assert!(snapshot["health"]["stalls"].is_null());
@@ -2204,7 +2297,9 @@ fn each_device_shows_its_family_and_arch() {
     let mut document = status_document();
     // dev-a's fleetd predates the platform record: only its arch is known.
     let rendered = page(&fleet.read(Some(&document.to_string()), 0));
-    assert!(rendered.contains("dev-a.example.com &middot; Ubuntu 24.04 &middot; x86_64</div>"));
+    assert!(rendered.contains(
+        "<span>dev-a.example.com</span><span>Ubuntu 24.04</span><span>x86_64</span></span></div>"
+    ));
     document["devices"][0]["status"]["device"]["arch"] = json!("aarch64");
     document["devices"][0]["status"]["device"]["platform"] = json!({
         "family": "macos", "arch": "aarch64", "capabilities": {"procfs": false, "flock": false,
@@ -2212,7 +2307,10 @@ fn each_device_shows_its_family_and_arch() {
         "timeout": "gtimeout", "pgrep": true}});
     let snapshot = fleet.read(Some(&document.to_string()), 0);
     assert_eq!(snapshot["fleet"]["devices"][0]["family"], "macos");
-    assert!(page(&snapshot).contains("Ubuntu 24.04 &middot; macos aarch64</div>"));
+    assert!(
+        page(&snapshot)
+            .contains("<span>Ubuntu 24.04</span><span>macos aarch64</span></span></div>")
+    );
 
     document["devices"][0]["status"]["device"]["platform"] = json!({"family": 7});
     let error = fleet.read(Some(&document.to_string()), 0)["fleet"]["error"]
@@ -2661,7 +2759,10 @@ fn serves_page_json_and_health_on_loopback_without_the_github_token() {
     );
     let page = page.body;
     assert!(page.contains("<title>Fixture &lt;b&gt;harness&lt;/b&gt;</title>"));
-    assert!(page.contains("<h1>Fixture &lt;b&gt;harness&lt;/b&gt;</h1>"));
+    assert!(!page.contains("<h1>"));
+    assert!(
+        page.contains(r#"<select class="tz" data-keep aria-label="Time zone" hidden></select>"#)
+    );
     assert!(page.contains("lane: Sonnet 5.2 for ai:lane"));
     assert!(page.contains(&format!("content=\"30;url=/?t={ACCESS_TOKEN}\"")));
     assert!(page.contains(&format!("href=\"/api/state?t={ACCESS_TOKEN}\"")));
@@ -2938,7 +3039,8 @@ fn sections_track_content_and_require_the_token() {
     let mut snapshot: Value =
         serde_json::from_str(&request(port, &format!("/api/state{query}"), Some(&host), &[]).body)
             .expect("state JSON");
-    snapshot["repo"] = json!(format!("different/repo {FAKE_TOKEN}"));
+    snapshot["harness"]["paused"] = json!(true);
+    snapshot["harness"]["paused_reason"] = json!(format!("different reason {FAKE_TOKEN}"));
     served.server.publish_snapshot(snapshot);
     let changed = request(
         port,
@@ -2953,19 +3055,25 @@ fn sections_track_content_and_require_the_token() {
         .keys()
         .filter(|name| before[*name] != after[*name])
         .collect();
-    assert_eq!(differing, ["header"]);
-    let header = request(
-        port,
-        &format!(
-            "/api/sections/{}{query}",
-            after["header"].as_str().unwrap_or_default()
-        ),
-        Some(&host),
-        &[],
-    )
-    .body;
-    assert!(header.contains("different/repo [redacted]"));
-    assert!(!header.contains(FAKE_TOKEN));
+    assert_eq!(differing, ["attention", "header", "nav"]);
+    let section = |name: &str| {
+        request(
+            port,
+            &format!(
+                "/api/sections/{}{query}",
+                after[name].as_str().unwrap_or_default()
+            ),
+            Some(&host),
+            &[],
+        )
+        .body
+    };
+    let header = section("header");
+    assert!(header.contains(r#"data-label="Paused""#));
+    assert!(!header.contains("different reason"));
+    let attention = section("attention");
+    assert!(attention.contains("different reason [redacted]"));
+    assert!(!attention.contains(FAKE_TOKEN));
 }
 
 #[test]
@@ -3147,10 +3255,39 @@ fn every_agents_windows_are_weighed_into_the_pool() {
         json!(["claude:claude-opus-5-5", "codex:gpt-5.5", "agy:model-flash"])
     );
     let rendered = page(&snapshot);
+    let figure_of = |agent: &str| {
+        rendered
+            .split(&format!(
+                r#"<span class="k">{}{agent}</span>"#,
+                render::agent_mark(agent)
+            ))
+            .nth(1)
+            .and_then(|rest| rest.split(r#"<div class="figure"#).next())
+            .unwrap_or_default()
+    };
+    let windows = |figure: &str| {
+        figure
+            .split(r#"<span class="w">"#)
+            .skip(1)
+            .filter_map(|rest| rest.split('<').next())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(windows(figure_of("claude")), ["5-hour", "Weekly"]);
+    assert_eq!(windows(figure_of("codex")), ["Weekly"]);
+    let row_of = |agent: &str| {
+        rendered
+            .find(&format!(
+                r#"<div class="figures"><div class="figure usage"><span class="k">{}{agent}</span>"#,
+                render::agent_mark(agent)
+            ))
+            .unwrap_or_else(|| panic!("{agent} starts no row of its own"))
+    };
+    let pool = rendered
+        .find(r#"<span class="k">Pool</span>"#)
+        .unwrap_or_default();
+    assert!(pool < row_of("claude") && row_of("claude") < row_of("codex"));
     for text in [
-        "claude five_hour",
-        "claude weekly",
-        "codex primary",
         "unmetered",
         "pool at most 6 of 6, room for 6",
         "codex gpt-5.5",
@@ -3481,7 +3618,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
     );
     let rendered = page(&snapshot);
     for text in [
-        "claude@work five_hour",
+        r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@work</span><div class="uses"><div><span class="w">5-hour</span>"##,
         "Accounts",
         "signed in (claude.ai)",
         "under 3 days",
@@ -3634,6 +3771,266 @@ fn projects_show_each_ones_weight_ticks_pause_hold_counts_and_release() {
     assert!(rendered.contains("host paused</span>"));
 }
 
+/// The issue numbers of a queue group, each with its project and repository.
+fn tagged_numbers(snapshot: &Value, group: &str) -> Vec<(i64, String, String)> {
+    snapshot["queue"]["groups"][group]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|issue| {
+            (
+                issue["number"].as_i64().unwrap_or_default(),
+                issue["project"].as_str().unwrap_or("-").to_owned(),
+                issue["repo"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn without_a_projects_folder_every_item_carries_the_repository_and_the_page_is_as_it_was() {
+    let Loaded { snapshot, .. } = loaded();
+    let projects = snapshot["queue"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(projects.len(), 1, "{projects:?}");
+    assert_eq!(projects[0]["project"], Value::Null);
+    assert_eq!(projects[0]["repo"], "example/repo");
+    assert_eq!(projects[0]["own"], true);
+    for group in ["claimable", "operator", "other"] {
+        let numbers = tagged_numbers(&snapshot, group);
+        assert!(!numbers.is_empty(), "{group}");
+        assert!(
+            numbers
+                .iter()
+                .all(|(_, project, repo)| project == "-" && repo == "example/repo"),
+            "{numbers:?}"
+        );
+    }
+    for key in ["landings", "pulls"] {
+        for item in snapshot[key].as_array().into_iter().flatten() {
+            assert_eq!(
+                (&item["project"], &item["repo"]),
+                (&Value::Null, &json!("example/repo"))
+            );
+        }
+    }
+    for card in snapshot["flow"]["cards"].as_array().into_iter().flatten() {
+        assert_eq!(card["repo"], "example/repo");
+    }
+    let rendered = page(&snapshot);
+    assert!(rendered.contains(r#"<tr data-project=""><td title="#));
+    assert!(!rendered.contains(r#"data-project="web""#));
+    assert!(!rendered.contains(" projects</span>"));
+    assert!(rendered.contains(r#"<a href="https://github.com/example/repo""#));
+}
+
+#[test]
+fn a_projects_folder_reads_every_projects_github_in_turn_and_one_failing_keeps_the_rest() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    for (name, env) in [
+        (
+            "web",
+            format!(
+                "HARNESS_STATE={}\nGH_REPO=example/repo\n",
+                harness.state.display()
+            ),
+        ),
+        (
+            "api",
+            "GH_REPO=example/api\nOPERATOR_LABEL=ai:operator\n".to_owned(),
+        ),
+        ("broken", "GH_REPO=example/broken\n".to_owned()),
+    ] {
+        std::fs::create_dir_all(folder.join(name).join("state/locks")).ok();
+        std::fs::write(folder.join(name).join("harness.env"), env).ok();
+    }
+    std::fs::write(folder.join("host.env"), "").ok();
+    // A live claim in api's own state, on api's #42 only: web's claims never hold api's issues.
+    std::fs::write(
+        folder.join("api/state/locks/claim.42"),
+        format!("42 {} 2026-11-26T01:30:00Z\n", std::process::id()),
+    )
+    .ok();
+    let mut config = harness.config();
+    config.usage_settings = vec![(
+        "HARNESS_PROJECTS_DIR".to_owned(),
+        folder.display().to_string(),
+    )];
+    let collector = harness.collector_with(config, pinned());
+    // Its own project every refresh, the others one a refresh in turn: api first, broken next.
+    collector.refresh_github_in_place();
+    let first = collector.snapshot();
+    let first_projects = first["queue"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(first_projects[0]["error"], Value::Null);
+    assert!(
+        first_projects[0]["fetched_at"].is_string(),
+        "api is read first"
+    );
+    assert_eq!(
+        first_projects[1]["error"],
+        Value::Null,
+        "broken waits its turn"
+    );
+    assert!(
+        first_projects[1]["fetched_at"].is_null(),
+        "broken waits its turn"
+    );
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+
+    assert_eq!(source_error(&snapshot, "github"), Value::Null);
+    let projects = snapshot["queue"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let summary: Vec<(&str, &str, bool)> = projects
+        .iter()
+        .map(|project| {
+            (
+                project["project"].as_str().unwrap_or_default(),
+                project["repo"].as_str().unwrap_or_default(),
+                project["own"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("api", "example/api", false),
+            ("broken", "example/broken", false),
+            ("web", "example/repo", true),
+        ]
+    );
+    assert_eq!(projects[0]["error"], Value::Null);
+    let broken = projects[1]["error"].as_str().unwrap_or_default();
+    assert!(broken.contains("Bad credentials"), "{broken}");
+    assert!(!broken.contains(FAKE_TOKEN), "{broken}");
+    assert_eq!(projects[2]["error"], Value::Null);
+
+    let api = |number: i64| (number, "api".to_owned(), "example/api".to_owned());
+    assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
+    assert!(tagged_numbers(&snapshot, "operator").contains(&api(2464)));
+    // Only Linux's process table tells the claimant is alive.
+    if cfg!(target_os = "linux") {
+        let claimed = snapshot["queue"]["groups"]["other"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|issue| issue["project"] == "api" && issue["number"] == 42)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            claimed["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("claimed by live pid")),
+            "{claimed}"
+        );
+    } else {
+        assert!(tagged_numbers(&snapshot, "claimable").contains(&api(42)));
+    }
+    let web_operator: Vec<_> = tagged_numbers(&snapshot, "operator")
+        .into_iter()
+        .filter(|(_, project, _)| project == "web")
+        .collect();
+    assert!(!web_operator.is_empty());
+    assert!(
+        web_operator
+            .iter()
+            .all(|(_, _, repo)| repo == "example/repo")
+    );
+    for (group, count) in snapshot["queue"]["counts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let by_project: u64 = projects
+            .iter()
+            .filter_map(|project| project["counts"][group].as_u64())
+            .sum();
+        assert_eq!(count.as_u64(), Some(by_project), "{group}");
+    }
+    let tags = |key: &str| -> Vec<(i64, String)> {
+        snapshot[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                (
+                    item["number"].as_i64().unwrap_or_default(),
+                    item["project"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
+    assert!(tags("landings").contains(&(40, "api".to_owned())));
+    assert!(tags("landings").contains(&(2499, "web".to_owned())));
+    assert!(tags("pulls").contains(&(43, "api".to_owned())));
+    assert!(tags("pulls").contains(&(2512, "web".to_owned())));
+    let cards = snapshot["flow"]["cards"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(!cards.is_empty());
+    assert!(cards.iter().all(|card| card["project"] == "web"));
+
+    let rendered = page(&snapshot);
+    for text in [
+        r#"<tr data-project="api"><td title="feat: page the search results"><span class="sub">api</span> "#,
+        r#"<tr data-project="web"><td title="#,
+        r#"<span class="sub">3 projects</span>"#,
+        "docs: name the &lt;api&gt; limits",
+        r#"data-key="issue-2464" data-project="web""#,
+    ] {
+        assert!(rendered.contains(text), "{text}");
+    }
+    assert!(!rendered.contains("<api>"));
+
+    // api's next read fails: it keeps its last read, with the error, and web's is fresh.
+    std::fs::write(harness.home.join("gh-fail-api"), "").ok();
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+    assert_eq!(source_error(&snapshot, "github"), Value::Null);
+    let api_view = &snapshot["queue"]["projects"][0];
+    assert!(
+        api_view["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Bad credentials"))
+    );
+    assert!(!api_view["fetched_at"].is_null());
+    assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
+
+    // The own project's read failing is the source's failure, and no other project is read that
+    // time: each keeps its last read, error and all, until its turn comes with the own read back.
+    let api_fetched = api_view["fetched_at"].clone();
+    std::fs::remove_file(harness.home.join("gh-fail-api")).ok();
+    std::fs::write(harness.home.join("gh-fail-repo"), "").ok();
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+    assert!(
+        source_error(&snapshot, "github")
+            .as_str()
+            .is_some_and(|error| error.contains("Bad credentials"))
+    );
+    assert_eq!(snapshot["queue"]["projects"][0]["fetched_at"], api_fetched);
+    assert!(
+        snapshot["queue"]["projects"][0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Bad credentials"))
+    );
+    assert!(tagged_numbers(&snapshot, "claimable").contains(&api(41)));
+    assert!(
+        !tagged_numbers(&snapshot, "operator")
+            .iter()
+            .all(|(_, project, _)| project == "api")
+    );
+}
+
 #[test]
 fn fleet_leases_and_jobs_come_from_their_commands_and_the_job_files_without_their_tokens() {
     let directory = TempDir::new();
@@ -3750,4 +4147,47 @@ fn a_slot_retrying_after_a_failed_attempt_or_running_a_tick_is_no_failed_tick() 
     };
     assert_eq!(slots(&[]), [json!("2")], "a retry runs on slot 1");
     assert!(slots(&[2]).is_empty(), "slot 2 runs a tick again");
+}
+
+#[test]
+fn the_queue_offers_a_project_filter_only_over_several_projects() {
+    let mut mock: Value = serde_json::from_str(&fixture_text("mock.json")).expect("the mock reads");
+    let filter = r#"<nav class="filter" data-keep aria-label="Project" hidden></nav>"#;
+    let page = render::render(&mock, 30, "");
+    assert!(page.contains(filter));
+    assert!(page.contains(r#"data-project="web""#) && page.contains(r#"data-project="api""#));
+    mock["queue"]["projects"]
+        .as_array_mut()
+        .expect("projects")
+        .truncate(1);
+    assert!(!render::render(&mock, 30, "").contains(filter));
+}
+
+#[test]
+fn a_snapshot_file_is_served_as_of_now_and_a_broken_one_keeps_the_last_page() {
+    let served = serve(FixtureHarness::new());
+    let port = served.port;
+    let host = format!("127.0.0.1:{port}");
+    let query = format!("?t={ACCESS_TOKEN}");
+    let directory = TempDir::new();
+    let file = directory.path().join("mock.json");
+    let mut mock: Value = serde_json::from_str(&fixture_text("mock.json")).expect("the mock reads");
+    mock["generated_at"] = json!("2000-01-01T00:00:00Z");
+    std::fs::write(&file, mock.to_string()).ok();
+    super::publish_file(&served.server, &file).expect("publishes");
+    let state: Value =
+        serde_json::from_str(&request(port, &format!("/api/state{query}"), Some(&host), &[]).body)
+            .expect("state JSON");
+    assert_eq!(state["repo"], mock["repo"]);
+    assert_eq!(state["pulls"], mock["pulls"]);
+    assert_ne!(state["generated_at"], "2000-01-01T00:00:00Z");
+    let page = request(port, &format!("/{query}"), Some(&host), &[]).body;
+    assert!(page.contains("Pull requests"));
+
+    std::fs::write(&file, "{ not json").ok();
+    assert!(super::publish_file(&served.server, &file).is_err());
+    let after: Value =
+        serde_json::from_str(&request(port, &format!("/api/state{query}"), Some(&host), &[]).body)
+            .expect("state JSON");
+    assert_eq!(after["pulls"], mock["pulls"]);
 }
