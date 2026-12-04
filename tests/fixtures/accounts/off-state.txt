@@ -65,7 +65,7 @@ TS slot1 claude:model-a hit its usage limit; cooling 1800s
 [tick.sh] exit=1 duration=Ns agent=claude model=model-a
 [tick.sh] exit=0 duration=Ns agent=codex model=model-x
 --- snapshots
-["fleet","flow","generated_at","generated_epoch","harness","harness_home","health","history_hours","landings","leases","machines","queue","repo","sources","ticks","title","usage"]
+["fleet","flow","generated_at","generated_epoch","harness","harness_home","health","history_hours","landings","leases","machines","pulls","queue","repo","sources","ticks","title","usage"]
 {"agents":[{"agent":"claude","cap":2,"cooling":true,"reading":{"state":"fresh"},"running":0,"source":"claude-cache:H/usage-cache.json","windows":[{"cap":2,"long":false,"name":"five_hour","resets_at":null,"steps":[60,70,80],"used_pct":10.0,"window_minutes":300},{"cap":2,"long":true,"name":"weekly","resets_at":null,"steps":[80,85,88],"used_pct":20.0,"window_minutes":10080}]},{"agent":"codex","cap":2,"cooling":false,"reading":{"state":"fresh"},"running":0,"source":"codex-sessions:H/home/.codex/sessions","windows":[{"cap":2,"long":true,"name":"primary","resets_at":N,"steps":[80,85,88],"used_pct":30.0,"window_minutes":10080}]}],"available":true,"cooling":["claude"],"error":null,"pool_cap":2,"room":2,"width":2}
 ["claude:model-a","codex:model-x"]
 ["config","generated_at","held","host","paused","queue","recent_ticks","signals","supervisor","ticks","usage","version"]
