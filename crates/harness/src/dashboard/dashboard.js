@@ -166,8 +166,16 @@
             const shown = source.replace(utcClock, (_, before, month, day, hour, minute, second) => {
                 const date = new Date(Date.UTC(now.getUTCFullYear(), month ? month - 1 : now.getUTCMonth(),
                     day ? Number(day) : now.getUTCDate(), Number(hour), Number(minute), Number(second || 0)));
-                // A month-day ahead of today is last year's: the server prints no year.
-                if (date - now > 2 * 86400000) date.setUTCFullYear(date.getUTCFullYear() - 1);
+                // The server prints no year. Its clocks are past events and resets at most weeks
+                // ahead, so the month-day is the latest of last, this or next year's that lies no
+                // more than 31 days ahead of now: a weekly reset and a clock across New Year hold.
+                if (month) {
+                    const year = date.getUTCFullYear();
+                    const latest = [year + 1, year, year - 1]
+                        .map(candidate => new Date(date.getTime()).setUTCFullYear(candidate))
+                        .find(time => time - now <= 31 * 86400000);
+                    date.setTime(latest);
+                }
                 return before + inZone(date, timeZone, second !== undefined);
             });
             sources.set(node, {source, shown});
