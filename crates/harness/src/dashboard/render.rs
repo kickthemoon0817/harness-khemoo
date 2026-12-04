@@ -1981,7 +1981,12 @@ fn queue_section(snapshot: &Value) -> String {
         }
         let mut sub = issues.len().to_string();
         if name == "claimable" {
-            sub = claimable_counts(queue, s(&snapshot["harness"]["queue_label"]), issues.len());
+            sub = claimable_counts(
+                queue,
+                s(&snapshot["harness"]["queue_label"]),
+                issues.len(),
+                many,
+            );
             let held = list(&groups["held"]);
             if !held.is_empty() {
                 write!(rows, r#"<tr><td colspan="2" class="note"><b>held back by the first-before-low gate: {}</b></td></tr>"#, held.len()).ok();
@@ -2054,13 +2059,21 @@ fn queue_section(snapshot: &Value) -> String {
 /// The queue count's and the allocator's counts beside the dashboard's own, each marked
 /// unverified when the dashboard's own GitHub read was failing as it was taken: the queue count
 /// prints 1 when its own read fails.
-fn claimable_counts(queue: &Value, queue_label: &str, count: usize) -> String {
+/// The claimable count heads the panel; with several projects it covers them all, while the queue
+/// count and the allocator's figure that follow are its own project's.
+fn claimable_counts(queue: &Value, queue_label: &str, count: usize, many: bool) -> String {
     let unverified = pill("warning", "unverified");
-    let mut parts = vec![format!("{count} from this read ({})", escape(queue_label))];
+    let scope = if many { " across all projects" } else { "" };
+    let mut parts = vec![format!(
+        "{count} from this read{scope} ({})",
+        escape(queue_label)
+    )];
+
     let claimable = &queue["claimable_sh"];
     if !claimable["value"].is_null() {
         parts.push(format!(
-            "queue count {}, {}{}",
+            "{}queue count {}, {}{}",
+            if many { "own project's " } else { "" },
             t(&claimable["value"]),
             sample_time(&claimable["fetched_at"]),
             if truthy(&claimable["unverified"]) {
