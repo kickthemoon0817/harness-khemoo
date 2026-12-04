@@ -1,0 +1,56 @@
+name: Bug
+description: Something the harness, fleet or dashboard does wrong (for people; agents use the AI bug template)
+labels: ["bug"]
+body:
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The commands or the case, as short as reproduces it.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: >-
+        The log lines or error text. Remove tokens, hosts, paths and private names first: the
+        repository is public. `harness config` masks secret values; a tick log does not.
+      render: text
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`git rev-parse --short HEAD` in the checkout"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      multiple: true
+      options:
+        - macOS
+        - Linux
+        - Windows
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: >-
+        Leave empty if none. Otherwise one line, exactly `Depends on: #12`: issue numbers only. The
+        release holds this issue until each one is closed.
+      placeholder: "Depends on: #12"
+    validations:
+      required: false

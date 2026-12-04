@@ -1806,6 +1806,44 @@ pub fn fleet_idle(
 mod tests {
     use super::*;
 
+    // The body GitHub writes from .github/ISSUE_TEMPLATE's forms: each field under a `###` heading,
+    // and `_No response_` for one left empty. Neither may hold an issue.
+    #[test]
+    fn an_issue_form_body_reads_its_dependencies() {
+        let form = |dependencies: &str| {
+            format!(
+                "### Goal\n\nFaster.\n\n### Done when\n\n- it is\n\n### Dependencies\n\n{dependencies}\n\n### Notes\n\n_No response_"
+            )
+        };
+        assert_eq!(depends_on(&form("_No response_")), Ok(vec![]));
+        assert_eq!(depends_on(&form("Depends on: #12, #15")), Ok(vec![12, 15]));
+        assert!(depends_on(&form("Depends on: #12 and the parser")).is_err());
+    }
+
+    // The agents' templates are filed through `gh issue create --template`, comments and all: an
+    // unfilled one must hold no issue, and its Dependencies section, once filled, is read.
+    #[test]
+    fn the_agent_issue_templates_read_their_dependencies() {
+        for template in [
+            include_str!("../../../.github/ISSUE_TEMPLATE/ai-task.md"),
+            include_str!("../../../.github/ISSUE_TEMPLATE/ai-bug.md"),
+        ] {
+            assert_eq!(depends_on(template), Ok(vec![]));
+            // A Windows checkout ends these lines with CRLF, as a body from the web page does.
+            let filled = template.replacen(
+                "## Dependencies",
+                "## Dependencies\n\nDepends on: #12, #15\n",
+                1,
+            );
+            assert_eq!(depends_on(&filled), Ok(vec![12, 15]));
+            assert_eq!(depends_on(&filled.replace('\n', "\r\n")), Ok(vec![12, 15]));
+        }
+        assert_eq!(
+            depends_on(include_str!("../../../.github/ISSUE_TEMPLATE/ai-defect.md")),
+            Ok(vec![])
+        );
+    }
+
     #[test]
     fn depends_on_reads_only_issue_numbers() {
         assert_eq!(
