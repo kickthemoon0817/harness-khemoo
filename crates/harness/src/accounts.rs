@@ -84,8 +84,10 @@ const DIR_LIMIT: usize = 1000;
     after_help = "\
 With no subcommand, prints each account folder under AGENT_ACCOUNTS_DIR: whether it is signed in and
 how, when the sign-in ends where the CLI says, and its usage reading. A sign-in checked more than
-five minutes ago is checked again first. Reads AGENT_ACCOUNTS_DIR, AGENT_BIN_<agent>, HARNESS_STATE,
-MAX_SLOTS, TICK_WIDTH and the USAGE_* keys docs/INSTANCE.md gives from the environment."
+five minutes ago is checked again first, and a reading older than USAGE_REFRESH_AFTER fetched again
+(a Claude account without its own fetch reads its folder's access token to ask for its usage).
+Reads AGENT_ACCOUNTS_DIR, AGENT_BIN_<agent>, HARNESS_STATE, MAX_SLOTS, TICK_WIDTH and the USAGE_*
+keys docs/INSTANCE.md gives from the environment."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -610,10 +612,14 @@ fn env_command(env: Lookup, keys: &[String]) -> ExitCode {
 
 /// Every account folder found, each with its reading, its cap and its last sign-in check.
 pub fn usages(env: Lookup) -> Result<Vec<AgentUsage>, String> {
+    read_usages(env, false)
+}
+
+fn read_usages(env: Lookup, refresh: bool) -> Result<Vec<AgentUsage>, String> {
     let settings = usage::Settings::from_env(env)?;
     found(env)?
         .iter()
-        .map(|(agent, name)| usage::agent_usage(env, &settings, agent, Some(name), false))
+        .map(|(agent, name)| usage::agent_usage(env, &settings, agent, Some(name), refresh))
         .collect()
 }
 
@@ -654,7 +660,8 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 }
 
 /// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
-/// checked again first when there is a state directory to keep the answer in.
+/// checked again first when there is a state directory to keep the answer in, and each reading
+/// older than `USAGE_REFRESH_AFTER` refreshed through its fetch, as the launcher's are.
 pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
     if let Some(state) = usage::state_dir(env) {
         let accounts: Vec<Account> = found(env)?
@@ -665,7 +672,7 @@ pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
             refresh(&lock, env, &state, &accounts, now, false);
         }
     }
-    usages(env)
+    read_usages(env, true)
 }
 
 /// An account as one line of text: its sign-in, its cap, and its reading where it has one.

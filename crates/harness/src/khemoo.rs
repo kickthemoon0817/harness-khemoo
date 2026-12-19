@@ -1,8 +1,9 @@
 //! `khemoo`, the owner's command line, apart from the `harness` the ticks run. `khemoo accounts`
 //! enrolls and manages the coding-agent accounts of [`crate::accounts`]: it lists them, makes an
 //! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
-//! credential is never copied, read or printed: the agent's CLI signs in to the folder it is
-//! pointed at.
+//! credential is never copied or printed: the agent's CLI signs in to the folder it is pointed at.
+//! The list's usage fetch reads a Claude account's access token only to ask for its usage
+//! ([`crate::usage::claude`]).
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
@@ -25,7 +26,7 @@ agy@default, and no folder.
 
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
-default account never signs in in its place. Nothing here copies, reads or prints a credential.
+default account never signs in in its place. Nothing here copies or prints a credential.
 login agy@default exits 0 only if agy did: khemoo cannot check agy's sign-in.
 
 remove first signs the account out with its own CLI (claude auth logout, codex logout), so the
@@ -41,7 +42,9 @@ go unseen. It prints the state directories it looked in.
 
 With no subcommand, lists every account, agent@name: whether it is signed in and how, when the
 sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
-ago is checked again first; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
+ago is checked again first, and a reading older than USAGE_REFRESH_AFTER fetched again: a claude
+account without its own USAGE_FETCH_claude_<name> reads its folder's access token, only to ask
+Anthropic for its usage; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
 AGENT_BIN_<agent>, HARNESS_STATE and the USAGE_* keys of docs/INSTANCE.md) are read as its ticks
 read them: harness.env's where it sets one, else the environment's. Each command names on stderr
 the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environment only) it read.";
