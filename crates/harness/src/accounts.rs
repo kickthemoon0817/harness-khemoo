@@ -454,13 +454,23 @@ pub struct Lock {
 
 /// Takes the lock, or `None` while another process holds it.
 pub fn lock(state: &Path) -> Option<Lock> {
+    try_lock(state).ok().flatten()
+}
+
+/// Takes the lock: `Ok(None)` while another process holds it, an error when it cannot be taken
+/// here at all, as when `<state>/accounts` is a symlink or another user's.
+pub fn try_lock(state: &Path) -> Result<Option<Lock>, String> {
     let dir = status_dir(state);
-    files::prepare_private_dir(&dir).ok()?;
+    files::prepare_private_dir(&dir)?;
+    let path = dir.join("lock");
     let file = crate::os::private(OpenOptions::new().write(true).create(true).truncate(false))
-        .open(dir.join("lock"))
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(Lock { _held: file })
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock { _held: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 /// Whether `what` holds of the account `key` now and did not at the last call, so the launcher

@@ -474,15 +474,29 @@ fn states(env: Lookup) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Runs `then` under the accounts' lock of `state`. A launcher holds it only while it checks, so it
-/// is waited for briefly; past that, nothing is done.
+/// is waited for briefly; a lock that can never be taken there is not, and past either the state
+/// folder is skipped, saying so. A state folder that does not exist keeps no checks and is not made.
 fn locked(state: &Path, then: impl FnOnce(&accounts::Lock)) {
-    for _ in 0..LOCK_TRIES {
-        if let Some(lock) = accounts::lock(state) {
-            then(&lock);
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    if !state.is_dir() {
+        return;
     }
+    for _ in 0..LOCK_TRIES {
+        match accounts::try_lock(state) {
+            Ok(Some(lock)) => {
+                then(&lock);
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(why) => {
+                eprintln!("khemoo accounts: skipped {}: {why}", state.display());
+                return;
+            }
+        }
+    }
+    eprintln!(
+        "khemoo accounts: skipped {}: a launcher held its accounts' lock",
+        state.display()
+    );
 }
 
 /// How many times, 100 ms apart, the accounts' lock is tried.
@@ -993,6 +1007,7 @@ esac
     #[test]
     fn add_makes_an_owner_only_folder_and_signs_in_there() {
         let root = scratch("add");
+        std::fs::create_dir_all(root.join("state")).unwrap();
         let agents = root.join("home/.khemoo/agents");
         let claude = fake_cli(&root, "claude");
         let codex = fake_cli(&root, "codex");
@@ -1355,7 +1370,7 @@ esac
         let projects = root.join("projects");
         std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
         for project in ["api", "web"] {
-            std::fs::create_dir_all(projects.join(project)).unwrap();
+            std::fs::create_dir_all(projects.join(project).join("state")).unwrap();
             std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
         }
         let claude = fake_cli(&root, "claude");
@@ -1543,6 +1558,32 @@ is signed out but was not moved"
             )
         );
         assert!(work.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_state_folder_whose_lock_cannot_be_taken_is_skipped_at_once() {
+        let root = scratch("skip");
+        let missing = root.join("missing");
+        let mut ran = false;
+        locked(&missing, |_| ran = true);
+        assert!(
+            !ran && !missing.exists(),
+            "a missing state folder is not made"
+        );
+        let state = root.join("state");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("accounts")).unwrap();
+        let started = std::time::Instant::now();
+        locked(&state, |_| ran = true);
+        assert!(!ran);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "no wait on a lock that cannot be taken"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
