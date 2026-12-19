@@ -4,14 +4,16 @@
 //! credential is never copied, read or printed: the agent's CLI signs in to the folder it is
 //! pointed at.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, ExitStatus};
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
 use crate::accounts::{self, Account, SignIn, SignState};
+use crate::config::Config;
 use crate::supervisor::now_s;
 use crate::usage::{self, AgentUsage, Lookup};
 
@@ -35,7 +37,8 @@ With no subcommand, lists every account, agent@name: whether it is signed in and
 sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
 ago is checked again first; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
 AGENT_BIN_<agent>, HARNESS_STATE and the USAGE_* keys of docs/INSTANCE.md) are read as its ticks
-read them: harness.env's where it sets one, else the environment's.";
+read them: harness.env's where it sets one, else the environment's. Each command names on stderr
+the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environment only) it read.";
 
 #[derive(Parser)]
 #[command(
@@ -90,13 +93,16 @@ enum AccountsCommand {
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    let env = settings();
+    let settings = Settings::load();
+    let env = |key: &str| settings.get(key);
+    let origin = settings.origin();
+    eprintln!("khemoo: {}", origin.describe());
     let Command::Accounts(args) = cli.command;
     let result = match &args.command {
         None => list(&env, args.json),
         Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
         Some(AccountsCommand::Login { account }) => login(&env, account),
-        Some(AccountsCommand::Remove { account, yes }) => remove(&env, account, *yes),
+        Some(AccountsCommand::Remove { account, yes }) => remove(&env, &origin, account, *yes),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -108,26 +114,74 @@ pub fn run() -> ExitCode {
     }
 }
 
+fn wanted(key: &str) -> bool {
+    key.starts_with("USAGE_")
+        || key.starts_with("SEAT_")
+        || key.starts_with("AGENT_BIN_")
+        || matches!(
+            key,
+            "AGENT_ACCOUNTS_DIR" | "HARNESS_STATE" | "MAX_SLOTS" | "TICK_WIDTH"
+        )
+}
+
+/// The environment as it is, an empty value included.
+type RawEnv = Box<dyn Fn(&str) -> Option<String>>;
+
 /// The settings as the harness's ticks read them, harness.env's over the environment's where the
-/// file sets one, with the accounts' root defaulting under the home folder: khemoo runs in the
-/// owner's shell, which has not sourced harness.env.
-fn settings() -> impl Fn(&str) -> Option<String> {
-    let config = crate::config::Config::load(|key| {
-        key.starts_with("USAGE_")
-            || key.starts_with("SEAT_")
-            || key.starts_with("AGENT_BIN_")
-            || matches!(
-                key,
-                "AGENT_ACCOUNTS_DIR" | "HARNESS_STATE" | "MAX_SLOTS" | "TICK_WIDTH"
-            )
-    })
-    .ok();
-    move |key: &str| {
-        let value = match &config {
+/// file sets one: khemoo runs in the owner's shell, which has not sourced harness.env.
+struct Settings {
+    config: Option<Config>,
+    env: RawEnv,
+}
+
+impl Settings {
+    fn load() -> Self {
+        Self {
+            config: Config::load(wanted).ok(),
+            env: Box::new(|key: &str| std::env::var(key).ok()),
+        }
+    }
+
+    /// A setting's value, the accounts' root defaulting under the home folder.
+    fn get(&self, key: &str) -> Option<String> {
+        let value = match &self.config {
             Some(config) => config.get(key),
-            None => crate::config::env_nonempty(key),
+            None => (self.env)(key).filter(|value| !value.is_empty()),
         };
-        value.or_else(|| default_of(key, crate::config::env_nonempty("HOME")))
+        value.or_else(|| default_of(key, (self.env)("HOME").filter(|home| !home.is_empty())))
+    }
+
+    fn origin(&self) -> Origin {
+        Origin {
+            harness_env: self
+                .config
+                .as_ref()
+                .map(|config| config.path().to_path_buf())
+                .filter(|path| path.is_file()),
+            state_in_env: (self.env)("HARNESS_STATE").is_some_and(|state| !state.is_empty()),
+            projects: (self.env)("HARNESS_PROJECTS_DIR").filter(|dir| !dir.is_empty()),
+        }
+    }
+}
+
+/// Where the settings came from: each command names it, and `remove` trusts its look for live
+/// ticks only when it says where the harness keeps its state.
+struct Origin {
+    harness_env: Option<PathBuf>,
+    state_in_env: bool,
+    projects: Option<String>,
+}
+
+impl Origin {
+    fn describe(&self) -> String {
+        let mut text = match &self.harness_env {
+            Some(path) => format!("settings from {}", path.display()),
+            None => "no harness.env read".to_owned(),
+        };
+        if let Some(dir) = &self.projects {
+            let _ = write!(text, "; projects folder {dir}");
+        }
+        text
     }
 }
 
@@ -329,7 +383,7 @@ fn check_now(env: Lookup, account: &Account) -> SignIn {
 /// How many times, 100 ms apart, the accounts' lock is tried after a sign-in.
 const LOCK_TRIES: u32 = 30;
 
-fn remove(env: Lookup, text: &str, yes: bool) -> Result<bool, String> {
+fn remove(env: Lookup, origin: &Origin, text: &str, yes: bool) -> Result<bool, String> {
     let Target::Folder { agent, name } = target(text)? else {
         return Err(
             "agy@default is agy's one sign-in, kept in the OS keychain with no folder to remove: \
@@ -337,6 +391,13 @@ sign out inside agy"
                 .to_owned(),
         );
     };
+    // Without either, the state folder is a guess, and a tick running elsewhere would go unseen.
+    if origin.harness_env.is_none() && !origin.state_in_env {
+        return Err(format!(
+            "no harness.env was read and HARNESS_STATE is not set, so where live ticks are kept is \
+unknown: export HARNESS_INSTANCE_DIR or HARNESS_STATE first; {text} was not moved"
+        ));
+    }
     let account = Account::resolve(env, &agent, &name)?;
     let key = account.key();
     let idle = || -> Result<(), String> {
@@ -375,10 +436,7 @@ sign out inside agy"
 /// printed: `HARNESS_PROJECTS_DIR` comes from the environment only, and a shell without it sees
 /// none of the projects' ticks.
 fn live_ticks(env: Lookup, key: &str) -> Result<Vec<u32>, String> {
-    let Some(state) = usage::state_dir(env) else {
-        eprintln!("khemoo accounts: no harness state directory, so no live tick was looked for");
-        return Ok(Vec::new());
-    };
+    let state = usage::state_dir(env).ok_or("no harness state directory: set HARNESS_STATE")?;
     let states = crate::host::states(env, &state)?;
     let shown: Vec<String> = states.iter().map(|s| s.display().to_string()).collect();
     println!("live ticks looked for in {}", shown.join(", "));
@@ -457,6 +515,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// An origin whose state folder comes from the environment, as the tests' lookups give it.
+    fn state_known() -> Origin {
+        Origin {
+            harness_env: None,
+            state_in_env: true,
+            projects: None,
+        }
+    }
+
+    /// Settings read from `<home>/instance/harness.env` holding `file`, over `pairs` as the
+    /// environment.
+    fn settings_of(home: &Path, file: Option<&str>, pairs: &[(&str, &str)]) -> Settings {
+        std::fs::create_dir_all(home.join("instance")).unwrap();
+        if let Some(text) = file {
+            std::fs::write(home.join("instance/harness.env"), text).unwrap();
+        }
+        let raw = env_of(pairs);
+        let nonempty = env_of(pairs);
+        Settings {
+            config: Some(Config::load_in(
+                home,
+                move |key: &str| nonempty(key).filter(|value| !value.is_empty()),
+                wanted,
+            )),
+            env: Box::new(raw),
+        }
+    }
+
+    #[test]
+    fn the_settings_name_where_they_came_from() {
+        let root = scratch("origin");
+        let bare = settings_of(&root.join("bare"), None, &[("HOME", "/home/dev-a")]);
+        assert_eq!(bare.origin().describe(), "no harness.env read");
+        assert!(!bare.origin().state_in_env);
+        assert_eq!(
+            bare.get("AGENT_ACCOUNTS_DIR").as_deref(),
+            Some("/home/dev-a/.khemoo/agents")
+        );
+        let read = settings_of(
+            &root.join("read"),
+            Some("AGENT_ACCOUNTS_DIR=/srv/agents\n"),
+            &[
+                ("HOME", "/home/dev-a"),
+                ("AGENT_ACCOUNTS_DIR", "/elsewhere"),
+                ("HARNESS_STATE", "/srv/state"),
+                ("HARNESS_PROJECTS_DIR", "/srv/projects"),
+            ],
+        );
+        let origin = read.origin();
+        assert_eq!(
+            origin.describe(),
+            format!(
+                "settings from {}; projects folder /srv/projects",
+                root.join("read/instance/harness.env").display()
+            )
+        );
+        assert!(origin.state_in_env);
+        assert_eq!(
+            read.get("AGENT_ACCOUNTS_DIR").as_deref(),
+            Some("/srv/agents"),
+            "a key harness.env assigns wins, as for the ticks"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_refuses_while_the_state_folder_is_a_guess() {
+        let root = scratch("guess");
+        let agents = root.join("agents");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+        ]);
+        let guess = Origin {
+            harness_env: None,
+            state_in_env: false,
+            projects: None,
+        };
+        let error = remove(&env, &guess, "claude@work", true).unwrap_err();
+        assert!(
+            error.contains("HARNESS_INSTANCE_DIR or HARNESS_STATE"),
+            "{error}"
+        );
+        assert!(agents.join("claude/claude-work").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -786,9 +932,9 @@ esac
             ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
             ("HARNESS_STATE", state.to_str().unwrap()),
         ]);
-        let error = remove(&env, "agy@default", true).unwrap_err();
+        let error = remove(&env, &state_known(), "agy@default", true).unwrap_err();
         assert!(error.contains("OS keychain"), "{error}");
-        let error = remove(&env, "codex@work", true).unwrap_err();
+        let error = remove(&env, &state_known(), "codex@work", true).unwrap_err();
         assert!(error.contains("codex"), "{error}");
         // This test's own process stands for a live tick on claude@work.
         let pid = std::process::id();
@@ -802,15 +948,15 @@ esac
             ),
         )
         .unwrap();
-        let error = remove(&env, "claude@work", true).unwrap_err();
+        let error = remove(&env, &state_known(), "claude@work", true).unwrap_err();
         assert_eq!(
             error,
             format!("claude@work runs 1 live tick(s), pid {pid}: remove it once they end")
         );
         assert!(work.is_dir());
-        assert_eq!(remove(&env, "claude@home", true), Ok(true));
+        assert_eq!(remove(&env, &state_known(), "claude@home", true), Ok(true));
         std::fs::remove_file(state.join("locks/slot1.tick")).unwrap();
-        assert_eq!(remove(&env, "claude@work", true), Ok(true));
+        assert_eq!(remove(&env, &state_known(), "claude@work", true), Ok(true));
         assert!(!work.exists());
         let trashed = if cfg!(target_os = "macos") {
             home.join(".Trash/claude-work")

@@ -459,6 +459,11 @@ impl Config {
         &self.home
     }
 
+    /// The harness.env this reads, whether or not it exists.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The real directory of the harness.env this read, when it is the only place that file is;
     /// else why not.
     pub fn file_dir(&self) -> Result<&Path, &str> {

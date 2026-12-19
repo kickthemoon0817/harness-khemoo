@@ -78,6 +78,7 @@ check "a list with no folder exits 0" '[ "$rc" -eq 0 ]'
 check "it names the default root" 'grep -qF "no claude or codex account under $A" <<<"$out"'
 check "it lists agy@default, unknown" 'grep -q "^agy@default: sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
 check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
+check "it names what settings it read" 'grep -qxF "khemoo: no harness.env read" <<<"$out"'
 
 k -- add claude work
 check "add claude exits 0" '[ "$rc" -eq 0 ]'
@@ -124,11 +125,12 @@ check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = 
 k --
 check "the list exits 0" '[ "$rc" -eq 0 ]'
 check "it lists each account with its sign-in" \
-    '[ "$(cut -d";" -f1 <<<"$out")" = "claude@home: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
+    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1)" = "claude@home: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
 claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
 codex@work: signed in (chatgpt)
 agy@default: sign-in unknown (agy keeps it in the OS keychain)" ]'
 k -- --json
+out=$(grep -v "^khemoo: " <<<"$out")
 check "--json lists agent@account and state" \
     '[ "$(jq -r ".accounts[] | \"\(.agent)@\(.account) \(.sign_in.state)\"" <<<"$out")" = "claude@home signed_in
 claude@work signed_in
@@ -138,6 +140,9 @@ check "--json carries each reading and cap" '[ "$(jq "[.accounts[] | has(\"readi
 
 k -- remove claude@work
 check "remove without --yes or a terminal is refused" '[ "$rc" -ne 0 ] && grep -q "needs --yes" <<<"$out" && [ -d "$A/claude/claude-work" ]'
+k HARNESS_STATE= -- remove claude@work --yes
+check "remove is refused while the state folder is a guess" \
+    '[ "$rc" -ne 0 ] && grep -q "export HARNESS_INSTANCE_DIR or HARNESS_STATE first" <<<"$out" && [ -d "$A/claude/claude-work" ]'
 k -- remove agy@default --yes
 check "remove agy@default is refused" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out"'
 
