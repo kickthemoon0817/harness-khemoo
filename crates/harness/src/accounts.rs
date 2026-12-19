@@ -1,13 +1,14 @@
 //! `harness accounts`: the agent CLI accounts under `AGENT_ACCOUNTS_DIR`, whether each is signed in,
 //! and the ticks its usage allows.
 //!
-//! An account is a folder the owner signed in to once, by hand, with the agent's own CLI:
-//! `<root>/claude/claude-<name>` is run as `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as
-//! `CODEX_HOME`. agy has none: it keeps its one sign-in in the OS keyring and its config under
-//! `~/.gemini/antigravity-cli`, which no variable moves. The harness never creates
-//! one, signs in or reads a credential: it names the folder a tick runs with, and asks the agent's
-//! CLI whether that folder is signed in. Of the CLI's answer only the fields [`SignIn`] holds are
-//! kept, so no email, organization or token reaches a file, a log, the dashboard or the supervisor.
+//! An account is a folder the owner signed in to once with the agent's own CLI, by hand or through
+//! `khemoo accounts add` ([`crate::khemoo`]): `<root>/claude/claude-<name>` is run as
+//! `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as `CODEX_HOME`. agy has none: it keeps its
+//! one sign-in in the OS keyring and its config under `~/.gemini/antigravity-cli`, which no
+//! variable moves. The ticks' side never creates one, signs in or reads a credential: it names the
+//! folder a tick runs with, and asks the agent's CLI whether that folder is signed in. Of the CLI's
+//! answer only the fields [`SignIn`] holds are kept, so no email, organization or token reaches a
+//! file, a log, the dashboard or the supervisor.
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
@@ -161,6 +162,14 @@ impl Account {
     /// shares the `staff` group, so a group-writable folder is as open as a world-writable one. The
     /// root itself may be a symlink.
     pub fn resolve(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
+        let account = Self::locate(env, agent, name)?;
+        own_dir(&account.dir)?;
+        Ok(account)
+    }
+
+    /// The account as [`Account::resolve`] finds it, with the root and the agent's folder checked
+    /// but the account's own folder not looked at, so it can be made.
+    pub fn locate(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
         if variable(agent).is_none() {
             return Err(format!(
                 "{agent} has no account folders: only claude and codex do"
@@ -171,14 +180,9 @@ impl Account {
                 "'{name}' is not an account name: 1 to 32 of a-z, 0-9 and -, not starting with -"
             ));
         }
-        let root = root(env)?;
-        let meta =
-            std::fs::metadata(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-        private(&root, &meta)?;
-        let parent = root.join(agent);
+        let parent = private_root(env)?.join(agent);
         let dir = parent.join(format!("{agent}-{name}"));
         own_dir(&parent)?;
-        own_dir(&dir)?;
         Ok(Self {
             agent: agent.to_owned(),
             name: name.to_owned(),
@@ -195,7 +199,7 @@ impl Account {
     }
 }
 
-fn root(env: Lookup) -> Result<PathBuf, String> {
+pub(crate) fn root(env: Lookup) -> Result<PathBuf, String> {
     let root = env("AGENT_ACCOUNTS_DIR").ok_or("AGENT_ACCOUNTS_DIR is not set")?;
     // The folder reaches a tick through `env VAR=folder`, one line of `harness accounts env`.
     if !Path::new(&root).is_absolute() || root.chars().any(char::is_control) {
@@ -206,7 +210,15 @@ fn root(env: Lookup) -> Result<PathBuf, String> {
     Ok(PathBuf::from(root))
 }
 
-fn own_dir(path: &Path) -> Result<(), String> {
+/// The root, refused unless it is this user's and writable by no one else.
+pub(crate) fn private_root(env: Lookup) -> Result<PathBuf, String> {
+    let root = root(env)?;
+    let meta = std::fs::metadata(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+    private(&root, &meta)?;
+    Ok(root)
+}
+
+pub(crate) fn own_dir(path: &Path) -> Result<(), String> {
     let meta =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -344,10 +356,15 @@ fn parse_codex(output: &str) -> (SignState, Option<String>) {
     (SignState::Unknown, None)
 }
 
+/// The agent's CLI: `AGENT_BIN_<agent>`, else its name, found on PATH.
+pub(crate) fn bin(env: Lookup, agent: &str) -> String {
+    env(&format!("AGENT_BIN_{agent}")).unwrap_or_else(|| agent.to_owned())
+}
+
 /// Asks the account's CLI, with its variable set to the folder and every agent's credential
 /// variables unset, whether it is signed in.
-fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
-    let bin = env(&format!("AGENT_BIN_{}", account.agent)).unwrap_or_else(|| account.agent.clone());
+pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
+    let bin = bin(env, &account.agent);
     let words: &[&str] = if account.agent == "claude" {
         &["auth", "status", "--json"]
     } else {
@@ -380,7 +397,7 @@ fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
 }
 
 /// `inherited` without any agent's credential variables, its folder variable naming the account's.
-fn probe_env(
+pub(crate) fn probe_env(
     inherited: impl Iterator<Item = (String, String)>,
     account: &Account,
 ) -> Vec<(String, String)> {
@@ -437,13 +454,23 @@ pub struct Lock {
 
 /// Takes the lock, or `None` while another process holds it.
 pub fn lock(state: &Path) -> Option<Lock> {
+    try_lock(state).ok().flatten()
+}
+
+/// Takes the lock: `Ok(None)` while another process holds it, an error when it cannot be taken
+/// here at all, as when `<state>/accounts` is a symlink or another user's.
+pub fn try_lock(state: &Path) -> Result<Option<Lock>, String> {
     let dir = status_dir(state);
-    files::prepare_private_dir(&dir).ok()?;
+    files::prepare_private_dir(&dir)?;
+    let path = dir.join("lock");
     let file = crate::os::private(OpenOptions::new().write(true).create(true).truncate(false))
-        .open(dir.join("lock"))
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(Lock { _held: file })
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock { _held: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 /// Whether `what` holds of the account `key` now and did not at the last call, so the launcher
@@ -455,6 +482,35 @@ pub fn first_time(_lock: &Lock, state: &Path, key: &str, what: &str, holds: bool
         return false;
     }
     !mark.exists() && files::write_private(&mark, "").is_ok()
+}
+
+/// Keeps `sign_in` as the account `key`'s last check, with what the launcher last logged, so the
+/// launcher still logs the change: an owner who has just signed in should not be shown the old
+/// answer for five minutes. Unlike [`refresh`], an unreadable answer replaces a signed-out one,
+/// since a sign-in has just succeeded.
+pub fn record(_lock: &Lock, state: &Path, key: &str, sign_in: SignIn) {
+    let logged = kept(state, key).and_then(|kept| kept.logged);
+    if let Ok(text) = serde_json::to_string(&Kept { sign_in, logged }) {
+        let _ = files::write_replacing(&status_dir(state).join(format!("{key}.json")), &text);
+    }
+}
+
+/// Drops what is kept of the account `key`, its last check and the launcher's marks, so an account
+/// made later under that name starts from none of it.
+pub fn forget(_lock: &Lock, state: &Path, key: &str) {
+    let prefix = format!("{key}.");
+    let Ok(entries) = std::fs::read_dir(status_dir(state)) else {
+        return;
+    };
+    for entry in entries.take(DIR_LIMIT).flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The last check of the account `key`, when one was made.
@@ -596,6 +652,40 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
     }
 }
 
+/// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
+/// checked again first when there is a state directory to keep the answer in.
+pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
+    if let Some(state) = usage::state_dir(env) {
+        let accounts: Vec<Account> = found(env)?
+            .iter()
+            .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
+            .collect();
+        if let Some(lock) = lock(&state) {
+            refresh(&lock, env, &state, &accounts, now, false);
+        }
+    }
+    usages(env)
+}
+
+/// An account as one line of text: its sign-in, its cap, and its reading where it has one.
+pub fn line(usage: &AgentUsage, now: u64) -> String {
+    let reading = match &usage.reading {
+        usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
+        usage::Freshness::Stale => ", the reading is stale".to_owned(),
+        _ => String::new(),
+    };
+    let mut windows = String::new();
+    for window in &usage.windows {
+        let _ = write!(windows, " {}={}%", window.name, window.used_pct);
+    }
+    format!(
+        "{}: {}; cap {}{reading}{windows}",
+        usage.key(),
+        describe(usage.sign_in.as_ref(), now),
+        usage.cap
+    )
+}
+
 fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
     if env("AGENT_ACCOUNTS_DIR").is_none() {
         if json {
@@ -606,16 +696,7 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let now = now_s();
-    if let Some(state) = usage::state_dir(env) {
-        let accounts: Vec<Account> = found(env)?
-            .iter()
-            .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
-            .collect();
-        if let Some(lock) = lock(&state) {
-            refresh(&lock, env, &state, &accounts, now, false);
-        }
-    }
-    let usages = usages(env)?;
+    let usages = listed(env, now)?;
     if json {
         println!(
             "{}",
@@ -631,21 +712,7 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         );
     }
     for usage in &usages {
-        let reading = match &usage.reading {
-            usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
-            usage::Freshness::Stale => ", the reading is stale".to_owned(),
-            _ => String::new(),
-        };
-        let mut windows = String::new();
-        for window in &usage.windows {
-            let _ = write!(windows, " {}={}%", window.name, window.used_pct);
-        }
-        println!(
-            "{}: {}; cap {}{reading}{windows}",
-            usage.key(),
-            describe(usage.sign_in.as_ref(), now),
-            usage.cap
-        );
+        println!("{}", line(usage, now));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -837,7 +904,7 @@ pub(crate) mod tests {
     /// Writes an executable from a child process. A file this process held open for writing could
     /// still be open in a child that another test thread forked and has not yet exec'd, and running
     /// it then fails with ETXTBSY.
-    fn write_executable(path: &Path, text: &str) {
+    pub(crate) fn write_executable(path: &Path, text: &str) {
         use std::io::Write as _;
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])

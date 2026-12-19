@@ -1,0 +1,1608 @@
+//! `khemoo`, the owner's command line, apart from the `harness` the ticks run. `khemoo accounts`
+//! enrolls and manages the coding-agent accounts of [`crate::accounts`]: it lists them, makes an
+//! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
+//! credential is never copied, read or printed: the agent's CLI signs in to the folder it is
+//! pointed at.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, ExitCode, ExitStatus};
+
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+
+use crate::accounts::{self, Account, SignIn, SignState};
+use crate::config::Config;
+use crate::supervisor::now_s;
+use crate::usage::{self, AgentUsage, Lookup};
+
+const ACCOUNTS_HELP: &str = "\
+An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
+CLAUDE_CONFIG_DIR, <root>/codex/codex-<name> as CODEX_HOME. The root is AGENT_ACCOUNTS_DIR, else
+$HOME/.khemoo/agents; assigned empty, accounts are off and nothing is done. agy keeps its one sign-in in the OS keychain, so it has one account,
+agy@default, and no folder.
+
+A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
+with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
+default account never signs in in its place. Nothing here copies, reads or prints a credential.
+login agy@default exits 0 only if agy did: khemoo cannot check agy's sign-in.
+
+remove first signs the account out with its own CLI (claude auth logout, codex logout), so the
+sign-in it holds ends rather than lying in the Trash, and stops if that fails; --keep-signed-in
+skips it. On macOS Claude Code keeps a folder's sign-in in the Keychain, outside the folder: after
+the sign-out, remove names the security(1) command that deletes an entry left there, and add warns
+of one an earlier account at the same path left. Then it moves the folder to the Trash (macOS's
+~/.Trash, else $XDG_DATA_HOME/Trash), from where moving it back restores the account; nothing is
+deleted. It asks for the account to be typed
+unless --yes is given, and refuses while a live tick of this host's harness runs on the account: on
+a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
+go unseen. It prints the state directories it looked in.
+
+With no subcommand, lists every account, agent@name: whether it is signed in and how, when the
+sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
+ago is checked again first; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
+AGENT_BIN_<agent>, HARNESS_STATE and the USAGE_* keys of docs/INSTANCE.md) are read as its ticks
+read them: harness.env's where it sets one, else the environment's. Each command names on stderr
+the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environment only) it read.";
+
+#[derive(Parser)]
+#[command(
+    name = "khemoo",
+    version,
+    about = "The owner's tools for the harness: enroll and manage coding-agent accounts"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the Claude Code, Codex and agy accounts, or add, sign in or remove one.
+    Accounts(AccountsArgs),
+}
+
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true, after_help = ACCOUNTS_HELP)]
+struct AccountsArgs {
+    #[command(subcommand)]
+    command: Option<AccountsCommand>,
+    /// Print a JSON document instead of lines.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum AccountsCommand {
+    /// Make <root>/<agent>/<agent>-<name>, owner-only, and sign in to it with the agent's own CLI.
+    Add {
+        /// claude or codex.
+        agent: String,
+        /// 1 to 32 of a-z, 0-9 and -, not starting with -.
+        name: String,
+    },
+    /// Sign an account in again with the agent's own CLI: agent@name, or agy@default.
+    Login {
+        /// agent@name, such as claude@work.
+        account: String,
+    },
+    /// Sign an account out and move its folder to the Trash, never deleting it.
+    Remove {
+        /// agent@name, such as claude@work.
+        account: String,
+        /// Move it without asking for the account to be typed.
+        #[arg(long)]
+        yes: bool,
+        /// Move the folder without signing the account out first.
+        #[arg(long)]
+        keep_signed_in: bool,
+    },
+}
+
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    let settings = Settings::load();
+    let env = |key: &str| settings.get(key);
+    let origin = settings.origin();
+    eprintln!("khemoo: {}", origin.describe());
+    let Command::Accounts(args) = cli.command;
+    if settings.accounts_off() {
+        if args.json && args.command.is_none() {
+            println!(r#"{{"accounts_off": true, "accounts": []}}"#);
+        } else {
+            println!("accounts off: AGENT_ACCOUNTS_DIR is set empty");
+        }
+        return if args.command.is_none() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let result = match &args.command {
+        None => list(&env, args.json),
+        Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
+        Some(AccountsCommand::Login { account }) => login(&env, account),
+        Some(AccountsCommand::Remove {
+            account,
+            yes,
+            keep_signed_in,
+        }) => remove(&env, &origin, account, *yes, *keep_signed_in),
+    };
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(message) => {
+            eprintln!("khemoo accounts: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn wanted(key: &str) -> bool {
+    key.starts_with("USAGE_")
+        || key.starts_with("SEAT_")
+        || key.starts_with("AGENT_BIN_")
+        || matches!(
+            key,
+            "AGENT_ACCOUNTS_DIR" | "HARNESS_STATE" | "MAX_SLOTS" | "TICK_WIDTH"
+        )
+}
+
+/// The environment as it is, an empty value included.
+type RawEnv = Box<dyn Fn(&str) -> Option<String>>;
+
+/// The settings as the harness's ticks read them, harness.env's over the environment's where the
+/// file sets one: khemoo runs in the owner's shell, which has not sourced harness.env.
+struct Settings {
+    config: Option<Config>,
+    env: RawEnv,
+}
+
+impl Settings {
+    fn load() -> Self {
+        Self {
+            config: Config::load(wanted).ok(),
+            env: Box::new(|key: &str| std::env::var(key).ok()),
+        }
+    }
+
+    /// A setting's value. The accounts' root defaults under the home folder only where neither
+    /// harness.env nor the environment assigns it: assigned empty, accounts are off.
+    fn get(&self, key: &str) -> Option<String> {
+        let value = match &self.config {
+            Some(config) => config.get(key),
+            None => (self.env)(key).filter(|value| !value.is_empty()),
+        };
+        value.or_else(|| {
+            (!self.assigned(key))
+                .then(|| default_of(key, (self.env)("HOME").filter(|home| !home.is_empty())))
+                .flatten()
+        })
+    }
+
+    /// Whether harness.env or the environment assigns `key`, even empty.
+    fn assigned(&self, key: &str) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.file_raw(key).is_some())
+            || (self.env)(key).is_some()
+    }
+
+    fn accounts_off(&self) -> bool {
+        self.get("AGENT_ACCOUNTS_DIR").is_none() && self.assigned("AGENT_ACCOUNTS_DIR")
+    }
+
+    fn origin(&self) -> Origin {
+        Origin {
+            harness_env: self
+                .config
+                .as_ref()
+                .map(|config| config.path().to_path_buf())
+                .filter(|path| path.is_file()),
+            state_in_env: (self.env)("HARNESS_STATE").is_some_and(|state| !state.is_empty()),
+            projects: (self.env)("HARNESS_PROJECTS_DIR").filter(|dir| !dir.is_empty()),
+        }
+    }
+}
+
+/// Where the settings came from: each command names it, and `remove` trusts its look for live
+/// ticks only when it says where the harness keeps its state.
+struct Origin {
+    harness_env: Option<PathBuf>,
+    state_in_env: bool,
+    projects: Option<String>,
+}
+
+impl Origin {
+    fn describe(&self) -> String {
+        let mut text = match &self.harness_env {
+            Some(path) => format!("settings from {}", path.display()),
+            None => "no harness.env read".to_owned(),
+        };
+        if let Some(dir) = &self.projects {
+            let _ = write!(text, "; projects folder {dir}");
+        }
+        text
+    }
+}
+
+fn default_of(key: &str, home: Option<String>) -> Option<String> {
+    (key == "AGENT_ACCOUNTS_DIR")
+        .then(|| home.map(|home| format!("{}/.khemoo/agents", home.trim_end_matches('/'))))
+        .flatten()
+}
+
+/// agy's one account, whose sign-in lives in the OS keychain where nothing here can ask for it.
+fn agy(env: Lookup, now: u64) -> Result<AgentUsage, String> {
+    let settings = usage::Settings::from_env(env)?;
+    let mut agy = usage::agent_usage(env, &settings, "agy", None, false)?;
+    agy.account = Some("default".to_owned());
+    agy.sign_in = Some(SignIn {
+        state: SignState::Unknown,
+        method: None,
+        expires_at: None,
+        checked_at: now,
+        reason: Some("agy keeps it in the OS keychain".to_owned()),
+    });
+    Ok(agy)
+}
+
+fn document(usages: &[AgentUsage]) -> Value {
+    serde_json::json!({ "accounts": usages })
+}
+
+fn list(env: Lookup, json: bool) -> Result<bool, String> {
+    let now = now_s();
+    let mut usages = accounts::listed(env, now)?;
+    if usages.is_empty() && !json {
+        println!(
+            "no claude or codex account under {}: khemoo accounts add <agent> <name> makes one",
+            env("AGENT_ACCOUNTS_DIR").unwrap_or_default()
+        );
+    }
+    usages.push(agy(env, now)?);
+    if json {
+        println!("{}", document(&usages));
+    } else {
+        for usage in &usages {
+            println!("{}", accounts::line(usage, now));
+        }
+    }
+    Ok(true)
+}
+
+/// What an `agent@name` argument names.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Agy,
+    Folder { agent: String, name: String },
+}
+
+const AGY_ONE: &str = "agy keeps its one sign-in in the OS keychain and cannot be pointed at a \
+folder, so it has one account, agy@default";
+
+fn target(text: &str) -> Result<Target, String> {
+    if text == "agy@default" {
+        return Ok(Target::Agy);
+    }
+    if text
+        .split_once('@')
+        .is_some_and(|(agent, _)| agent == "agy")
+    {
+        return Err(format!("'{text}': {AGY_ONE}"));
+    }
+    match usage::split_key(text)? {
+        (agent, Some(name)) => Ok(Target::Folder { agent, name }),
+        (_, None) => Err(format!(
+            "'{text}' names no account: write agent@name, such as claude@work"
+        )),
+    }
+}
+
+/// Makes a directory owner-only (0700 on Unix), its missing parents too with `parents`.
+fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(parents);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+const TERMS_NOTE: &str = "\
+Before adding accounts: one third-party summary says both Anthropic and OpenAI allow several
+accounts for separate purposes, but not to get around one workload's rate limits. Read each
+provider's current terms first. Accounts for separate purposes (work, personal, a client) are the
+safe use.";
+
+fn add(env: Lookup, agent: &str, name: &str) -> Result<bool, String> {
+    if agent == "agy" {
+        return Err(format!(
+            "{AGY_ONE}: khemoo accounts login agy@default signs it in"
+        ));
+    }
+    let Target::Folder { agent, name } = target(&format!("{agent}@{name}"))? else {
+        unreachable!("agy was refused above");
+    };
+    let root = accounts::root(env)?;
+    make_private_dir(&root, true).map_err(|error| format!("{}: {error}", root.display()))?;
+    // An open or foreign root is refused before anything is made in it.
+    let parent = accounts::private_root(env)?.join(&agent);
+    make_private_dir(&parent, true).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let account = Account::locate(env, &agent, &name)?;
+    match make_private_dir(&account.dir, false) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "{} already exists at {}: khemoo accounts login {0} signs it in again",
+                account.key(),
+                account.dir.display()
+            ));
+        }
+        Err(error) => return Err(format!("{}: {error}", account.dir.display())),
+    }
+    let account = Account::resolve(env, &agent, &name)?;
+    println!("made {}\n\n{TERMS_NOTE}\n", account.dir.display());
+    if let Some(service) = keychain_entry(&account) {
+        println!(
+            "warning: the Keychain holds a sign-in an earlier account at this path left, which Claude \
+Code may take up; delete it first with: security delete-generic-password -s '{service}'"
+        );
+    }
+    sign_in(env, &account)
+}
+
+fn login(env: Lookup, text: &str) -> Result<bool, String> {
+    match target(text)? {
+        Target::Agy => sign_in_agy(env),
+        Target::Folder { agent, name } => {
+            narrow(&Account::locate(env, &agent, &name)?.dir)?;
+            sign_in(env, &Account::resolve(env, &agent, &name)?)
+        }
+    }
+}
+
+/// Narrows a folder made by hand, which a umask of 022 leaves readable by the group and every user,
+/// to its owner alone, removing bits only, when it is this user's real directory. One the group or
+/// every user could write to is refused instead: someone else may already have put files in it, and
+/// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn narrow(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return Ok(());
+        };
+        let mode = meta.permissions().mode() & 0o7777;
+        if !meta.is_dir() || !crate::os::owned_by_me(&meta) || mode & 0o7077 == 0 {
+            return Ok(());
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "{0} is mode {mode:04o}, writable by its group or every user, so others may have \
+put files in it: look through it and chmod go-w {0} by hand, or remove it and run khemoo accounts \
+add again",
+                dir.display()
+            ));
+        }
+        let narrowed = mode & 0o700;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(narrowed))
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
+        println!(
+            "narrowed {} from {mode:04o} to {narrowed:04o}, its owner's alone",
+            dir.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Runs an agent's CLI in this terminal. SIGINT and SIGQUIT from the terminal reach the CLI, whose
+/// exec resets them, while this process outlives them to say what happened. The handlers stay for
+/// the life of the process, so a test run, which shares it, keeps its own.
+fn interactive(command: &mut Process) -> std::io::Result<ExitStatus> {
+    #[cfg(all(unix, not(test)))]
+    crate::session::handle_int_and_quit()?;
+    command.status()
+}
+
+fn sign_in(env: Lookup, account: &Account) -> Result<bool, String> {
+    let key = account.key();
+    let bin = accounts::bin(env, &account.agent);
+    let words: &[&str] = if account.agent == "claude" {
+        &["auth", "login"]
+    } else {
+        &["login"]
+    };
+    let retry = format!("khemoo accounts login {key}");
+    println!(
+        "signing in {key}: {}={} {bin} {}, every credential variable unset",
+        account.variable(),
+        account.dir.display(),
+        words.join(" ")
+    );
+    let status = interactive(
+        Process::new(&bin)
+            .args(words)
+            .env_clear()
+            .envs(accounts::probe_env(std::env::vars(), account)),
+    )
+    .map_err(|error| {
+        format!(
+            "{bin}: {error}; {} stays: once {bin} runs, {retry}",
+            account.dir.display()
+        )
+    })?;
+    if !status.success() {
+        eprintln!(
+            "khemoo accounts: the sign-in failed or was cancelled ({status}); {} stays: retry with {retry}",
+            account.dir.display()
+        );
+        return Ok(false);
+    }
+    let found = check_now(env, account);
+    println!("{key}: {}", accounts::describe(Some(&found), now_s()));
+    if found.state == SignState::SignedOut {
+        eprintln!("khemoo accounts: {key} is still signed out: retry with {retry}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The account's sign-in asked of its CLI now, and kept in every state folder of this host, so
+/// neither the list nor any project's launcher goes on showing the answer from before the sign-in.
+fn check_now(env: Lookup, account: &Account) -> SignIn {
+    let found = accounts::probe(env, account, now_s());
+    for state in states(env).unwrap_or_default() {
+        locked(&state, |lock| {
+            accounts::record(lock, &state, &account.key(), found.clone());
+        });
+    }
+    found
+}
+
+/// The state folders of this host: the harness's own and, with `HARNESS_PROJECTS_DIR`, every
+/// project's.
+fn states(env: Lookup) -> Result<Vec<PathBuf>, String> {
+    // As `usage::state_dir`, with HARNESS_HOME read as the other settings are.
+    let home = env("HARNESS_HOME")
+        .map(PathBuf::from)
+        .or_else(crate::home::harness_home);
+    let state = env("HARNESS_STATE")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| crate::config::default_state(&home, env)))
+        .ok_or("no harness state directory: set HARNESS_STATE")?;
+    crate::host::states(env, &state)
+}
+
+/// Runs `then` under the accounts' lock of `state`. A launcher holds it only while it checks, so it
+/// is waited for briefly; a lock that can never be taken there is not, and past either the state
+/// folder is skipped, saying so. A state folder that does not exist keeps no checks and is not made.
+fn locked(state: &Path, then: impl FnOnce(&accounts::Lock)) {
+    if !state.is_dir() {
+        return;
+    }
+    for _ in 0..LOCK_TRIES {
+        match accounts::try_lock(state) {
+            Ok(Some(lock)) => {
+                then(&lock);
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(why) => {
+                eprintln!("khemoo accounts: skipped {}: {why}", state.display());
+                return;
+            }
+        }
+    }
+    eprintln!(
+        "khemoo accounts: skipped {}: a launcher held its accounts' lock",
+        state.display()
+    );
+}
+
+/// How many times, 100 ms apart, the accounts' lock is tried.
+const LOCK_TRIES: u32 = 30;
+
+fn remove(
+    env: Lookup,
+    origin: &Origin,
+    text: &str,
+    yes: bool,
+    keep_signed_in: bool,
+) -> Result<bool, String> {
+    let Target::Folder { agent, name } = target(text)? else {
+        return Err(
+            "agy@default is agy's one sign-in, kept in the OS keychain with no folder to remove: \
+sign out inside agy"
+                .to_owned(),
+        );
+    };
+    // Without one of them, the state folder is a guess, and a tick running elsewhere would go
+    // unseen. A projects folder names every project's state, wherever its own harness.env is.
+    if origin.harness_env.is_none() && !origin.state_in_env && origin.projects.is_none() {
+        return Err(format!(
+            "no harness.env was read and neither HARNESS_STATE nor HARNESS_PROJECTS_DIR is set, so \
+where live ticks are kept is unknown: export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects \
+host, first; {text} was not moved"
+        ));
+    }
+    let account = Account::resolve(env, &agent, &name)?;
+    let key = account.key();
+    let idle = || -> Result<(), String> {
+        let live = live_ticks(env, &key)?;
+        if live.is_empty() {
+            return Ok(());
+        }
+        let pids: Vec<String> = live.iter().map(u32::to_string).collect();
+        Err(format!(
+            "{key} runs {} live tick(s), pid {}: remove it once they end",
+            live.len(),
+            pids.join(" ")
+        ))
+    };
+    idle()?;
+    let trash = crate::trash::Trash::of_host(env)?;
+    if !yes {
+        if !confirmed(&account)? {
+            eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
+            return Ok(false);
+        }
+        // A tick may have started while the prompt waited.
+        idle()?;
+    }
+    // Whatever can refuse the move is asked before the sign-out, which cannot be undone.
+    trash.ready(&account.dir)?;
+    if !keep_signed_in {
+        sign_out(env, &account)?;
+        if let Some(service) = keychain_entry(&account) {
+            println!(
+                "the Keychain still holds {key}'s sign-in; delete it with: \
+security delete-generic-password -s '{service}'"
+            );
+        }
+    }
+    let forget = || {
+        for state in states(env).unwrap_or_default() {
+            locked(&state, |lock| accounts::forget(lock, &state, &key));
+        }
+    };
+    // The ticks and the folder are checked again as they are now: a slow sign-out leaves time for
+    // a tick to start on the account, and the prompt and the sign-out for the folder to be swapped.
+    let moved = idle()
+        .and_then(|()| Account::resolve(env, &agent, &name))
+        .and_then(|account| trash.take(&account.dir, now_s()).map(|to| (account, to)));
+    let (account, to) = match moved {
+        Ok(moved) => moved,
+        // Its kept checks would go on showing it signed in, and ticks would be sent to it.
+        Err(why) if !keep_signed_in => {
+            forget();
+            return Err(format!("{why}; {key} is signed out but was not moved"));
+        }
+        Err(why) => return Err(why),
+    };
+    forget();
+    println!(
+        "moved {} to {}; moving it back restores {key}",
+        account.dir.display(),
+        to.display()
+    );
+    Ok(true)
+}
+
+/// Signs the account out with its own CLI, as a sign-in runs it, so the sign-in its folder holds
+/// ends rather than lying in the Trash.
+fn sign_out(env: Lookup, account: &Account) -> Result<(), String> {
+    let key = account.key();
+    let bin = accounts::bin(env, &account.agent);
+    let words: &[&str] = if account.agent == "claude" {
+        &["auth", "logout"]
+    } else {
+        &["logout"]
+    };
+    println!(
+        "signing out {key}: {}={} {bin} {}, every credential variable unset",
+        account.variable(),
+        account.dir.display(),
+        words.join(" ")
+    );
+    let status = interactive(
+        Process::new(&bin)
+            .args(words)
+            .env_clear()
+            .envs(accounts::probe_env(std::env::vars(), account)),
+    );
+    let why = match status {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(error) => format!("{bin}: {error}"),
+    };
+    Err(format!(
+        "signing out {key} failed ({why}); nothing was moved: sign it out by hand, or pass \
+--keep-signed-in to move it signed in"
+    ))
+}
+
+/// The Keychain service Claude Code keeps a folder's sign-in under on macOS, as docs/INSTANCE.md
+/// gives it: the first 8 hex digits of the SHA-256 of the folder's path.
+fn keychain_service(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(dir.display().to_string().as_bytes());
+    digest
+        .iter()
+        .take(4)
+        .fold("Claude Code-credentials-".to_owned(), |mut name, byte| {
+            let _ = write!(name, "{byte:02x}");
+            name
+        })
+}
+
+/// The Keychain service of a claude account whose entry exists, on macOS. Tests never ask the
+/// Keychain: the shell suite stands a fake security(1) in.
+fn keychain_entry(account: &Account) -> Option<String> {
+    let service = keychain_service(&account.dir);
+    (account.agent == "claude" && keychain_has(&service)).then_some(service)
+}
+
+/// Whether the Keychain holds an entry for `service`. security(1) is asked without -w, so it prints
+/// no secret, and what it prints is discarded.
+#[cfg(all(target_os = "macos", not(test)))]
+fn keychain_has(service: &str) -> bool {
+    use std::process::Stdio;
+    // The system's own, never one PATH names. A debug build, which the shell suite runs, takes a
+    // stand-in, so no test asks the owner's Keychain; a release build has no such door.
+    #[cfg(debug_assertions)]
+    let security = crate::config::env_nonempty("KHEMOO_TEST_SECURITY")
+        .unwrap_or_else(|| "/usr/bin/security".to_owned());
+    #[cfg(not(debug_assertions))]
+    let security = "/usr/bin/security";
+    Process::new(security)
+        .args(["find-generic-password", "-s", service])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+fn keychain_has(_service: &str) -> bool {
+    false
+}
+
+/// The pids of the live ticks on the account `key` that this host's harness records: in its state
+/// directory and, with `HARNESS_PROJECTS_DIR`, every project's. Which directories were looked in is
+/// printed: `HARNESS_PROJECTS_DIR` comes from the environment only, and a shell without it sees
+/// none of the projects' ticks.
+fn live_ticks(env: Lookup, key: &str) -> Result<Vec<u32>, String> {
+    let states = states(env)?;
+    let shown: Vec<String> = states.iter().map(|s| s.display().to_string()).collect();
+    println!("live ticks looked for in {}", shown.join(", "));
+    let mut pids = Vec::new();
+    for state in states {
+        let ticks = crate::ticks::scan(&state.to_string_lossy()).map_err(|error| {
+            format!("cannot read the live ticks of {}: {error}", state.display())
+        })?;
+        pids.extend(
+            ticks
+                .iter()
+                .filter(|tick| tick.key() == key)
+                .map(|tick| tick.pid),
+        );
+    }
+    Ok(pids)
+}
+
+/// Whether the owner, at a terminal, typed the account to confirm its removal.
+fn confirmed(account: &Account) -> Result<bool, String> {
+    use std::io::IsTerminal;
+    let key = account.key();
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "removing {key} needs --yes, or a terminal to type {key} in"
+        ));
+    }
+    print!(
+        "This moves {} to the Trash. Type {key} to go on: ",
+        account.dir.display()
+    );
+    let _ = std::io::stdout().flush();
+    Ok(typed(std::io::stdin().lock(), &key))
+}
+
+fn typed(mut input: impl BufRead, key: &str) -> bool {
+    let mut line = String::new();
+    input.read_line(&mut line).is_ok() && line.trim() == key
+}
+
+fn sign_in_agy(env: Lookup) -> Result<bool, String> {
+    let bin = accounts::bin(env, "agy");
+    println!(
+        "agy signs in inside its own session: starting {bin}, every credential variable unset; \
+sign in there, then quit it"
+    );
+    let unset = accounts::credentials();
+    let status = interactive(
+        Process::new(&bin)
+            .env_clear()
+            .envs(std::env::vars().filter(|(name, _)| !unset.contains(&name.as_str()))),
+    )
+    .map_err(|error| format!("{bin}: {error}"))?;
+    println!(
+        "{bin} exited ({status}); khemoo exits 0 only if agy did, which says nothing of agy's \
+sign-in: agy keeps it in the OS keychain, where khemoo cannot check it"
+    );
+    Ok(status.success())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("khemoo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An origin whose state folder comes from the environment, as the tests' lookups give it.
+    fn state_known() -> Origin {
+        Origin {
+            harness_env: None,
+            state_in_env: true,
+            projects: None,
+        }
+    }
+
+    /// Settings read from `<home>/instance/harness.env` holding `file`, over `pairs` as the
+    /// environment.
+    fn settings_of(home: &Path, file: Option<&str>, pairs: &[(&str, &str)]) -> Settings {
+        std::fs::create_dir_all(home.join("instance")).unwrap();
+        if let Some(text) = file {
+            std::fs::write(home.join("instance/harness.env"), text).unwrap();
+        }
+        let raw = env_of(pairs);
+        let nonempty = env_of(pairs);
+        Settings {
+            config: Some(Config::load_in(
+                home,
+                move |key: &str| nonempty(key).filter(|value| !value.is_empty()),
+                wanted,
+            )),
+            env: Box::new(raw),
+        }
+    }
+
+    #[test]
+    fn the_settings_name_where_they_came_from() {
+        let root = scratch("origin");
+        let bare = settings_of(&root.join("bare"), None, &[("HOME", "/home/dev-a")]);
+        assert_eq!(bare.origin().describe(), "no harness.env read");
+        assert!(!bare.origin().state_in_env);
+        assert_eq!(
+            bare.get("AGENT_ACCOUNTS_DIR").as_deref(),
+            Some("/home/dev-a/.khemoo/agents")
+        );
+        let read = settings_of(
+            &root.join("read"),
+            Some("AGENT_ACCOUNTS_DIR=/srv/agents\n"),
+            &[
+                ("HOME", "/home/dev-a"),
+                ("AGENT_ACCOUNTS_DIR", "/elsewhere"),
+                ("HARNESS_STATE", "/srv/state"),
+                ("HARNESS_PROJECTS_DIR", "/srv/projects"),
+            ],
+        );
+        let origin = read.origin();
+        assert_eq!(
+            origin.describe(),
+            format!(
+                "settings from {}; projects folder /srv/projects",
+                root.join("read/instance/harness.env").display()
+            )
+        );
+        assert!(origin.state_in_env);
+        assert_eq!(
+            read.get("AGENT_ACCOUNTS_DIR").as_deref(),
+            Some("/srv/agents"),
+            "a key harness.env assigns wins, as for the ticks"
+        );
+        assert!(!read.accounts_off() && !bare.accounts_off());
+        let file_off = settings_of(
+            &root.join("file-off"),
+            Some("AGENT_ACCOUNTS_DIR=\n"),
+            &[
+                ("HOME", "/home/dev-a"),
+                ("AGENT_ACCOUNTS_DIR", "/elsewhere"),
+            ],
+        );
+        let env_off = settings_of(
+            &root.join("env-off"),
+            None,
+            &[("HOME", "/home/dev-a"), ("AGENT_ACCOUNTS_DIR", "")],
+        );
+        for off in [&file_off, &env_off] {
+            assert!(off.accounts_off());
+            assert_eq!(off.get("AGENT_ACCOUNTS_DIR"), None);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_refuses_while_the_state_folder_is_a_guess() {
+        let root = scratch("guess");
+        let agents = root.join("agents");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+        ]);
+        let guess = Origin {
+            harness_env: None,
+            state_in_env: false,
+            projects: None,
+        };
+        let error = remove(&env, &guess, "claude@work", true, false).unwrap_err();
+        assert!(
+            error.contains("export HARNESS_STATE, or HARNESS_PROJECTS_DIR"),
+            "{error}"
+        );
+        assert!(agents.join("claude/claude-work").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_root_defaults_under_home() {
+        assert_eq!(
+            default_of("AGENT_ACCOUNTS_DIR", Some("/home/dev-a/".to_owned())).as_deref(),
+            Some("/home/dev-a/.khemoo/agents")
+        );
+        assert_eq!(default_of("AGENT_ACCOUNTS_DIR", None), None);
+        assert_eq!(
+            default_of("HARNESS_STATE", Some("/home/dev-a".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn the_commands_parse() {
+        let args = |words: &[&str]| {
+            Cli::try_parse_from(words).map(|cli| {
+                let Command::Accounts(args) = cli.command;
+                (args.json, args.command)
+            })
+        };
+        assert_eq!(args(&["khemoo", "accounts"]).unwrap(), (false, None));
+        assert_eq!(
+            args(&["khemoo", "accounts", "--json"]).unwrap(),
+            (true, None)
+        );
+        assert_eq!(
+            args(&["khemoo", "accounts", "add", "claude", "work"]).unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Add {
+                    agent: "claude".to_owned(),
+                    name: "work".to_owned()
+                })
+            )
+        );
+        assert_eq!(
+            args(&["khemoo", "accounts", "login", "codex@home"]).unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Login {
+                    account: "codex@home".to_owned()
+                })
+            )
+        );
+        assert_eq!(
+            args(&["khemoo", "accounts", "remove", "claude@work", "--yes"]).unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Remove {
+                    account: "claude@work".to_owned(),
+                    yes: true,
+                    keep_signed_in: false,
+                })
+            )
+        );
+        assert_eq!(
+            args(&[
+                "khemoo",
+                "accounts",
+                "remove",
+                "claude@work",
+                "--keep-signed-in"
+            ])
+            .unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Remove {
+                    account: "claude@work".to_owned(),
+                    yes: false,
+                    keep_signed_in: true,
+                })
+            )
+        );
+        for bad in [
+            &["khemoo"][..],
+            &["khemoo", "accounts", "remove"],
+            &["khemoo", "accounts", "remove", "claude@work", "--force"],
+            &["khemoo", "accounts", "--bogus"],
+            &["khemoo", "accounts", "add", "claude"],
+            &["khemoo", "accounts", "add", "claude", "a", "b"],
+            &["khemoo", "accounts", "login"],
+            &["khemoo", "accounts", "--json", "add", "claude", "work"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_account_argument_is_agent_at_name() {
+        assert_eq!(target("agy@default").unwrap(), Target::Agy);
+        assert_eq!(
+            target("claude@client-2").unwrap(),
+            Target::Folder {
+                agent: "claude".to_owned(),
+                name: "client-2".to_owned()
+            }
+        );
+        for (bad, why) in [
+            ("agy@work", "one account, agy@default"),
+            ("claude", "names no account"),
+            ("claude@", "is not 1 to 32"),
+            ("claude@-a", "is not 1 to 32"),
+            ("claude@Work", "is not 1 to 32"),
+            ("claude@a/b", "is not 1 to 32"),
+            ("aider@work", "only claude and codex"),
+            ("@work", "agent ''"),
+        ] {
+            let error = target(bad).unwrap_err();
+            assert!(error.contains(why), "{bad}: {error}");
+        }
+    }
+
+    /// A fake CLI for `agent` that records the folder and the arguments it ran with, signs in by
+    /// leaving `signed-in` in the folder unless `refuse` exists beside it, and answers a status
+    /// check as the real one does.
+    fn fake_cli(dir: &Path, agent: &str) -> PathBuf {
+        let path = dir.join(agent);
+        let variable = accounts::variable(agent).unwrap();
+        accounts::tests::write_executable(
+            &path,
+            &format!(
+                r#"#!/bin/sh
+dir=${variable}
+case "$*" in
+    "auth status --json")
+        [ -e "$dir/signed-in" ] && echo '{{"loggedIn": true, "authMethod": "claude.ai"}}' || echo '{{"loggedIn": false}}' ;;
+    "login status")
+        [ -e "$dir/signed-in" ] && echo "Logged in using ChatGPT" >&2 || echo "Not logged in" >&2 ;;
+    "auth logout" | logout)
+        echo "$dir $*" >> {seen}
+        [ -e {refuse} ] && exit 1
+        rm -f "$dir/signed-in" ;;
+    *)
+        echo "$dir $*" >> {seen}
+        [ -e {refuse} ] && exit 1
+        touch "$dir/signed-in" ;;
+esac
+"#,
+                seen = dir.join("seen").display(),
+                refuse = dir.join("refuse").display(),
+            ),
+        );
+        path
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn add_makes_an_owner_only_folder_and_signs_in_there() {
+        let root = scratch("add");
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let agents = root.join("home/.khemoo/agents");
+        let claude = fake_cli(&root, "claude");
+        let codex = fake_cli(&root, "codex");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("AGENT_BIN_codex", codex.to_str().unwrap()),
+            ("HARNESS_STATE", root.join("state").to_str().unwrap()),
+        ]);
+        assert_eq!(add(&env, "claude", "work"), Ok(true));
+        assert_eq!(add(&env, "codex", "work"), Ok(true));
+        let work = agents.join("claude/claude-work");
+        for dir in [
+            &agents,
+            &agents.join("claude"),
+            &work,
+            &agents.join("codex"),
+        ] {
+            assert_eq!(mode_of(dir), 0o700, "{}", dir.display());
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("seen")).unwrap(),
+            format!(
+                "{} auth login\n{} login\n",
+                work.display(),
+                agents.join("codex/codex-work").display()
+            )
+        );
+        assert_eq!(
+            accounts::cached(&root.join("state"), "claude@work")
+                .unwrap()
+                .state,
+            SignState::SignedIn,
+            "the check after the sign-in is kept for the list and the launcher"
+        );
+        let again = add(&env, "claude", "work").unwrap_err();
+        assert!(again.contains("already exists"), "{again}");
+        assert!(
+            again.contains("khemoo accounts login claude@work"),
+            "{again}"
+        );
+        std::fs::write(root.join("refuse"), "").unwrap();
+        assert_eq!(add(&env, "claude", "home"), Ok(false));
+        assert!(
+            agents.join("claude/claude-home").is_dir(),
+            "a failed sign-in leaves the folder for login"
+        );
+        assert_eq!(login(&env, "claude@home"), Ok(false));
+        std::fs::remove_file(root.join("refuse")).unwrap();
+        assert_eq!(login(&env, "claude@home"), Ok(true));
+        assert!(agents.join("claude/claude-home/signed-in").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_whose_check_cannot_be_read_is_not_kept_signed_out() {
+        let root = scratch("unread");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        std::fs::create_dir_all(state.join("accounts")).unwrap();
+        std::fs::write(
+            state.join("accounts/claude@work.json"),
+            r#"{"state": "signed_out", "method": null, "expires_at": null, "checked_at": 1, "logged": "signed_out"}"#,
+        )
+        .unwrap();
+        let claude = root.join("claude");
+        accounts::tests::write_executable(&claude, "#!/bin/sh\necho 'not json'\n");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        assert_eq!(login(&env, "claude@work"), Ok(true));
+        assert_eq!(
+            accounts::cached(&state, "claude@work").unwrap().state,
+            SignState::Unknown
+        );
+        let kept = std::fs::read_to_string(state.join("accounts/claude@work.json")).unwrap();
+        assert!(
+            kept.contains(r#""logged":"signed_out""#),
+            "the launcher still logs the change: {kept}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn add_refuses_agy_a_bad_name_or_agent_and_an_open_root() {
+        let root = scratch("refuse");
+        let agents = root.join("agents");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", "/nonexistent/claude"),
+        ]);
+        for (agent, name, why) in [
+            ("agy", "default", "OS keychain"),
+            ("aider", "work", "only claude and codex"),
+            ("claude", "Work", "is not 1 to 32"),
+            ("claude", "-a", "is not 1 to 32"),
+            ("claude", &"x".repeat(33), "is not 1 to 32"),
+        ] {
+            let error = add(&env, agent, name).unwrap_err();
+            assert!(error.contains(why), "{agent} {name}: {error}");
+        }
+        assert!(!agents.exists(), "a refused add makes nothing");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::set_permissions(&agents, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        let error = add(&env, "claude", "work").unwrap_err();
+        assert!(
+            error.contains("writable by its group or every user"),
+            "{error}"
+        );
+        assert!(
+            !agents.join("claude").exists(),
+            "nothing is made in an open root"
+        );
+        std::fs::set_permissions(&agents, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        std::fs::create_dir(agents.join("claude")).unwrap();
+        let error = login(&env, "claude@absent").unwrap_err();
+        assert!(error.contains("claude-absent"), "{error}");
+        let error = add(&env_of(&[]), "claude", "work").unwrap_err();
+        assert!(error.contains("AGENT_ACCOUNTS_DIR is not set"), "{error}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_json_lists_each_account_and_agy_default() {
+        let root = scratch("json");
+        let state = root.join("state");
+        std::fs::create_dir_all(root.join("agents/codex/codex-work")).unwrap();
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", root.join("agents").to_str().unwrap()),
+            ("AGENT_BIN_codex", "/nonexistent/codex"),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let mut usages = accounts::listed(&env, 1_000).unwrap();
+        usages.push(agy(&env, 1_000).unwrap());
+        let doc = document(&usages);
+        let listed = doc["accounts"].as_array().unwrap();
+        let keys: Vec<(&str, &str, &str)> = listed
+            .iter()
+            .map(|account| {
+                (
+                    account["agent"].as_str().unwrap(),
+                    account["account"].as_str().unwrap(),
+                    account["sign_in"]["state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [("codex", "work", "unknown"), ("agy", "default", "unknown")]
+        );
+        for account in listed {
+            for field in ["source", "reading", "windows", "cap"] {
+                assert!(account.get(field).is_some(), "{field} in {account}");
+            }
+        }
+        assert_eq!(
+            listed[1]["sign_in"]["reason"],
+            "agy keeps it in the OS keychain"
+        );
+        assert!(
+            accounts::line(&usages[1], 1_000).starts_with(
+                "agy@default: sign-in unknown (agy keeps it in the OS keychain); cap "
+            )
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_account_typed_in_full_confirms() {
+        assert!(typed(&b"claude@work\n"[..], "claude@work"));
+        assert!(typed(&b"  claude@work  \n"[..], "claude@work"));
+        for other in [&b"work\n"[..], b"y\n", b"", b"claude@work2\n"] {
+            assert!(!typed(other, "claude@work"));
+        }
+    }
+
+    #[test]
+    fn remove_moves_the_folder_to_the_trash_unless_a_tick_runs_on_it() {
+        let root = scratch("remove");
+        let home = root.join("home");
+        let state = root.join("state");
+        let agents = home.join(".khemoo/agents");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(work.join("kept")).unwrap();
+        std::fs::create_dir_all(agents.join("claude/claude-home")).unwrap();
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        std::fs::write(work.join("signed-in"), "").unwrap();
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "agy@default", true, false).unwrap_err();
+        assert!(error.contains("OS keychain"), "{error}");
+        let error = remove(&env, &state_known(), "codex@work", true, false).unwrap_err();
+        assert!(error.contains("codex"), "{error}");
+        // This test's own process stands for a live tick on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        std::fs::write(
+            state.join("locks/slot1.tick"),
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert_eq!(
+            error,
+            format!("claude@work runs 1 live tick(s), pid {pid}: remove it once they end")
+        );
+        assert!(work.is_dir());
+        assert_eq!(
+            remove(&env, &state_known(), "claude@home", true, false),
+            Ok(true)
+        );
+        std::fs::remove_file(state.join("locks/slot1.tick")).unwrap();
+        let kept = state.join("accounts");
+        std::fs::create_dir_all(&kept).unwrap();
+        for file in [
+            "claude@work.json",
+            "claude@work.signed_out",
+            "claude@work2.json",
+        ] {
+            std::fs::write(kept.join(file), "{}").unwrap();
+        }
+        assert_eq!(
+            remove(&env, &state_known(), "claude@work", true, false),
+            Ok(true)
+        );
+        let mut left: Vec<String> = std::fs::read_dir(&kept)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["claude@work2.json", "lock"],
+            "the account's kept check and marks go with it, another's stay"
+        );
+        assert!(!work.exists());
+        let trashed = if cfg!(target_os = "macos") {
+            home.join(".Trash/claude-work")
+        } else {
+            home.join(".local/share/Trash/files/claude-work")
+        };
+        assert!(trashed.join("kept").is_dir(), "{}", trashed.display());
+        assert!(
+            !trashed.join("signed-in").exists(),
+            "the account was signed out before it moved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("seen")).unwrap(),
+            format!(
+                "{} auth logout\n{} auth logout\n",
+                agents.join("claude/claude-home").display(),
+                work.display()
+            )
+        );
+        let third = agents.join("claude/claude-third");
+        std::fs::create_dir_all(&third).unwrap();
+        std::fs::write(root.join("refuse"), "").unwrap();
+        let error = remove(&env, &state_known(), "claude@third", true, false).unwrap_err();
+        assert!(
+            error.starts_with("signing out claude@third failed"),
+            "{error}"
+        );
+        assert!(error.contains("--keep-signed-in"), "{error}");
+        assert!(third.is_dir(), "a failed sign-out moves nothing");
+        assert_eq!(
+            remove(&env, &state_known(), "claude@third", true, true),
+            Ok(true)
+        );
+        assert!(!third.exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("seen"))
+                .unwrap()
+                .lines()
+                .count(),
+            3,
+            "--keep-signed-in signs nothing out"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_checks_the_folder_again_just_before_the_move() {
+        let root = scratch("swap");
+        let state = root.join("state");
+        let agents = root.join("agents");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        // A sign-out that leaves a symlink where the folder was.
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            "#!/bin/sh\nmv \"$CLAUDE_CONFIG_DIR\" \"$CLAUDE_CONFIG_DIR.real\"\nln -s \"$CLAUDE_CONFIG_DIR.real\" \"$CLAUDE_CONFIG_DIR\"\n",
+        );
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert!(error.contains("claude-work is a symlink"), "{error}");
+        assert!(
+            std::fs::symlink_metadata(&work)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn login_narrows_a_folder_made_by_hand_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("narrow");
+        let agents = root.join("agents");
+        let work = agents.join("codex/codex-work");
+        std::fs::create_dir_all(&work).unwrap();
+        let codex = fake_cli(&root, "codex");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_codex", codex.to_str().unwrap()),
+            ("HARNESS_STATE", root.join("state").to_str().unwrap()),
+        ]);
+        for open in [0o775, 0o757] {
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(open)).unwrap();
+            let error = login(&env, "codex@work").unwrap_err();
+            assert!(error.contains("by hand, or remove it"), "{open:o}: {error}");
+            assert_eq!(mode_of(&work), open, "a writable folder is left as it is");
+        }
+        assert!(!root.join("seen").exists(), "and nothing signed in to it");
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(login(&env, "codex@work"), Ok(true));
+        assert_eq!(mode_of(&work), 0o700);
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o500)).unwrap();
+        narrow(&work).unwrap();
+        assert_eq!(mode_of(&work), 0o500, "only bits are removed, none added");
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_is_kept_in_every_projects_state() {
+        let root = scratch("projects");
+        let agents = root.join("agents");
+        let projects = root.join("projects");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        for project in ["api", "web"] {
+            std::fs::create_dir_all(projects.join(project).join("state")).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_HOME", root.to_str().unwrap()),
+            ("HARNESS_PROJECTS_DIR", projects.to_str().unwrap()),
+            (
+                "HARNESS_STATE",
+                projects.join("api/state").to_str().unwrap(),
+            ),
+        ]);
+        assert_eq!(login(&env, "claude@work"), Ok(true));
+        for project in ["api", "web"] {
+            let kept = accounts::cached(&projects.join(project).join("state"), "claude@work");
+            assert_eq!(
+                kept.map(|kept| kept.state),
+                Some(SignState::SignedIn),
+                "{project}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_projects_folder_alone_tells_remove_where_every_tick_is() {
+        let root = scratch("projects-remove");
+        let agents = root.join("agents");
+        let projects = root.join("projects");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        for project in ["api", "web"] {
+            std::fs::create_dir_all(projects.join(project).join("state/locks")).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        std::fs::write(projects.join("host.env"), "").unwrap();
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_HOME", root.join("checkout").to_str().unwrap()),
+            ("HARNESS_PROJECTS_DIR", projects.to_str().unwrap()),
+        ]);
+        let origin = Origin {
+            harness_env: None,
+            state_in_env: false,
+            projects: Some(projects.display().to_string()),
+        };
+        // This test's own process stands for a live tick of the second project on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        let slot = projects.join("web/state/locks/slot1.tick");
+        std::fs::write(
+            &slot,
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let error = remove(&env, &origin, "claude@work", true, false).unwrap_err();
+        assert!(error.contains(&format!("pid {pid}")), "{error}");
+        std::fs::remove_file(&slot).unwrap();
+        assert_eq!(remove(&env, &origin, "claude@work", true, false), Ok(true));
+        assert!(!agents.join("claude/claude-work").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Trash `remove` would use in a test whose HOME is `home`.
+    fn trash_of(home: &Path) -> PathBuf {
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+        match crate::trash::Trash::of_host(&env).unwrap() {
+            crate::trash::Trash::Mac(dir) | crate::trash::Trash::FreeDesktop(dir) => dir,
+        }
+    }
+
+    #[test]
+    fn a_trash_that_would_refuse_the_move_is_found_before_the_sign_out() {
+        let root = scratch("trash-first");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("signed-in"), "").unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let trash = trash_of(&root);
+        std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &trash).unwrap();
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert!(error.contains("is a symlink"), "{error}");
+        assert!(work.join("signed-in").exists(), "nothing was signed out");
+        assert!(!root.join("seen").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_fails_after_the_sign_out_drops_the_kept_checks() {
+        let root = scratch("trash-after");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        std::fs::create_dir_all(state.join("accounts")).unwrap();
+        std::fs::write(state.join("accounts/claude@work.json"), "{}").unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let trash = trash_of(&root);
+        // A sign-out during which the Trash is swapped for a symlink.
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            &format!(
+                "#!/bin/sh\nrm -rf '{0}' && ln -s '{1}' '{0}'\n",
+                trash.display(),
+                elsewhere.display()
+            ),
+        );
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert!(
+            error.ends_with("claude@work is signed out but was not moved"),
+            "{error}"
+        );
+        assert!(agents.join("claude/claude-work").is_dir());
+        assert!(!state.join("accounts/claude@work.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tick_that_starts_during_the_sign_out_stops_the_move() {
+        let root = scratch("late-tick");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        // This test's own process stands for a tick the sign-out sees start on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        let record = root.join("slot1.tick");
+        std::fs::write(
+            &record,
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            &format!(
+                "#!/bin/sh\ncp '{}' '{}'\n",
+                record.display(),
+                state.join("locks/slot1.tick").display()
+            ),
+        );
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "claude@work runs 1 live tick(s), pid {pid}: remove it once they end; claude@work \
+is signed out but was not moved"
+            )
+        );
+        assert!(work.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_state_folder_whose_lock_cannot_be_taken_is_skipped_at_once() {
+        let root = scratch("skip");
+        let missing = root.join("missing");
+        let mut ran = false;
+        locked(&missing, |_| ran = true);
+        assert!(
+            !ran && !missing.exists(),
+            "a missing state folder is not made"
+        );
+        let state = root.join("state");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("accounts")).unwrap();
+        let started = std::time::Instant::now();
+        locked(&state, |_| ran = true);
+        assert!(!ran);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "no wait on a lock that cannot be taken"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_keychain_service_hashes_the_folder_path() {
+        assert_eq!(
+            keychain_service(Path::new("/home/dev-a/.khemoo/agents/claude/claude-work")),
+            "Claude Code-credentials-defb4768"
+        );
+    }
+}

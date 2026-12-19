@@ -20,7 +20,7 @@ cp -R "$here/templates" "$R/"
 
 sys=$T/sys fake=$T/fake
 mkdir -p "$sys" "$fake"
-for t in awk basename cat chmod cksum cp dirname env find grep head id ls mkdir mktemp mv rm sed sort stat touch tr wc; do
+for t in awk basename cat chmod cksum cp dirname env find grep head id ln ls mkdir mktemp mv readlink rm sed sort stat touch tr wc; do
     p=$(type -P "$t") && ln -s "$p" "$sys/$t"
 done
 real_uname=$(type -P uname)
@@ -102,6 +102,8 @@ run FAKE_BASH_MAJOR=3 FAKE_GH_AUTH=1 --
 check "a fresh run exits 0" '[ "$rc" -eq 0 ]'
 check "it names bash 4+ and gh auth" 'grep -q "^missing  bash 4+" <<<"$out" && grep -q "^missing  gh auth" <<<"$out"'
 check "it names the unbuilt binary" 'grep -q "^missing  harness binary: cargo build --release" <<<"$out"'
+check "it names the unbuilt khemoo" 'grep -q "^missing  khemoo binary: cargo build --release" <<<"$out"'
+check "it links nothing before the build" '[ ! -e "$H/.local/bin" ]'
 for d in "$I" "$I/state" "$K/agents"; do
     check "${d#"$H"/} is mode 700" '[ "$(mode_of "$d")" = 700 ]'
 done
@@ -144,7 +146,32 @@ run -- --check
 check "--check without the variable fails" '[ "$rc" -ne 0 ] && grep -q "^missing  HARNESS_INSTANCE_DIR" <<<"$out"'
 run HARNESS_INSTANCE_DIR="$T/elsewhere" -- --check
 check "--check names another instance wrong" '[ "$rc" -ne 0 ] && grep -q "^wrong    HARNESS_INSTANCE_DIR" <<<"$out"'
-touch "$R/target/release/harness"; chmod +x "$R/target/release/harness"
+touch "$R/target/release/harness" "$R/target/release/khemoo"; chmod +x "$R/target/release/harness" "$R/target/release/khemoo"
+link=$H/.local/bin/khemoo
+run HARNESS_INSTANCE_DIR="$I" -- --check
+check "--check names khemoo unlinked, and links nothing" \
+    '[ "$rc" -ne 0 ] && grep -q "^missing  $link: install.sh links it" <<<"$out" && [ ! -e "$link" ]'
+run --
+check "a run once khemoo is built links it into ~/.local/bin" \
+    '[ "$rc" -eq 0 ] && [ "$(readlink "$link")" = "$R/target/release/khemoo" ] && grep -q "^linked   $link -> $R/target/release/khemoo" <<<"$out"'
+run --
+check "a second run keeps the link" 'grep -q "^ok       $link$" <<<"$out" && ! grep -q "^linked" <<<"$out"'
+rm "$link"; echo mine > "$link"
+run --
+check "a file of the user's at the link is kept and named" \
+    '[ "$rc" -eq 0 ] && grep -q "^wrong    $link: not a link" <<<"$out" && [ "$(cat "$link")" = mine ]'
+rm "$link"; ln -s /elsewhere/khemoo "$link"
+run --
+check "a link elsewhere is kept and named" '[ "$(readlink "$link")" = /elsewhere/khemoo ] && grep -q "^wrong    $link" <<<"$out"'
+rm "$link"; ln -s "$R" "$T/repo-link"; ln -s "$T/repo-link/target/release/khemoo" "$link"
+run --
+check "a link reaching the same binary by another path is ok" '[ "$rc" -eq 0 ] && grep -q "^ok       $link$" <<<"$out"'
+rm "$link"; chmod 500 "$H/.local/bin"
+run --
+chmod 700 "$H/.local/bin"
+check "a link that cannot be made fails the run and is named" \
+    '[ "$rc" -ne 0 ] && grep -q "^missing  $link: ln failed" <<<"$out" && [ ! -e "$link" ]'
+run --
 run HARNESS_INSTANCE_DIR="$I" -- --check
 check "--check passes once all is in place" '[ "$rc" -eq 0 ]'
 check "--check prints only ok lines" '[ -z "$(grep -v "^ok " <<<"$out")" ]'
