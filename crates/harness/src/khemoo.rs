@@ -528,6 +528,9 @@ security delete-generic-password -s '{service}'"
     // The folder is checked again as it is now: the prompt and the sign-out leave time to swap it.
     let account = Account::resolve(env, &agent, &name)?;
     let to = trash.take(&account.dir, now_s())?;
+    for state in states(env).unwrap_or_default() {
+        locked(&state, |lock| accounts::forget(lock, &state, &key));
+    }
     println!(
         "moved {} to {}; moving it back restores {key}",
         account.dir.display(),
@@ -1180,9 +1183,28 @@ esac
             Ok(true)
         );
         std::fs::remove_file(state.join("locks/slot1.tick")).unwrap();
+        let kept = state.join("accounts");
+        std::fs::create_dir_all(&kept).unwrap();
+        for file in [
+            "claude@work.json",
+            "claude@work.signed_out",
+            "claude@work2.json",
+        ] {
+            std::fs::write(kept.join(file), "{}").unwrap();
+        }
         assert_eq!(
             remove(&env, &state_known(), "claude@work", true, false),
             Ok(true)
+        );
+        let mut left: Vec<String> = std::fs::read_dir(&kept)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["claude@work2.json", "lock"],
+            "the account's kept check and marks go with it, another's stay"
         );
         assert!(!work.exists());
         let trashed = if cfg!(target_os = "macos") {

@@ -485,6 +485,24 @@ pub fn record(_lock: &Lock, state: &Path, key: &str, sign_in: SignIn) {
     }
 }
 
+/// Drops what is kept of the account `key`, its last check and the launcher's marks, so an account
+/// made later under that name starts from none of it.
+pub fn forget(_lock: &Lock, state: &Path, key: &str) {
+    let prefix = format!("{key}.");
+    let Ok(entries) = std::fs::read_dir(status_dir(state)) else {
+        return;
+    };
+    for entry in entries.take(DIR_LIMIT).flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The last check of the account `key`, when one was made.
 pub fn cached(state: &Path, key: &str) -> Option<SignIn> {
     kept(state, key).map(|kept| kept.sign_in)
