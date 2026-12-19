@@ -458,7 +458,7 @@ impl AgentSource {
                 Source::ClaudeCache(account.dir.join("usage-cache.json"))
             }
             None if agent == "claude" => {
-                match (state_dir(env), claude::stores(env, &account.dir)) {
+                match (fetch_state(env)?, claude::stores(env, &account.dir)) {
                     (Some(state), Ok(_)) => {
                         fetch = Some(Fetch::Claude);
                         Source::Json(claude::reading_path(&state, &account))
@@ -1087,6 +1087,17 @@ fn running_by_key(states: &[PathBuf]) -> Result<HashMap<String, u32>, String> {
         }
     }
     Ok(running)
+}
+
+/// Where the built-in fetch keeps each account's reading, its failure and its lock: under a projects
+/// folder the host's own state (`<HARNESS_PROJECTS_DIR>/state`), which every project's launcher,
+/// tick and dashboard and the owner's commands resolve alike, so an account several projects run
+/// on is fetched and renewed once; else the instance's state.
+fn fetch_state(env: Lookup) -> Result<Option<PathBuf>, String> {
+    Ok(match crate::host::projects_dir(env)? {
+        Some(dir) => Some(dir.join(crate::host::HOST_STATE)),
+        None => state_dir(env),
+    })
 }
 
 /// `HARNESS_STATE`, else the checkout's `state/` (a project's own, under a projects folder).
@@ -2132,6 +2143,96 @@ mod tests {
         assert!(
             stopped < Duration::from_secs(10),
             "a hung fetch is stopped at the deadline: {stopped:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // An account's folder is refused on Windows (`crate::os`).
+    #[cfg(unix)]
+    #[test]
+    fn the_projects_of_a_host_share_one_reading_of_an_account_and_one_fetch() {
+        let dir = std::env::temp_dir().join(format!("usage-projects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("accounts");
+        let work = account_dir(&root, "claude", "work");
+        std::fs::write(
+            work.dir.join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth": {{"accessToken": "sk-ant-oat01-x", "expiresAt": {}}}}}"#,
+                now_ms() + 3_600_000
+            ),
+        )
+        .unwrap();
+        let projects = dir.join("projects");
+        for project in ["cee", "cee-uv"] {
+            std::fs::create_dir_all(projects.join(project).join("state")).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        // An empty Keychain, and a usage API that counts its calls.
+        let security = dir.join("security");
+        crate::accounts::tests::write_executable(&security, "#!/bin/sh\nexit 44\n");
+        let calls = dir.join("calls");
+        let curl = dir.join("curl");
+        crate::accounts::tests::write_executable(
+            &curl,
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\necho >> '{}'\nprintf '%s\\n200' \
+                 '{{\"five_hour\": {{\"utilization\": 7}}, \"seven_day\": {{\"utilization\": 3}}}}'\n",
+                calls.display()
+            ),
+        );
+        let text = |path: &Path| path.display().to_string();
+        let (root_text, projects_text) = (text(&root), text(&projects));
+        let (security_text, curl_text) = (text(&security), text(&curl));
+        let state_of = |project: &str| text(&projects.join(project).join("state"));
+        let (cee, cee_uv) = (state_of("cee"), state_of("cee-uv"));
+        let env_of_project = |state: &str| {
+            env_of(&[
+                ("AGENT_ACCOUNTS_DIR", &root_text),
+                ("HARNESS_PROJECTS_DIR", &projects_text),
+                ("HARNESS_STATE", state),
+                ("KHEMOO_TEST_SECURITY", &security_text),
+                ("HARNESS_TEST_CURL", &curl_text),
+            ])
+        };
+        let first = agent_usage(
+            &env_of_project(&cee),
+            &settings(&[]),
+            "claude",
+            Some("work"),
+            true,
+        )
+        .unwrap();
+        let second = agent_usage(
+            &env_of_project(&cee_uv),
+            &settings(&[]),
+            "claude",
+            Some("work"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert_eq!(
+            (first.reading, first.source.clone()),
+            (
+                Freshness::Fresh,
+                format!("json:{}/state/usage/claude@work.json", projects.display())
+            ),
+            "the reading is the host's, in the projects folder's state"
+        );
+        assert_eq!(
+            (second.taken_ms, second.source),
+            (first.taken_ms, first.source),
+            "the second project's launcher reads the first one's fetch, within USAGE_REFRESH_AFTER"
+        );
+        let owner = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", &root_text),
+            ("HARNESS_PROJECTS_DIR", &projects_text),
+        ]);
+        let listed = crate::accounts::usages(&owner).unwrap();
+        assert_eq!(
+            listed[0].taken_ms, first.taken_ms,
+            "khemoo accounts, with no project's state, reads the same reading"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,8 +1,9 @@
 //! The built-in usage fetch of a Claude Code account: reads the access token of the account's own
 //! sign-in, asks Anthropic's usage API with it, and writes the answer as a `json:` reading under the
-//! state directory, `<state>/usage/claude@<name>.json`. The account's folder is the one its ticks
-//! run with, and anything there (a tick, a status line, a hook) could write a file the gate reads;
-//! the state directory is the harness's own.
+//! state directory, `<state>/usage/claude@<name>.json`: the host's state under a projects folder,
+//! so the projects that share an account share its one reading. The account's folder is the one
+//! its ticks run with, and anything there (a tick, a status line, a hook) could write a file the
+//! gate reads; the state directory is the harness's own.
 //!
 //! It never renews a token itself. Claude Code's refresh tokens rotate: a renewal whose answer is
 //! not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
