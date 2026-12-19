@@ -2476,10 +2476,15 @@ mod tests {
         .unwrap();
         let root_text = root.display().to_string();
         let state = dir.join("state").display().to_string();
+        // An empty Keychain, so the reason is the same on macOS as elsewhere.
+        let security = dir.join("security");
+        crate::accounts::tests::write_executable(&security, "#!/bin/sh\nexit 44\n");
+        let security = security.display().to_string();
         let env = env_of(&[
             ("AGENT_ACCOUNTS_DIR", &root_text),
             ("HARNESS_STATE", &state),
             ("USAGE_FETCH", "/f.sh"),
+            ("KHEMOO_TEST_SECURITY", &security),
         ]);
         let usage = agent_usage(&env, &settings(&[]), "claude", Some("work"), false).unwrap();
         assert_eq!(
@@ -2506,7 +2511,12 @@ mod tests {
             panic!("{:?}", usage.reading)
         };
         assert!(
-            usage.cap == 0 && why.starts_with("the usage fetch failed: "),
+            usage.cap == 0
+                && why.starts_with("the usage fetch failed: no Claude Code sign-in in ")
+                && why.ends_with(&format!(
+                    "{}: sign the account in",
+                    root.join("claude/claude-work/.credentials.json").display()
+                )),
             "with no sign-in to read, its reason is the reading's: {why}"
         );
         let first = claude::last_failure(&reading).unwrap();

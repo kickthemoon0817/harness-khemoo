@@ -97,6 +97,8 @@ pub fn stores(env: Lookup, dir: &Path) -> Result<Vec<Store>, String> {
 /// The programs and the address the fetch uses, which a test stands in for.
 struct Tools {
     security: String,
+    /// How long security(1) may take before the Keychain is passed over, as Claude Code passes it.
+    security_timeout: Duration,
     curl: String,
     usage_url: String,
     /// The protocols curl may use: HTTPS alone but in a test's.
@@ -115,6 +117,7 @@ impl Tools {
         };
         Self {
             security: stand_in(env, "KHEMOO_TEST_SECURITY", "/usr/bin/security"),
+            security_timeout: SECURITY_TIMEOUT,
             curl: stand_in(env, "HARNESS_TEST_CURL", curl),
             // No unit test reaches Anthropic, even one that forgets its stand-in.
             usage_url: if cfg!(test) {
@@ -398,7 +401,7 @@ fn read_keychain(
         &tools.security,
         &["find-generic-password", "-s", service, "-w"],
         b"",
-        within(deadline, SECURITY_TIMEOUT)?,
+        within(deadline, tools.security_timeout)?,
         &system_env(),
         None,
         true,
@@ -788,6 +791,7 @@ mod tests {
                 &path,
                 &format!(
                     "#!/bin/sh\necho \"$*\" >> '{0}/security.log'\n[ -e '{0}/security.fail' ] && exit \"$(cat '{0}/security.fail')\"\n\
+                     [ -e '{0}/security.hang' ] && exec sleep 30\n\
                      [ -e \"{0}/keychain/$3\" ] || exit 44\ncat \"{0}/keychain/$3\"\n",
                     self.dir.display()
                 ),
@@ -798,6 +802,7 @@ mod tests {
         fn tools(&self, api: &Api) -> Tools {
             Tools {
                 security: self.security(),
+                security_timeout: SECURITY_TIMEOUT,
                 curl: "/usr/bin/curl".to_owned(),
                 usage_url: api.url.clone(),
                 proto: "=http",
@@ -1099,6 +1104,7 @@ mod tests {
         );
         let tools = Tools {
             security: scratch.security(),
+            security_timeout: SECURITY_TIMEOUT,
             curl: curl.display().to_string(),
             usage_url: "http://127.0.0.1:9/api/oauth/usage".to_owned(),
             proto: "=https",
@@ -1290,6 +1296,38 @@ mod tests {
     }
 
     #[test]
+    fn a_keychain_that_hangs_is_passed_over_for_the_file_in_time() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let tools = Tools {
+            security_timeout: Duration::from_millis(500),
+            ..scratch.tools(&api)
+        };
+        std::fs::write(scratch.path("security.hang"), "").unwrap();
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let fetched = fetch_with(
+            &tools,
+            &[Store::Keychain("svc".to_owned()), scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+            later(),
+        );
+        assert_eq!(fetched, Ok(Fetched::Written));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(api.seen.lock().unwrap()[0].contains(FRESH));
+    }
+
+    #[test]
     fn a_missing_sign_in_names_where_it_looked() {
         let scratch = Scratch::new();
         let api = api(200, USAGE);
@@ -1387,6 +1425,7 @@ mod tests {
         );
         let tools = Tools {
             security: scratch.security(),
+            security_timeout: SECURITY_TIMEOUT,
             curl: curl.display().to_string(),
             usage_url: "http://127.0.0.1:9/api/oauth/usage".to_owned(),
             proto: "=https",
