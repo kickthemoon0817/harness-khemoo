@@ -558,14 +558,18 @@ fn reading_document(answer: &Value, now_ms: u64) -> Result<String, String> {
     Ok(json!({"timestamp": now_ms, "windows": windows}).to_string())
 }
 
-/// Whether the answer's `limits`, the plan's limits, shows it has no five-hour one: present, and
-/// every entry of group `weekly`. The five-hour limit is the meter kind and group `session` (as
+/// Whether the answer's `limits`, the plan's limits, shows it has no five-hour one: present, not
+/// empty, and every entry of group `weekly`. An empty list shows nothing of the plan. The five-hour limit is the meter kind and group `session` (as
 /// Claude Code 2.1.353 describes the answer); an entry of any other group might be it under a new
 /// name, so it is refused too.
 fn no_five_hour_limit(answer: &Value) -> Result<(), String> {
-    let limits = answer.get("limits").and_then(Value::as_array).ok_or(
-        "the usage API's answer has no five_hour window and no limits to show the plan has none",
-    )?;
+    let limits = answer
+        .get("limits")
+        .and_then(Value::as_array)
+        .filter(|limits| !limits.is_empty())
+        .ok_or(
+            "the usage API's answer has no five_hour window and no limits to show the plan has none",
+        )?;
     for limit in limits {
         let field = |name: &str| limit.get(name).and_then(Value::as_str);
         if field("kind") == Some("session") || field("group") == Some("session") {
@@ -1579,6 +1583,14 @@ mod tests {
             ),
             (
                 json!({"five_hour": null, "seven_day": {"utilization": 3}, "limits": {}}),
+                "the usage API's answer has no five_hour window and no limits to show the plan has none",
+            ),
+            (
+                weekly_plan(&json!([])),
+                "the usage API's answer has no five_hour window and no limits to show the plan has none",
+            ),
+            (
+                json!({"seven_day": {"utilization": 3}, "limits": []}),
                 "the usage API's answer has no five_hour window and no limits to show the plan has none",
             ),
             (
