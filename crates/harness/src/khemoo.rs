@@ -627,7 +627,7 @@ fn sign_out(env: Lookup, account: &Account) -> Result<(), String> {
 
 /// The Keychain service Claude Code keeps a folder's sign-in under on macOS, as docs/INSTANCE.md
 /// gives it: the first 8 hex digits of the SHA-256 of the folder's path.
-fn keychain_service(dir: &Path) -> String {
+pub(crate) fn keychain_service(dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(dir.display().to_string().as_bytes());
     digest

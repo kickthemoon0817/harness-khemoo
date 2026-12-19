@@ -1,0 +1,1022 @@
+//! The built-in usage fetch of a Claude Code account: reads the access token of the account's own
+//! sign-in, asks Anthropic's usage API with it, and writes the answer to the account's cache in the
+//! `claude-cache` shape.
+//!
+//! It never renews a token itself. Claude Code's refresh tokens rotate: a renewal whose answer is
+//! not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
+//! the account out. When the token has expired, `claude auth status` on the folder renews it, and
+//! Claude Code saves the renewal to its own store; the fetch then reads the store again.
+//!
+//! The token stays in memory: it reaches curl on its stdin, never in an argument, and no error,
+//! log or file holds it, nor the email or organization the store may hold beside it. The cache holds
+//! only the percentages and reset times.
+
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::accounts::Account;
+use crate::dashboard::files;
+use crate::usage::Lookup;
+
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// A token this close to its end is renewed first, so it cannot expire on its way to the API.
+const RENEW_MARGIN_MS: u64 = 5 * 60 * 1000;
+const SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
+const CURL_MAX_TIME_S: u64 = 15;
+/// curl's own `--max-time` ends the request; this ends a curl that ignores it.
+const CURL_TIMEOUT: Duration = Duration::from_secs(CURL_MAX_TIME_S + 5);
+/// A sign-in store or an API answer larger than this is not one.
+const OUTPUT_LIMIT: usize = 1 << 20;
+/// What `security find-generic-password` exits with when there is no such item, and when the
+/// Keychain is locked: Claude Code reads the folder's file then, as it does when security hangs.
+const SECURITY_NOT_FOUND: i32 = 44;
+const SECURITY_LOCKED: i32 = 36;
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Where Claude Code keeps a folder's sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Store {
+    /// A macOS Keychain generic password, by its service.
+    Keychain(String),
+    /// A JSON file.
+    File(PathBuf),
+}
+
+impl fmt::Display for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keychain(service) => write!(f, "the Keychain item '{service}'"),
+            Self::File(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+/// The stores Claude Code reads the folder's sign-in from, in its order (seen with Claude Code
+/// 2.1.353, and as its documentation gives them): on macOS the Keychain item of
+/// `CLAUDE_SECURESTORAGE_CONFIG_DIR` when that is set, else of the folder, then
+/// `<folder>/.credentials.json`; elsewhere the file. On Windows `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN`
+/// moves it to the Credential Manager, which this does not read.
+pub fn stores(env: Lookup, dir: &Path) -> Result<Vec<Store>, String> {
+    if cfg!(windows) && env("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN").is_some() {
+        return Err(
+            "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN keeps the sign-in in the Credential Manager, which the built-in fetch does not read"
+                .to_owned(),
+        );
+    }
+    let file = Store::File(dir.join(".credentials.json"));
+    if cfg!(target_os = "macos") {
+        let keyed =
+            env("CLAUDE_SECURESTORAGE_CONFIG_DIR").map_or_else(|| dir.to_owned(), PathBuf::from);
+        Ok(vec![
+            Store::Keychain(crate::khemoo::keychain_service(&keyed)),
+            file,
+        ])
+    } else {
+        Ok(vec![file])
+    }
+}
+
+/// The programs and the address the fetch uses, which a test stands in for.
+struct Tools {
+    security: String,
+    curl: String,
+    usage_url: String,
+}
+
+impl Tools {
+    fn real() -> Self {
+        Self {
+            security: security(),
+            curl: "curl".to_owned(),
+            // No unit test reaches Anthropic, even one that forgets its stand-in.
+            usage_url: if cfg!(test) {
+                "http://127.0.0.1:9/api/oauth/usage".to_owned()
+            } else {
+                USAGE_URL.to_owned()
+            },
+        }
+    }
+}
+
+/// The system's own security(1), never one PATH names. A debug build, which the shell suites run,
+/// takes khemoo's stand-in, so no test asks the owner's Keychain; a release build has no such door.
+fn security() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(stand_in) = crate::config::env_nonempty("KHEMOO_TEST_SECURITY") {
+        return stand_in;
+    }
+    if cfg!(test) {
+        "/nonexistent/security".to_owned()
+    } else {
+        "/usr/bin/security".to_owned()
+    }
+}
+
+/// An access token, its characters held to those of a bearer token so it can sit in curl's config
+/// unquoted by anything but its quotes. Its `Debug` never shows it.
+struct Token(String);
+
+impl Token {
+    fn parse(text: &str) -> Option<Self> {
+        (!text.is_empty()
+            && text.len() <= 4096
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte)))
+        .then(|| Self(text.to_owned()))
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+/// The part of a stored sign-in the fetch reads: `claudeAiOauth`'s access token and its end, in
+/// milliseconds when the store gives one.
+#[derive(Debug)]
+struct SignIn {
+    token: Token,
+    expires_at_ms: Option<u64>,
+}
+
+impl SignIn {
+    fn ends_before(&self, at_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|end| end <= at_ms)
+    }
+}
+
+/// Runs the built-in fetch for `account`, writing `cache`. The renewal, when the token has expired,
+/// is the account's sign-in check, which runs `claude auth status` on the folder.
+pub fn fetch(env: Lookup, account: &Account, cache: &Path) -> Result<(), String> {
+    let renew = || {
+        crate::accounts::probe(env, account, crate::supervisor::now_s());
+    };
+    fetch_with(
+        &Tools::real(),
+        &stores(env, &account.dir)?,
+        cache,
+        &renew,
+        super::now_ms(),
+    )
+}
+
+fn fetch_with(
+    tools: &Tools,
+    stores: &[Store],
+    cache: &Path,
+    renew: &dyn Fn(),
+    now_ms: u64,
+) -> Result<(), String> {
+    // Another fetch of this cache is under way, and writes it.
+    let Some(_lock) = single_flight(cache)? else {
+        return Ok(());
+    };
+    let mut sign_in = read_sign_in(tools, stores)?;
+    if sign_in.ends_before(now_ms.saturating_add(RENEW_MARGIN_MS)) {
+        renew();
+        sign_in = read_sign_in(tools, stores)?;
+        if sign_in.ends_before(now_ms) {
+            return Err(
+                "the sign-in has expired and claude auth status did not renew it: sign the account in again"
+                    .to_owned(),
+            );
+        }
+    }
+    let answer = ask_usage(tools, &sign_in.token)?;
+    let document = cache_document(&answer, super::now_ms())?;
+    files::write_replacing(cache, &document)
+        .map_err(|error| format!("{}: {error}", cache.display()))
+}
+
+/// Holds `<cache>.lock` while the fetch runs, or `None` while another process holds it. It is
+/// tried for a moment first: a process forked elsewhere in this one holds a copy of the lock until
+/// it execs.
+fn single_flight(cache: &Path) -> Result<Option<File>, String> {
+    let mut path = cache.as_os_str().to_owned();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    let file = crate::os::private(OpenOptions::new().write(true).create(true).truncate(false))
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("{}: {error}", path.display()));
+            }
+        }
+    }
+}
+
+/// The first store that holds a sign-in, read as Claude Code reads them. A store that fails
+/// otherwise than Claude Code passes over stops the search: reading past it could find an older
+/// sign-in than the one Claude Code uses.
+fn read_sign_in(tools: &Tools, stores: &[Store]) -> Result<SignIn, String> {
+    for store in stores {
+        let text = match store {
+            Store::Keychain(service) => read_keychain(tools, service)?,
+            Store::File(path) => read_file(path)?,
+        };
+        if let Some(text) = text {
+            return parse_sign_in(&text).map_err(|why| format!("{store}: {why}"));
+        }
+    }
+    let looked: Vec<String> = stores.iter().map(ToString::to_string).collect();
+    Err(format!(
+        "no Claude Code sign-in in {}: sign the account in",
+        looked.join(" or ")
+    ))
+}
+
+fn read_keychain(tools: &Tools, service: &str) -> Result<Option<String>, String> {
+    let (status, stdout) = run(
+        &tools.security,
+        &["find-generic-password", "-s", service, "-w"],
+        b"",
+        SECURITY_TIMEOUT,
+    )?;
+    match status {
+        Some(0) => String::from_utf8(stdout)
+            .map(|text| Some(text.trim_end_matches('\n').to_owned()))
+            .map_err(|_| format!("the Keychain item '{service}' is not text")),
+        Some(SECURITY_NOT_FOUND | SECURITY_LOCKED) | None => Ok(None),
+        Some(code) => Err(format!(
+            "security could not read the Keychain item '{service}' (exit {code})"
+        )),
+    }
+}
+
+fn read_file(path: &Path) -> Result<Option<String>, String> {
+    let file = match crate::regular::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut text = String::new();
+    file.take(OUTPUT_LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if text.len() > OUTPUT_LIMIT {
+        return Err(format!(
+            "{}: larger than {OUTPUT_LIMIT} bytes",
+            path.display()
+        ));
+    }
+    Ok(Some(text))
+}
+
+/// `claudeAiOauth.accessToken` and `.expiresAt` of the stored JSON. The store may hold MCP
+/// servers' tokens beside it, which are never read.
+fn parse_sign_in(text: &str) -> Result<SignIn, String> {
+    // serde's message is not passed on: it may quote what it failed on.
+    let doc: Value = serde_json::from_str(text).map_err(|_| "is not JSON".to_owned())?;
+    let oauth = doc
+        .get("claudeAiOauth")
+        .filter(|oauth| oauth.is_object())
+        .ok_or("holds no claudeAiOauth sign-in")?;
+    let token = oauth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .and_then(Token::parse)
+        .ok_or("holds no access token of a token's characters")?;
+    let expires_at_ms = match oauth.get("expiresAt") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or("its expiresAt is not milliseconds")?),
+    };
+    Ok(SignIn {
+        token,
+        expires_at_ms,
+    })
+}
+
+/// Asks the usage API, the token in a header curl reads from its stdin.
+fn ask_usage(tools: &Tools, token: &Token) -> Result<Value, String> {
+    let config = format!(
+        "header = \"Authorization: Bearer {}\"\n\
+         header = \"anthropic-beta: oauth-2025-04-20\"\n\
+         header = \"Content-Type: application/json\"\n",
+        token.0
+    );
+    let max_time = CURL_MAX_TIME_S.to_string();
+    let (status, stdout) = run(
+        &tools.curl,
+        // -q first, so no .curlrc adds to the request.
+        &[
+            "-q",
+            "--silent",
+            "--max-time",
+            &max_time,
+            "--config",
+            "-",
+            "--write-out",
+            "\n%{http_code}",
+            "--url",
+            &tools.usage_url,
+        ],
+        config.as_bytes(),
+        CURL_TIMEOUT,
+    )?;
+    match status {
+        Some(0) => {}
+        Some(code) => return Err(format!("curl failed asking the usage API (exit {code})")),
+        None => return Err("curl was stopped asking the usage API".to_owned()),
+    }
+    let text = String::from_utf8_lossy(&stdout);
+    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_ref()));
+    if code != "200" {
+        return Err(format!("the usage API answered HTTP {code}"));
+    }
+    serde_json::from_str(body).map_err(|_| "the usage API's answer is not JSON".to_owned())
+}
+
+/// The usage API's answer in the `claude-cache` shape. A plan without a five-hour limit has no
+/// `five_hour` window and reads 0 there, as the usual fetch writes it; every plan has a weekly one,
+/// so an answer without it is refused rather than read as unused.
+fn cache_document(answer: &Value, now_ms: u64) -> Result<String, String> {
+    let window = |name: &str| -> Result<Option<(f64, Option<String>)>, String> {
+        let Some(window) = answer.get(name).filter(|window| !window.is_null()) else {
+            return Ok(None);
+        };
+        let used = window
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|used| used.is_finite() && *used >= 0.0)
+            .ok_or_else(|| format!("the usage API's {name} has no utilization"))?;
+        let resets = match window.get("resets_at") {
+            None | Some(Value::Null) => None,
+            Some(at) => Some(
+                at.as_str()
+                    .and_then(reset_time)
+                    .ok_or_else(|| format!("the usage API's {name} resets_at is not a time"))?,
+            ),
+        };
+        Ok(Some((used, resets)))
+    };
+    let (five_used, five_resets) = window("five_hour")?.unwrap_or((0.0, None));
+    let (week_used, week_resets) =
+        window("seven_day")?.ok_or("the usage API's answer has no seven_day window")?;
+    let mut data = json!({"fiveHourPercent": five_used, "weeklyPercent": week_used});
+    if let Some(at) = five_resets {
+        data["fiveHourResetsAt"] = json!(at);
+    }
+    if let Some(at) = week_resets {
+        data["weeklyResetsAt"] = json!(at);
+    }
+    Ok(json!({"timestamp": now_ms, "data": data}).to_string())
+}
+
+/// `2026-05-16T09:00:00.576859+00:00` as `2026-05-16T09:00:00Z`, as the usual fetch writes it;
+/// `None` for anything but a UTC time.
+fn reset_time(text: &str) -> Option<String> {
+    let seconds = text
+        .strip_suffix("+00:00")
+        .or_else(|| text.strip_suffix('Z'))?;
+    let whole = seconds.split_once('.').map_or(seconds, |(whole, _)| whole);
+    let normal = format!("{whole}Z");
+    (normal.len() == 20 && crate::supervisor::epoch_of(&normal).is_some()).then_some(normal)
+}
+
+/// Runs `program` with `input` on its stdin and without any agent's credential variables, waiting
+/// at most `timeout`: its exit code (`None` when it was stopped or killed by a signal) and at most
+/// [`OUTPUT_LIMIT`] bytes of its stdout. stderr is discarded, as it may echo what it was given.
+fn run(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> Result<(Option<i32>, Vec<u8>), String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for name in crate::accounts::credentials() {
+        command.env_remove(name);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    // The input is a few hundred bytes, which the pipe holds whole before the child reads it.
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(input)
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{program}: {error}"));
+    }
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(stdout) = stdout {
+            let _ = stdout.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut kept);
+        }
+        kept
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    };
+    let stdout = reader.join().unwrap_or_default();
+    if stdout.len() > OUTPUT_LIMIT {
+        return Err(format!("{program} printed more than {OUTPUT_LIMIT} bytes"));
+    }
+    Ok((status.and_then(|status| status.code()), stdout))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    const FRESH: &str = "sk-ant-oat01-FRESH_token-0123456789";
+    const RENEWED: &str = "sk-ant-oat01-RENEWED_token-0123456789";
+    const REFRESH: &str = "sk-ant-ort01-REFRESH_token-0123456789";
+    const NOW: u64 = 1_800_000_000_000;
+
+    /// A usage API on loopback: answers each request with `status` and `body`, keeping what came.
+    struct Api {
+        url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn api(status: u16, body: &'static str) -> Api {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/oauth/usage", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => request.extend_from_slice(&chunk[..count]),
+                    }
+                }
+                kept.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Api { url, seen }
+    }
+
+    const USAGE: &str = r#"{"five_hour": {"utilization": 41.5, "resets_at": "2026-12-20T09:00:00.576859+00:00"},
+        "seven_day": {"utilization": 12.0, "resets_at": "2026-12-24T00:00:00+00:00"}, "seven_day_opus": null}"#;
+
+    struct Scratch {
+        dir: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "harness-claude-fetch-{}-{}",
+                std::process::id(),
+                getrandom_suffix()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.join(name)
+        }
+
+        /// A fake security(1) answering `find-generic-password -s <service> -w` from
+        /// `<dir>/keychain/<service>`, exiting 44 without it, and logging each call.
+        fn security(&self) -> String {
+            let path = self.path("security");
+            crate::accounts::tests::write_executable(
+                &path,
+                &format!(
+                    "#!/bin/sh\necho \"$*\" >> '{0}/security.log'\n[ -e '{0}/security.fail' ] && exit \"$(cat '{0}/security.fail')\"\n\
+                     [ -e \"{0}/keychain/$3\" ] || exit 44\ncat \"{0}/keychain/$3\"\n",
+                    self.dir.display()
+                ),
+            );
+            path.display().to_string()
+        }
+
+        fn tools(&self, api: &Api) -> Tools {
+            Tools {
+                security: self.security(),
+                curl: "curl".to_owned(),
+                usage_url: api.url.clone(),
+            }
+        }
+
+        fn store(&self) -> Store {
+            Store::File(self.path(".credentials.json"))
+        }
+
+        fn cache(&self) -> PathBuf {
+            self.path("usage-cache.json")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn getrandom_suffix() -> u64 {
+        let mut bytes = [0_u8; 8];
+        getrandom::getrandom(&mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    }
+
+    fn stored(token: &str, expires_at: u64) -> String {
+        json!({
+            "mcpOAuth": {"server|1": {"accessToken": "mcp-secret-token", "expiresAt": 0}},
+            "claudeAiOauth": {"accessToken": token, "refreshToken": REFRESH, "expiresAt": expires_at,
+                "scopes": ["user:inference"], "subscriptionType": "max"},
+        })
+        .to_string()
+    }
+
+    fn no_renewal() {}
+
+    fn cache_of(scratch: &Scratch) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(scratch.cache()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_token_reads_the_usage_into_the_cache() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap();
+        let cache = cache_of(&scratch);
+        assert_eq!(
+            cache["data"],
+            json!({"fiveHourPercent": 41.5, "fiveHourResetsAt": "2026-12-20T09:00:00Z",
+                "weeklyPercent": 12.0, "weeklyResetsAt": "2026-12-24T00:00:00Z"})
+        );
+        assert!(cache["timestamp"].as_u64().unwrap() > 1_700_000_000_000);
+        let reading = super::super::sources::parse_claude_cache(
+            std::fs::read_to_string(scratch.cache()).unwrap().as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(reading.windows.len(), 2);
+        let seen = api.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let request = seen[0].to_ascii_lowercase();
+        assert!(request.starts_with("get /api/oauth/usage "), "{request}");
+        assert!(request.contains(&format!(
+            "authorization: bearer {}",
+            FRESH.to_ascii_lowercase()
+        )));
+        assert!(request.contains("anthropic-beta: oauth-2025-04-20"));
+        assert!(request.contains("content-type: application/json"));
+    }
+
+    #[test]
+    fn the_cache_is_owner_only_and_holds_no_token_or_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap();
+        let meta = std::fs::metadata(scratch.cache()).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(scratch.cache()).unwrap();
+        for secret in [FRESH, REFRESH, "mcp-secret-token", "max"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(!scratch.path("usage-cache.json.new").exists());
+    }
+
+    #[test]
+    fn the_cache_is_replaced_whole_never_through_a_planted_link() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        std::fs::write(scratch.path("elsewhere"), "kept").unwrap();
+        std::os::unix::fs::symlink(
+            scratch.path("elsewhere"),
+            scratch.path("usage-cache.json.new"),
+        )
+        .unwrap();
+        std::fs::write(scratch.cache(), "old").unwrap();
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.path("elsewhere")).unwrap(),
+            "kept"
+        );
+        assert!(cache_of(&scratch)["data"].is_object());
+    }
+
+    #[test]
+    fn an_expired_token_is_renewed_by_claude_code_and_read_again() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let credentials = scratch.path(".credentials.json");
+        std::fs::write(&credentials, stored(FRESH, NOW - 1)).unwrap();
+        let renewals = std::cell::Cell::new(0);
+        // As `claude auth status` does: the renewal saved to the store, every other key kept.
+        let renew = || {
+            renewals.set(renewals.get() + 1);
+            std::fs::write(&credentials, stored(RENEWED, NOW + 3_600_000)).unwrap();
+        };
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &renew,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(renewals.get(), 1);
+        let seen = api.seen.lock().unwrap();
+        assert!(seen[0].contains(RENEWED) && !seen[0].contains(FRESH));
+    }
+
+    #[test]
+    fn a_token_about_to_end_is_renewed_first_and_used_if_still_valid() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 60_000),
+        )
+        .unwrap();
+        let renewals = std::cell::Cell::new(0);
+        let renew = || renewals.set(renewals.get() + 1);
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &renew,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(renewals.get(), 1);
+        assert_eq!(api.seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_renewal_leaves_the_store_and_the_cache_untouched() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let before = stored(FRESH, NOW - 1);
+        std::fs::write(scratch.path(".credentials.json"), &before).unwrap();
+        std::fs::write(scratch.cache(), "old").unwrap();
+        let error = fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap_err();
+        assert!(error.contains("expired"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(scratch.path(".credentials.json")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_to_string(scratch.cache()).unwrap(), "old");
+        assert!(api.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_keychain_comes_first_then_the_file() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let tools = scratch.tools(&api);
+        let service = "Claude Code-credentials-0123abcd".to_owned();
+        let stores = [Store::Keychain(service.clone()), scratch.store()];
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap();
+        assert!(api.seen.lock().unwrap()[0].contains(FRESH));
+        std::fs::create_dir(scratch.path("keychain")).unwrap();
+        std::fs::write(
+            scratch.path("keychain").join(&service),
+            format!("{}\n", stored(RENEWED, NOW + 3_600_000)),
+        )
+        .unwrap();
+        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap();
+        assert!(api.seen.lock().unwrap()[1].contains(RENEWED));
+        let log = std::fs::read_to_string(scratch.path("security.log")).unwrap();
+        assert_eq!(
+            log.lines().next().unwrap(),
+            format!("find-generic-password -s {service} -w")
+        );
+    }
+
+    #[test]
+    fn a_locked_keychain_passes_to_the_file_and_a_failing_one_stops_the_search() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let tools = scratch.tools(&api);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        let stores = [Store::Keychain("svc".to_owned()), scratch.store()];
+        std::fs::write(scratch.path("security.fail"), "36").unwrap();
+        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap();
+        assert!(api.seen.lock().unwrap()[0].contains(FRESH));
+        std::fs::write(scratch.path("security.fail"), "51").unwrap();
+        let error = fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap_err();
+        assert_eq!(
+            error,
+            "security could not read the Keychain item 'svc' (exit 51)"
+        );
+        assert_eq!(api.seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_missing_sign_in_names_where_it_looked() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let tools = scratch.tools(&api);
+        let stores = [Store::Keychain("svc".to_owned()), scratch.store()];
+        let error = fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "no Claude Code sign-in in the Keychain item 'svc' or {}: sign the account in",
+                scratch.path(".credentials.json").display()
+            )
+        );
+        assert!(!scratch.cache().exists());
+    }
+
+    #[test]
+    fn a_malformed_store_is_refused_without_quoting_it() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let tools = scratch.tools(&api);
+        for (text, why) in [
+            (
+                format!("{{\"claudeAiOauth\": {{\"accessToken\": \"{FRESH}\""),
+                "is not JSON",
+            ),
+            (
+                json!({"mcpOAuth": {"x": {"accessToken": FRESH}}}).to_string(),
+                "holds no claudeAiOauth sign-in",
+            ),
+            (
+                json!({"claudeAiOauth": {"accessToken": format!("{FRESH}\"\nurl = \"x")}})
+                    .to_string(),
+                "holds no access token of a token's characters",
+            ),
+            (
+                json!({"claudeAiOauth": {"accessToken": FRESH, "expiresAt": "soon"}}).to_string(),
+                "its expiresAt is not milliseconds",
+            ),
+        ] {
+            std::fs::write(scratch.path(".credentials.json"), &text).unwrap();
+            let error = fetch_with(
+                &tools,
+                &[scratch.store()],
+                &scratch.cache(),
+                &no_renewal,
+                NOW,
+            )
+            .expect_err(&text);
+            assert_eq!(
+                error,
+                format!("{}: {why}", scratch.path(".credentials.json").display())
+            );
+            assert!(!error.contains(FRESH));
+        }
+        assert!(api.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_tokens_are_never_sent() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap();
+        let seen = api.seen.lock().unwrap();
+        assert!(!seen[0].contains("mcp-secret-token") && !seen[0].contains(REFRESH));
+    }
+
+    #[test]
+    fn the_token_is_in_no_argument_and_no_error() {
+        let scratch = Scratch::new();
+        // A curl that records its arguments, then fails as an unreachable API would.
+        let curl = scratch.path("curl");
+        crate::accounts::tests::write_executable(
+            &curl,
+            &format!(
+                "#!/bin/sh\necho \"$*\" > '{0}/curl.args'\ncat > '{0}/curl.stdin'\nexit 7\n",
+                scratch.dir.display()
+            ),
+        );
+        let tools = Tools {
+            security: scratch.security(),
+            curl: curl.display().to_string(),
+            usage_url: "http://127.0.0.1:9/api/oauth/usage".to_owned(),
+        };
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        let error = fetch_with(
+            &tools,
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap_err();
+        assert_eq!(error, "curl failed asking the usage API (exit 7)");
+        let args = std::fs::read_to_string(scratch.path("curl.args")).unwrap();
+        assert!(
+            !args.contains(FRESH) && args.contains("--config -"),
+            "{args}"
+        );
+        let stdin = std::fs::read_to_string(scratch.path("curl.stdin")).unwrap();
+        assert!(stdin.contains(&format!("header = \"Authorization: Bearer {FRESH}\"")));
+        assert!(format!("{:?}", parse_sign_in(&stored(FRESH, 0)).unwrap()).contains("Token(..)"));
+    }
+
+    #[test]
+    fn an_api_refusal_names_its_status_only() {
+        let scratch = Scratch::new();
+        let api = api(
+            401,
+            r#"{"error": {"message": "invalid token sk-ant-oat01-FRESH"}}"#,
+        );
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        let error = fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap_err();
+        assert_eq!(error, "the usage API answered HTTP 401");
+        assert!(!scratch.cache().exists());
+    }
+
+    #[test]
+    fn a_fetch_under_way_is_not_run_twice() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        let held = single_flight(&scratch.cache()).unwrap().unwrap();
+        fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+        )
+        .unwrap();
+        assert!(api.seen.lock().unwrap().is_empty());
+        drop(held);
+    }
+
+    #[test]
+    fn the_answer_is_held_to_its_windows() {
+        let weekly_only =
+            json!({"five_hour": null, "seven_day": {"utilization": 3, "resets_at": null}});
+        let doc: Value = serde_json::from_str(&cache_document(&weekly_only, 5).unwrap()).unwrap();
+        assert_eq!(
+            doc,
+            json!({"timestamp": 5, "data": {"fiveHourPercent": 0.0, "weeklyPercent": 3.0}})
+        );
+        for (answer, why) in [
+            (
+                json!({"five_hour": {"utilization": 3}}),
+                "the usage API's answer has no seven_day window",
+            ),
+            (
+                json!({"seven_day": {"utilization": -1}}),
+                "the usage API's seven_day has no utilization",
+            ),
+            (
+                json!({"seven_day": {"utilization": 1, "resets_at": "tomorrow"}}),
+                "the usage API's seven_day resets_at is not a time",
+            ),
+        ] {
+            assert_eq!(cache_document(&answer, 5).unwrap_err(), why);
+        }
+    }
+
+    #[test]
+    fn the_stores_follow_the_platform() {
+        let dir = Path::new("/accounts/claude/claude-work");
+        let unset = |_: &str| None;
+        let file = Store::File(dir.join(".credentials.json"));
+        let moved =
+            |key: &str| (key == "CLAUDE_SECURESTORAGE_CONFIG_DIR").then(|| "/store".to_owned());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                stores(&unset, dir).unwrap(),
+                [
+                    Store::Keychain(crate::khemoo::keychain_service(dir)),
+                    file.clone()
+                ]
+            );
+            assert_eq!(
+                stores(&moved, dir).unwrap(),
+                [
+                    Store::Keychain(crate::khemoo::keychain_service(Path::new("/store"))),
+                    file
+                ]
+            );
+        } else {
+            assert_eq!(stores(&unset, dir).unwrap(), std::slice::from_ref(&file));
+            assert_eq!(stores(&moved, dir).unwrap(), [file]);
+        }
+    }
+}

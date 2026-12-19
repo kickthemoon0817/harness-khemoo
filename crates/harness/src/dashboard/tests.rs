@@ -3623,7 +3623,6 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         "signed in (claude.ai)",
         "under 3 days",
         "signed out",
-        "no usage fetch for this account: set USAGE_FETCH_claude_bare",
     ] {
         assert!(rendered.contains(text), "{text}");
     }

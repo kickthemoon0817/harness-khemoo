@@ -5,10 +5,11 @@
 //! `khemoo accounts add` ([`crate::khemoo`]): `<root>/claude/claude-<name>` is run as
 //! `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as `CODEX_HOME`. agy has none: it keeps its
 //! one sign-in in the OS keyring and its config under `~/.gemini/antigravity-cli`, which no
-//! variable moves. The ticks' side never creates one, signs in or reads a credential: it names the
-//! folder a tick runs with, and asks the agent's CLI whether that folder is signed in. Of the CLI's
-//! answer only the fields [`SignIn`] holds are kept, so no email, organization or token reaches a
-//! file, a log, the dashboard or the supervisor.
+//! variable moves. The ticks' side never creates one or signs in: it names the folder a tick runs
+//! with, and asks the agent's CLI whether that folder is signed in. Of the CLI's answer only the
+//! fields [`SignIn`] holds are kept, so no email, organization or token reaches a file, a log, the
+//! dashboard or the supervisor. The one credential read is a Claude account's access token, by its
+//! built-in usage fetch ([`crate::usage::claude`]), which keeps nothing of it.
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
