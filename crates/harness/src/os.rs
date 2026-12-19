@@ -213,7 +213,7 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     let refuse = |dir: &Path, refused: Refused| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("nothing is made in it: {}", refused.message(dir)),
+            not_made_under(dir, path, &refused),
         )
     };
     let mut missing = Vec::new();
@@ -246,6 +246,22 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Why nothing of `path` is made under `dir`, a folder the harness did not make, such as `C:\`:
+/// naming no command that would change `dir`, whose entries other programs rely on, only where
+/// else `path` may go or how to make it by hand.
+#[cfg(windows)]
+fn not_made_under(dir: &Path, path: &Path, refused: &Refused) -> String {
+    let path = path.display();
+    format!(
+        "{} {}, so {path} is not made under it: choose a folder under %USERPROFILE% instead, or \
+make {path} by hand and give it only this user, SYSTEM and the Administrators with icacls \
+\"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)(CI)F\" \
+\"Administrators:(OI)(CI)F\"",
+        dir.display(),
+        refused.reason()
+    )
 }
 
 /// The owner and DACL of a file or folder on Windows.
@@ -640,6 +656,28 @@ it on an NTFS volume"
         }
 
         #[test]
+        fn a_refused_drive_root_is_named_in_no_command() {
+            for refused in [
+                Refused::Grants {
+                    who: "S-1-5-11".to_owned(),
+                    write: true,
+                },
+                Refused::Owner("S-1-5-80-956008885".to_owned()),
+            ] {
+                let message = super::super::not_made_under(
+                    Path::new(r"C:\"),
+                    Path::new(r"C:\agents\state"),
+                    &refused,
+                );
+                for command in [r#"icacls "C:\""#, "takeown", "/remove"] {
+                    assert!(!message.contains(command), "{message}");
+                }
+                assert!(message.contains(r#"icacls "C:\agents\state""#), "{message}");
+                assert!(message.contains("%USERPROFILE%"), "{message}");
+            }
+        }
+
+        #[test]
         fn a_refusal_names_its_fix() {
             let path = Path::new(r"C:\agents");
             let open = Refused::Grants {
@@ -823,6 +861,14 @@ it on an NTFS volume"
                 .to_string();
             assert!(refused.contains("lets S-1-1-0 write to it"), "{refused}");
             assert!(!top.join("a").exists());
+            // No command it names acts on the folder it refused, which is not the harness's.
+            let top_text = top.display().to_string();
+            assert!(!refused.contains(&format!("\"{top_text}\"")), "{refused}");
+            assert!(
+                !refused.contains("takeown") && !refused.contains("/remove"),
+                "{refused}"
+            );
+            assert!(refused.contains("%USERPROFILE%"), "{refused}");
             // One there already is the caller's to judge.
             super::super::create_private_dir_all(&top).unwrap();
             std::fs::remove_dir_all(&top).unwrap();
