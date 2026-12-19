@@ -249,8 +249,8 @@ mod acl {
     }
 
     /// Whether `check` holds of `path`'s owner and DACL; not when they cannot be read. The
-    /// wrappers panic on what they cannot decode, such as a NULL DACL or an entry of a type they
-    /// do not know, and that counts as not holding too.
+    /// wrappers panic on what they cannot decode, such as an entry of a type they do not know, and
+    /// that counts as not holding too; catching it needs every profile to keep `panic = "unwind"`.
     fn holds(path: &Path, check: fn(&SecurityDescriptor, &str) -> io::Result<bool>) -> bool {
         let (Ok(sd), Ok(me)) = (descriptor(path), me()) else {
             return false;
@@ -287,6 +287,14 @@ mod acl {
     }
 
     fn closed(sd: &SecurityDescriptor, me: &str) -> io::Result<bool> {
+        // The wrapper panics on a NULL DACL, which its SDDL names.
+        if sd
+            .as_sddl()?
+            .to_string_lossy()
+            .contains("NO_ACCESS_CONTROL")
+        {
+            return Ok(false);
+        }
         let Some(dacl) = sd.dacl() else {
             return Ok(false);
         };
@@ -392,6 +400,8 @@ mod acl {
             let me = me().unwrap();
             assert!(!judged(closed, &format!("O:{me}")));
             assert!(!judged(closed, "D:NO_ACCESS_CONTROL"));
+            // Judged before the wrapper is asked for it, so nothing panics.
+            assert!(!closed(&sd("D:NO_ACCESS_CONTROL"), me).unwrap());
             // A deny entry alone takes away; it does not excuse an allow entry it may cover.
             assert!(judged(closed, &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})")));
             assert!(!judged(closed, "D:P(D;;FA;;;WD)(A;;FA;;;WD)"));
