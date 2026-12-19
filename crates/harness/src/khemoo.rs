@@ -258,9 +258,10 @@ fn login(env: Lookup, text: &str) -> Result<bool, String> {
 }
 
 /// Runs an agent's CLI in this terminal. SIGINT and SIGQUIT from the terminal reach the CLI, whose
-/// exec resets them, while this process outlives them to say what happened.
+/// exec resets them, while this process outlives them to say what happened. The handlers stay for
+/// the life of the process, so a test run, which shares it, keeps its own.
 fn interactive(command: &mut Process) -> std::io::Result<ExitStatus> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(test)))]
     crate::session::handle_int_and_quit()?;
     command.status()
 }
