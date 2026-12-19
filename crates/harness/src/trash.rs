@@ -146,7 +146,8 @@ impl Trash {
 }
 
 /// Whether `path` is a real folder the Recycle Bin can take: a link to one would recycle the link
-/// and leave what it names where it was.
+/// and leave what it names where it was, and a network share, a mapped drive's included, has no
+/// Recycle Bin. Asked before the sign-out, which cannot be undone.
 fn recyclable(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|error| failure(path, &error))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -155,7 +156,23 @@ fn recyclable(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
+    let real = std::fs::canonicalize(path).map_err(|error| failure(path, &error))?;
+    if on_network_share(&real) {
+        return Err(format!(
+            "{} is on a network share ({}), which has no Recycle Bin; nothing was moved",
+            path.display(),
+            real.display()
+        ));
+    }
     Ok(())
+}
+
+/// Whether a canonical Windows path names a network share: canonicalizing gives a mapped drive's
+/// path as its share's, `\\?\UNC\server\share\...`.
+fn on_network_share(real: &Path) -> bool {
+    real.to_string_lossy()
+        .get(..8)
+        .is_some_and(|start| start.eq_ignore_ascii_case(r"\\?\UNC\"))
 }
 
 /// Recycles `path`, or leaves it where it was and says why: what the Recycle Bin cannot hold, a
@@ -419,6 +436,25 @@ mod tests {
     #[test]
     fn a_path_is_escaped_as_a_uri() {
         assert_eq!(escape("/a b/c%d/é-_.~"), "/a%20b/c%25d/%C3%A9-_.~");
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_share_is_known_by_its_canonical_path() {
+        for share in [r"\\?\UNC\server\share\agents", r"\\?\unc\nas\home"] {
+            assert!(on_network_share(Path::new(share)), "{share}");
+        }
+        for local in [
+            r"\\?\C:\Users\dev-a\agents",
+            "/home/dev-a/agents",
+            r"\\?\UN",
+        ] {
+            assert!(!on_network_share(Path::new(local)), "{local}");
+        }
     }
 }
 

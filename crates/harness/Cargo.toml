@@ -46,8 +46,9 @@ rustix = { workspace = true, features = ["param", "system"] }
 [target.'cfg(windows)'.dependencies]
 # `khemoo accounts remove` moves a folder to the Recycle Bin through `ITransferSource::RecycleItem`,
 # which only recycles: the shell's other ways delete outright what the bin cannot hold. Its own
-# unsafe code stays out of this crate, which forbids any.
-trash = { version = "5.4.2", default-features = false, features = ["coinit_apartmentthreaded"] }
+# unsafe code stays out of this crate, which forbids any. Pinned: that it never deletes is this
+# release's, and an update must be read for it before it is taken.
+trash = { version = "=5.4.2", default-features = false, features = ["coinit_apartmentthreaded"] }
 
 # Linux reads a process's identity from /proc, as the runner recorded it before; elsewhere the OS
 # keeps its creation time.
