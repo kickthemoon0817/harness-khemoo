@@ -204,7 +204,7 @@ one, make its folder and sign in to it once, then name it in `TICK_MODELS`:
 ```bash
 khemoo accounts add claude work      # the folder, owner-only, and claude auth login in it
 khemoo accounts                      # each account: signed in or out, how, until when, its cap
-khemoo accounts remove claude@work   # its folder to the Trash, once no tick runs on it
+khemoo accounts remove claude@work   # sign it out and move its folder to the Trash, once no tick runs on it
 ```
 
 A claude account also needs its own `USAGE_FETCH_claude_<account>`, a script that reads that

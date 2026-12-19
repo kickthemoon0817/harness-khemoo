@@ -27,8 +27,13 @@ A sign-in runs the agent's own CLI in this terminal (claude auth login, codex lo
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
 default account never signs in in its place. Nothing here copies, reads or prints a credential.
 
-remove moves an account's folder to the Trash (macOS's ~/.Trash, else $XDG_DATA_HOME/Trash), from
-where moving it back restores the account; nothing is deleted. It asks for the account to be typed
+remove first signs the account out with its own CLI (claude auth logout, codex logout), so the
+sign-in it holds ends rather than lying in the Trash, and stops if that fails; --keep-signed-in
+skips it. On macOS Claude Code keeps a folder's sign-in in the Keychain, outside the folder: after
+the sign-out, remove names the security(1) command that deletes an entry left there, and add warns
+of one an earlier account at the same path left. Then it moves the folder to the Trash (macOS's
+~/.Trash, else $XDG_DATA_HOME/Trash), from where moving it back restores the account; nothing is
+deleted. It asks for the account to be typed
 unless --yes is given, and refuses while a live tick of this host's harness runs on the account: on
 a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
 go unseen. It prints the state directories it looked in.
@@ -81,13 +86,16 @@ enum AccountsCommand {
         /// agent@name, such as claude@work.
         account: String,
     },
-    /// Move an account's folder to the Trash, never deleting it.
+    /// Sign an account out and move its folder to the Trash, never deleting it.
     Remove {
         /// agent@name, such as claude@work.
         account: String,
         /// Move it without asking for the account to be typed.
         #[arg(long)]
         yes: bool,
+        /// Move the folder without signing the account out first.
+        #[arg(long)]
+        keep_signed_in: bool,
     },
 }
 
@@ -110,7 +118,11 @@ pub fn run() -> ExitCode {
         None => list(&env, args.json),
         Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
         Some(AccountsCommand::Login { account }) => login(&env, account),
-        Some(AccountsCommand::Remove { account, yes }) => remove(&env, &origin, account, *yes),
+        Some(AccountsCommand::Remove {
+            account,
+            yes,
+            keep_signed_in,
+        }) => remove(&env, &origin, account, *yes, *keep_signed_in),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -326,6 +338,12 @@ fn add(env: Lookup, agent: &str, name: &str) -> Result<bool, String> {
     }
     let account = Account::resolve(env, &agent, &name)?;
     println!("made {}\n\n{TERMS_NOTE}\n", account.dir.display());
+    if let Some(service) = keychain_entry(&account) {
+        println!(
+            "warning: the Keychain holds a sign-in an earlier account at this path left, which Claude \
+Code may take up; delete it first with: security delete-generic-password -s '{service}'"
+        );
+    }
     sign_in(env, &account)
 }
 
@@ -408,7 +426,13 @@ fn check_now(env: Lookup, account: &Account) -> SignIn {
 /// How many times, 100 ms apart, the accounts' lock is tried after a sign-in.
 const LOCK_TRIES: u32 = 30;
 
-fn remove(env: Lookup, origin: &Origin, text: &str, yes: bool) -> Result<bool, String> {
+fn remove(
+    env: Lookup,
+    origin: &Origin,
+    text: &str,
+    yes: bool,
+    keep_signed_in: bool,
+) -> Result<bool, String> {
     let Target::Folder { agent, name } = target(text)? else {
         return Err(
             "agy@default is agy's one sign-in, kept in the OS keychain with no folder to remove: \
@@ -447,6 +471,15 @@ unknown: export HARNESS_INSTANCE_DIR or HARNESS_STATE first; {text} was not move
         // A tick may have started while the prompt waited.
         idle()?;
     }
+    if !keep_signed_in {
+        sign_out(env, &account)?;
+        if let Some(service) = keychain_entry(&account) {
+            println!(
+                "the Keychain still holds {key}'s sign-in; delete it with: \
+security delete-generic-password -s '{service}'"
+            );
+        }
+    }
     let to = trash.take(&account.dir, now_s())?;
     println!(
         "moved {} to {}; moving it back restores {key}",
@@ -454,6 +487,79 @@ unknown: export HARNESS_INSTANCE_DIR or HARNESS_STATE first; {text} was not move
         to.display()
     );
     Ok(true)
+}
+
+/// Signs the account out with its own CLI, as a sign-in runs it, so the sign-in its folder holds
+/// ends rather than lying in the Trash.
+fn sign_out(env: Lookup, account: &Account) -> Result<(), String> {
+    let key = account.key();
+    let bin = accounts::bin(env, &account.agent);
+    let words: &[&str] = if account.agent == "claude" {
+        &["auth", "logout"]
+    } else {
+        &["logout"]
+    };
+    println!(
+        "signing out {key}: {}={} {bin} {}, every credential variable unset",
+        account.variable(),
+        account.dir.display(),
+        words.join(" ")
+    );
+    let status = interactive(
+        Process::new(&bin)
+            .args(words)
+            .env_clear()
+            .envs(accounts::probe_env(std::env::vars(), account)),
+    );
+    let why = match status {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(error) => format!("{bin}: {error}"),
+    };
+    Err(format!(
+        "signing out {key} failed ({why}); nothing was moved: sign it out by hand, or pass \
+--keep-signed-in to move it signed in"
+    ))
+}
+
+/// The Keychain service Claude Code keeps a folder's sign-in under on macOS, as docs/INSTANCE.md
+/// gives it: the first 8 hex digits of the SHA-256 of the folder's path.
+fn keychain_service(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(dir.display().to_string().as_bytes());
+    digest
+        .iter()
+        .take(4)
+        .fold("Claude Code-credentials-".to_owned(), |mut name, byte| {
+            let _ = write!(name, "{byte:02x}");
+            name
+        })
+}
+
+/// The Keychain service of a claude account whose entry exists, on macOS. Tests never ask the
+/// Keychain: the shell suite stands a fake security(1) in.
+fn keychain_entry(account: &Account) -> Option<String> {
+    let service = keychain_service(&account.dir);
+    (account.agent == "claude" && keychain_has(&service)).then_some(service)
+}
+
+/// Whether the Keychain holds an entry for `service`. security(1) is asked without -w, so it prints
+/// no secret, and what it prints is discarded.
+#[cfg(all(target_os = "macos", not(test)))]
+fn keychain_has(service: &str) -> bool {
+    use std::process::Stdio;
+    Process::new("security")
+        .args(["find-generic-password", "-s", service])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+fn keychain_has(_service: &str) -> bool {
+    false
 }
 
 /// The pids of the live ticks on the account `key` that this host's harness records: in its state
@@ -639,7 +745,7 @@ mod tests {
             state_in_env: false,
             projects: None,
         };
-        let error = remove(&env, &guess, "claude@work", true).unwrap_err();
+        let error = remove(&env, &guess, "claude@work", true, false).unwrap_err();
         assert!(
             error.contains("HARNESS_INSTANCE_DIR or HARNESS_STATE"),
             "{error}"
@@ -699,7 +805,26 @@ mod tests {
                 false,
                 Some(AccountsCommand::Remove {
                     account: "claude@work".to_owned(),
-                    yes: true
+                    yes: true,
+                    keep_signed_in: false,
+                })
+            )
+        );
+        assert_eq!(
+            args(&[
+                "khemoo",
+                "accounts",
+                "remove",
+                "claude@work",
+                "--keep-signed-in"
+            ])
+            .unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Remove {
+                    account: "claude@work".to_owned(),
+                    yes: false,
+                    keep_signed_in: true,
                 })
             )
         );
@@ -758,6 +883,10 @@ case "$*" in
         [ -e "$dir/signed-in" ] && echo '{{"loggedIn": true, "authMethod": "claude.ai"}}' || echo '{{"loggedIn": false}}' ;;
     "login status")
         [ -e "$dir/signed-in" ] && echo "Logged in using ChatGPT" >&2 || echo "Not logged in" >&2 ;;
+    "auth logout" | logout)
+        echo "$dir $*" >> {seen}
+        [ -e {refuse} ] && exit 1
+        rm -f "$dir/signed-in" ;;
     *)
         echo "$dir $*" >> {seen}
         [ -e {refuse} ] && exit 1
@@ -970,14 +1099,17 @@ esac
         std::fs::create_dir_all(work.join("kept")).unwrap();
         std::fs::create_dir_all(agents.join("claude/claude-home")).unwrap();
         std::fs::create_dir_all(state.join("locks")).unwrap();
+        std::fs::write(work.join("signed-in"), "").unwrap();
+        let claude = fake_cli(&root, "claude");
         let env = env_of(&[
             ("HOME", home.to_str().unwrap()),
             ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
             ("HARNESS_STATE", state.to_str().unwrap()),
         ]);
-        let error = remove(&env, &state_known(), "agy@default", true).unwrap_err();
+        let error = remove(&env, &state_known(), "agy@default", true, false).unwrap_err();
         assert!(error.contains("OS keychain"), "{error}");
-        let error = remove(&env, &state_known(), "codex@work", true).unwrap_err();
+        let error = remove(&env, &state_known(), "codex@work", true, false).unwrap_err();
         assert!(error.contains("codex"), "{error}");
         // This test's own process stands for a live tick on claude@work.
         let pid = std::process::id();
@@ -991,15 +1123,21 @@ esac
             ),
         )
         .unwrap();
-        let error = remove(&env, &state_known(), "claude@work", true).unwrap_err();
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
         assert_eq!(
             error,
             format!("claude@work runs 1 live tick(s), pid {pid}: remove it once they end")
         );
         assert!(work.is_dir());
-        assert_eq!(remove(&env, &state_known(), "claude@home", true), Ok(true));
+        assert_eq!(
+            remove(&env, &state_known(), "claude@home", true, false),
+            Ok(true)
+        );
         std::fs::remove_file(state.join("locks/slot1.tick")).unwrap();
-        assert_eq!(remove(&env, &state_known(), "claude@work", true), Ok(true));
+        assert_eq!(
+            remove(&env, &state_known(), "claude@work", true, false),
+            Ok(true)
+        );
         assert!(!work.exists());
         let trashed = if cfg!(target_os = "macos") {
             home.join(".Trash/claude-work")
@@ -1007,6 +1145,49 @@ esac
             home.join(".local/share/Trash/files/claude-work")
         };
         assert!(trashed.join("kept").is_dir(), "{}", trashed.display());
+        assert!(
+            !trashed.join("signed-in").exists(),
+            "the account was signed out before it moved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("seen")).unwrap(),
+            format!(
+                "{} auth logout\n{} auth logout\n",
+                agents.join("claude/claude-home").display(),
+                work.display()
+            )
+        );
+        let third = agents.join("claude/claude-third");
+        std::fs::create_dir_all(&third).unwrap();
+        std::fs::write(root.join("refuse"), "").unwrap();
+        let error = remove(&env, &state_known(), "claude@third", true, false).unwrap_err();
+        assert!(
+            error.starts_with("signing out claude@third failed"),
+            "{error}"
+        );
+        assert!(error.contains("--keep-signed-in"), "{error}");
+        assert!(third.is_dir(), "a failed sign-out moves nothing");
+        assert_eq!(
+            remove(&env, &state_known(), "claude@third", true, true),
+            Ok(true)
+        );
+        assert!(!third.exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("seen"))
+                .unwrap()
+                .lines()
+                .count(),
+            3,
+            "--keep-signed-in signs nothing out"
+        );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_keychain_service_hashes_the_folder_path() {
+        assert_eq!(
+            keychain_service(Path::new("/home/dev-a/.khemoo/agents/claude/claude-work")),
+            "Claude Code-credentials-defb4768"
+        );
     }
 }

@@ -70,7 +70,7 @@ and manages the coding-agent accounts ticks can run on ([Accounts](docs/INSTANCE
 khemoo accounts                      # each account, agent@name: signed in or out, how, until when, its usage
 khemoo accounts add claude work      # make the folder, owner-only, and run claude auth login in it
 khemoo accounts login codex@work     # sign an account in again; agy@default starts agy to sign in
-khemoo accounts remove claude@work   # move its folder to the Trash; nothing is deleted
+khemoo accounts remove claude@work   # sign it out, then move its folder to the Trash; nothing is deleted
 ```
 
 An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`, else

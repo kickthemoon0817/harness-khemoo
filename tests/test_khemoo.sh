@@ -2,7 +2,9 @@
 # Exercises `khemoo accounts` in a scratch home: fake claude, codex and agy on PATH record the
 # arguments, the folder variable and the credential variables each ran with; claude's
 # `auth status --json` and codex's `login status` answer as the real CLIs do, signed in once their
-# sign-in has left `signed-in` in the folder, and the sign-in fails while $FAKE_REFUSE exists.
+# sign-in has left `signed-in` in the folder, and the sign-in fails while $FAKE_REFUSE exists. Their
+# sign-out removes it, and fails while $FAKE_REFUSE_LOGOUT exists. On macOS a fake security(1)
+# stands for the Keychain: it holds an entry while $FAKE_SEEN/keychain/<service> exists.
 # Every credential variable holds a sentinel no sign-in may see and no output may hold. The Trash is
 # the scratch home's: ~/.Trash on macOS, $XDG_DATA_HOME/Trash elsewhere.
 # The checks are strings check() evals, so their variables expand there.
@@ -24,6 +26,7 @@ CREDS=(ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY GE
     GOOGLE_APPLICATION_CREDENTIALS USAGE_CREDENTIALS_FILE)
 cat > "$T/bin/claude" <<'EOF'
 #!/bin/sh
+log() { echo "$* dir=$CLAUDE_CONFIG_DIR keys=${ANTHROPIC_API_KEY:-unset},${CLAUDE_CODE_OAUTH_TOKEN:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/claude"; }
 case "$*" in
     "auth status --json")
         if [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
@@ -31,8 +34,12 @@ case "$*" in
         else
             echo '{"loggedIn": false, "authMethod": "none"}'
         fi ;;
+    "auth logout")
+        log "$@"
+        [ -e "$FAKE_REFUSE_LOGOUT" ] && exit 1
+        rm -f "$CLAUDE_CONFIG_DIR/signed-in" ;;
     *)
-        echo "$* dir=$CLAUDE_CONFIG_DIR keys=${ANTHROPIC_API_KEY:-unset},${CLAUDE_CODE_OAUTH_TOKEN:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/claude"
+        log "$@"
         [ -e "$FAKE_REFUSE" ] && exit 1
         touch "$CLAUDE_CONFIG_DIR/signed-in" ;;
 esac
@@ -42,6 +49,9 @@ cat > "$T/bin/codex" <<'EOF'
 case "$*" in
     "login status")
         if [ -e "$CODEX_HOME/signed-in" ]; then echo "Logged in using ChatGPT" >&2; else echo "Not logged in" >&2; fi ;;
+    logout)
+        echo "$* dir=$CODEX_HOME keys=${ANTHROPIC_API_KEY:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/codex"
+        rm -f "$CODEX_HOME/signed-in" ;;
     *)
         echo "$* dir=$CODEX_HOME keys=${ANTHROPIC_API_KEY:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/codex"
         [ -e "$FAKE_REFUSE" ] && exit 1
@@ -51,6 +61,11 @@ EOF
 cat > "$T/bin/agy" <<'EOF'
 #!/bin/sh
 echo "args=$# keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}" >> "$FAKE_SEEN/agy"
+EOF
+cat > "$T/bin/security" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$FAKE_SEEN/security"
+[ "$1" = find-generic-password ] && [ "$2" = -s ] && [ -e "$FAKE_SEEN/keychain/$3" ]
 EOF
 chmod +x "$T/bin"/*
 
@@ -65,7 +80,7 @@ k() {
     shift
     for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
     out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
-        HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" \
+        HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" \
         CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
         "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
     rc=$?
@@ -170,18 +185,40 @@ check "remove sees a project's tick with HARNESS_PROJECTS_DIR" \
     '[ "$rc" -ne 0 ] && grep -qF "pid $tick" <<<"$out" && grep -qxF "live ticks looked for in $T/state, $P/web/state" <<<"$out"'
 kill "$tick"; wait "$tick" 2>/dev/null
 
+if [ "$(uname -s)" = Darwin ]; then trashed=$H/.Trash; else trashed=$T/xdg/Trash/files; fi
 k -- remove claude@work --yes
 check "remove --yes exits 0" '[ "$rc" -eq 0 ] && [ ! -e "$A/claude/claude-work" ]'
-if [ "$(uname -s)" = Darwin ]; then
-    check "the folder is in ~/.Trash, its sign-in with it" '[ -e "$H/.Trash/claude-work/signed-in" ]'
-else
-    check "the folder is in the Trash's files/, its sign-in with it" '[ -e "$T/xdg/Trash/files/claude-work/signed-in" ]'
+check "it signed the account out first, every credential unset" \
+    '[ "$(tail -1 "$S/claude")" = "auth logout dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
+check "the folder is in the Trash, signed out" '[ -d "$trashed/claude-work" ] && [ ! -e "$trashed/claude-work/signed-in" ]'
+if [ "$(uname -s)" != Darwin ]; then
     check "its .trashinfo names where it was" 'grep -qxF "Path=$A/claude/claude-work" "$T/xdg/Trash/info/claude-work.trashinfo"'
 fi
 k -- add claude work
+touch "$T/refuse-logout"
 k -- remove claude@work --yes
-if [ "$(uname -s)" = Darwin ]; then trashed=$H/.Trash; else trashed=$T/xdg/Trash/files; fi
-check "a second removal of one name takes a free one" '[ "$rc" -eq 0 ] && [ -d "$trashed/claude-work" ] && [ -d "$trashed/claude-work 2" ]'
+check "a failed sign-out stops remove" \
+    '[ "$rc" -ne 0 ] && grep -q "signing out claude@work failed" <<<"$out" && [ -e "$A/claude/claude-work/signed-in" ]'
+k -- remove claude@work --yes --keep-signed-in
+rm "$T/refuse-logout"
+check "--keep-signed-in moves it without signing out" \
+    '[ "$rc" -eq 0 ] && [ "$(grep -c "auth logout" "$S/claude")" -eq 2 ] && [ -e "$trashed/claude-work 2/signed-in" ]'
+check "a second removal of one name takes a free one" '[ -d "$trashed/claude-work" ] && [ -d "$trashed/claude-work 2" ]'
+k -- remove codex@work --yes
+check "codex logout signs a codex account out first" \
+    '[ "$rc" -eq 0 ] && [ "$(tail -1 "$S/codex")" = "logout dir=$A/codex/codex-work keys=$(unset_keys 1 2 3 4)" ]'
+
+if [ "$(uname -s)" = Darwin ]; then
+    svc="Claude Code-credentials-$(printf %s "$A/claude/claude-work" | shasum -a 256 | cut -c1-8)"
+    mkdir -p "$S/keychain"; : > "$S/keychain/$svc"
+    k -- add claude work
+    check "add warns of a Keychain entry an earlier account at the path left" \
+        'grep -qF "delete it first with: security delete-generic-password -s '"'"'$svc'"'"'" <<<"$out"'
+    k -- remove claude@work --yes
+    check "remove names the command that deletes the entry left" \
+        'grep -qxF "the Keychain still holds claude@work'"'"'s sign-in; delete it with: security delete-generic-password -s '"'"'$svc'"'"'" <<<"$out"'
+    check "security is never asked for a secret" '! grep -q -- "-w" "$S/security" && grep -q "^find-generic-password -s " "$S/security"'
+fi
 k --
 check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'
 
