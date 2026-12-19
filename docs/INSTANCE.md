@@ -666,7 +666,7 @@ stands down at `USAGE_TICK_STOP_PCT` (default two under the ceiling) in a short 
 Off unless `AGENT_ACCOUNTS_DIR` is set: the core has no default. While it is unset and no entry
 names an account, nothing here happens. An account is a folder signed in to once with the agent's
 own CLI. `khemoo accounts add <agent> <name>` makes it and runs that sign-in (**khemoo**, below);
-making it by hand, as below, still works. The ticks' side never creates one, signs in or reads a
+it can also be made by hand, as below. The ticks' side never creates one, signs in or reads a
 credential: it only picks the folder a tick runs with.
 
 ```
