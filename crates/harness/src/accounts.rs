@@ -269,6 +269,71 @@ pub fn found(env: Lookup) -> Result<Vec<(String, String)>, String> {
     Ok(found)
 }
 
+/// `<root>/agy/agy-<name>`, the empty folder that names agy's one sign-in, kept in the OS keychain:
+/// a label for the owner that no tick runs with. The root and `<root>/agy` are checked as an
+/// account's are, the folder itself not looked at, so it can be made.
+pub fn agy_marker(env: Lookup, name: &str) -> Result<PathBuf, String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "'{name}' is not an account name: 1 to 32 of a-z, 0-9 and -, not starting with -"
+        ));
+    }
+    let parent = private_root(env)?.join("agy");
+    own_dir(&parent)?;
+    Ok(parent.join(format!("agy-{name}")))
+}
+
+/// The name agy's one account carries: that of the one `<root>/agy/agy-<name>` folder, checked as
+/// an account folder is; none while no folder names it. Two such folders are refused: agy holds one
+/// sign-in.
+pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
+    let parent = root(env)?.join("agy");
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return Ok(None);
+    };
+    let mut names: Vec<String> = entries
+        .take(DIR_LIMIT)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.strip_prefix("agy-")?.to_owned();
+            valid_name(&name).then_some(name)
+        })
+        .collect();
+    names.sort();
+    match names.as_slice() {
+        [] => Ok(None),
+        [name] => {
+            own_dir(&agy_marker(env, name)?)?;
+            Ok(Some(name.clone()))
+        }
+        _ => Err(format!(
+            "{} each name agy's account, but agy holds one sign-in: remove all but one",
+            names
+                .iter()
+                .map(|name| format!("agy-{name}"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )),
+    }
+}
+
+/// agy's one account, `agy@<name>` once a folder names it, else `agy@default`, with its usage.
+/// Its sign-in reads unknown: agy keeps it in the OS keychain, where nothing here asks for it.
+pub fn agy_usage(env: Lookup, name: &str, now: u64) -> Result<AgentUsage, String> {
+    let settings = usage::Settings::from_env(env)?;
+    let mut agy = usage::agent_usage(env, &settings, "agy", None, false)?;
+    agy.account = Some(name.to_owned());
+    agy.sign_in = Some(SignIn {
+        state: SignState::Unknown,
+        method: None,
+        expires_at: None,
+        plan: None,
+        checked_at: now,
+        reason: Some("agy keeps it in the OS keychain".to_owned()),
+    });
+    Ok(agy)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignState {
@@ -1643,5 +1708,41 @@ pub(crate) mod tests {
         ] {
             assert_eq!(email_of(answer), None, "{answer}");
         }
+    }
+
+    #[test]
+    fn agys_one_account_takes_the_name_of_its_one_folder() {
+        let root = scratch("agy-name");
+        let env = env_of(&[("AGENT_ACCOUNTS_DIR", root.to_str().unwrap())]);
+        assert_eq!(agy_name(&env), Ok(None));
+        std::fs::create_dir_all(root.join("agy/agy-studio")).unwrap();
+        std::fs::create_dir_all(root.join("agy/not-agy")).unwrap();
+        assert_eq!(agy_name(&env).unwrap().as_deref(), Some("studio"));
+        std::fs::create_dir_all(root.join("agy/agy-second")).unwrap();
+        assert!(
+            agy_name(&env)
+                .unwrap_err()
+                .contains("agy holds one sign-in")
+        );
+        std::fs::remove_dir(root.join("agy/agy-second")).unwrap();
+        std::fs::set_permissions(
+            root.join("agy/agy-studio"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(
+            agy_name(&env)
+                .unwrap_err()
+                .contains("writable by its group")
+        );
+        std::fs::remove_dir(root.join("agy/agy-studio")).unwrap();
+        std::os::unix::fs::symlink(root.join("agy/not-agy"), root.join("agy/agy-link")).unwrap();
+        assert!(agy_name(&env).unwrap_err().ends_with("is a symlink"));
+        assert!(
+            agy_marker(&env, "Bad")
+                .unwrap_err()
+                .contains("not an account name")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

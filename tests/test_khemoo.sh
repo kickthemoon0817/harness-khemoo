@@ -125,7 +125,7 @@ k -- add claude work
 check "an existing account is refused" '[ "$rc" -ne 0 ] && grep -q "claude@work already exists" <<<"$out"'
 check "and signs nothing in" '[ "$(wc -l < "$S/claude")" -eq 1 ]'
 k -- add agy default
-check "add agy is refused with the reason" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out" && [ ! -e "$A/agy" ]'
+check "add agy default is refused with the reason" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out" && [ ! -e "$A/agy" ]'
 k -- add claude a_b
 check "a bad name is refused" '[ "$rc" -ne 0 ] && grep -q "is not 1 to 32" <<<"$out" && [ ! -e "$A/claude/claude-a_b" ]'
 k -- add aider work
@@ -174,6 +174,20 @@ check "remove is refused while the state folder is a guess" \
     '[ "$rc" -ne 0 ] && grep -q "export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects host, first" <<<"$out" && [ -d "$A/claude/claude-work" ]'
 k -- remove agy@default --yes
 check "remove agy@default is refused" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out"'
+k -- add agy studio
+check "add agy names agy's one account with an empty owner-only folder, signing nothing in" \
+    '[ "$rc" -eq 0 ] && [ "$(mode_of "$A/agy/agy-studio")" = 700 ] && [ -z "$(ls -A "$A/agy/agy-studio")" ] && [ "$(wc -l < "$S/agy")" -eq 1 ]'
+k -- add agy other
+check "a second agy name is refused" '[ "$rc" -ne 0 ] && grep -q "agy holds one sign-in" <<<"$out" && [ ! -e "$A/agy/agy-other" ]'
+k --
+check "the list shows agy@studio in place of agy@default" 'grep -q "^agy@studio: unknown; " <<<"$out" && ! grep -q "agy@default" <<<"$out"'
+k -- --json
+check "and so does --json" '[ "$(grep -v "^khemoo: " <<<"$out" | jq -r ".accounts[-1] | \"\(.agent)@\(.account)\"")" = agy@studio ]'
+k -- remove agy@studio --yes
+check "remove agy@studio moves only the folder and says agy was not signed out" \
+    '[ "$rc" -eq 0 ] && [ ! -e "$A/agy/agy-studio" ] && grep -q "agy was not signed out" <<<"$out"'
+k --
+check "unnamed again, it is agy@default" 'grep -q "^agy@default: unknown; " <<<"$out"'
 
 # A live tick on claude@work: this process's sleep, recorded as the runner records one.
 mkdir -p "$T/state/locks"

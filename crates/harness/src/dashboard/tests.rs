@@ -3546,6 +3546,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         std::fs::create_dir_all(&dir).ok();
         write_usage_cache(&dir.join("usage-cache.json"), 10, 20);
     }
+    std::fs::create_dir_all(root.join("agy/agy-studio")).ok();
     std::fs::create_dir_all(harness.state.join("accounts")).ok();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3614,7 +3615,8 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         [
             (json!("home"), json!("signed-out"), json!(null)),
             (json!("work"), json!("ending"), json!(2)),
-            (json!("bare"), json!("unknown"), json!(null))
+            (json!("bare"), json!("unknown"), json!(null)),
+            (json!("studio"), json!("unknown"), json!(null))
         ],
         "worst first"
     );
@@ -3626,6 +3628,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         "ends in 2 days",
         "sign-in ending</span><span class=\"what\">claude@work in 2 days",
         "khemoo accounts login claude@home",
+        "</svg>agy@studio</td>",
         "signed out",
         "no usage fetch for this account: set USAGE_FETCH_claude_bare",
     ] {

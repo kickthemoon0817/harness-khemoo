@@ -20,13 +20,18 @@ use crate::usage::{self, AgentUsage, Lookup};
 const ACCOUNTS_HELP: &str = "\
 An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
 CLAUDE_CONFIG_DIR, <root>/codex/codex-<name> as CODEX_HOME. The root is AGENT_ACCOUNTS_DIR, else
-$HOME/.khemoo/agents; assigned empty, accounts are off and nothing is done. agy keeps its one sign-in in the OS keychain, so it has one account,
-agy@default, and no folder.
+$HOME/.khemoo/agents; assigned empty, accounts are off and nothing is done. agy keeps its one
+sign-in in the OS keychain, so it has one account: agy@default, or agy@<name> once add agy <name>
+has made the empty folder <root>/agy/agy-<name> that names it. That folder signs nothing in and no
+tick runs with it: ticks still name agy plainly. add agy <name> is refused while one is named.
 
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
 default account never signs in in its place. Nothing here copies, reads or prints a credential.
-login agy@default exits 0 only if agy did: khemoo cannot check agy's sign-in.
+login agy@<name> exits 0 only if agy did: khemoo cannot check agy's sign-in.
+
+remove agy@<name> moves only its empty folder to the Trash and signs nothing out: agy has no
+sign-out command, so its sign-in stays in the OS keychain, listed as agy@default again.
 
 remove first signs the account out with its own CLI (claude auth logout, codex logout), so the
 sign-in it holds ends rather than lying in the Trash, and stops if that fails; --keep-signed-in
@@ -83,12 +88,12 @@ struct AccountsArgs {
 enum AccountsCommand {
     /// Make <root>/<agent>/<agent>-<name>, owner-only, and sign in to it with the agent's own CLI.
     Add {
-        /// claude or codex.
+        /// claude or codex; agy to name agy's one account, making only an empty folder.
         agent: String,
         /// 1 to 32 of a-z, 0-9 and -, not starting with -.
         name: String,
     },
-    /// Sign an account in again with the agent's own CLI: agent@name, or agy@default.
+    /// Sign an account in again with the agent's own CLI: agent@name, or agy's one account.
     Login {
         /// agent@name, such as claude@work.
         account: String,
@@ -239,21 +244,17 @@ fn default_of(key: &str, home: Option<String>) -> Option<String> {
         .flatten()
 }
 
-/// agy's one account, whose sign-in lives in the OS keychain where nothing here can ask for it.
+/// agy's one account, by the name its folder gives it.
 fn agy(env: Lookup, now: u64) -> Result<AgentUsage, String> {
-    let settings = usage::Settings::from_env(env)?;
-    let mut agy = usage::agent_usage(env, &settings, "agy", None, false)?;
-    agy.account = Some("default".to_owned());
-    agy.sign_in = Some(SignIn {
-        state: SignState::Unknown,
-        method: None,
-        expires_at: None,
-        plan: None,
-        checked_at: now,
-        reason: Some("agy keeps it in the OS keychain".to_owned()),
+    let name = accounts::agy_name(env).unwrap_or_else(|why| {
+        eprintln!("khemoo accounts: {why}; agy is listed as agy@default");
+        None
     });
-    Ok(agy)
+    accounts::agy_usage(env, name.as_deref().unwrap_or(DEFAULT), now)
 }
+
+/// agy's account's name while no folder names it.
+const DEFAULT: &str = "default";
 
 /// Each account with its state, worst first.
 fn rated(
@@ -400,22 +401,22 @@ usage limits",
 /// What an `agent@name` argument names.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    Agy,
-    Folder { agent: String, name: String },
+    /// agy's one account, by the name the argument gives it.
+    Agy(String),
+    Folder {
+        agent: String,
+        name: String,
+    },
 }
 
-const AGY_ONE: &str = "agy keeps its one sign-in in the OS keychain and cannot be pointed at a \
-folder, so it has one account, agy@default";
-
 fn target(text: &str) -> Result<Target, String> {
-    if text == "agy@default" {
-        return Ok(Target::Agy);
-    }
-    if text
-        .split_once('@')
-        .is_some_and(|(agent, _)| agent == "agy")
-    {
-        return Err(format!("'{text}': {AGY_ONE}"));
+    if let Some(name) = text.strip_prefix("agy@") {
+        if !accounts::valid_name(name) {
+            return Err(format!(
+                "'{text}': account '{name}' is not 1 to 32 of a-z, 0-9 and -, not starting with -"
+            ));
+        }
+        return Ok(Target::Agy(name.to_owned()));
     }
     match usage::split_key(text)? {
         (agent, Some(name)) => Ok(Target::Folder { agent, name }),
@@ -441,13 +442,8 @@ provider's current terms first. Accounts for separate purposes (work, personal, 
 safe use.";
 
 fn add(env: Lookup, agent: &str, name: &str) -> Result<bool, String> {
-    if agent == "agy" {
-        return Err(format!(
-            "{AGY_ONE}: khemoo accounts login agy@default signs it in"
-        ));
-    }
     let Target::Folder { agent, name } = target(&format!("{agent}@{name}"))? else {
-        unreachable!("agy was refused above");
+        return add_agy(env, name);
     };
     let root = accounts::root(env)?;
     make_private_dir(&root, true).map_err(|error| format!("{}: {error}", root.display()))?;
@@ -477,9 +473,53 @@ Code may take up; delete it first with: security delete-generic-password -s '{se
     sign_in(env, &account)
 }
 
+/// Names agy's one account: makes `<root>/agy/agy-<name>`, owner-only and empty, and signs nothing
+/// in, since agy's sign-in is already the OS keychain's.
+fn add_agy(env: Lookup, name: &str) -> Result<bool, String> {
+    if name == DEFAULT {
+        return Err(
+            "agy@default is agy's one account unnamed, in the OS keychain: name it otherwise"
+                .to_owned(),
+        );
+    }
+    if let Some(named) = accounts::agy_name(env)? {
+        return Err(format!(
+            "agy's account is already named agy@{named}: agy holds one sign-in, in the OS keychain"
+        ));
+    }
+    let root = accounts::root(env)?;
+    make_private_dir(&root, true).map_err(|error| format!("{}: {error}", root.display()))?;
+    // An open or foreign root is refused before anything is made in it.
+    let parent = accounts::private_root(env)?.join("agy");
+    make_private_dir(&parent, true).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let marker = accounts::agy_marker(env, name)?;
+    make_private_dir(&marker, false).map_err(|error| format!("{}: {error}", marker.display()))?;
+    println!(
+        "made {}: agy's one sign-in, in the OS keychain, is now listed as agy@{name}. Nothing was \
+signed in; khemoo accounts login agy@{name} starts agy to sign in. Ticks still name agy plainly",
+        marker.display()
+    );
+    Ok(true)
+}
+
+/// Whether `name` is agy's account as it is named now: its folder's name, else `default`.
+fn agy_is(env: Lookup, name: &str) -> Result<(), String> {
+    let named = accounts::agy_name(env)?.unwrap_or_else(|| DEFAULT.to_owned());
+    if name == named {
+        Ok(())
+    } else {
+        Err(format!(
+            "agy@{name} is no account: agy holds one sign-in, in the OS keychain, listed as agy@{named}"
+        ))
+    }
+}
+
 fn login(env: Lookup, text: &str) -> Result<bool, String> {
     match target(text)? {
-        Target::Agy => sign_in_agy(env),
+        Target::Agy(name) => {
+            agy_is(env, &name)?;
+            sign_in_agy(env)
+        }
         Target::Folder { agent, name } => {
             narrow(&Account::locate(env, &agent, &name)?.dir)?;
             sign_in(env, &Account::resolve(env, &agent, &name)?)
@@ -638,12 +678,9 @@ fn remove(
     yes: bool,
     keep_signed_in: bool,
 ) -> Result<bool, String> {
-    let Target::Folder { agent, name } = target(text)? else {
-        return Err(
-            "agy@default is agy's one sign-in, kept in the OS keychain with no folder to remove: \
-sign out inside agy"
-                .to_owned(),
-        );
+    let (agent, name) = match target(text)? {
+        Target::Folder { agent, name } => (agent, name),
+        Target::Agy(name) => return remove_agy(env, &name, yes),
     };
     // Without one of them, the state folder is a guess, and a tick running elsewhere would go
     // unseen. A projects folder names every project's state, wherever its own harness.env is.
@@ -671,7 +708,7 @@ host, first; {text} was not moved"
     idle()?;
     let trash = crate::trash::Trash::of_host(env)?;
     if !yes {
-        if !confirmed(&account)? {
+        if !confirmed(&key, &account.dir)? {
             eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
             return Ok(false);
         }
@@ -820,10 +857,40 @@ fn live_ticks(env: Lookup, key: &str) -> Result<Vec<u32>, String> {
     Ok(pids)
 }
 
-/// Whether the owner, at a terminal, typed the account to confirm its removal.
-fn confirmed(account: &Account) -> Result<bool, String> {
+/// Moves the folder that names agy's account to the Trash, so it reads `agy@default` again. agy
+/// has no sign-out command: its sign-in stays in the OS keychain.
+fn remove_agy(env: Lookup, name: &str, yes: bool) -> Result<bool, String> {
+    if name == DEFAULT && accounts::agy_name(env)?.is_none() {
+        return Err(
+            "agy@default is agy's one sign-in, kept in the OS keychain with no folder to remove: \
+sign out inside agy"
+                .to_owned(),
+        );
+    }
+    agy_is(env, name)?;
+    let key = format!("agy@{name}");
+    let marker = accounts::agy_marker(env, name)?;
+    let trash = crate::trash::Trash::of_host(env)?;
+    if !yes && !confirmed(&key, &marker)? {
+        eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
+        return Ok(false);
+    }
+    trash.ready(&marker)?;
+    // Checked again as it is now: the prompt left time for it to be swapped.
+    agy_is(env, name)?;
+    let to = trash.take(&marker, now_s())?;
+    println!(
+        "moved {} to {}; agy was not signed out, since agy has no sign-out command: its sign-in \
+stays in the OS keychain, listed as agy@default; sign out inside agy to end it",
+        marker.display(),
+        to.display()
+    );
+    Ok(true)
+}
+
+/// Whether the owner, at a terminal, typed the account `key` to confirm moving `dir`.
+fn confirmed(key: &str, dir: &Path) -> Result<bool, String> {
     use std::io::IsTerminal;
-    let key = account.key();
     if !std::io::stdin().is_terminal() {
         return Err(format!(
             "removing {key} needs --yes, or a terminal to type {key} in"
@@ -831,10 +898,10 @@ fn confirmed(account: &Account) -> Result<bool, String> {
     }
     print!(
         "This moves {} to the Trash. Type {key} to go on: ",
-        account.dir.display()
+        dir.display()
     );
     let _ = std::io::stdout().flush();
-    Ok(typed(std::io::stdin().lock(), &key))
+    Ok(typed(std::io::stdin().lock(), key))
 }
 
 fn typed(mut input: impl BufRead, key: &str) -> bool {
@@ -1079,7 +1146,14 @@ mod tests {
 
     #[test]
     fn an_account_argument_is_agent_at_name() {
-        assert_eq!(target("agy@default").unwrap(), Target::Agy);
+        assert_eq!(
+            target("agy@default").unwrap(),
+            Target::Agy("default".to_owned())
+        );
+        assert_eq!(
+            target("agy@studio").unwrap(),
+            Target::Agy("studio".to_owned())
+        );
         assert_eq!(
             target("claude@client-2").unwrap(),
             Target::Folder {
@@ -1088,7 +1162,7 @@ mod tests {
             }
         );
         for (bad, why) in [
-            ("agy@work", "one account, agy@default"),
+            ("agy@Work", "is not 1 to 32"),
             ("claude", "names no account"),
             ("claude@", "is not 1 to 32"),
             ("claude@-a", "is not 1 to 32"),
@@ -1239,7 +1313,6 @@ esac
             ("AGENT_BIN_claude", "/nonexistent/claude"),
         ]);
         for (agent, name, why) in [
-            ("agy", "default", "OS keychain"),
             ("aider", "work", "only claude and codex"),
             ("claude", "Work", "is not 1 to 32"),
             ("claude", "-a", "is not 1 to 32"),
@@ -1584,6 +1657,17 @@ esac
         assert_eq!(remove(&env, &origin, "claude@work", true, false), Ok(true));
         assert!(!agents.join("claude/claude-work").exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Where `remove` puts the folder `name` in a test whose HOME is `home`: freedesktop.org's
+    /// Trash keeps its entries under `files`.
+    fn trashed(home: &Path, name: &str) -> PathBuf {
+        let trash = trash_of(home);
+        if cfg!(target_os = "macos") {
+            trash.join(name)
+        } else {
+            trash.join("files").join(name)
+        }
     }
 
     /// The Trash `remove` would use in a test whose HOME is `home`.
@@ -1969,6 +2053,72 @@ share one account's usage limits"
             let kept = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
             assert!(!kept.to_ascii_lowercase().contains("example.com"), "{kept}");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn agys_one_account_is_named_by_an_empty_folder_and_unnamed_by_its_removal() {
+        let root = scratch("agy");
+        let home = root.join("home");
+        let agents = root.join("agents");
+        let agy_bin = root.join("agy");
+        accounts::tests::write_executable(
+            &agy_bin,
+            &format!("#!/bin/sh\necho ran >> '{}'\n", root.join("ran").display()),
+        );
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_agy", agy_bin.to_str().unwrap()),
+        ]);
+        assert_eq!(
+            agy(&env, 1_000).unwrap().key(),
+            "agy@default",
+            "unnamed, it is agy@default"
+        );
+        assert_eq!(add(&env, "agy", "studio"), Ok(true));
+        let marker = agents.join("agy/agy-studio");
+        assert_eq!(mode_of(&marker), 0o700);
+        assert_eq!(
+            std::fs::read_dir(&marker).unwrap().count(),
+            0,
+            "it holds nothing"
+        );
+        assert!(!root.join("ran").exists(), "naming it signs nothing in");
+        assert_eq!(agy(&env, 1_000).unwrap().key(), "agy@studio");
+        let error = add(&env, "agy", "other").unwrap_err();
+        assert!(error.contains("agy holds one sign-in"), "{error}");
+        assert!(!agents.join("agy/agy-other").exists());
+        let error = login(&env, "agy@default").unwrap_err();
+        assert!(error.contains("listed as agy@studio"), "{error}");
+        assert_eq!(login(&env, "agy@studio"), Ok(true));
+        assert!(root.join("ran").exists(), "login starts agy");
+        let error = remove(&env, &state_known(), "agy@other", true, false).unwrap_err();
+        assert!(error.contains("listed as agy@studio"), "{error}");
+        assert_eq!(
+            remove(&env, &state_known(), "agy@studio", true, false),
+            Ok(true)
+        );
+        assert!(!marker.exists());
+        assert!(trashed(&home, "agy-studio").is_dir(), "moved, not deleted");
+        assert_eq!(agy(&env, 1_000).unwrap().key(), "agy@default");
+        let error = remove(&env, &state_known(), "agy@default", true, false).unwrap_err();
+        assert!(error.contains("no folder to remove"), "{error}");
+        assert!(
+            add(&env, "agy", "Bad")
+                .unwrap_err()
+                .contains("is not 1 to 32")
+        );
+        let error = add(&env, "agy", "default").unwrap_err();
+        assert!(error.contains("name it otherwise"), "{error}");
+        assert!(!agents.join("agy/agy-default").exists());
+        std::fs::set_permissions(
+            agents.join("agy"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o777),
+        )
+        .unwrap();
+        let error = add(&env, "agy", "studio").unwrap_err();
+        assert!(error.contains("writable by its group"), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
