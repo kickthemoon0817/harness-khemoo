@@ -151,8 +151,8 @@ check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = 
 k --
 check "the list exits 0" '[ "$rc" -eq 0 ]'
 check "it lists each account with its state and sign-in" \
-    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1,2 | sed "s/ (in [0-9]* days)//; s/last confirmed [0-9TZ:-]*/last confirmed TIME/")" = "claude@home (owner@example.com): ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
-claude@work (owner@example.com): ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
+    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1,2 | sed "s/ (in [0-9]* days)//; s/last confirmed [0-9TZ:-]*/last confirmed TIME/")" = "claude@home: ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
+claude@work: ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
 codex@work: ready; signed in (chatgpt), end not reported, last confirmed TIME
 agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain)
 warning: claude@home and claude@work are signed in to the same email, so their ticks share one account'\''s usage limits" ]'
@@ -250,8 +250,8 @@ k --
 check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'
 
 check "no output holds a credential or an organization" '! grep -qE "$SENTINEL|Example Org" "$OUT"'
-check "only the terminal list shows an email, beside a claude account" \
-    '! grep -vE "^claude@[a-z0-9-]+ \(owner@example\.com\): " "$OUT" | grep -q "owner@example.com"'
+check "output that is no terminal shows no email, the warning of a shared one included" \
+    '! grep -q "owner@example.com" "$OUT"'
 check "no kept check holds an email" '! grep -rq "example.com" "$T/state"'
 
 echo "pass=$pass fail=$fail"

@@ -45,7 +45,8 @@ a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or t
 go unseen. It prints the state directories it looked in.
 
 With no subcommand, lists every account, agent@name (a claude account with the email its CLI
-names, asked live and never kept; a warning names two accounts signed in to one email), worst
+names, asked live and never kept, shown only while the output is a terminal; a warning names two
+accounts signed in to one email), worst
 first, with its state: signed-out,
 ended, ending (within 7 days), limited (a usage window at its ceiling, or every model the lists
 give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
@@ -363,20 +364,24 @@ fn list(env: Lookup, json: bool) -> Result<bool, String> {
     if json {
         println!("{}", document(&rated));
     } else {
-        for text in terminal(&rated, now, &|usage| live_email(env, usage)) {
+        use std::io::IsTerminal;
+        let shown = std::io::stdout().is_terminal();
+        for text in terminal(&rated, now, &|usage| live_email(env, usage), shown) {
             println!("{text}");
         }
     }
     Ok(true)
 }
 
-/// The list as the terminal shows it: each claude account with the email its CLI names now beside
-/// it, then a warning for each email two accounts are signed in to, which would spend one
-/// account's usage as two. The email is asked for here and never kept or passed on.
+/// The list as lines: with `shown`, each claude account with the email its CLI names now beside
+/// it, then, either way, a warning for each email two accounts are signed in to, which would spend
+/// one account's usage as two. The email is asked for here and never kept or passed on; only a
+/// terminal is shown it, since output sent elsewhere may be kept.
 fn terminal(
     rated: &[(AgentUsage, Status)],
     now: u64,
     email_of: &dyn Fn(&AgentUsage) -> Option<String>,
+    shown: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let mut by_email: Vec<(String, Vec<String>)> = Vec::new();
@@ -388,7 +393,11 @@ fn terminal(
             continue;
         };
         let key = usage.key();
-        lines.push(text.replacen(&format!("{key}: "), &format!("{key} ({email}): "), 1));
+        if shown {
+            lines.push(text.replacen(&format!("{key}: "), &format!("{key} ({email}): "), 1));
+        } else {
+            lines.push(text);
+        }
         let folded = email.to_ascii_lowercase();
         match by_email.iter_mut().find(|(known, _)| *known == folded) {
             Some((_, keys)) => keys.push(key),
@@ -1942,7 +1951,7 @@ echo "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"$email\"}
         let now = now_s();
         let usages = accounts::listed(&env, now).unwrap();
         let rated = rated(&env, usages, now).unwrap();
-        let lines = terminal(&rated, now, &|usage| live_email(&env, usage));
+        let lines = terminal(&rated, now, &|usage| live_email(&env, usage), true);
         let starts: Vec<&str> = lines
             .iter()
             .map(|line| line.split(": ").next().unwrap_or_default())
@@ -2229,7 +2238,7 @@ mod logic_tests {
             "claude@home" | "claude@work" => Some("Shared@Example.com".to_owned()),
             _ => None,
         };
-        let lines = terminal(&rated, now, &email_of);
+        let lines = terminal(&rated, now, &email_of, true);
         let starts: Vec<&str> = lines
             .iter()
             .map(|line| line.split(": ").next().unwrap_or_default())
@@ -2245,6 +2254,12 @@ mod logic_tests {
             ]
         );
         assert!(lines[4].starts_with("warning: claude@home and claude@work are signed in"));
+        let piped = terminal(&rated, now, &email_of, false);
+        assert!(
+            piped.iter().all(|line| !line.contains("xample.com")),
+            "{piped:?}"
+        );
+        assert_eq!(piped[4], lines[4], "the warning names no email, and stays");
         let json = document(&rated).to_string();
         assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
     }
