@@ -26,6 +26,7 @@ agy@default, and no folder.
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
 default account never signs in in its place. Nothing here copies, reads or prints a credential.
+login agy@default exits 0 only if agy did: khemoo cannot check agy's sign-in.
 
 remove first signs the account out with its own CLI (claude auth logout, codex logout), so the
 sign-in it holds ends rather than lying in the Trash, and stops if that fails; --keep-signed-in
@@ -680,7 +681,8 @@ sign in there, then quit it"
     )
     .map_err(|error| format!("{bin}: {error}"))?;
     println!(
-        "{bin} exited ({status}); agy keeps its sign-in in the OS keychain, which khemoo cannot check"
+        "{bin} exited ({status}); khemoo exits 0 only if agy did, which says nothing of agy's \
+sign-in: agy keeps it in the OS keychain, where khemoo cannot check it"
     );
     Ok(status.success())
 }

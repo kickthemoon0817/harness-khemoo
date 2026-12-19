@@ -141,6 +141,7 @@ k -- login claude@absent
 check "login on a missing folder is refused" '[ "$rc" -ne 0 ] && grep -q "claude-absent" <<<"$out"'
 k -- login agy@default
 check "login agy@default starts agy, saying so" '[ "$rc" -eq 0 ] && grep -q "agy signs in inside its own session" <<<"$out"'
+check "it says its exit status is agy's, not a sign-in check" 'grep -q "khemoo exits 0 only if agy did, which says nothing of agy.s" <<<"$out"'
 check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = "args=0 keys=$(unset_keys 1 2 3 4)" ]'
 
 k --
