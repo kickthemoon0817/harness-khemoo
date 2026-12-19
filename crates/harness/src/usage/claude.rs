@@ -1530,6 +1530,15 @@ mod tests {
         // would wait here for a reader that never comes.
         let error = single_flight(&scratch.cache()).unwrap_err();
         assert!(error.starts_with(&lock.display().to_string()), "{error}");
+        // With a reader the open succeeds, and only the check for a regular file refuses it.
+        let reader = crate::os::nonblocking(std::fs::OpenOptions::new().read(true))
+            .open(&lock)
+            .unwrap();
+        assert_eq!(
+            single_flight(&scratch.cache()).unwrap_err(),
+            format!("{} is not a regular file", lock.display())
+        );
+        drop(reader);
         std::fs::remove_file(&lock).unwrap();
         std::fs::create_dir(&lock).unwrap();
         assert!(
