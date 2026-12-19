@@ -61,11 +61,18 @@ impl fmt::Display for Store {
 }
 
 /// The stores Claude Code reads the folder's sign-in from, in its order (seen with Claude Code
-/// 2.1.353, and as its documentation gives them): on macOS the Keychain item of
-/// `CLAUDE_SECURESTORAGE_CONFIG_DIR` when that is set, else of the folder, then
-/// `<folder>/.credentials.json`; elsewhere the file. On Windows `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN`
-/// moves it to the Credential Manager, which this does not read.
+/// 2.1.353, and as its documentation gives them): on macOS the folder's Keychain item, then
+/// `<folder>/.credentials.json`; elsewhere the file. `CLAUDE_SECURESTORAGE_CONFIG_DIR` names one
+/// store in place of every folder's, which can be no one account's, so it is refused; on Windows
+/// `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` moves the sign-in to the Credential Manager, which this
+/// does not read.
 pub fn stores(env: Lookup, dir: &Path) -> Result<Vec<Store>, String> {
+    if env("CLAUDE_SECURESTORAGE_CONFIG_DIR").is_some() {
+        return Err(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR names one sign-in store for every account, so the built-in fetch cannot tell which is this account's"
+                .to_owned(),
+        );
+    }
     if cfg!(windows) && env("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN").is_some() {
         return Err(
             "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN keeps the sign-in in the Credential Manager, which the built-in fetch does not read"
@@ -74,10 +81,8 @@ pub fn stores(env: Lookup, dir: &Path) -> Result<Vec<Store>, String> {
     }
     let file = Store::File(dir.join(".credentials.json"));
     if cfg!(target_os = "macos") {
-        let keyed =
-            env("CLAUDE_SECURESTORAGE_CONFIG_DIR").map_or_else(|| dir.to_owned(), PathBuf::from);
         Ok(vec![
-            Store::Keychain(crate::khemoo::keychain_service(&keyed)),
+            Store::Keychain(crate::khemoo::keychain_service(dir)),
             file,
         ])
     } else {
@@ -1256,26 +1261,20 @@ mod tests {
         let dir = Path::new("/accounts/claude/claude-work");
         let unset = |_: &str| None;
         let file = Store::File(dir.join(".credentials.json"));
-        let moved =
-            |key: &str| (key == "CLAUDE_SECURESTORAGE_CONFIG_DIR").then(|| "/store".to_owned());
         if cfg!(target_os = "macos") {
             assert_eq!(
                 stores(&unset, dir).unwrap(),
-                [
-                    Store::Keychain(crate::khemoo::keychain_service(dir)),
-                    file.clone()
-                ]
-            );
-            assert_eq!(
-                stores(&moved, dir).unwrap(),
-                [
-                    Store::Keychain(crate::khemoo::keychain_service(Path::new("/store"))),
-                    file
-                ]
+                [Store::Keychain(crate::khemoo::keychain_service(dir)), file]
             );
         } else {
-            assert_eq!(stores(&unset, dir).unwrap(), std::slice::from_ref(&file));
-            assert_eq!(stores(&moved, dir).unwrap(), [file]);
+            assert_eq!(stores(&unset, dir).unwrap(), [file]);
         }
+        let shared =
+            |key: &str| (key == "CLAUDE_SECURESTORAGE_CONFIG_DIR").then(|| "/store".to_owned());
+        assert!(
+            stores(&shared, dir)
+                .unwrap_err()
+                .starts_with("CLAUDE_SECURESTORAGE_CONFIG_DIR names one sign-in store")
+        );
     }
 }

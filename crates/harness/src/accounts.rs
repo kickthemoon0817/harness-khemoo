@@ -33,9 +33,11 @@ const AGENTS: [(&str, &str); 2] = [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "C
 /// them, its own agent's and the others', since a tick may start another agent as a sub-agent: the
 /// default account must never sign in on an account's behalf. Read from Claude Code 2.1.332 and
 /// Codex 0.155.1, from the Antigravity CLI's documentation for agy 1.5.19, and from what Google's
-/// SDKs and gcloud read. Unsetting them is defence in depth, not a boundary: the keyring and the
-/// home folder an agy or a gcloud login keeps its credentials in are shared.
-const CREDENTIALS: [&str; 32] = [
+/// SDKs and gcloud read. `CLAUDE_SECURESTORAGE_CONFIG_DIR` names one Keychain store for every
+/// folder, so with it set every account would read and renew one sign-in. Unsetting them is
+/// defence in depth, not a boundary: the keyring and the home folder an agy or a gcloud login
+/// keeps its credentials in are shared.
+const CREDENTIALS: [&str; 33] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -46,6 +48,7 @@ const CREDENTIALS: [&str; 32] = [
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
     "AWS_BEARER_TOKEN_BEDROCK",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
@@ -1126,6 +1129,7 @@ pub(crate) mod tests {
             "GEMINI_DEFAULT_AUTH_TYPE",
             "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
             "AWS_BEARER_TOKEN_BEDROCK",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
             "USAGE_CREDENTIALS_FILE",
         ] {
             assert!(credentials().contains(&name), "{name}");

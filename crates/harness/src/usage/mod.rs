@@ -2163,6 +2163,20 @@ mod tests {
             Source::ClaudeCache(claude.dir.join("usage-cache.json")),
             "an account's own fetch writes the folder's cache"
         );
+        let shared_store = env_of(&[
+            ("HARNESS_STATE", "/state"),
+            ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/store"),
+        ]);
+        let source = AgentSource::for_account(&shared_store, claude.clone()).unwrap();
+        assert_eq!(
+            (source.fetch, source.refusal.as_deref()),
+            (
+                None,
+                Some(
+                    "no usage fetch for this account: CLAUDE_SECURESTORAGE_CONFIG_DIR names one sign-in store for every account, so the built-in fetch cannot tell which is this account's; set USAGE_FETCH_claude_work"
+                )
+            )
+        );
         let stateless = env_of(&[]);
         let source = AgentSource::for_account(&stateless, claude.clone()).unwrap();
         assert_eq!(
