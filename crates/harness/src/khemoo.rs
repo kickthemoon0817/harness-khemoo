@@ -383,8 +383,9 @@ fn login(env: Lookup, text: &str) -> Result<bool, String> {
 /// to its owner alone, removing bits only, when it is this user's real directory. One the group or
 /// every user could write to is refused instead: someone else may already have put files in it, and
 /// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse. On Windows a
-/// folder made by hand takes its parent's entries, which may let others read it; one that no one
-/// else may write to is given the protected DACL of [`crate::os::set_owner_only`] instead.
+/// folder made by hand takes its parent's entries, which may let others read it; an empty one that
+/// no one else may write to is given the protected DACL of [`crate::os::set_owner_only`] instead,
+/// and one that holds files already is refused.
 fn narrow(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -419,7 +420,21 @@ add again",
             return Ok(());
         }
         match crate::os::check(dir, true) {
-            Err(Refused::Grants { write: false, .. }) => {}
+            // Narrowing replaces the entries its files inherit but not their own, and a handle
+            // opened while they could be read stays open: only an empty folder is narrowed.
+            Err(refused @ Refused::Grants { write: false, .. }) => {
+                let mut entries = std::fs::read_dir(dir)
+                    .map_err(|error| format!("{}: {error}", dir.display()))?;
+                if entries.next().is_some() {
+                    return Err(format!(
+                        "{} {} and holds files already, which others may have read or keep open: \
+remove it and run khemoo accounts add again, or fix its permissions and its files' by hand and sign \
+out and in again so the token changes",
+                        dir.display(),
+                        refused.reason()
+                    ));
+                }
+            }
             Err(refused @ Refused::Grants { write: true, .. }) => {
                 return Err(format!(
                     "{}. Others may have put files in it already: look through it first, or \
@@ -1663,11 +1678,18 @@ mod windows_tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("claude/claude-work");
         std::fs::create_dir_all(&dir).unwrap();
+        set_dacl(&dir, "OICI", extra);
+        (root, dir)
+    }
+
+    /// Gives `path` a protected DACL of this user's full control and `extra`.
+    fn set_dacl(path: &Path, inherit: &str, extra: &str) {
         let me = fleet_win::identity::me().unwrap();
-        let sd: LocalBox<SecurityDescriptor> =
-            format!("D:P(A;OICI;FA;;;{me}){extra}").parse().unwrap();
+        let sd: LocalBox<SecurityDescriptor> = format!("D:P(A;{inherit};FA;;;{me}){extra}")
+            .parse()
+            .unwrap();
         SetNamedSecurityInfo(
-            dir.as_os_str(),
+            path.as_os_str(),
             SeObjectType::SE_FILE_OBJECT,
             SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
             None,
@@ -1676,7 +1698,6 @@ mod windows_tests {
             None,
         )
         .unwrap();
-        (root, dir)
     }
 
     fn dacl(path: &Path) -> String {
@@ -1709,6 +1730,35 @@ mod windows_tests {
         narrow(&dir).unwrap();
         let narrowed = dacl(&dir);
         assert!(!narrowed.contains(";WD)"), "{narrowed}");
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_readable_folder_that_holds_files_is_not_narrowed() {
+        let (root, dir) = account("full", "(A;OICI;0x1200a9;;;WD)");
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let before = dacl(&dir);
+        let refused = narrow(&dir).unwrap_err();
+        assert!(refused.contains("holds files already"), "{refused}");
+        assert_eq!(dacl(&dir), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_file_others_may_read_is_refused_in_a_private_folder() {
+        let (root, dir) = account("token", "");
+        let token = dir.join(".credentials.json");
+        std::fs::write(&token, "{}").unwrap();
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        set_dacl(&token, "", "(A;;FR;;;WD)");
+        let refused = resolve(&root).unwrap_err();
+        assert!(
+            refused.contains(".credentials.json lets S-1-1-0 read it"),
+            "{refused}"
+        );
+        assert!(refused.contains("/reset"), "{refused}");
+        set_dacl(&token, "", "");
         assert_eq!(resolve(&root).unwrap().dir, dir);
         std::fs::remove_dir_all(&root).unwrap();
     }

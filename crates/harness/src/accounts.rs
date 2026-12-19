@@ -155,6 +155,16 @@ pub struct Account {
     pub dir: PathBuf,
 }
 
+/// The file in an account's folder that holds its CLI's sign-in.
+#[cfg(windows)]
+fn sign_in_file(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some(".credentials.json"),
+        "codex" => Some("auth.json"),
+        _ => None,
+    }
+}
+
 impl Account {
     /// `<AGENT_ACCOUNTS_DIR>/<agent>/<agent>-<name>`, refused unless both folders below the root
     /// are real directories, not symlinks, and all three are this user's and writable by no one
@@ -179,6 +189,22 @@ login {} narrows it to this user, SYSTEM and the Administrators",
                 ));
             }
             Err(refused) => return Err(refused.message(&account.dir)),
+        }
+        // A file keeps entries of its own when the folder is narrowed, and Everyone may pass
+        // through a folder it cannot list, so the sign-in file is checked itself.
+        #[cfg(windows)]
+        if let Some(name) = sign_in_file(&account.agent) {
+            let file = account.dir.join(name);
+            if let Err(refused) = crate::os::check_file(&file) {
+                return Err(format!(
+                    "{} {}, so others may have its sign-in: remove it, or give it the folder's \
+entries with icacls \"{0}\" /reset, then sign in again with khemoo accounts login {} so the token \
+changes",
+                    file.display(),
+                    refused.reason(),
+                    account.key()
+                ));
+            }
         }
         Ok(account)
     }

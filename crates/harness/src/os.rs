@@ -52,6 +52,18 @@ pub fn check(path: &Path, reads: bool) -> Result<(), Refused> {
     acl::check(path, reads)
 }
 
+/// As [`check`] with reads, of the file at `path` opened without following a link; `Ok` when
+/// there is none.
+#[cfg(windows)]
+pub fn check_file(path: &Path) -> Result<(), Refused> {
+    let file = match no_follow_nonblocking(OpenOptions::new().read(true)).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Refused::Unreadable(format!("cannot be opened: {error}"))),
+    };
+    acl::check_file(&file, true)
+}
+
 /// Whether it is a file anyone may execute; on Windows, any file.
 pub fn executable(meta: &Metadata) -> bool {
     #[cfg(unix)]
@@ -305,21 +317,31 @@ mod acl {
     }
 
     impl Refused {
+        /// What is wrong, as a phrase following the path.
+        pub fn reason(&self) -> String {
+            match self {
+                Self::Unreadable(why) => why.clone(),
+                Self::Owner(sid) => format!("is owned by {sid}, not this user"),
+                Self::Grants { who, write: true } => format!("lets {who} write to it"),
+                Self::Grants { who, write: false } => format!("lets {who} read it"),
+            }
+        }
+
         /// The refusal of the folder `path`, with what would fix it.
         pub fn message(&self, path: &Path) -> String {
+            let reason = self.reason();
             let path = path.display();
             match self {
-                Self::Unreadable(why) => format!("{path} {why}"),
-                Self::Owner(sid) => format!(
-                    "{path} is owned by {sid}, not this user: remove it and let the harness make it \
-again, or take it with: takeown /f \"{path}\""
+                Self::Unreadable(_) => format!("{path} {reason}"),
+                Self::Owner(_) => format!(
+                    "{path} {reason}: remove it and let the harness make it again, or take it \
+with: takeown /f \"{path}\""
                 ),
-                Self::Grants { who, write } => format!(
-                    "{path} lets {who} {}: keep only this user, SYSTEM and the Administrators with \
+                Self::Grants { who, .. } => format!(
+                    "{path} {reason}: keep only this user, SYSTEM and the Administrators with \
 icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)(CI)F\" \
 \"Administrators:(OI)(CI)F\", and drop any entry of its own for {who} with icacls \"{path}\" \
-/remove \"*{who}\"",
-                    if *write { "write to it" } else { "read it" }
+/remove \"*{who}\""
                 ),
             }
         }
@@ -332,6 +354,12 @@ icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)
     /// [`super::acl`] says, through a handle that does not follow a link.
     pub(super) fn check(path: &Path, reads: bool) -> Result<(), Refused> {
         let sd = descriptor(&open(path)?)?;
+        guarded(|| judge(&sd, me_or_refused()?, reads))
+    }
+
+    /// As [`check`], of a file already open with `READ_CONTROL`.
+    pub(super) fn check_file(file: &File, reads: bool) -> Result<(), Refused> {
+        let sd = descriptor(file)?;
         guarded(|| judge(&sd, me_or_refused()?, reads))
     }
 
