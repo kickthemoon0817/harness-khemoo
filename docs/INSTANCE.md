@@ -616,8 +616,9 @@ A Claude plan without a five-hour limit is never inferred from the cache: the us
 `fiveHourPercent` 0 for it, and a figure that is missing could as well be a broken fetch, which must
 start nothing. Name such a plan's source `claude-cache-weekly:<path>`, per account
 (`USAGE_SOURCE_claude_<account>=claude-cache-weekly:<folder>/usage-cache.json`) or for the default
-entry (`USAGE_SOURCE_claude`). It is refreshed as `claude-cache:` is, and on an account it too
-needs the account's own fetch.
+entry (`USAGE_SOURCE_claude`). It is refreshed as `claude-cache:` is. An account the built-in fetch
+reads needs neither: that fetch tells a plan without a five-hour limit from the API's own answer
+([Accounts](#accounts)).
 
 Only claude and codex have a reading by default. agy's default is `none`: its quota shows only in
 an interactive panel, so its usage-limit cooldown gates it, unless `USAGE_SOURCE_agy` names a
@@ -698,7 +699,7 @@ another agent as a sub-agent, and either would otherwise sign in as the default 
 
 | Agent | Variables unset |
 |---|---|
-| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `AWS_BEARER_TOKEN_BEDROCK` |
+| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` (it names one Keychain store for every folder), `AWS_BEARER_TOKEN_BEDROCK` |
 | `codex` | `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_IDENTITY_TOKEN_FILE` |
 | `agy` | `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 | Google SDKs | `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_GENAI_USE_GCA`, `GOOGLE_CLOUD_ACCESS_TOKEN`, `GEMINI_DEFAULT_AUTH_TYPE`, `GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`, `CLOUDSDK_CONFIG`, `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` |
@@ -758,7 +759,7 @@ source is `USAGE_SOURCE_<agent>_<account>`, else its folder's own default, and i
 
 | Agent | Source without its own | Fetch command without its own |
 |---|---|---|
-| `claude` | `claude-cache:<folder>/usage-cache.json` | none, so it allows nothing (below) |
+| `claude` | with its own fetch, `claude-cache:<folder>/usage-cache.json`; else `json:<state>/usage/claude@<name>.json`, the built-in fetch's reading (below) | the built-in fetch (below) |
 | `codex` | `codex-sessions:<folder>/sessions` | none, and it needs none |
 
 Two seats of the lists whose sources name one file or directory, one of them on an account, are
@@ -770,15 +771,72 @@ is taken from the configured list even while a directive narrows the model list;
 while it has no fresh reading, the launcher logs `supervisor not due: <account> has no fresh usage
 reading` once.
 
-A claude account fails closed. Claude's own fetch command (`USAGE_FETCH_claude`, `USAGE_FETCH` or
-the default script) reads the default account's login, and run for an account it would fill that
-account's cache with the default account's usage, letting its ticks run past its real limit. So a
-claude account runs only its own `USAGE_FETCH_claude_<account>`. Without one, its Claude cache is
-read as no reading at all, even a fresh one, and its cap is 0: the launcher logs `<agent>@<name>: no
-usage fetch for this account: set USAGE_FETCH_claude_<account>; none of its ticks start` once, and
-`harness accounts`, `check` and the dashboard show it as the reason. An account that names its own
-`json:` source needs no fetch. A codex account reads its own folder's sessions and needs none; the
-default entry, without `@`, keeps claude's fetch as before.
+*The built-in fetch.* Claude's own fetch command (`USAGE_FETCH_claude`, `USAGE_FETCH` or the
+default script) reads the default account's login, and run for an account it would fill that
+account's cache with the default account's usage, letting its ticks run past its real limit, so it
+never runs for an account. A claude account that names neither its own source nor its own fetch
+gets the harness's built-in fetch instead, with no setting; its own `USAGE_FETCH_claude_<account>`
+still overrides it, and then reads `<folder>/usage-cache.json` as before. A Claude cache path named
+in `USAGE_SOURCE_claude_<account>` with no fetch of its own is refused, since the built-in fetch
+writes only its own reading. `harness usage refresh` and an owner's `check --agent` run it as they
+run a fetch command, when the reading is missing, dated ahead of this host's clock or older than
+`USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
+`harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
+each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included.
+`harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
+of the account is under way. It:
+
+- reads that folder's sign-in only, where Claude Code keeps it and in Claude Code's order (seen
+  with Claude Code 2.1.353): on macOS the Keychain generic password `Claude Code-credentials-<first
+  8 hex digits of the SHA-256 of the folder's path>`, through
+  `/usr/bin/security find-generic-password -s <service> -w`, then, when the item is missing, the
+  Keychain is locked or `security` hangs past 10 s, `<folder>/.credentials.json`; on Linux and
+  Windows `<folder>/.credentials.json`. Of that JSON it reads only `claudeAiOauth`'s `accessToken`
+  and `expiresAt`, never an MCP server's token beside them;
+- asks `GET https://api.anthropic.com/api/oauth/usage` through `/usr/bin/curl` (Windows:
+  `C:\Windows\System32\curl.exe`), at most 15 s, HTTPS only and through no proxy, the token in a
+  header curl reads from its stdin, never in an argument. curl and `security` run with a fixed
+  `PATH` and `HOME` (Windows: `SystemRoot`) alone, so no proxy, CA bundle, TLS key log or
+  credential variable of the caller's reaches them; a host that reaches Anthropic only through a
+  proxy gets no reading;
+- writes the answer's `five_hour` and `seven_day` (`utilization`, `resets_at`) as a `json:`
+  reading of windows `five_hour` (300 min) and `weekly` (10080 min) to
+  `<state>/usage/claude@<name>.json`, owner-only and replaced whole, and nothing else: no token,
+  email or organization reaches a file, a log or an error. `<state>` is the host's own state,
+  `$HARNESS_PROJECTS_DIR/state`, on a host serving a projects folder, so every project that runs
+  on the account reads, fetches and renews it once, and `khemoo accounts` (with
+  `HARNESS_PROJECTS_DIR` exported) reads the same file; else `$HARNESS_STATE`. The reading lives in
+  the state directory, not the account's folder, because every tick on the account runs with the
+  folder, and a tick, a status line or a hook writing there would feed the gate. An answer without
+  `seven_day` is refused. A null or missing `five_hour` is a plan without a five-hour limit only
+  when the answer's `limits` list holds at least one entry and every entry is of group `weekly`:
+  then the reading lists `weekly` alone. With no `limits`, an empty one, or an entry of kind or
+  group `session` (the five-hour meter) or of any other group, there is no reading;
+- never renews a token itself. A Claude Code refresh token works once: a renewal whose answer is
+  not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
+  the account out. When the access token has expired or ends within 5 minutes, the fetch runs
+  `claude auth status --json` (`AGENT_BIN_claude`, at most 20 s) as the sign-in check does, in the
+  account's folder so no project's `.claude/settings.json` applies, and Claude Code renews the
+  token and saves the renewal to its own store under its own coordination; the fetch then reads
+  the store again. A token still expired after that is no reading, never 0 %.
+
+Each program the fetch runs is stopped, with whatever it started, at the fetch's deadline, and its
+output is waited for only a moment after it ends. Each runs in a process group of its own, so a
+Ctrl-C at the terminal does not reach it: a `harness usage fetch` or `khemoo accounts` interrupted
+mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or `claude auth status`
+running until stopped by hand. One fetch of an account runs at a time, under
+`<reading>.lock`. A fetch that fails leaves the reading as it was, keeps when and why it failed in
+`<reading>.failed` (owner-only, the reason only, cleared by the next success) and is not tried again
+for `USAGE_REFRESH_AFTER`. While the reading is not fresh and is older than that failure, its reason
+is the reading's (`no reading (the usage fetch failed: <reason>)` in `harness accounts`,
+`khemoo accounts`, `check` and the dashboard) and the account's cap is 0. The fetch reads the
+folder's own store whatever `CLAUDE_SECURESTORAGE_CONFIG_DIR` names, since a tick, the sign-in check
+and the renewal all run without it. The built-in fetch refuses an account without a state
+directory, and on Windows with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` set (Claude Code
+then keeps the sign-in in the Credential Manager, which the fetch does not read): the account is
+refused as no reading, and the launcher logs `<agent>@<name>: no usage fetch for this account:
+<why>; set USAGE_FETCH_claude_<account>; none of its ticks start` once. An account that names its own `json:` source needs no fetch. A codex account reads its own
+folder's sessions and needs none; the default entry, without `@`, keeps claude's fetch as before.
 
 *Writing a per-account fetch.* It runs as any fetch command does (no input or output, killed after
 60 s), without its agent's credential variables, and with these set:
@@ -786,7 +844,7 @@ default entry, without `@`, keeps claude's fetch as before.
 | Variable | Value |
 |---|---|
 | `CLAUDE_CONFIG_DIR` | the account's folder |
-| `USAGE_CACHE` | the file the account's source reads, by default `<folder>/usage-cache.json` in Claude Code's cache shape (the `claude-cache` row of [Usage windows](#usage-windows)); unset when the source is no file |
+| `USAGE_CACHE` | the file the account's source reads, by default, with a fetch of its own, `<folder>/usage-cache.json` in Claude Code's cache shape (the `claude-cache` row of [Usage windows](#usage-windows)); unset when the source is no file |
 | `USAGE_CREDENTIALS_FILE` | `<folder>/.credentials.json`, only when that file exists; otherwise unset, even if the environment set one for the default account |
 
 It must read the account's own login and no other. Where Claude Code keeps a folder's login
@@ -802,6 +860,9 @@ The macOS service name and the order were confirmed against real signed-in accou
 Code 2.1.353; a later release may change them. `claude auth status --json` answers alike on all
 three, so a sign-in check needs no OS of its own. `security find-generic-password -s '<service>'`
 lists the entry without printing its secret.
+
+A fetch of its own must leave renewing the login to Claude Code, as the built-in fetch does, or
+save every renewal back where it read it: a renewal not saved signs the account out.
 
 **Sign-in.** `harness accounts [--json]` lists each account folder found under the root: its agent
 and name, whether it is signed in and how, when the sign-in ends where the CLI says, and its cap
@@ -1367,7 +1428,7 @@ The usage panel weighs each agent's windows as `harness usage` does, from the mo
 (`state/tick-model`, else `TICK_MODELS`), `LANE_MODEL` while `LANE_LABEL` is set, `TICK_AGENT`,
 `MAX_SLOTS`, `TICK_WIDTH`, `MODEL_COOLDOWN_S` and every `USAGE_*` and `AGENT_*` key, read from
 harness.env as above (expanded as a path key is) and else from the environment. It never runs a
-`USAGE_FETCH` command: refreshing a reading is the launcher's job. It cannot tell whether the
+`USAGE_FETCH` command or the built-in fetch: refreshing a reading is the launcher's job. It cannot tell whether the
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
 `AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder worst first with its state as
 `khemoo accounts` gives it (`ending` a warning, `ended` and `signed-out` critical, with what made it

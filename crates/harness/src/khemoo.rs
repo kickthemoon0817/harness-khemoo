@@ -1,8 +1,9 @@
 //! `khemoo`, the owner's command line, apart from the `harness` the ticks run. `khemoo accounts`
 //! enrolls and manages the coding-agent accounts of [`crate::accounts`]: it lists them, makes an
 //! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
-//! credential is never copied, read or printed: the agent's CLI signs in to the folder it is
-//! pointed at.
+//! credential is never copied or printed: the agent's CLI signs in to the folder it is pointed at.
+//! The list's usage fetch reads a Claude account's access token only to ask for its usage
+//! ([`crate::usage::claude`]).
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
@@ -27,7 +28,7 @@ tick runs with it: ticks still name agy plainly. add agy <name> is refused while
 
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
-default account never signs in in its place. Nothing here copies, reads or prints a credential.
+default account never signs in in its place. Nothing here copies or prints a credential.
 login agy@<name> exits 0 only if agy did: khemoo cannot check agy's sign-in.
 
 remove agy@<name> moves only its empty folder to the Trash and signs nothing out: agy has no
@@ -53,7 +54,10 @@ give it cooling after a usage limit; some of them cooling only shows, until when
 unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
 else when it was last seen signed in (codex), the plan, the command that signs it in again where
 it needs one, and its usage reading. --json gives each its state, days_left and plan too. A
-sign-in checked more than five minutes ago is checked again first; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
+sign-in checked more than five minutes ago is checked again first, and an account with no reading,
+or one past USAGE_MAX_AGE, fetched again, at most 30 s in all: a claude account without its own
+USAGE_FETCH_claude_<name> reads its folder's access token, only to ask Anthropic for its usage;
+agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
 AGENT_BIN_<agent>, HARNESS_STATE and the USAGE_* keys of docs/INSTANCE.md) are read as its ticks
 read them: harness.env's where it sets one, else the environment's. Each command names on stderr
 the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environment only) it read.";
@@ -826,7 +830,7 @@ fn sign_out(env: Lookup, account: &Account) -> Result<(), String> {
 
 /// The Keychain service Claude Code keeps a folder's sign-in under on macOS, as docs/INSTANCE.md
 /// gives it: the first 8 hex digits of the SHA-256 of the folder's path.
-fn keychain_service(dir: &Path) -> String {
+pub(crate) fn keychain_service(dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(dir.display().to_string().as_bytes());
     digest

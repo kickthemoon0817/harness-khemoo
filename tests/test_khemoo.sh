@@ -237,14 +237,14 @@ check "a removal that leaves no login file says nothing of one" '! grep -q "stil
 
 if [ "$(uname -s)" = Darwin ]; then
     svc="Claude Code-credentials-$(printf %s "$A/claude/claude-work" | shasum -a 256 | cut -c1-8)"
-    mkdir -p "$S/keychain"; : > "$S/keychain/$svc"
+    mkdir -p "$S/keychain"; : > "$S/keychain/$svc"; : > "$S/security"
     k -- add claude work
     check "add warns of a Keychain entry an earlier account at the path left" \
         'grep -qF "delete it first with: security delete-generic-password -s '"'"'$svc'"'"'" <<<"$out"'
     k -- remove claude@work --yes
     check "remove names the command that deletes the entry left" \
         'grep -qxF "the Keychain still holds claude@work'"'"'s sign-in; delete it with: security delete-generic-password -s '"'"'$svc'"'"'" <<<"$out"'
-    check "security is never asked for a secret" '! grep -q -- "-w" "$S/security" && grep -q "^find-generic-password -s " "$S/security"'
+    check "add and remove never ask security for a secret" '! grep -q -- "-w" "$S/security" && grep -q "^find-generic-password -s " "$S/security"'
 fi
 k --
 check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'

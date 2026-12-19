@@ -5,10 +5,11 @@
 //! `khemoo accounts add` ([`crate::khemoo`]): `<root>/claude/claude-<name>` is run as
 //! `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as `CODEX_HOME`. agy has none: it keeps its
 //! one sign-in in the OS keyring and its config under `~/.gemini/antigravity-cli`, which no
-//! variable moves. The ticks' side never creates one, signs in or reads a credential: it names the
-//! folder a tick runs with, and asks the agent's CLI whether that folder is signed in. Of the CLI's
-//! answer only the fields [`SignIn`] holds are kept, so no email, organization or token reaches a
-//! file, a log, the dashboard or the supervisor.
+//! variable moves. The ticks' side never creates one or signs in: it names the folder a tick runs
+//! with, and asks the agent's CLI whether that folder is signed in. Of the CLI's answer only the
+//! fields [`SignIn`] holds are kept, so no email, organization or token reaches a file, a log, the
+//! dashboard or the supervisor. The one credential read is a Claude account's access token, by its
+//! built-in usage fetch ([`crate::usage::claude`]), which keeps nothing of it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -33,9 +34,11 @@ const AGENTS: [(&str, &str); 2] = [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "C
 /// them, its own agent's and the others', since a tick may start another agent as a sub-agent: the
 /// default account must never sign in on an account's behalf. Read from Claude Code 2.1.332 and
 /// Codex 0.155.1, from the Antigravity CLI's documentation for agy 1.5.19, and from what Google's
-/// SDKs and gcloud read. Unsetting them is defence in depth, not a boundary: the keyring and the
-/// home folder an agy or a gcloud login keeps its credentials in are shared.
-const CREDENTIALS: [&str; 32] = [
+/// SDKs and gcloud read. `CLAUDE_SECURESTORAGE_CONFIG_DIR` names one Keychain store for every
+/// folder, so with it set every account would read and renew one sign-in. Unsetting them is
+/// defence in depth, not a boundary: the keyring and the home folder an agy or a gcloud login
+/// keeps its credentials in are shared.
+const CREDENTIALS: [&str; 33] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -46,6 +49,7 @@ const CREDENTIALS: [&str; 32] = [
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
     "AWS_BEARER_TOKEN_BEDROCK",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
@@ -84,8 +88,11 @@ const DIR_LIMIT: usize = 1000;
     after_help = "\
 With no subcommand, prints each account folder under AGENT_ACCOUNTS_DIR: whether it is signed in and
 how, when the sign-in ends where the CLI says, and its usage reading. A sign-in checked more than
-five minutes ago is checked again first. Reads AGENT_ACCOUNTS_DIR, AGENT_BIN_<agent>, HARNESS_STATE,
-MAX_SLOTS, TICK_WIDTH and the USAGE_* keys docs/INSTANCE.md gives from the environment."
+five minutes ago is checked again first, and an account with no reading, or one past USAGE_MAX_AGE,
+fetched again, at most 30 s in all (a Claude account without its own fetch reads its folder's access
+token to ask for its usage).
+Reads AGENT_ACCOUNTS_DIR, AGENT_BIN_<agent>, HARNESS_STATE, MAX_SLOTS, TICK_WIDTH and the USAGE_*
+keys docs/INSTANCE.md gives from the environment."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -1049,14 +1056,16 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 }
 
 /// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
-/// checked again first when there is a state directory to keep the answer in. A check that cannot
-/// be made there is said on stderr, and the list shows the checks kept.
+/// checked again first when there is a state directory to keep the answer in, and each account
+/// with no reading, or one past `USAGE_MAX_AGE`, fetched again ([`usage::refresh_unread`]). A
+/// check that cannot be made there is said on stderr, and the list shows the checks kept.
 pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
     if let Some(state) = usage::state_dir(env)
         && let Err(why) = refresh_found(env, &state, now, usize::MAX)
     {
         eprintln!("sign-ins not checked again: {why}");
     }
+    usage::refresh_unread(env, &found(env)?)?;
     usages(env)
 }
 
@@ -1558,6 +1567,7 @@ pub(crate) mod tests {
             "GEMINI_DEFAULT_AUTH_TYPE",
             "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
             "AWS_BEARER_TOKEN_BEDROCK",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
             "USAGE_CREDENTIALS_FILE",
         ] {
             assert!(credentials().contains(&name), "{name}");

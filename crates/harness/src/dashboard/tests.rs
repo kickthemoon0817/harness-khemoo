@@ -3630,7 +3630,6 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         "khemoo accounts login claude@home",
         "</svg>agy@studio</td>",
         "signed out",
-        "no usage fetch for this account: set USAGE_FETCH_claude_bare",
     ] {
         assert!(rendered.contains(text), "{text}");
     }

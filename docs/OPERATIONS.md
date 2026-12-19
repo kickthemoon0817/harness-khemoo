@@ -207,9 +207,13 @@ khemoo accounts                      # each account's state, worst first: signed
 khemoo accounts remove claude@work   # sign it out and move its folder to the Trash, once no tick runs on it
 ```
 
-A claude account also needs its own `USAGE_FETCH_claude_<account>`, a script that reads that
-account's login ([`docs/INSTANCE.md`](INSTANCE.md#accounts) gives what it runs with); until it has
-one, `no usage fetch for this account` in the log and on the dashboard says why it starts nothing.
+A claude account's usage is read by the harness's built-in fetch from that account's own sign-in,
+with no setting, and kept in `state/usage/claude@<name>.json` (the projects folder's `state/` on a
+host serving one, shared by its projects); `USAGE_FETCH_claude_<account>`
+replaces it with a script of your own ([`docs/INSTANCE.md`](INSTANCE.md#accounts)). `khemoo accounts`
+shows `no reading (the usage fetch failed: ...)` with the reason while it has none, and the account
+starts no tick until it has one. A failed fetch is tried again after `USAGE_REFRESH_AFTER`;
+`harness usage fetch claude@<name>` tries at once.
 
 `signed out` in `allocator.log`, the `account:` lines of `tick.sh check` or the dashboard's Accounts
 panel means that account's ticks start no more: sign in to its folder again
