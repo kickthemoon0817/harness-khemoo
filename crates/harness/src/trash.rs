@@ -1,0 +1,296 @@
+//! Moving a folder to the user's Trash, from where the owner can put it back: macOS's `~/.Trash`,
+//! or elsewhere on Unix the freedesktop.org Trash, `$XDG_DATA_HOME/Trash` (by default
+//! `~/.local/share/Trash`), with the folder under `files/` and where it came from in
+//! `info/<name>.trashinfo`. Nothing here deletes: a move that cannot be made leaves the folder where
+//! it was.
+
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use crate::usage::Lookup;
+
+/// How many names are tried: the folder's own, then `<name> 2` and on.
+const NAMES: u32 = 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trash {
+    Mac(PathBuf),
+    FreeDesktop(PathBuf),
+}
+
+impl Trash {
+    /// This user's Trash on this host, from `HOME` and `XDG_DATA_HOME`.
+    pub fn of_host(env: Lookup) -> Result<Self, String> {
+        if cfg!(not(unix)) {
+            return Err("khemoo knows no Trash on this OS".to_owned());
+        }
+        let absolute = |key: &str| env(key).filter(|path| Path::new(path).is_absolute());
+        let home = absolute("HOME").ok_or("HOME is not an absolute path")?;
+        if cfg!(target_os = "macos") {
+            return Ok(Self::Mac(Path::new(&home).join(".Trash")));
+        }
+        // The specification ignores a relative XDG_DATA_HOME, as it does an unset one.
+        let data = absolute("XDG_DATA_HOME")
+            .map_or_else(|| Path::new(&home).join(".local/share"), PathBuf::from);
+        Ok(Self::FreeDesktop(data.join("Trash")))
+    }
+
+    /// Moves `path` into the Trash under its own name, or the first of `<name> 2`, `<name> 3` and
+    /// on that is free there, and returns where it went. `now` dates a freedesktop.org entry.
+    pub fn take(&self, path: &Path, now: u64) -> Result<PathBuf, String> {
+        let base = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{} has no name to keep in the Trash", path.display()))?;
+        let failed = |error: io::Error| match error.kind() {
+            io::ErrorKind::CrossesDevices => format!(
+                "{} is on another volume than the Trash; nothing was moved",
+                path.display()
+            ),
+            _ => format!("moving {} to the Trash: {error}", path.display()),
+        };
+        let files = match self {
+            Self::Mac(dir) => dir.clone(),
+            Self::FreeDesktop(dir) => dir.join("files"),
+        };
+        make_dirs(&files).map_err(failed)?;
+        let info = match self {
+            Self::Mac(_) => None,
+            Self::FreeDesktop(dir) => {
+                let info = dir.join("info");
+                make_dirs(&info).map_err(failed)?;
+                Some(info)
+            }
+        };
+        for n in 1..=NAMES {
+            let name = if n == 1 {
+                base.to_owned()
+            } else {
+                format!("{base} {n}")
+            };
+            let to = files.join(&name);
+            // The specification reserves a name by creating its info file first, exclusively.
+            let reserved = match &info {
+                None => None,
+                Some(info) => {
+                    let file = info.join(format!("{name}.trashinfo"));
+                    match write_info(&file, path, now) {
+                        Ok(()) => Some(file),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => return Err(failed(error)),
+                    }
+                }
+            };
+            match rename_new(path, &to) {
+                Ok(()) => return Ok(to),
+                Err(error) => {
+                    if let Some(file) = reserved {
+                        let _ = std::fs::remove_file(file);
+                    }
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(failed(error));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "no free name for {base} in the Trash after {NAMES} tries; nothing was moved"
+        ))
+    }
+}
+
+/// Makes the directory and its missing parents owner-only, as the specification asks of the Trash.
+fn make_dirs(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Creates `file`, failing when it exists, with the entry of `path` trashed at `now`.
+fn write_info(file: &Path, path: &Path, now: u64) -> io::Result<()> {
+    let mut out = crate::os::private(OpenOptions::new().write(true).create_new(true)).open(file)?;
+    let written = out.write_all(trash_info(path, now).as_bytes());
+    if written.is_err() {
+        let _ = std::fs::remove_file(file);
+    }
+    written
+}
+
+/// A `.trashinfo` file's text. The date is UTC, as this reads no time zone; the specification asks
+/// for local time, so a Trash viewer may show it shifted by the zone's offset.
+fn trash_info(path: &Path, now: u64) -> String {
+    let date = crate::supervisor::iso_of(now);
+    format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        escape(&path.display().to_string()),
+        date.trim_end_matches('Z')
+    )
+}
+
+/// A path escaped as a URI's path is (RFC 2396), as the specification asks of `Path=`.
+fn escape(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+            escaped.push(char::from(byte));
+        } else {
+            let _ = write!(escaped, "%{byte:02X}");
+        }
+    }
+    escaped
+}
+
+/// Renames `from` to `to` unless `to` exists, in one step: a check before a plain rename would let
+/// one made meanwhile be replaced.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("trash-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A folder at `path` holding one file, `kept`.
+    fn folder(path: &Path, kept: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("kept"), kept).unwrap();
+    }
+
+    #[test]
+    fn the_host_trash_follows_home_and_xdg_data_home() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        let home = env(&[("HOME", "/home/dev-a")]);
+        let xdg = env(&[("HOME", "/home/dev-a"), ("XDG_DATA_HOME", "/data")]);
+        let relative = env(&[("HOME", "/home/dev-a"), ("XDG_DATA_HOME", "data")]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                Trash::of_host(&xdg).unwrap(),
+                Trash::Mac(PathBuf::from("/home/dev-a/.Trash"))
+            );
+        } else {
+            assert_eq!(
+                Trash::of_host(&home).unwrap(),
+                Trash::FreeDesktop(PathBuf::from("/home/dev-a/.local/share/Trash"))
+            );
+            assert_eq!(
+                Trash::of_host(&xdg).unwrap(),
+                Trash::FreeDesktop(PathBuf::from("/data/Trash"))
+            );
+            assert_eq!(Trash::of_host(&relative), Trash::of_host(&home));
+        }
+        assert!(Trash::of_host(&env(&[("HOME", "home")])).is_err());
+        assert!(Trash::of_host(&env(&[])).is_err());
+    }
+
+    #[test]
+    fn a_mac_trash_takes_the_folder_under_a_free_name() {
+        let root = scratch("mac");
+        let trash = Trash::Mac(root.join("home/.Trash"));
+        let first = root.join("agents/claude/claude-work");
+        folder(&first, "one");
+        assert_eq!(
+            trash.take(&first, 0).unwrap(),
+            root.join("home/.Trash/claude-work")
+        );
+        assert!(!first.exists());
+        folder(&first, "two");
+        let second = trash.take(&first, 0).unwrap();
+        assert_eq!(second, root.join("home/.Trash/claude-work 2"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("home/.Trash/claude-work/kept")).unwrap(),
+            "one"
+        );
+        assert_eq!(std::fs::read_to_string(second.join("kept")).unwrap(), "two");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_freedesktop_trash_records_where_each_folder_came_from() {
+        let root = scratch("xdg");
+        let dir = root.join("data/Trash");
+        let trash = Trash::FreeDesktop(dir.clone());
+        let first = root.join("my agents/codex/codex-work");
+        folder(&first, "one");
+        let now = crate::supervisor::epoch_of("2026-12-19T08:30:05Z").unwrap();
+        assert_eq!(
+            trash.take(&first, now).unwrap(),
+            dir.join("files/codex-work")
+        );
+        let info = std::fs::read_to_string(dir.join("info/codex-work.trashinfo")).unwrap();
+        assert_eq!(
+            info,
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-12-19T08:30:05\n",
+                first.display().to_string().replace(' ', "%20")
+            )
+        );
+        for made in [&dir, &dir.join("files"), &dir.join("info")] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(made).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        // A name reserved by an info file whose folder never arrived is passed over, and so is a
+        // folder left without its info file.
+        std::fs::write(dir.join("info/codex-work 2.trashinfo"), "").unwrap();
+        std::fs::create_dir(dir.join("files/codex-work 3")).unwrap();
+        folder(&first, "two");
+        assert_eq!(
+            trash.take(&first, now).unwrap(),
+            dir.join("files/codex-work 4")
+        );
+        assert!(!dir.join("info/codex-work 3.trashinfo").exists());
+        assert!(dir.join("info/codex-work 4.trashinfo").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("files/codex-work 4/kept")).unwrap(),
+            "two"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_folder_and_no_info_file() {
+        let root = scratch("fail");
+        let dir = root.join("Trash");
+        let missing = root.join("agents/claude/claude-gone");
+        let error = Trash::FreeDesktop(dir.clone())
+            .take(&missing, 0)
+            .unwrap_err();
+        assert!(error.starts_with("moving "), "{error}");
+        assert_eq!(std::fs::read_dir(dir.join("info")).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_path_is_escaped_as_a_uri() {
+        assert_eq!(escape("/a b/c%d/é-_.~"), "/a%20b/c%25d/%C3%A9-_.~");
+    }
+}

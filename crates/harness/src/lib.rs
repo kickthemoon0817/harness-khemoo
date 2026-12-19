@@ -37,4 +37,5 @@ pub mod supervisor;
 pub mod ticks;
 #[cfg(unix)]
 pub mod timeout;
+mod trash;
 pub mod usage;

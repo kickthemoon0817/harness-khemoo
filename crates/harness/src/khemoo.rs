@@ -1,8 +1,10 @@
 //! `khemoo`, the owner's command line, apart from the `harness` the ticks run. `khemoo accounts`
 //! enrolls and manages the coding-agent accounts of [`crate::accounts`]: it lists them, makes an
-//! account's folder and runs the agent's own sign-in in it. A credential is never copied, read or
-//! printed: the agent's CLI signs in to the folder it is pointed at.
+//! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
+//! credential is never copied, read or printed: the agent's CLI signs in to the folder it is
+//! pointed at.
 
+use std::io::{BufRead, Write as _};
 use std::path::Path;
 use std::process::{Command as Process, ExitCode, ExitStatus};
 
@@ -22,6 +24,10 @@ agy@default, and no folder.
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
 default account never signs in in its place. Nothing here copies, reads or prints a credential.
+
+remove moves an account's folder to the Trash (macOS's ~/.Trash, else $XDG_DATA_HOME/Trash), from
+where moving it back restores the account; nothing is deleted. It asks for the account to be typed
+unless --yes is given, and refuses while a live tick of this host's harness runs on the account.
 
 With no subcommand, lists every account, agent@name: whether it is signed in and how, when the
 sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
@@ -70,6 +76,14 @@ enum AccountsCommand {
         /// agent@name, such as claude@work.
         account: String,
     },
+    /// Move an account's folder to the Trash, never deleting it.
+    Remove {
+        /// agent@name, such as claude@work.
+        account: String,
+        /// Move it without asking for the account to be typed.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub fn run() -> ExitCode {
@@ -80,6 +94,7 @@ pub fn run() -> ExitCode {
         None => list(&env, args.json),
         Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
         Some(AccountsCommand::Login { account }) => login(&env, account),
+        Some(AccountsCommand::Remove { account, yes }) => remove(&env, account, *yes),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -312,6 +327,83 @@ fn check_now(env: Lookup, account: &Account) -> SignIn {
     accounts::probe(env, account, now)
 }
 
+fn remove(env: Lookup, text: &str, yes: bool) -> Result<bool, String> {
+    let Target::Folder { agent, name } = target(text)? else {
+        return Err(
+            "agy@default is agy's one sign-in, kept in the OS keychain with no folder to remove: \
+sign out inside agy"
+                .to_owned(),
+        );
+    };
+    let account = Account::resolve(env, &agent, &name)?;
+    let key = account.key();
+    let live = live_ticks(env, &key)?;
+    if !live.is_empty() {
+        let pids: Vec<String> = live.iter().map(u32::to_string).collect();
+        return Err(format!(
+            "{key} runs {} live tick(s), pid {}: remove it once they end",
+            live.len(),
+            pids.join(" ")
+        ));
+    }
+    let trash = crate::trash::Trash::of_host(env)?;
+    if !yes && !confirmed(&account)? {
+        eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
+        return Ok(false);
+    }
+    let to = trash.take(&account.dir, now_s())?;
+    println!(
+        "moved {} to {}; moving it back restores {key}",
+        account.dir.display(),
+        to.display()
+    );
+    Ok(true)
+}
+
+/// The pids of the live ticks on the account `key` that this host's harness records: in its state
+/// directory and, with `HARNESS_PROJECTS_DIR`, every project's.
+fn live_ticks(env: Lookup, key: &str) -> Result<Vec<u32>, String> {
+    let Some(state) = usage::state_dir(env) else {
+        eprintln!("khemoo accounts: no harness state directory, so no live tick was looked for");
+        return Ok(Vec::new());
+    };
+    let mut pids = Vec::new();
+    for state in crate::host::states(env, &state)? {
+        let ticks = crate::ticks::scan(&state.to_string_lossy()).map_err(|error| {
+            format!("cannot read the live ticks of {}: {error}", state.display())
+        })?;
+        pids.extend(
+            ticks
+                .iter()
+                .filter(|tick| tick.key() == key)
+                .map(|tick| tick.pid),
+        );
+    }
+    Ok(pids)
+}
+
+/// Whether the owner, at a terminal, typed the account to confirm its removal.
+fn confirmed(account: &Account) -> Result<bool, String> {
+    use std::io::IsTerminal;
+    let key = account.key();
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "removing {key} needs --yes, or a terminal to type {key} in"
+        ));
+    }
+    print!(
+        "This moves {} to the Trash. Type {key} to go on: ",
+        account.dir.display()
+    );
+    let _ = std::io::stdout().flush();
+    Ok(typed(std::io::stdin().lock(), &key))
+}
+
+fn typed(mut input: impl BufRead, key: &str) -> bool {
+    let mut line = String::new();
+    input.read_line(&mut line).is_ok() && line.trim() == key
+}
+
 fn sign_in_agy(env: Lookup) -> Result<bool, String> {
     let bin = accounts::bin(env, "agy");
     println!(
@@ -397,8 +489,20 @@ mod tests {
                 })
             )
         );
+        assert_eq!(
+            args(&["khemoo", "accounts", "remove", "claude@work", "--yes"]).unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Remove {
+                    account: "claude@work".to_owned(),
+                    yes: true
+                })
+            )
+        );
         for bad in [
             &["khemoo"][..],
+            &["khemoo", "accounts", "remove"],
+            &["khemoo", "accounts", "remove", "claude@work", "--force"],
             &["khemoo", "accounts", "--bogus"],
             &["khemoo", "accounts", "add", "claude"],
             &["khemoo", "accounts", "add", "claude", "a", "b"],
@@ -604,6 +708,65 @@ esac
                 "agy@default: sign-in unknown (agy keeps it in the OS keychain); cap "
             )
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_account_typed_in_full_confirms() {
+        assert!(typed(&b"claude@work\n"[..], "claude@work"));
+        assert!(typed(&b"  claude@work  \n"[..], "claude@work"));
+        for other in [&b"work\n"[..], b"y\n", b"", b"claude@work2\n"] {
+            assert!(!typed(other, "claude@work"));
+        }
+    }
+
+    #[test]
+    fn remove_moves_the_folder_to_the_trash_unless_a_tick_runs_on_it() {
+        let root = scratch("remove");
+        let home = root.join("home");
+        let state = root.join("state");
+        let agents = home.join(".khemoo/agents");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(work.join("kept")).unwrap();
+        std::fs::create_dir_all(agents.join("claude/claude-home")).unwrap();
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, "agy@default", true).unwrap_err();
+        assert!(error.contains("OS keychain"), "{error}");
+        let error = remove(&env, "codex@work", true).unwrap_err();
+        assert!(error.contains("codex"), "{error}");
+        // This test's own process stands for a live tick on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        std::fs::write(
+            state.join("locks/slot1.tick"),
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let error = remove(&env, "claude@work", true).unwrap_err();
+        assert_eq!(
+            error,
+            format!("claude@work runs 1 live tick(s), pid {pid}: remove it once they end")
+        );
+        assert!(work.is_dir());
+        assert_eq!(remove(&env, "claude@home", true), Ok(true));
+        std::fs::remove_file(state.join("locks/slot1.tick")).unwrap();
+        assert_eq!(remove(&env, "claude@work", true), Ok(true));
+        assert!(!work.exists());
+        let trashed = if cfg!(target_os = "macos") {
+            home.join(".Trash/claude-work")
+        } else {
+            home.join(".local/share/Trash/files/claude-work")
+        };
+        assert!(trashed.join("kept").is_dir(), "{}", trashed.display());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
