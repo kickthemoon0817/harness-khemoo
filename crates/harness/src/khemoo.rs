@@ -1648,3 +1648,93 @@ is signed out but was not moved"
         );
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::PathBuf;
+
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
+    use windows_permissions::{LocalBox, SecurityDescriptor};
+
+    use super::*;
+
+    /// An accounts root in the temporary folder, whose profile entries let no one else write, and
+    /// `claude@work`'s folder in it, given `extra` besides this user's full control.
+    fn account(name: &str, extra: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("khemoo-win-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("claude/claude-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = fleet_win::identity::me().unwrap();
+        let sd: LocalBox<SecurityDescriptor> =
+            format!("D:P(A;OICI;FA;;;{me}){extra}").parse().unwrap();
+        SetNamedSecurityInfo(
+            dir.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            sd.dacl(),
+            None,
+        )
+        .unwrap();
+        (root, dir)
+    }
+
+    fn dacl(path: &Path) -> String {
+        GetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl,
+        )
+        .unwrap()
+        .as_sddl()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    fn resolve(root: &Path) -> Result<Account, String> {
+        let root = root.display().to_string();
+        let env = move |key: &str| (key == "AGENT_ACCOUNTS_DIR").then(|| root.clone());
+        Account::resolve(&env, "claude", "work")
+    }
+
+    #[test]
+    fn a_folder_everyone_may_read_is_refused_until_login_narrows_it() {
+        let (root, dir) = account("read", "(A;OICI;0x1200a9;;;WD)");
+        let refused = resolve(&root).unwrap_err();
+        assert!(
+            refused.contains("khemoo accounts login claude@work"),
+            "{refused}"
+        );
+        narrow(&dir).unwrap();
+        let narrowed = dacl(&dir);
+        assert!(!narrowed.contains(";WD)"), "{narrowed}");
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_everyone_may_write_to_stays_refused_and_unchanged() {
+        let (root, dir) = account("write", "(A;OICI;0x1301bf;;;WD)");
+        assert!(resolve(&root).is_err());
+        let before = dacl(&dir);
+        let refused = narrow(&dir).unwrap_err();
+        assert!(refused.contains("write to it"), "{refused}");
+        assert_eq!(dacl(&dir), before);
+        assert!(resolve(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_add_makes_is_private_at_once() {
+        let (root, dir) = account("add", "");
+        std::fs::remove_dir(&dir).unwrap();
+        make_private_dir(&dir, false).unwrap();
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        assert_eq!(crate::os::not_private_dir(&dir), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
