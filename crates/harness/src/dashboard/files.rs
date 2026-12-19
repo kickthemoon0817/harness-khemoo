@@ -91,9 +91,15 @@ pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
 }
 
 /// Creates the dashboard's own directory, owner-only, and refuses one another user owns or
-/// others could write to: everything the dashboard writes lives there.
+/// others could write to: everything the dashboard writes lives there. On Windows one that was
+/// there already is refused before it is restricted when others could write to it, since they
+/// may have put files in it that restricting it would hide.
 pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
     std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    #[cfg(windows)]
+    let made =
+        os::create_private_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     // The directory itself, not where a symlink planted in its place points.
     let metadata =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -105,6 +111,10 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
     }
     if !os::owned_by_me(path, &metadata) {
         return Err(format!("{} is not owned by this user", path.display()));
+    }
+    #[cfg(windows)]
+    if !made && os::others_may_write(path, &metadata) {
+        return Err(format!("{} is writable by other users", path.display()));
     }
     os::set_owner_only(path)
         .map_err(|error| format!("{}: cannot make it owner-only: {error}", path.display()))?;
@@ -120,11 +130,23 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
 pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let mut file =
         os::private(OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
-    // An existing file keeps its mode through the open.
+    // An existing file keeps its mode, or its DACL, through the open.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // The no-follow open took a file symlink as itself, which the owner check, reading the path
+    // without following it either, refuses.
+    #[cfg(windows)]
+    {
+        if !os::owned_by_me(path, &file.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is another user's or a symlink", path.display()),
+            ));
+        }
+        os::set_owner_only(path)?;
     }
     file.write_all(text.as_bytes())
 }
@@ -270,5 +292,79 @@ mod tests {
         std::fs::write(&path, "first line\nsecond\nthird\n").ok();
         assert_eq!(read_tail(&path, 12), "third\n");
         assert_eq!(read_tail(&path, 1000), "first line\nsecond\nthird\n");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
+    use windows_permissions::{LocalBox, SecurityDescriptor};
+
+    use super::*;
+    use crate::dashboard::testkit::TempDir;
+
+    /// Gives `path` a protected DACL of this user's full control and `extra`.
+    fn open_to(path: &Path, extra: &str) {
+        let me = fleet_win::identity::me().unwrap();
+        let sd: LocalBox<SecurityDescriptor> =
+            format!("D:P(A;OICI;FA;;;{me}){extra}").parse().unwrap();
+        SetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            sd.dacl(),
+            None,
+        )
+        .unwrap();
+    }
+
+    fn dacl(path: &Path) -> String {
+        GetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl,
+        )
+        .unwrap()
+        .as_sddl()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    #[test]
+    fn a_directory_made_or_closed_to_writes_is_made_private_and_an_open_one_refused() {
+        let dir = TempDir::new();
+        let made = dir.path().join("state/dashboard");
+        prepare_private_dir(&made).unwrap();
+        assert_eq!(os::not_private_dir(&made), None);
+        let read = dir.path().join("read");
+        std::fs::create_dir(&read).unwrap();
+        open_to(&read, "(A;OICI;0x1200a9;;;WD)");
+        prepare_private_dir(&read).unwrap();
+        assert_eq!(os::not_private_dir(&read), None);
+        let written = dir.path().join("written");
+        std::fs::create_dir(&written).unwrap();
+        open_to(&written, "(A;OICI;0x1301bf;;;WD)");
+        let before = dacl(&written);
+        let refused = prepare_private_dir(&written).unwrap_err();
+        assert!(refused.contains("writable by other users"), "{refused}");
+        assert_eq!(dacl(&written), before);
+    }
+
+    #[test]
+    fn a_file_written_private_loses_what_it_granted_others() {
+        let dir = TempDir::new();
+        let private = dir.path().join("private");
+        prepare_private_dir(&private).unwrap();
+        let file = private.join("url");
+        std::fs::write(&file, "old").unwrap();
+        open_to(&file, "(A;;FR;;;WD)");
+        write_private(&file, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        let opened = File::open(&file).unwrap();
+        assert_eq!(fleet_win::acl::not_private(&opened).unwrap(), None);
     }
 }
