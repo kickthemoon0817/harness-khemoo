@@ -163,7 +163,14 @@ check "a file of the user's at the link is kept and named" \
 rm "$link"; ln -s /elsewhere/khemoo "$link"
 run --
 check "a link elsewhere is kept and named" '[ "$(readlink "$link")" = /elsewhere/khemoo ] && grep -q "^wrong    $link" <<<"$out"'
-rm "$link"
+rm "$link"; ln -s "$R" "$T/repo-link"; ln -s "$T/repo-link/target/release/khemoo" "$link"
+run --
+check "a link reaching the same binary by another path is ok" '[ "$rc" -eq 0 ] && grep -q "^ok       $link$" <<<"$out"'
+rm "$link"; chmod 500 "$H/.local/bin"
+run --
+chmod 700 "$H/.local/bin"
+check "a link that cannot be made fails the run and is named" \
+    '[ "$rc" -ne 0 ] && grep -q "^missing  $link: ln failed" <<<"$out" && [ ! -e "$link" ]'
 run --
 run HARNESS_INSTANCE_DIR="$I" -- --check
 check "--check passes once all is in place" '[ "$rc" -eq 0 ]'

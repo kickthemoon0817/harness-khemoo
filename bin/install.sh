@@ -149,10 +149,12 @@ instance_var() {
 khemoo_link() {
     local bin=$repo/target/release/khemoo link=$HOME/.local/bin/khemoo
     if [ ! -x "$bin" ]; then item missing "khemoo binary" "cargo build --release, in $repo, then install.sh again"; return; fi
-    if [ -L "$link" ] && [ "$(readlink "$link")" = "$bin" ]; then item ok "$link"; return; fi
+    if [ -L "$link" ] && [ "$link" -ef "$bin" ]; then item ok "$link"; return; fi
     if [ -e "$link" ] || [ -L "$link" ]; then item wrong "$link" "not a link to $bin; remove it to have it linked"; return; fi
     if [ -n "$check" ]; then item missing "$link" "install.sh links it to $bin"; return; fi
-    mkdir -p "$(dirname "$link")" && ln -s "$bin" "$link" && say linked "$link -> $bin"
+    if mkdir -p "$(dirname "$link")" && ln -s "$bin" "$link"; then say linked "$link -> $bin"
+    else item missing "$link" "ln failed" hard
+    fi
 }
 
 fleetd_bin() {
