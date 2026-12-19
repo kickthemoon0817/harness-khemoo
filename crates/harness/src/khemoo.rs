@@ -42,7 +42,8 @@ go unseen. It prints the state directories it looked in.
 
 With no subcommand, lists every account, agent@name: whether it is signed in and how, when the
 sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
-ago is checked again first, and a reading older than USAGE_REFRESH_AFTER fetched again: a claude
+ago is checked again first, and an account with no reading, or one past USAGE_MAX_AGE, fetched
+again, at most 30 s in all: a claude
 account without its own USAGE_FETCH_claude_<name> reads its folder's access token, only to ask
 Anthropic for its usage; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
 AGENT_BIN_<agent>, HARNESS_STATE and the USAGE_* keys of docs/INSTANCE.md) are read as its ticks

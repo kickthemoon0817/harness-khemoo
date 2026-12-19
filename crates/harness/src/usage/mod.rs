@@ -38,6 +38,8 @@ pub use sources::{Reading, Source, Window};
 const LONG_WINDOW_MINUTES: u64 = 24 * 60;
 /// A fetch that hangs must not stall the launcher past its next firing.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a listing of the accounts waits, in all, for the fetches it starts.
+const LISTING_DEADLINE: Duration = Duration::from_secs(30);
 /// A reading dated further ahead than this is not one a clock skew explains.
 const FUTURE_SLACK_MS: u64 = 300_000;
 
@@ -728,28 +730,89 @@ fn read_refreshed(
     if !old {
         return reading;
     }
-    match &source.fetch {
-        Some(Fetch::Command(fetch)) if executable(fetch) => {
-            run_fetch(fetch, source);
-            sources::read(&source.source)
-        }
-        Some(Fetch::Claude) => {
-            let fetched = fetch_claude(env, source);
-            match (sources::read(&source.source), fetched) {
-                (Err(_), Err(why)) => Err(format!("the usage fetch failed: {why}")),
-                (reading, _) => reading,
-            }
-        }
-        _ => reading,
+    let fetched = match Job::of(env, source) {
+        Ok(Some(job)) => job.run(Instant::now() + FETCH_TIMEOUT),
+        Ok(None) => return reading,
+        Err(why) => Err(why),
+    };
+    match (sources::read(&source.source), fetched) {
+        (Err(_), Err(why)) => Err(format!("the usage fetch failed: {why}")),
+        (reading, _) => reading,
     }
 }
 
-/// The built-in fetch of the account `source` is on, writing its reading.
-fn fetch_claude(env: Lookup, source: &AgentSource) -> Result<(), String> {
-    match (&source.account, &source.source) {
-        (Some(account), Source::Json(reading)) => claude::fetch(env, account, reading),
-        _ => Err("the built-in fetch writes only a Claude account's own reading".to_owned()),
+/// A fetch to run, with what it needs taken from the settings, so it can run on a thread.
+enum Job {
+    Command(PathBuf, AgentSource),
+    Claude(claude::Fetcher),
+}
+
+impl Job {
+    /// The fetch of `source`, if it has one to run: a fetch command that is no executable has not.
+    fn of(env: Lookup, source: &AgentSource) -> Result<Option<Self>, String> {
+        match (&source.fetch, &source.account, &source.source) {
+            (Some(Fetch::Command(fetch)), _, _) if executable(fetch) => {
+                Ok(Some(Self::Command(fetch.clone(), source.clone())))
+            }
+            (Some(Fetch::Claude), Some(account), Source::Json(reading)) => {
+                claude::Fetcher::new(env, account, reading)
+                    .map(|fetcher| Some(Self::Claude(fetcher)))
+            }
+            (Some(Fetch::Claude), _, _) => {
+                Err("the built-in fetch writes only a Claude account's own reading".to_owned())
+            }
+            _ => Ok(None),
+        }
     }
+
+    /// Runs it, stopping it at `deadline`. A fetch command's failure shows only as the reading it
+    /// failed to refresh.
+    fn run(&self, deadline: Instant) -> Result<(), String> {
+        match self {
+            Self::Command(fetch, source) => {
+                run_fetch(fetch, source, deadline);
+                Ok(())
+            }
+            Self::Claude(fetcher) => fetcher.run(deadline),
+        }
+    }
+}
+
+/// Refreshes, all at once, the reading of each account of `found` (as `(agent, name)`) that has
+/// none, or one past `USAGE_MAX_AGE` or dated ahead of this host's clock, as `harness accounts`
+/// and `khemoo accounts` list them: a reading merely past `USAGE_REFRESH_AFTER` is the launcher's
+/// to refresh, and a listing waits at most [`LISTING_DEADLINE`] in all.
+pub fn refresh_unread(env: Lookup, found: &[(String, String)]) -> Result<(), String> {
+    refresh_unread_by(env, found, Instant::now() + LISTING_DEADLINE)
+}
+
+fn refresh_unread_by(
+    env: Lookup,
+    found: &[(String, String)],
+    deadline: Instant,
+) -> Result<(), String> {
+    let settings = Settings::from_env(env)?;
+    let now = now_ms();
+    let jobs: Vec<Job> = found
+        .iter()
+        .filter_map(|(agent, name)| {
+            let account = Account::resolve(env, agent, name).ok()?;
+            let source = AgentSource::for_account(env, account).ok()?;
+            let unread = sources::read(&source.source).map_or(true, |reading| {
+                reading.taken_ms > now || (now - reading.taken_ms) / 1000 > settings.max_age_s
+            });
+            if !unread || source.refusal.is_some() {
+                return None;
+            }
+            Job::of(env, &source).ok().flatten()
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for job in &jobs {
+            scope.spawn(move || job.run(deadline));
+        }
+    });
+    Ok(())
 }
 
 /// `harness usage fetch claude@<name>`: the account's built-in fetch, run now.
@@ -768,7 +831,11 @@ fn fetch_command(env: Lookup, key: &str) -> Result<ExitCode, String> {
             path.display()
         ));
     }
-    match fetch_claude(env, &source) {
+    let fetched = match Job::of(env, &source)? {
+        Some(job @ Job::Claude(_)) => job.run(Instant::now() + FETCH_TIMEOUT),
+        _ => Err("it has no built-in fetch".to_owned()),
+    };
+    match fetched {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(why) => {
             eprintln!("{key}: {why}");
@@ -781,9 +848,9 @@ fn executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| crate::os::executable(&meta))
 }
 
-/// Runs the fetch command with no input or output, killing it past [`FETCH_TIMEOUT`]. Its failure
-/// shows as the reading it failed to refresh.
-fn run_fetch(fetch: &Path, source: &AgentSource) {
+/// Runs the fetch command with no input or output, killing it at `deadline`. Its failure shows as
+/// the reading it failed to refresh.
+fn run_fetch(fetch: &Path, source: &AgentSource, deadline: Instant) {
     let (set, remove) = source.fetch_env();
     let mut command = Command::new(fetch);
     for name in remove {
@@ -798,9 +865,8 @@ fn run_fetch(fetch: &Path, source: &AgentSource) {
     else {
         return;
     };
-    let start = Instant::now();
     while matches!(child.try_wait(), Ok(None)) {
-        if start.elapsed() > FETCH_TIMEOUT {
+        if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
             return;
@@ -1945,6 +2011,86 @@ mod tests {
             name: name.to_owned(),
             dir: root.join(agent).join(format!("{agent}-{name}")),
         }
+    }
+
+    // An account's folder is refused on Windows (`crate::os`).
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_fetches_only_unread_accounts_together_and_by_its_deadline() {
+        let dir = std::env::temp_dir().join(format!("usage-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("accounts");
+        let log = dir.join("fetched");
+        let names = ["missing", "fresh", "refresh-due", "old", "future", "hung"];
+        for name in names {
+            account_dir(&root, "claude", name);
+        }
+        let cache = |name: &str, taken_ms: u64| {
+            std::fs::write(
+                root.join(format!("claude/claude-{name}/usage-cache.json")),
+                format!(r#"{{"timestamp": {taken_ms}, "data": {{"fiveHourPercent": 1, "weeklyPercent": 1}}}}"#),
+            )
+            .unwrap();
+        };
+        let now = now_ms();
+        cache("fresh", now);
+        cache("refresh-due", now - 600_000);
+        cache("old", now - 3_600_000);
+        cache("future", now + 3_600_000);
+        let fetch = dir.join("fetch");
+        crate::accounts::tests::write_executable(
+            &fetch,
+            &format!(
+                "#!/bin/sh\ncase $CLAUDE_CONFIG_DIR in *hung) sleep 60 ;; *) sleep 4 ;; esac\n\
+                 echo \"${{CLAUDE_CONFIG_DIR##*/}}\" >> '{}'\n",
+                log.display()
+            ),
+        );
+        let root_text = root.display().to_string();
+        let fetch_text = fetch.display().to_string();
+        let keys: Vec<String> = names
+            .iter()
+            .map(|name| format!("USAGE_FETCH_claude_{}", name.replace('-', "_")))
+            .collect();
+        let mut pairs = vec![("AGENT_ACCOUNTS_DIR", root_text.as_str())];
+        pairs.extend(keys.iter().map(|key| (key.as_str(), fetch_text.as_str())));
+        let env = env_of(&pairs);
+        let found: Vec<(String, String)> = names
+            .iter()
+            .map(|name| ("claude".to_owned(), (*name).to_owned()))
+            .collect();
+        let (hung, found) = found.split_last().unwrap();
+        let start = Instant::now();
+        refresh_unread_by(&env, found, start + Duration::from_secs(30)).unwrap();
+        let together = start.elapsed();
+        let start = Instant::now();
+        refresh_unread_by(
+            &env,
+            std::slice::from_ref(hung),
+            start + Duration::from_secs(1),
+        )
+        .unwrap();
+        let stopped = start.elapsed();
+        let mut fetched: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        fetched.sort();
+        assert_eq!(
+            fetched,
+            ["claude-future", "claude-missing", "claude-old"],
+            "a reading under USAGE_MAX_AGE is the launcher's to refresh"
+        );
+        assert!(
+            together < Duration::from_secs(10),
+            "three fetches of 4 s each ran together: {together:?}"
+        );
+        assert!(
+            stopped < Duration::from_secs(10),
+            "a hung fetch is stopped at the deadline: {stopped:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

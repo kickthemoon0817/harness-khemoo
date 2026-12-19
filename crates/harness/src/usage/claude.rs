@@ -31,8 +31,9 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const RENEW_MARGIN_MS: u64 = 5 * 60 * 1000;
 const SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
 const CURL_MAX_TIME_S: u64 = 15;
-/// curl's own `--max-time` ends the request; this ends a curl that ignores it.
-const CURL_TIMEOUT: Duration = Duration::from_secs(CURL_MAX_TIME_S + 5);
+/// curl's own `--max-time` ends the request; this much later the process is stopped.
+const CURL_SLACK: Duration = Duration::from_secs(5);
+const CURL_TIMEOUT: Duration = Duration::from_secs(CURL_MAX_TIME_S + CURL_SLACK.as_secs());
 /// A sign-in store or an API answer larger than this is not one.
 const OUTPUT_LIMIT: usize = 1 << 20;
 /// What `security find-generic-password` exits with when there is no such item, and when the
@@ -160,19 +161,54 @@ pub fn reading_path(state: &Path, account: &Account) -> PathBuf {
     state.join("usage").join(format!("{}.json", account.key()))
 }
 
-/// Runs the built-in fetch for `account`, writing `cache`, its [`reading_path`]. The renewal, when the token has expired,
-/// is the account's sign-in check, which runs `claude auth status` on the folder.
-pub fn fetch(env: Lookup, account: &Account, cache: &Path) -> Result<(), String> {
-    let renew = || {
-        crate::accounts::probe(env, account, crate::supervisor::now_s());
-    };
-    fetch_with(
-        &Tools::real(),
-        &stores(env, &account.dir)?,
-        cache,
-        &renew,
-        super::now_ms(),
-    )
+/// The built-in fetch of one account, with everything it reads from the settings taken up front,
+/// so it can run on a thread of its own.
+pub struct Fetcher {
+    tools: Tools,
+    stores: Vec<Store>,
+    claude: String,
+    account: Account,
+    reading: PathBuf,
+}
+
+impl Fetcher {
+    /// The fetch of `account`, writing `reading`, its [`reading_path`].
+    pub fn new(env: Lookup, account: &Account, reading: &Path) -> Result<Self, String> {
+        Ok(Self {
+            tools: Tools::real(),
+            stores: stores(env, &account.dir)?,
+            claude: crate::accounts::bin(env, "claude"),
+            account: account.clone(),
+            reading: reading.to_owned(),
+        })
+    }
+
+    /// Runs it, each step given at most what is left before `deadline`. The renewal, when the
+    /// token has expired, is the account's sign-in check, which runs `claude auth status` on the
+    /// folder.
+    pub fn run(&self, deadline: Instant) -> Result<(), String> {
+        let env = |key: &str| (key == "AGENT_BIN_claude").then(|| self.claude.clone());
+        let renew = || {
+            crate::accounts::probe(&env, &self.account, crate::supervisor::now_s());
+        };
+        fetch_with(
+            &self.tools,
+            &self.stores,
+            &self.reading,
+            &renew,
+            super::now_ms(),
+            deadline,
+        )
+    }
+}
+
+/// What is left of `limit` before `deadline`, or why nothing is.
+fn within(deadline: Instant, limit: Duration) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("the fetch ran out of time".to_owned());
+    }
+    Ok(left.min(limit))
 }
 
 fn fetch_with(
@@ -181,15 +217,17 @@ fn fetch_with(
     cache: &Path,
     renew: &dyn Fn(),
     now_ms: u64,
+    deadline: Instant,
 ) -> Result<(), String> {
     // Another fetch of this cache is under way, and writes it.
     let Some(_lock) = single_flight(cache)? else {
         return Ok(());
     };
-    let mut sign_in = read_sign_in(tools, stores)?;
+    let mut sign_in = read_sign_in(tools, stores, deadline)?;
     if sign_in.ends_before(now_ms.saturating_add(RENEW_MARGIN_MS)) {
+        within(deadline, Duration::MAX)?;
         renew();
-        sign_in = read_sign_in(tools, stores)?;
+        sign_in = read_sign_in(tools, stores, deadline)?;
         if sign_in.ends_before(now_ms) {
             return Err(
                 "the sign-in has expired and claude auth status did not renew it: sign the account in again"
@@ -197,7 +235,7 @@ fn fetch_with(
             );
         }
     }
-    let answer = ask_usage(tools, &sign_in.token)?;
+    let answer = ask_usage(tools, &sign_in.token, deadline)?;
     let document = reading_document(&answer, super::now_ms())?;
     files::write_replacing(cache, &document)
         .map_err(|error| format!("{}: {error}", cache.display()))
@@ -234,10 +272,10 @@ fn single_flight(cache: &Path) -> Result<Option<File>, String> {
 /// The first store that holds a sign-in, read as Claude Code reads them. A store that fails
 /// otherwise than Claude Code passes over stops the search: reading past it could find an older
 /// sign-in than the one Claude Code uses.
-fn read_sign_in(tools: &Tools, stores: &[Store]) -> Result<SignIn, String> {
+fn read_sign_in(tools: &Tools, stores: &[Store], deadline: Instant) -> Result<SignIn, String> {
     for store in stores {
         let text = match store {
-            Store::Keychain(service) => read_keychain(tools, service)?,
+            Store::Keychain(service) => read_keychain(tools, service, deadline)?,
             Store::File(path) => read_file(path)?,
         };
         if let Some(text) = text {
@@ -251,12 +289,16 @@ fn read_sign_in(tools: &Tools, stores: &[Store]) -> Result<SignIn, String> {
     ))
 }
 
-fn read_keychain(tools: &Tools, service: &str) -> Result<Option<String>, String> {
+fn read_keychain(
+    tools: &Tools,
+    service: &str,
+    deadline: Instant,
+) -> Result<Option<String>, String> {
     let (status, stdout) = run(
         &tools.security,
         &["find-generic-password", "-s", service, "-w"],
         b"",
-        SECURITY_TIMEOUT,
+        within(deadline, SECURITY_TIMEOUT)?,
     )?;
     match status {
         Some(0) => String::from_utf8(stdout)
@@ -313,14 +355,19 @@ fn parse_sign_in(text: &str) -> Result<SignIn, String> {
 }
 
 /// Asks the usage API, the token in a header curl reads from its stdin.
-fn ask_usage(tools: &Tools, token: &Token) -> Result<Value, String> {
+fn ask_usage(tools: &Tools, token: &Token, deadline: Instant) -> Result<Value, String> {
+    let timeout = within(deadline, CURL_TIMEOUT)?;
     let config = format!(
         "header = \"Authorization: Bearer {}\"\n\
          header = \"anthropic-beta: oauth-2025-04-20\"\n\
          header = \"Content-Type: application/json\"\n",
         token.0
     );
-    let max_time = CURL_MAX_TIME_S.to_string();
+    let max_time = timeout
+        .saturating_sub(CURL_SLACK)
+        .as_secs()
+        .max(1)
+        .to_string();
     let (status, stdout) = run(
         &tools.curl,
         // -q first, so no .curlrc adds to the request.
@@ -337,7 +384,7 @@ fn ask_usage(tools: &Tools, token: &Token) -> Result<Value, String> {
             &tools.usage_url,
         ],
         config.as_bytes(),
-        CURL_TIMEOUT,
+        timeout,
     )?;
     match status {
         Some(0) => {}
@@ -614,6 +661,10 @@ mod tests {
 
     fn no_renewal() {}
 
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
     fn cache_of(scratch: &Scratch) -> Value {
         serde_json::from_str(&std::fs::read_to_string(scratch.cache()).unwrap()).unwrap()
     }
@@ -633,6 +684,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap();
         let cache = cache_of(&scratch);
@@ -677,6 +729,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap();
         let meta = std::fs::metadata(scratch.cache()).unwrap();
@@ -712,6 +765,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap();
         assert_eq!(
@@ -739,6 +793,7 @@ mod tests {
             &scratch.cache(),
             &renew,
             NOW,
+            later(),
         )
         .unwrap();
         assert_eq!(renewals.get(), 1);
@@ -763,6 +818,7 @@ mod tests {
             &scratch.cache(),
             &renew,
             NOW,
+            later(),
         )
         .unwrap();
         assert_eq!(renewals.get(), 1);
@@ -782,6 +838,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap_err();
         assert!(error.contains("expired"), "{error}");
@@ -805,7 +862,7 @@ mod tests {
             stored(FRESH, NOW + 3_600_000),
         )
         .unwrap();
-        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap();
+        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW, later()).unwrap();
         assert!(api.seen.lock().unwrap()[0].contains(FRESH));
         std::fs::create_dir(scratch.path("keychain")).unwrap();
         std::fs::write(
@@ -813,7 +870,7 @@ mod tests {
             format!("{}\n", stored(RENEWED, NOW + 3_600_000)),
         )
         .unwrap();
-        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap();
+        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW, later()).unwrap();
         assert!(api.seen.lock().unwrap()[1].contains(RENEWED));
         let log = std::fs::read_to_string(scratch.path("security.log")).unwrap();
         assert_eq!(
@@ -834,10 +891,11 @@ mod tests {
         .unwrap();
         let stores = [Store::Keychain("svc".to_owned()), scratch.store()];
         std::fs::write(scratch.path("security.fail"), "36").unwrap();
-        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap();
+        fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW, later()).unwrap();
         assert!(api.seen.lock().unwrap()[0].contains(FRESH));
         std::fs::write(scratch.path("security.fail"), "51").unwrap();
-        let error = fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap_err();
+        let error =
+            fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW, later()).unwrap_err();
         assert_eq!(
             error,
             "security could not read the Keychain item 'svc' (exit 51)"
@@ -851,7 +909,8 @@ mod tests {
         let api = api(200, USAGE);
         let tools = scratch.tools(&api);
         let stores = [Store::Keychain("svc".to_owned()), scratch.store()];
-        let error = fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW).unwrap_err();
+        let error =
+            fetch_with(&tools, &stores, &scratch.cache(), &no_renewal, NOW, later()).unwrap_err();
         assert_eq!(
             error,
             format!(
@@ -893,6 +952,7 @@ mod tests {
                 &scratch.cache(),
                 &no_renewal,
                 NOW,
+                later(),
             )
             .expect_err(&text);
             assert_eq!(
@@ -919,6 +979,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap();
         let seen = api.seen.lock().unwrap();
@@ -953,6 +1014,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap_err();
         assert_eq!(error, "curl failed asking the usage API (exit 7)");
@@ -984,6 +1046,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap_err();
         assert_eq!(error, "the usage API answered HTTP 401");
@@ -1006,6 +1069,7 @@ mod tests {
             &scratch.cache(),
             &no_renewal,
             NOW,
+            later(),
         )
         .unwrap();
         assert!(api.seen.lock().unwrap().is_empty());

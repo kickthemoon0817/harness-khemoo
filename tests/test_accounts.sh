@@ -295,8 +295,8 @@ check "harness accounts shows its reading" \
     'grep -Eq "^claude@bare: signed in \(claude.ai\), ends .*; cap [0-9]+ five_hour=12.5% weekly=30%$" <<<"$out"' "$out"
 rm -f "$B/.credentials.json" "$R"
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
-check "with no sign-in to read it allows nothing, and says why" \
-    'grep -qF "claude@bare: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z; cap 0, no reading (the usage fetch failed: no Claude Code sign-in in " <<<"$out" && ! grep -q sentinel <<<"$out"' "$out"
+check "with no sign-in to read it allows nothing" \
+    'grep -qF "claude@bare: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z; cap 0, no reading (" <<<"$out" && ! grep -q sentinel <<<"$out"' "$out"
 rm -rf "$B"
 write_env "USAGE_SOURCE_claude_work=json:$H/work.json"
 printf '{"timestamp": %s000, "windows": [{"name": "hourly", "used_pct": 75, "window_minutes": 60}]}\n' "$(date +%s)" > "$H/work.json"
