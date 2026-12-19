@@ -427,6 +427,16 @@ fn a_trailer_the_agent_prints_while_it_runs_is_never_attributed() {
     )
     .unwrap();
     drop(lock);
+    // A child another test thread forked and has not yet exec'd holds a copy of the lock's
+    // descriptor for that moment, and flock counts it as held: wait until it is let go.
+    let free =
+        || File::open(state.join("locks/slot1.lock")).is_ok_and(|file| file.try_lock().is_ok());
+    for _ in 0..200 {
+        if free() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(scan(&mut ledger), ["model-b"]);
 }
 

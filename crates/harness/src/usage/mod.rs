@@ -166,7 +166,11 @@ pub struct Settings {
     pub refresh_after_s: u64,
 }
 
-fn number<T: std::str::FromStr>(env: Lookup, key: &str, default: T) -> Result<T, String> {
+pub(crate) fn number<T: std::str::FromStr>(
+    env: Lookup,
+    key: &str,
+    default: T,
+) -> Result<T, String> {
     env(key).map_or(Ok(default), |text| {
         text.trim()
             .parse()

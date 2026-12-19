@@ -219,6 +219,47 @@ fn once_prints_a_snapshot_without_the_token() {
 }
 
 #[test]
+fn once_checks_the_accounts_sign_ins_as_its_thread_would() {
+    let directory = TempDir::new();
+    let root = &directory.0;
+    std::fs::create_dir_all(root.join("state")).ok();
+    std::fs::create_dir_all(root.join("agents/codex/codex-work")).ok();
+    let gh = root.join("gh");
+    write_script(
+        &gh,
+        "#!/usr/bin/env bash\necho '{\"data\": {\"repository\": {\"issues\": {\"pageInfo\": {\"hasNextPage\": false}, \"nodes\": []}, \"pullRequests\": {\"nodes\": []}}, \"search\": {\"nodes\": []}}}'\n",
+    );
+    let codex = root.join("codex");
+    write_script(&codex, "#!/bin/sh\necho 'Logged in using ChatGPT' >&2\n");
+    let output = dashboard()
+        .args([
+            "--harness-home",
+            &root.display().to_string(),
+            "--gh",
+            &gh.display().to_string(),
+            "--remote-interval",
+            "0",
+            "--claimable-interval",
+            "0",
+            "--once",
+        ])
+        .env("HARNESS_INSTANCE_DIR", fixtures().join("instance"))
+        .env("HARNESS_STATE", root.join("state"))
+        .env("AGENT_ACCOUNTS_DIR", root.join("agents"))
+        .env("AGENT_BIN_codex", &codex)
+        .output()
+        .expect("harness runs");
+    let state = json_of(&output);
+    let source = &state["sources"]["accounts"];
+    assert!(source["fetched_at"].is_string(), "{source}");
+    assert!(source["error"].is_null(), "{source}");
+    assert_eq!(
+        state["accounts"]["accounts"][0]["sign_in"]["state"],
+        "signed_in"
+    );
+}
+
+#[test]
 fn once_against_a_bare_instance_prints_a_snapshot_without_those_panels_or_errors() {
     let directory = TempDir::new();
     let root = &directory.0;

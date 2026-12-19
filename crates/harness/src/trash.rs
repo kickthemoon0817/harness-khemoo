@@ -1,8 +1,8 @@
 //! Moving a folder to the user's Trash, from where the owner can put it back: macOS's `~/.Trash`,
-//! or elsewhere on Unix the freedesktop.org Trash, `$XDG_DATA_HOME/Trash` (by default
+//! elsewhere on Unix the freedesktop.org Trash, `$XDG_DATA_HOME/Trash` (by default
 //! `~/.local/share/Trash`), with the folder under `files/` and where it came from in
-//! `info/<name>.trashinfo`. Nothing here deletes: a move that cannot be made leaves the folder where
-//! it was.
+//! `info/<name>.trashinfo`, and on Windows the Recycle Bin. Nothing here deletes: a move that cannot
+//! be made leaves the folder where it was.
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
@@ -18,11 +18,16 @@ const NAMES: u32 = 1000;
 pub enum Trash {
     Mac(PathBuf),
     FreeDesktop(PathBuf),
+    /// Windows's, which the shell keeps per volume and Explorer restores from.
+    RecycleBin,
 }
 
 impl Trash {
-    /// This user's Trash on this host, from `HOME` and `XDG_DATA_HOME`.
+    /// This user's Trash on this host: on Unix from `HOME` and `XDG_DATA_HOME`.
     pub fn of_host(env: Lookup) -> Result<Self, String> {
+        if cfg!(windows) {
+            return Ok(Self::RecycleBin);
+        }
         if cfg!(not(unix)) {
             return Err("khemoo knows no Trash on this OS".to_owned());
         }
@@ -41,6 +46,9 @@ impl Trash {
     /// same volume as `path`. [`Trash::take`] checks this again; asking first lets a caller refuse
     /// before it does anything it cannot undo.
     pub fn ready(&self, path: &Path) -> Result<(), String> {
+        if *self == Self::RecycleBin {
+            return recyclable(path);
+        }
         self.prepare(path).map(drop)
     }
 
@@ -51,10 +59,11 @@ impl Trash {
         let files = match self {
             Self::Mac(dir) => dir.clone(),
             Self::FreeDesktop(dir) => dir.join("files"),
+            Self::RecycleBin => unreachable!("the Recycle Bin keeps no folder of ours"),
         };
         make_dirs(&files).map_err(failed)?;
         let info = match self {
-            Self::Mac(_) => None,
+            Self::Mac(_) | Self::RecycleBin => None,
             Self::FreeDesktop(dir) => {
                 let info = dir.join("info");
                 make_dirs(&info).map_err(failed)?;
@@ -85,8 +94,14 @@ impl Trash {
     }
 
     /// Moves `path` into the Trash under its own name, or the first of `<name> 2`, `<name> 3` and
-    /// on that is free there, and returns where it went. `now` dates a freedesktop.org entry.
-    pub fn take(&self, path: &Path, now: u64) -> Result<PathBuf, String> {
+    /// on that is free there, and returns where it went, for a line of text. `now` dates a
+    /// freedesktop.org entry. The Recycle Bin names its entries itself.
+    pub fn take(&self, path: &Path, now: u64) -> Result<String, String> {
+        if *self == Self::RecycleBin {
+            recyclable(path)?;
+            recycle(path)?;
+            return Ok("the Recycle Bin".to_owned());
+        }
         let base = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -113,7 +128,7 @@ impl Trash {
                 }
             };
             match rename_new(path, &to) {
-                Ok(()) => return Ok(to),
+                Ok(()) => return Ok(to.display().to_string()),
                 Err(error) => {
                     if let Some(file) = reserved {
                         let _ = std::fs::remove_file(file);
@@ -128,6 +143,56 @@ impl Trash {
             "no free name for {base} in the Trash after {NAMES} tries; nothing was moved"
         ))
     }
+}
+
+/// Whether `path` is a real folder the Recycle Bin can take: a link to one would recycle the link
+/// and leave what it names where it was, and a network share, a mapped drive's included, has no
+/// Recycle Bin. Asked before the sign-out, which cannot be undone.
+fn recyclable(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| failure(path, &error))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "{} is not a folder; nothing was moved",
+            path.display()
+        ));
+    }
+    let real = std::fs::canonicalize(path).map_err(|error| failure(path, &error))?;
+    if on_network_share(&real) {
+        return Err(format!(
+            "{} is on a network share ({}), which has no Recycle Bin; nothing was moved",
+            path.display(),
+            real.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a canonical Windows path names a network share: canonicalizing gives a mapped drive's
+/// path as its share's, `\\?\UNC\server\share\...`.
+fn on_network_share(real: &Path) -> bool {
+    real.to_string_lossy()
+        .get(..8)
+        .is_some_and(|start| start.eq_ignore_ascii_case(r"\\?\UNC\"))
+}
+
+/// Recycles `path`, or leaves it where it was and says why: what the Recycle Bin cannot hold, a
+/// folder on a network share among it, is never deleted instead.
+#[cfg(windows)]
+fn recycle(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|error| {
+        format!(
+            "moving {} to the Recycle Bin: {error}; nothing was moved",
+            path.display()
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn recycle(path: &Path) -> Result<(), String> {
+    Err(format!(
+        "{}: this OS has no Recycle Bin; nothing was moved",
+        path.display()
+    ))
 }
 
 /// Why `path` could not be moved to the Trash.
@@ -263,11 +328,11 @@ mod tests {
         folder(&first, "one");
         assert_eq!(
             trash.take(&first, 0).unwrap(),
-            root.join("home/.Trash/claude-work")
+            root.join("home/.Trash/claude-work").display().to_string()
         );
         assert!(!first.exists());
         folder(&first, "two");
-        let second = trash.take(&first, 0).unwrap();
+        let second = PathBuf::from(trash.take(&first, 0).unwrap());
         assert_eq!(second, root.join("home/.Trash/claude-work 2"));
         assert_eq!(
             std::fs::read_to_string(root.join("home/.Trash/claude-work/kept")).unwrap(),
@@ -287,7 +352,7 @@ mod tests {
         let now = crate::supervisor::epoch_of("2026-12-19T08:30:05Z").unwrap();
         assert_eq!(
             trash.take(&first, now).unwrap(),
-            dir.join("files/codex-work")
+            dir.join("files/codex-work").display().to_string()
         );
         let info = std::fs::read_to_string(dir.join("info/codex-work.trashinfo")).unwrap();
         assert_eq!(
@@ -371,5 +436,51 @@ mod tests {
     #[test]
     fn a_path_is_escaped_as_a_uri() {
         assert_eq!(escape("/a b/c%d/é-_.~"), "/a%20b/c%25d/%C3%A9-_.~");
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_share_is_known_by_its_canonical_path() {
+        for share in [r"\\?\UNC\server\share\agents", r"\\?\unc\nas\home"] {
+            assert!(on_network_share(Path::new(share)), "{share}");
+        }
+        for local in [
+            r"\\?\C:\Users\dev-a\agents",
+            "/home/dev-a/agents",
+            r"\\?\UN",
+        ] {
+            assert!(!on_network_share(Path::new(local)), "{local}");
+        }
+    }
+}
+
+// The real Recycle Bin of the test's user: a folder made for the test is recycled.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_moves_a_folder_to_the_recycle_bin_and_refuses_what_is_no_folder() {
+        let trash = Trash::of_host(&|_: &str| None).unwrap();
+        assert_eq!(trash, Trash::RecycleBin);
+        let root = std::env::temp_dir().join(format!("trash-recycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("claude-work");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("kept"), "one").unwrap();
+        let file = root.join("a-file");
+        std::fs::write(&file, "").unwrap();
+        assert!(trash.ready(&file).unwrap_err().contains("is not a folder"));
+        assert!(trash.take(&file, 0).is_err());
+        assert!(file.exists(), "what is refused stays");
+        assert!(trash.ready(&root.join("missing")).is_err());
+        trash.ready(&folder).unwrap();
+        assert_eq!(trash.take(&folder, 0).unwrap(), "the Recycle Bin");
+        assert!(!folder.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

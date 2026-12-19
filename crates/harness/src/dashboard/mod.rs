@@ -504,6 +504,9 @@ fn run_app(args: &Args) -> Result<(), String> {
         if !collector.config.fleet_jobs_command.is_empty() {
             collector.refresh_fleet_jobs_in_place();
         }
+        if collector.usage_setting("AGENT_ACCOUNTS_DIR").is_some() {
+            collector.refresh_accounts_in_place();
+        }
         let mut body = pretty(&collector.snapshot());
         for secret in app.secret_values() {
             body = body.replace(&secret, "[redacted]");

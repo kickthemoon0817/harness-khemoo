@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    agent_mark, clock, duration, e, escape, freshness_pill, issue_link, lines, list, many_projects,
-    model_order, percent, pill, project_prefix, reset_text, s, sample_time, sign_in_ends, t,
-    truthy,
+    agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link, lines, list,
+    many_projects, model_order, percent, pill, project_prefix, reset_text, s, sample_time,
+    sign_in_ends, t, truthy,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -109,46 +109,61 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
     } else {
         ("seats", "Seats")
     };
-    let mut signed_out: Vec<String> = Vec::new();
     let seat_name = |entry: &Value| match entry["account"].as_str() {
         Some(account) => format!("{}@{account}", s(&entry["agent"])),
         None => s(&entry["agent"]).to_owned(),
     };
-    for entry in list(&snapshot["usage"]["agents"])
-        .iter()
-        .chain(list(&snapshot["accounts"]["accounts"]))
-    {
-        let name = seat_name(entry);
-        if entry["sign_in"]["state"] == "signed_out" && !signed_out.contains(&name) {
+    // An account names the command that signs it in again; a seat whose sign-in the accounts
+    // view does not show (accounts off) still shows signed out.
+    let mut listed: Vec<String> = Vec::new();
+    for account in list(&snapshot["accounts"]["accounts"]) {
+        let name = seat_name(account);
+        let fix = format!(
+            r#": <span class="mono">khemoo accounts login {}</span>"#,
+            escape(&name)
+        );
+        let at = clock(&account["sign_in"]["expires_at"], false);
+        let (level, label, what) = match s(&account["state"]) {
+            "signed-out" => (
+                "critical",
+                "signed out",
+                format!("{} allows no tick until it signs in again", escape(&name)),
+            ),
+            "ended" => (
+                "critical",
+                "sign-in ended",
+                format!("{} at {}", escape(&name), escape(&at)),
+            ),
+            "ending" => (
+                "warning",
+                "sign-in ending",
+                format!(
+                    "{} {}, at {}",
+                    escape(&name),
+                    days_text(account["days_left"].as_i64().unwrap_or_default()),
+                    escape(&at)
+                ),
+            ),
+            _ => continue,
+        };
+        alerts.push(Alert {
+            level,
+            label: label.to_owned(),
+            text: format!("{what}{fix}"),
+            view: accounts_view,
+        });
+        listed.push(name);
+    }
+    for seat in list(&snapshot["usage"]["agents"]) {
+        let name = seat_name(seat);
+        if seat["sign_in"]["state"] == "signed_out" && !listed.contains(&name) {
             alerts.push(Alert {
                 level: "critical",
                 label: "signed out".to_owned(),
                 text: format!("{} allows no tick until it signs in again", escape(&name)),
                 view: accounts_view,
             });
-            signed_out.push(name);
-        }
-    }
-    for account in list(&snapshot["accounts"]["accounts"]) {
-        let name = seat_name(account);
-        if signed_out.contains(&name) {
-            continue;
-        }
-        let ends = clock(&account["sign_in"]["expires_at"], false);
-        match account["sign_in_days_left"].as_i64() {
-            Some(days) if days < 0 => alerts.push(Alert {
-                level: "critical",
-                label: "sign-in ended".to_owned(),
-                text: format!("{} at {}", escape(&name), escape(&ends)),
-                view: accounts_view,
-            }),
-            Some(days) if days < 3 => alerts.push(Alert {
-                level: "warning",
-                label: "sign-in ends soon".to_owned(),
-                text: format!("{} at {}", escape(&name), escape(&ends)),
-                view: accounts_view,
-            }),
-            _ => {}
+            listed.push(name);
         }
     }
     let fleet = &snapshot["fleet"];
@@ -774,11 +789,13 @@ mod tests {
             "usage": {"available": true, "agents": [
                 {"agent": "claude", "account": "work", "sign_in": {"state": "signed_out"}, "windows": [], "cap": 0}]},
             "accounts": {"accounts": [
-                {"agent": "claude", "account": "work", "sign_in": {"state": "signed_out"}},
+                {"agent": "claude", "account": "work", "state": "signed-out", "sign_in": {"state": "signed_out"}},
                 {"agent": "codex", "account": "home", "sign_in": {"state": "signed_in", "expires_at": "2026-11-30T12:00:00Z"},
-                 "sign_in_days_left": 1},
+                 "state": "ending", "days_left": 1},
                 {"agent": "claude", "account": "old", "sign_in": {"state": "signed_in", "expires_at": "2026-11-20T12:00:00Z"},
-                 "sign_in_days_left": -9}]},
+                 "state": "ended", "days_left": -9},
+                {"agent": "claude", "account": "calm", "sign_in": {"state": "signed_in", "expires_at": "2027-01-20T12:00:00Z"},
+                 "state": "busy", "days_left": 52, "detail": "slot 2"}]},
             "fleet": {"devices": [{"name": "dev-b", "error": "unreachable: connection refused"}]},
             "machines": [{"name": "builder", "status": "down"}],
             "release": {"held": [{"issue": 44, "reason": "#43's code cannot be read: #43 has several branches"},
@@ -794,9 +811,9 @@ mod tests {
             "tick failed</span><span class=\"what\">slot 2 exited 1 after 42s on claude opus",
             "paused</span><span class=\"what\">state/paused present",
             "held</span><span class=\"what\">the build farm is down",
-            "signed out</span><span class=\"what\">claude@work allows no tick",
-            "sign-in ends soon</span><span class=\"what\">codex@home at",
-            "sign-in ended</span><span class=\"what\">claude@old at",
+            "signed out</span><span class=\"what\">claude@work allows no tick until it signs in again: <span class=\"mono\">khemoo accounts login claude@work</span>",
+            "sign-in ending</span><span class=\"what\">codex@home in 1 day, at 11-30 12:00Z: <span class=\"mono\">khemoo accounts login codex@home</span>",
+            "sign-in ended</span><span class=\"what\">claude@old at 11-20 12:00Z: <span class=\"mono\">khemoo accounts login claude@old</span>",
             "unreachable</span><span class=\"what\">dev-b: unreachable: connection refused",
             "down</span><span class=\"what\">builder",
             "release holds</span><span class=\"what\">#44 #43&#x27;s code cannot be read",
@@ -812,6 +829,10 @@ mod tests {
             "one seat, listed once"
         );
         assert!(!panel.contains("#45"), "a dependency wait needs nobody");
+        assert!(
+            !panel.contains("claude@calm"),
+            "a busy account needs nobody"
+        );
         let worst_last = panel.rfind("pill critical").unwrap_or(0);
         assert!(
             worst_last < panel.find("pill warning").unwrap_or(0),
@@ -843,6 +864,8 @@ mod tests {
         snapshot["fleet"]["devices"][0]["name"] = json!(HOSTILE);
         snapshot["release"]["held"][0]["reason"] = json!(HOSTILE);
         snapshot["queue"]["groups"]["operator"][0]["url"] = json!("javascript:alert(1)");
+        snapshot["accounts"]["accounts"][1]["account"] = json!(HOSTILE);
+        snapshot["accounts"]["accounts"][2]["agent"] = json!(HOSTILE);
         let panel = attention_panel(&snapshot);
         assert_escaped(&panel);
         assert!(!panel.contains("javascript:"));
@@ -913,12 +936,15 @@ mod tests {
 
         let mut snapshot = seats_snapshot("work");
         snapshot["accounts"] = json!({"accounts": [
-            {"agent": "claude", "account": "work", "sign_in_days_left": 1,
+            {"agent": "claude", "account": "work", "state": "ending", "days_left": 1,
              "sign_in": {"state": "signed_in", "expires_at": "2026-12-25T10:40:00Z"}},
-            {"agent": "claude", "account": "home", "sign_in_days_left": 30,
+            {"agent": "claude", "account": "home", "state": "ready", "days_left": 30,
              "sign_in": {"state": "signed_in", "expires_at": "2027-01-30T10:40:00Z"}}]});
         let panel = seats_panel(&snapshot);
-        assert!(panel.contains("ends 12-25 10:40Z, under 3 days"), "{panel}");
+        assert!(
+            panel.contains(r#"<span class="pill warning"><i></i>ends in 1 day</span> <span class="sub">12-25 10:40Z</span>"#),
+            "{panel}"
+        );
         assert!(
             !panel.contains("01-30"),
             "another account's sign-in: {panel}"
