@@ -173,6 +173,14 @@ pub fn reading_path(state: &Path, account: &Account) -> PathBuf {
     state.join("usage").join(format!("{}.json", account.key()))
 }
 
+/// What a fetch that did not fail did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fetched {
+    Written,
+    /// Another fetch of the account holds its lock, and writes the reading.
+    Busy,
+}
+
 /// The built-in fetch of one account, with everything it reads from the settings taken up front,
 /// so it can run on a thread of its own.
 pub struct Fetcher {
@@ -198,7 +206,7 @@ impl Fetcher {
     /// Runs it, each step given at most what is left before `deadline`. The renewal, when the
     /// token has expired, is the account's sign-in check, which runs `claude auth status` on the
     /// folder.
-    pub fn run(&self, deadline: Instant) -> Result<(), String> {
+    pub fn run(&self, deadline: Instant) -> Result<Fetched, String> {
         let env = |key: &str| (key == "AGENT_BIN_claude").then(|| self.claude.clone());
         let renew = || {
             crate::accounts::probe(&env, &self.account, crate::supervisor::now_s());
@@ -230,10 +238,9 @@ fn fetch_with(
     renew: &dyn Fn(),
     now_ms: u64,
     deadline: Instant,
-) -> Result<(), String> {
-    // Another fetch of this cache is under way, and writes it.
+) -> Result<Fetched, String> {
     let Some(_lock) = single_flight(cache)? else {
-        return Ok(());
+        return Ok(Fetched::Busy);
     };
     let mut sign_in = read_sign_in(tools, stores, deadline)?;
     if sign_in.ends_before(now_ms.saturating_add(RENEW_MARGIN_MS)) {
@@ -250,12 +257,14 @@ fn fetch_with(
     let answer = ask_usage(tools, &sign_in.token, deadline)?;
     let document = reading_document(&answer, super::now_ms())?;
     files::write_replacing(cache, &document)
-        .map_err(|error| format!("{}: {error}", cache.display()))
+        .map_err(|error| format!("{}: {error}", cache.display()))?;
+    Ok(Fetched::Written)
 }
 
 /// Holds `<cache>.lock` while the fetch runs, or `None` while another process holds it. It is
 /// tried for a moment first: a process forked elsewhere in this one holds a copy of the lock until
-/// it execs.
+/// it execs. The lock is opened without blocking and refused unless it is a regular file, so a
+/// FIFO planted in its place cannot hang the launcher.
 fn single_flight(cache: &Path) -> Result<Option<File>, String> {
     if let Some(dir) = cache.parent() {
         files::prepare_private_dir(dir)?;
@@ -263,9 +272,17 @@ fn single_flight(cache: &Path) -> Result<Option<File>, String> {
     let mut path = cache.as_os_str().to_owned();
     path.push(".lock");
     let path = PathBuf::from(path);
-    let file = crate::os::private(OpenOptions::new().write(true).create(true).truncate(false))
-        .open(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let file =
+        crate::os::private_nonblocking(OpenOptions::new().write(true).create(true).truncate(false))
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let start = Instant::now();
     loop {
         match file.try_lock() {
@@ -1117,17 +1134,35 @@ mod tests {
         )
         .unwrap();
         let held = single_flight(&scratch.cache()).unwrap().unwrap();
-        fetch_with(
+        let fetched = fetch_with(
             &scratch.tools(&api),
             &[scratch.store()],
             &scratch.cache(),
             &no_renewal,
             NOW,
             later(),
-        )
-        .unwrap();
+        );
+        assert_eq!(fetched, Ok(Fetched::Busy));
         assert!(api.seen.lock().unwrap().is_empty());
         drop(held);
+    }
+
+    #[test]
+    fn a_lock_that_is_no_regular_file_is_refused_without_hanging() {
+        let scratch = Scratch::new();
+        let lock = scratch.path("usage/claude@work.json.lock");
+        let made = Command::new("mkfifo").arg(&lock).status().unwrap();
+        assert!(made.success());
+        // With no reader a FIFO refuses a write-only open that does not block; a blocking one
+        // would wait here for a reader that never comes.
+        let error = single_flight(&scratch.cache()).unwrap_err();
+        assert!(error.starts_with(&lock.display().to_string()), "{error}");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            single_flight(&scratch.cache()).is_err(),
+            "a directory is no lock"
+        );
     }
 
     /// A Max plan's answer as the API gave it: no five-hour limit, and `limits` listing the weekly

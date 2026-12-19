@@ -727,8 +727,9 @@ fn read_refreshed(
     source: &AgentSource,
 ) -> Result<Reading, String> {
     let reading = sources::read(&source.source);
+    let now = now_ms();
     let old = reading.as_ref().map_or(true, |reading| {
-        now_ms().saturating_sub(reading.taken_ms) / 1000 >= settings.refresh_after_s
+        reading.taken_ms > now || (now - reading.taken_ms) / 1000 >= settings.refresh_after_s
     });
     let in_tick = env("HARNESS_TICK").is_some() && source.fetch == Some(Fetch::Claude);
     if !old || in_tick {
@@ -771,11 +772,11 @@ impl Job {
 
     /// Runs it, stopping it at `deadline`. A fetch command's failure shows only as the reading it
     /// failed to refresh.
-    fn run(&self, deadline: Instant) -> Result<(), String> {
+    fn run(&self, deadline: Instant) -> Result<claude::Fetched, String> {
         match self {
             Self::Command(fetch, source) => {
                 run_fetch(fetch, source, deadline);
-                Ok(())
+                Ok(claude::Fetched::Written)
             }
             Self::Claude(fetcher) => fetcher.run(deadline),
         }
@@ -840,7 +841,11 @@ fn fetch_command(env: Lookup, key: &str) -> Result<ExitCode, String> {
         _ => Err("it has no built-in fetch".to_owned()),
     };
     match fetched {
-        Ok(()) => Ok(ExitCode::SUCCESS),
+        Ok(claude::Fetched::Written) => Ok(ExitCode::SUCCESS),
+        Ok(claude::Fetched::Busy) => {
+            eprintln!("{key}: another fetch of it is under way");
+            Ok(ExitCode::from(1))
+        }
         Err(why) => {
             eprintln!("{key}: {why}");
             Ok(ExitCode::from(1))
@@ -2093,6 +2098,40 @@ mod tests {
         assert!(
             stopped < Duration::from_secs(10),
             "a hung fetch is stopped at the deadline: {stopped:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reading_dated_ahead_of_the_clock_is_fetched_again() {
+        let dir = std::env::temp_dir().join(format!("usage-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("accounts");
+        let work = account_dir(&root, "claude", "work");
+        std::fs::write(
+            work.dir.join("usage-cache.json"),
+            format!(
+                r#"{{"timestamp": {}, "data": {{"fiveHourPercent": 1, "weeklyPercent": 1}}}}"#,
+                now_ms() + 3_600_000
+            ),
+        )
+        .unwrap();
+        let fetch = dir.join("fetch");
+        crate::accounts::tests::write_executable(
+            &fetch,
+            &format!("#!/bin/sh\ntouch '{}'\n", dir.join("fetched").display()),
+        );
+        let root_text = root.display().to_string();
+        let fetch_text = fetch.display().to_string();
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", &root_text),
+            ("USAGE_FETCH_claude_work", &fetch_text),
+        ]);
+        agent_usage(&env, &settings(&[]), "claude", Some("work"), true).unwrap();
+        assert!(
+            dir.join("fetched").exists(),
+            "a reading from the future is old, not fresh for an hour"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
