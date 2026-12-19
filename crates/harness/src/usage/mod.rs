@@ -112,6 +112,7 @@ pub fn run(args: &Args) -> ExitCode {
                     || key.starts_with("SEAT_")
                     || key == "AGENT_ACCOUNTS_DIR"
                     || key == "HARNESS_STATE"
+                    || key == "HARNESS_TICK"
             }) {
                 Ok(config) => config,
                 Err(message) => {
@@ -717,7 +718,9 @@ fn now_ms() -> u64 {
 
 /// Reads the agent's source, refreshing it first through its fetch when the reading is missing or
 /// older than `USAGE_REFRESH_AFTER`, so most calls start nothing. With no reading after the
-/// built-in fetch failed, its reason is the error.
+/// built-in fetch failed, its reason is the error. Inside a tick (`HARNESS_TICK` set) the built-in
+/// fetch never runs: the tick runs the agent's own code with the account's folder, and the check
+/// it makes reads the reading the launcher keeps, never the account's token.
 fn read_refreshed(
     env: Lookup,
     settings: &Settings,
@@ -727,7 +730,8 @@ fn read_refreshed(
     let old = reading.as_ref().map_or(true, |reading| {
         now_ms().saturating_sub(reading.taken_ms) / 1000 >= settings.refresh_after_s
     });
-    if !old {
+    let in_tick = env("HARNESS_TICK").is_some() && source.fetch == Some(Fetch::Claude);
+    if !old || in_tick {
         return reading;
     }
     let fetched = match Job::of(env, source) {
@@ -2397,6 +2401,19 @@ mod tests {
             "the reading the built-in fetch writes is read"
         );
         std::fs::remove_file(&reading).unwrap();
+        let in_tick = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", &root_text),
+            ("HARNESS_STATE", &state),
+            ("HARNESS_TICK", "slot1 tick"),
+        ]);
+        let usage = agent_usage(&in_tick, &settings(&[]), "claude", Some("work"), true).unwrap();
+        let Freshness::Unreadable(why) = usage.reading else {
+            panic!("{:?}", usage.reading)
+        };
+        assert!(
+            why.ends_with("No such file or directory (os error 2)"),
+            "a tick's check reads, and never runs the built-in fetch: {why}"
+        );
         let usage = agent_usage(&env, &settings(&[]), "claude", Some("work"), true).unwrap();
         let Freshness::Unreadable(why) = usage.reading else {
             panic!("{:?}", usage.reading)
