@@ -194,17 +194,29 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
 
 /// Creates `path` and its missing parents from the top down, each folder it makes given
 /// [`set_owner_only`]'s DACL, as Unix's mode 0700 would be. A folder that was there already is
-/// left as it is. `windows-permissions` wraps no
-/// `CreateDirectoryW` that takes a security descriptor, so each folder gets its DACL right after
-/// it is made, before the next is made inside it: until then it has its parent's inherited
-/// entries.
+/// left as it is. `windows-permissions` wraps no `CreateDirectoryW` that takes a security
+/// descriptor, so each folder gets its DACL right after it is made, before the next is made
+/// inside it: until then it has its parent's inherited entries. Hence nothing is made under a
+/// folder that is not this user's or that others may write to, the nearest one there already
+/// and one another process made meanwhile alike, since another user could reach into the new
+/// folder through it in that window.
 #[cfg(windows)]
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let refuse = |dir: &Path, refused: Refused| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("nothing is made in it: {}", refused.message(dir)),
+        )
+    };
     let mut missing = Vec::new();
     let mut at = path;
     loop {
         match std::fs::symlink_metadata(at) {
-            Ok(_) => break,
+            Ok(_) if missing.is_empty() => return Ok(()),
+            Ok(_) => {
+                check(at, false).map_err(|refused| refuse(at, refused))?;
+                break;
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 missing.push(at);
                 match at.parent() {
@@ -219,7 +231,9 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
         match std::fs::create_dir(dir) {
             Ok(()) => set_owner_only(dir)?,
             // Another process made it meanwhile: there already, as far as this call goes.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                check(dir, false).map_err(|refused| refuse(dir, refused))?;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -784,6 +798,26 @@ it on an NTFS volume"
             }
             assert_eq!(look(&top).2, before);
             super::super::create_private_dir_all(&leaf).unwrap();
+            std::fs::remove_dir_all(&top).unwrap();
+        }
+
+        #[test]
+        fn nothing_is_made_under_a_folder_others_may_write_to() {
+            let top = temp("open-top");
+            let me = me().unwrap();
+            set(
+                &top,
+                SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+                &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1301bf;;;WD)"),
+            )
+            .unwrap();
+            let refused = super::super::create_private_dir_all(&top.join("a").join("b"))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("lets S-1-1-0 write to it"), "{refused}");
+            assert!(!top.join("a").exists());
+            // One there already is the caller's to judge.
+            super::super::create_private_dir_all(&top).unwrap();
             std::fs::remove_dir_all(&top).unwrap();
         }
 
