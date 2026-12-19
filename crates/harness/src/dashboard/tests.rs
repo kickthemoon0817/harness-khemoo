@@ -3664,20 +3664,26 @@ fn the_collector_checks_each_sign_in_again_once_its_check_is_five_minutes_old() 
             .lines()
             .count()
     };
-    // A refresh passes while the accounts' lock is held, as a child another test thread forked
-    // may hold it for a moment: each refresh that must ask waits until it is free.
-    let free = || drop(crate::accounts::tests::held(&harness.state));
+    // A refresh passes over an account while the accounts' lock is held, as a child another test
+    // thread forked may hold it for a moment: a refresh that must ask is repeated until it has.
+    let refresh_until = |count: usize| {
+        for _ in 0..200 {
+            collector.refresh_accounts_in_place();
+            if asks() >= count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     let _ = collector.snapshot();
     assert_eq!(asks(), 0, "a page never asks a CLI");
-    free();
-    collector.refresh_accounts_in_place();
+    refresh_until(1);
     assert_eq!(asks(), 1);
     *lock(&clock) = PINNED_EPOCH + 299.0;
     collector.refresh_accounts_in_place();
     assert_eq!(asks(), 1, "a check under five minutes old holds");
     *lock(&clock) = PINNED_EPOCH + 300.0;
-    free();
-    collector.refresh_accounts_in_place();
+    refresh_until(2);
     assert_eq!(asks(), 2, "five minutes on, it is asked again");
     assert_eq!(
         std::fs::read_to_string(&asked)
