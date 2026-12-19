@@ -164,7 +164,7 @@ k -- remove claude@work
 check "remove without --yes or a terminal is refused" '[ "$rc" -ne 0 ] && grep -q "needs --yes" <<<"$out" && [ -d "$A/claude/claude-work" ]'
 k HARNESS_STATE= -- remove claude@work --yes
 check "remove is refused while the state folder is a guess" \
-    '[ "$rc" -ne 0 ] && grep -q "export HARNESS_INSTANCE_DIR or HARNESS_STATE first" <<<"$out" && [ -d "$A/claude/claude-work" ]'
+    '[ "$rc" -ne 0 ] && grep -q "export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects host, first" <<<"$out" && [ -d "$A/claude/claude-work" ]'
 k -- remove agy@default --yes
 check "remove agy@default is refused" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out"'
 

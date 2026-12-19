@@ -462,7 +462,14 @@ fn check_now(env: Lookup, account: &Account) -> SignIn {
 /// The state folders of this host: the harness's own and, with `HARNESS_PROJECTS_DIR`, every
 /// project's.
 fn states(env: Lookup) -> Result<Vec<PathBuf>, String> {
-    let state = usage::state_dir(env).ok_or("no harness state directory: set HARNESS_STATE")?;
+    // As `usage::state_dir`, with HARNESS_HOME read as the other settings are.
+    let home = env("HARNESS_HOME")
+        .map(PathBuf::from)
+        .or_else(crate::home::harness_home);
+    let state = env("HARNESS_STATE")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| crate::config::default_state(&home, env)))
+        .ok_or("no harness state directory: set HARNESS_STATE")?;
     crate::host::states(env, &state)
 }
 
@@ -495,11 +502,13 @@ sign out inside agy"
                 .to_owned(),
         );
     };
-    // Without either, the state folder is a guess, and a tick running elsewhere would go unseen.
-    if origin.harness_env.is_none() && !origin.state_in_env {
+    // Without one of them, the state folder is a guess, and a tick running elsewhere would go
+    // unseen. A projects folder names every project's state, wherever its own harness.env is.
+    if origin.harness_env.is_none() && !origin.state_in_env && origin.projects.is_none() {
         return Err(format!(
-            "no harness.env was read and HARNESS_STATE is not set, so where live ticks are kept is \
-unknown: export HARNESS_INSTANCE_DIR or HARNESS_STATE first; {text} was not moved"
+            "no harness.env was read and neither HARNESS_STATE nor HARNESS_PROJECTS_DIR is set, so \
+where live ticks are kept is unknown: export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects \
+host, first; {text} was not moved"
         ));
     }
     let account = Account::resolve(env, &agent, &name)?;
@@ -807,7 +816,7 @@ mod tests {
         };
         let error = remove(&env, &guess, "claude@work", true, false).unwrap_err();
         assert!(
-            error.contains("HARNESS_INSTANCE_DIR or HARNESS_STATE"),
+            error.contains("export HARNESS_STATE, or HARNESS_PROJECTS_DIR"),
             "{error}"
         );
         assert!(agents.join("claude/claude-work").is_dir());
@@ -1353,6 +1362,51 @@ esac
                 "{project}"
             );
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_projects_folder_alone_tells_remove_where_every_tick_is() {
+        let root = scratch("projects-remove");
+        let agents = root.join("agents");
+        let projects = root.join("projects");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        for project in ["api", "web"] {
+            std::fs::create_dir_all(projects.join(project).join("state/locks")).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        std::fs::write(projects.join("host.env"), "").unwrap();
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_HOME", root.join("checkout").to_str().unwrap()),
+            ("HARNESS_PROJECTS_DIR", projects.to_str().unwrap()),
+        ]);
+        let origin = Origin {
+            harness_env: None,
+            state_in_env: false,
+            projects: Some(projects.display().to_string()),
+        };
+        // This test's own process stands for a live tick of the second project on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        let slot = projects.join("web/state/locks/slot1.tick");
+        std::fs::write(
+            &slot,
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let error = remove(&env, &origin, "claude@work", true, false).unwrap_err();
+        assert!(error.contains(&format!("pid {pid}")), "{error}");
+        std::fs::remove_file(&slot).unwrap();
+        assert_eq!(remove(&env, &origin, "claude@work", true, false), Ok(true));
+        assert!(!agents.join("claude/claude-work").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
