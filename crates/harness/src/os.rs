@@ -140,8 +140,9 @@ impl ModePrivate for OpenOptions {
 }
 
 /// Makes the path owner-only: 0700 for a directory, 0600 for a file. On Windows it gets a
-/// protected DACL granting this user and SYSTEM full control and no one else anything, which what
-/// is created in a directory inherits; a symlink or junction there is refused, not followed.
+/// protected DACL granting this user, SYSTEM and the Administrators full control, the three the
+/// checks accept, and no one else anything, which what is created in a directory inherits; a
+/// symlink or junction there is refused, not followed.
 pub fn set_owner_only(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -155,7 +156,7 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        fleet_win::acl::restrict(path)
+        acl::restrict(path)
     }
 }
 
@@ -220,7 +221,7 @@ mod acl {
 
     use fleet_win::identity::{ADMINISTRATORS, SYSTEM, me};
     use windows_permissions::constants::{AceType, SeObjectType, SecurityInformation};
-    use windows_permissions::wrappers::{ConvertSidToStringSid, GetSecurityInfo};
+    use windows_permissions::wrappers::{ConvertSidToStringSid, GetSecurityInfo, SetSecurityInfo};
     use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 
     /// Opens a symlink or junction itself instead of what it points to.
@@ -228,6 +229,7 @@ mod acl {
     /// Needed to open a directory at all.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 
     /// The rights that only read a file or folder: its data or entries (`0x1`), its extended
@@ -239,6 +241,41 @@ mod acl {
     const OWNERS: [&str; 2] = [SYSTEM, ADMINISTRATORS];
     /// SYSTEM, the Administrators, CREATOR OWNER and OWNER RIGHTS.
     const WRITERS: [&str; 4] = [SYSTEM, ADMINISTRATORS, "S-1-3-0", "S-1-3-4"];
+
+    /// Gives `path` its owner-only DACL ([`super::set_owner_only`]), set on a handle opened
+    /// without following a link, so a junction swapped in at `path` is refused rather than having
+    /// its target restricted. `fleet_win::acl::restrict` grants SYSTEM alone besides this user, as
+    /// fleet's own files keep it.
+    pub(super) fn restrict(path: &Path) -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let kind = file.metadata()?.file_type();
+        if kind.is_symlink() {
+            return Err(io::Error::other(format!(
+                "{}: is a symlink or junction",
+                path.display()
+            )));
+        }
+        let inherit = if kind.is_dir() { "OICI" } else { "" };
+        let me = me()?;
+        let sd: LocalBox<SecurityDescriptor> =
+            format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{me})")
+                .parse()?;
+        let dacl = sd
+            .dacl()
+            .ok_or_else(|| io::Error::other("the owner-only DACL did not parse"))?;
+        SetSecurityInfo(
+            &mut file,
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            Some(dacl),
+            None,
+        )
+    }
 
     pub(super) fn owned_by_me(path: &Path) -> bool {
         holds(path, owner_is_mine)
@@ -519,6 +556,10 @@ mod acl {
             super::super::set_owner_only(&dir).unwrap();
             let (mine, closed, sddl) = judge(&dir);
             assert!(mine && closed, "{sddl}");
+            for grantee in ["SY", "BA"] {
+                assert!(sddl.contains(&format!("(A;OICI;FA;;;{grantee})")), "{sddl}");
+            }
+            assert!(!sddl.contains(";WD)"), "{sddl}");
             let child = dir.join("child");
             std::fs::create_dir(&child).unwrap();
             std::fs::write(child.join("file"), "x").unwrap();

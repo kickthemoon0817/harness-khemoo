@@ -432,7 +432,10 @@ lists them), or remove it and run khemoo accounts add again",
             ));
         }
         crate::os::set_owner_only(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        println!("narrowed {} to this user and SYSTEM alone", dir.display());
+        println!(
+            "narrowed {} to this user, SYSTEM and the Administrators",
+            dir.display()
+        );
     }
     Ok(())
 }
