@@ -159,6 +159,44 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Creates `path` and its missing parents from the top down, each folder it makes given
+/// [`set_owner_only`]'s DACL, as Unix's mode 0700 would be, and says whether it made `path`
+/// itself. A folder that was there already is left as it is. `windows-permissions` wraps no
+/// `CreateDirectoryW` that takes a security descriptor, so each folder gets its DACL right after
+/// it is made, before the next is made inside it: until then it has its parent's inherited
+/// entries.
+#[cfg(windows)]
+pub fn create_private_dir_all(path: &Path) -> io::Result<bool> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        match std::fs::symlink_metadata(at) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(at);
+                match at.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let mut made = false;
+    for dir in missing.into_iter().rev() {
+        made = match std::fs::create_dir(dir) {
+            Ok(()) => {
+                set_owner_only(dir)?;
+                true
+            }
+            // Another process made it meanwhile: there already, as far as this call goes.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(made)
+}
+
 /// The owner and DACL of a file or folder on Windows.
 ///
 /// Its owner is this user's when it is this user, or SYSTEM or the Administrators: either can take
@@ -478,6 +516,32 @@ mod acl {
                 assert!(mine && closed, "{}: {sddl}", made.display());
             }
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn each_missing_folder_is_made_private_and_one_already_there_is_left() {
+            let top = temp("all");
+            let me = me().unwrap();
+            set(
+                &top,
+                SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+                &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;WD)"),
+            )
+            .unwrap();
+            let before = judge(&top).2;
+            let leaf = top.join("a").join("b");
+            assert!(super::super::create_private_dir_all(&leaf).unwrap());
+            for made in [top.join("a"), leaf.clone()] {
+                assert_eq!(
+                    super::super::not_private_dir(&made),
+                    None,
+                    "{}",
+                    made.display()
+                );
+            }
+            assert_eq!(judge(&top).2, before);
+            assert!(!super::super::create_private_dir_all(&leaf).unwrap());
+            std::fs::remove_dir_all(&top).unwrap();
         }
 
         #[test]

@@ -300,9 +300,9 @@ fn target(text: &str) -> Result<Target, String> {
     }
 }
 
-/// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix; on
-/// Windows the directory itself gets a protected DACL as soon as it is made ([`crate::os`]). One
-/// that was there already is left as it is, as on Unix, for the caller's checks to judge.
+/// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix, and on
+/// Windows a protected DACL set on each as soon as it is made ([`crate::os::set_owner_only`]). One
+/// that was there already is left as it is, for the caller's checks to judge.
 fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -313,20 +313,16 @@ fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if parents && let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::create_dir(path) {
-            Ok(()) => crate::os::set_owner_only(path),
-            Err(error)
-                if parents
-                    && error.kind() == std::io::ErrorKind::AlreadyExists
-                    && path.is_dir() =>
-            {
+        if parents {
+            crate::os::create_private_dir_all(path)?;
+            return if path.is_dir() {
                 Ok(())
-            }
-            Err(error) => Err(error),
+            } else {
+                Err(std::io::ErrorKind::AlreadyExists.into())
+            };
         }
+        std::fs::create_dir(path)?;
+        crate::os::set_owner_only(path)
     }
 }
 
@@ -1725,6 +1721,18 @@ mod windows_tests {
         assert!(refused.contains("write to it"), "{refused}");
         assert_eq!(dacl(&dir), before);
         assert!(resolve(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn add_makes_each_missing_parent_private_too() {
+        let (root, _) = account("parents", "");
+        let made = root.join("codex/codex-work");
+        make_private_dir(&made, true).unwrap();
+        for dir in [root.join("codex"), made] {
+            assert_eq!(crate::os::not_private_dir(&dir), None, "{}", dir.display());
+        }
+        make_private_dir(&root.join("codex"), true).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
