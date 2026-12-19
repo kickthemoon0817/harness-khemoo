@@ -480,6 +480,8 @@ security delete-generic-password -s '{service}'"
             );
         }
     }
+    // The folder is checked again as it is now: the prompt and the sign-out leave time to swap it.
+    let account = Account::resolve(env, &agent, &name)?;
     let to = trash.take(&account.dir, now_s())?;
     println!(
         "moved {} to {}; moving it back restores {key}",
@@ -1179,6 +1181,37 @@ esac
                 .count(),
             3,
             "--keep-signed-in signs nothing out"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_checks_the_folder_again_just_before_the_move() {
+        let root = scratch("swap");
+        let state = root.join("state");
+        let agents = root.join("agents");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        // A sign-out that leaves a symlink where the folder was.
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            "#!/bin/sh\nmv \"$CLAUDE_CONFIG_DIR\" \"$CLAUDE_CONFIG_DIR.real\"\nln -s \"$CLAUDE_CONFIG_DIR.real\" \"$CLAUDE_CONFIG_DIR\"\n",
+        );
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert!(error.ends_with("is a symlink"), "{error}");
+        assert!(
+            std::fs::symlink_metadata(&work)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
