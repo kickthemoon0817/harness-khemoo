@@ -57,8 +57,9 @@ pub fn run(args: &Args) -> ExitCode {
     })
 }
 
-/// Installs a handler for SIGINT and SIGQUIT, which the exec that follows resets to the default.
-fn handle_int_and_quit() -> std::io::Result<()> {
+/// Installs a handler for SIGINT and SIGQUIT, which an exec, this process's or a child's, resets to
+/// the default.
+pub(crate) fn handle_int_and_quit() -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()

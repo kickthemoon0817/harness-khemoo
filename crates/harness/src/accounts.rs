@@ -161,6 +161,14 @@ impl Account {
     /// shares the `staff` group, so a group-writable folder is as open as a world-writable one. The
     /// root itself may be a symlink.
     pub fn resolve(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
+        let account = Self::locate(env, agent, name)?;
+        own_dir(&account.dir)?;
+        Ok(account)
+    }
+
+    /// The account as [`Account::resolve`] finds it, with the root and the agent's folder checked
+    /// but the account's own folder not looked at, so it can be made.
+    pub fn locate(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
         if variable(agent).is_none() {
             return Err(format!(
                 "{agent} has no account folders: only claude and codex do"
@@ -178,7 +186,6 @@ impl Account {
         let parent = root.join(agent);
         let dir = parent.join(format!("{agent}-{name}"));
         own_dir(&parent)?;
-        own_dir(&dir)?;
         Ok(Self {
             agent: agent.to_owned(),
             name: name.to_owned(),
@@ -195,7 +202,7 @@ impl Account {
     }
 }
 
-fn root(env: Lookup) -> Result<PathBuf, String> {
+pub(crate) fn root(env: Lookup) -> Result<PathBuf, String> {
     let root = env("AGENT_ACCOUNTS_DIR").ok_or("AGENT_ACCOUNTS_DIR is not set")?;
     // The folder reaches a tick through `env VAR=folder`, one line of `harness accounts env`.
     if !Path::new(&root).is_absolute() || root.chars().any(char::is_control) {
@@ -344,10 +351,15 @@ fn parse_codex(output: &str) -> (SignState, Option<String>) {
     (SignState::Unknown, None)
 }
 
+/// The agent's CLI: `AGENT_BIN_<agent>`, else its name, found on PATH.
+pub(crate) fn bin(env: Lookup, agent: &str) -> String {
+    env(&format!("AGENT_BIN_{agent}")).unwrap_or_else(|| agent.to_owned())
+}
+
 /// Asks the account's CLI, with its variable set to the folder and every agent's credential
 /// variables unset, whether it is signed in.
-fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
-    let bin = env(&format!("AGENT_BIN_{}", account.agent)).unwrap_or_else(|| account.agent.clone());
+pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
+    let bin = bin(env, &account.agent);
     let words: &[&str] = if account.agent == "claude" {
         &["auth", "status", "--json"]
     } else {
@@ -380,7 +392,7 @@ fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
 }
 
 /// `inherited` without any agent's credential variables, its folder variable naming the account's.
-fn probe_env(
+pub(crate) fn probe_env(
     inherited: impl Iterator<Item = (String, String)>,
     account: &Account,
 ) -> Vec<(String, String)> {
@@ -455,6 +467,18 @@ pub fn first_time(_lock: &Lock, state: &Path, key: &str, what: &str, holds: bool
         return false;
     }
     !mark.exists() && files::write_private(&mark, "").is_ok()
+}
+
+/// Dates the kept check of the account `key` long past, so the next [`refresh`] asks its CLI again
+/// and still logs a change against what the launcher last logged: an owner who has just signed in
+/// should not be shown the old answer for five minutes.
+pub fn expire(_lock: &Lock, state: &Path, key: &str) {
+    if let Some(mut kept) = kept(state, key) {
+        kept.sign_in.checked_at = 0;
+        if let Ok(text) = serde_json::to_string(&kept) {
+            let _ = files::write_replacing(&status_dir(state).join(format!("{key}.json")), &text);
+        }
+    }
 }
 
 /// The last check of the account `key`, when one was made.
@@ -848,7 +872,7 @@ pub(crate) mod tests {
     /// Writes an executable from a child process. A file this process held open for writing could
     /// still be open in a child that another test thread forked and has not yet exec'd, and running
     /// it then fails with ETXTBSY.
-    fn write_executable(path: &Path, text: &str) {
+    pub(crate) fn write_executable(path: &Path, text: &str) {
         use std::io::Write as _;
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
