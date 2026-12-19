@@ -126,28 +126,22 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
 }
 
 /// Writes a file only its owner can read, never through a symlink planted at its path.
+/// On Windows it replaces the file instead: an existing file keeps its own DACL entries through an
+/// open, and a handle someone opened while it was readable outlives narrowing it.
 pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    let mut file =
-        os::private(OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
-    // An existing file keeps its mode, or its DACL, through the open.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut file =
+            os::private(OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
+        // An existing file keeps its mode through the open.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(text.as_bytes())
     }
-    // The no-follow open took a file symlink as itself, which the owner check, reading the path
-    // without following it either, refuses.
     #[cfg(windows)]
     {
-        if !os::owned_by_me(path, &file.metadata()?) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is another user's or a symlink", path.display()),
-            ));
-        }
-        os::set_owner_only(path)?;
+        write_replacing(path, text)
     }
-    file.write_all(text.as_bytes())
 }
 
 /// Replaces a file of the dashboard's own whole, owner-only: written beside it to a file this
@@ -162,6 +156,9 @@ pub fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
         _ => {}
     }
     let mut file = os::private(OpenOptions::new().write(true).create_new(true)).open(temporary)?;
+    // Windows gives a new file its folder's entries; it gets its own before anything is in it.
+    #[cfg(windows)]
+    os::set_owner_only(temporary)?;
     file.write_all(text.as_bytes())?;
     drop(file);
     std::fs::rename(temporary, path)
@@ -372,6 +369,7 @@ mod windows_tests {
         open_to(&file, "(A;;FR;;;WD)");
         write_private(&file, "new").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert!(!private.join("url.new").exists());
         let opened = File::open(&file).unwrap();
         assert_eq!(fleet_win::acl::not_private(&opened).unwrap(), None);
     }
