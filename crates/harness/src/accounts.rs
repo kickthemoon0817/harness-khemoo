@@ -168,13 +168,17 @@ impl Account {
         let account = Self::locate(env, agent, name)?;
         own_dir(&account.dir)?;
         #[cfg(windows)]
-        if let Some(why) = crate::os::not_private_dir(&account.dir) {
-            return Err(format!(
-                "{} {why}, so others may read its sign-in: khemoo accounts login {} narrows it to \
-this user, or reset its permissions",
-                account.dir.display(),
-                account.key()
-            ));
+        match crate::os::check(&account.dir, true) {
+            Ok(()) => {}
+            Err(crate::os::Refused::Grants { who, write: false }) => {
+                return Err(format!(
+                    "{} lets {who} read it, and with it the sign-in kept there: khemoo accounts \
+login {} narrows it to this user, SYSTEM and the Administrators",
+                    account.dir.display(),
+                    account.key()
+                ));
+            }
+            Err(refused) => return Err(refused.message(&account.dir)),
         }
         Ok(account)
     }
@@ -243,30 +247,25 @@ pub(crate) fn own_dir(path: &Path) -> Result<(), String> {
 }
 
 fn private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
-    if !crate::os::owned_by_me(path, meta) {
-        // Windows reads the owner without following a link, so there the root may not be one.
-        let link = if cfg!(windows) {
-            ", or a symlink or junction"
-        } else {
-            ""
-        };
-        return Err(format!("{} is another user's{link}", path.display()));
+    // Windows reads the owner without following a link, so there the root may not be one.
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        crate::os::check(path, false).map_err(|refused| refused.message(path))
     }
-    if crate::os::others_may_write(path, meta) {
-        return Err(if cfg!(windows) {
-            format!(
-                "{0} lets someone other than this user, SYSTEM and the Administrators write to it: \
-icacls {0} lists who may",
-                path.display()
-            )
-        } else {
-            format!(
+    #[cfg(unix)]
+    {
+        if !crate::os::owned_by_me(path, meta) {
+            return Err(format!("{} is another user's", path.display()));
+        }
+        if crate::os::others_may_write(path, meta) {
+            return Err(format!(
                 "{0} is writable by its group or every user: chmod go-w {0}",
                 path.display()
-            )
-        });
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Every `<agent>-<name>` entry under the root's agent folders whose name is an account name, as

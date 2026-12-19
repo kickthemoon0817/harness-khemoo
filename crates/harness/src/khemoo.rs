@@ -414,22 +414,20 @@ add again",
     }
     #[cfg(windows)]
     {
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
-            return Ok(());
-        };
-        if !meta.is_dir()
-            || !crate::os::owned_by_me(dir, &meta)
-            || crate::os::not_private_dir(dir).is_none()
-        {
+        use crate::os::Refused;
+        if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
             return Ok(());
         }
-        if crate::os::others_may_write(dir, &meta) {
-            return Err(format!(
-                "{0} lets someone other than this user, SYSTEM and the Administrators write to it, \
-so others may have put files in it: look through it and remove their entries by hand (icacls {0} \
-lists them), or remove it and run khemoo accounts add again",
-                dir.display()
-            ));
+        match crate::os::check(dir, true) {
+            Err(Refused::Grants { write: false, .. }) => {}
+            Err(refused @ Refused::Grants { write: true, .. }) => {
+                return Err(format!(
+                    "{}. Others may have put files in it already: look through it first, or \
+remove it and run khemoo accounts add again",
+                    refused.message(dir)
+                ));
+            }
+            Ok(()) | Err(_) => return Ok(()),
         }
         crate::os::set_owner_only(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         println!(
@@ -1733,7 +1731,7 @@ mod windows_tests {
         let made = root.join("codex/codex-work");
         make_private_dir(&made, true).unwrap();
         for dir in [root.join("codex"), made] {
-            assert_eq!(crate::os::not_private_dir(&dir), None, "{}", dir.display());
+            assert_eq!(crate::os::check(&dir, true), Ok(()), "{}", dir.display());
         }
         make_private_dir(&root.join("codex"), true).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
@@ -1745,7 +1743,7 @@ mod windows_tests {
         std::fs::remove_dir(&dir).unwrap();
         make_private_dir(&dir, false).unwrap();
         assert_eq!(resolve(&root).unwrap().dir, dir);
-        assert_eq!(crate::os::not_private_dir(&dir), None);
+        assert_eq!(crate::os::check(&dir, true), Ok(()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

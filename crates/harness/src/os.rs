@@ -41,13 +41,15 @@ pub fn others_may_write(path: &Path, meta: &Metadata) -> bool {
     }
 }
 
-/// Why the directory `path` is not private to this user, or `None` when it is: on Windows, where
-/// what is made in a folder takes its entries, any entry letting anyone but this user, SYSTEM and
-/// the Administrators reach it at all is a reason, and so is one that cannot be read
-/// (`fleet_win::acl::dir_not_private`).
 #[cfg(windows)]
-pub fn not_private_dir(path: &Path) -> Option<String> {
-    fleet_win::acl::dir_not_private(path).unwrap_or_else(|error| Some(error.to_string()))
+pub use acl::Refused;
+
+/// Whether `path` passes both checks on Windows, read through a handle that does not follow a
+/// link: owned by this user, and with a DACL that lets no one else write to it, nor with `reads`
+/// read it ([`acl`]). The refusal says why and what would fix it.
+#[cfg(windows)]
+pub fn check(path: &Path, reads: bool) -> Result<(), Refused> {
+    acl::check(path, reads)
 }
 
 /// Whether it is a file anyone may execute; on Windows, any file.
@@ -179,13 +181,13 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
 }
 
 /// Creates `path` and its missing parents from the top down, each folder it makes given
-/// [`set_owner_only`]'s DACL, as Unix's mode 0700 would be, and says whether it made `path`
-/// itself. A folder that was there already is left as it is. `windows-permissions` wraps no
+/// [`set_owner_only`]'s DACL, as Unix's mode 0700 would be. A folder that was there already is
+/// left as it is. `windows-permissions` wraps no
 /// `CreateDirectoryW` that takes a security descriptor, so each folder gets its DACL right after
 /// it is made, before the next is made inside it: until then it has its parent's inherited
 /// entries.
 #[cfg(windows)]
-pub fn create_private_dir_all(path: &Path) -> io::Result<bool> {
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut at = path;
     loop {
@@ -201,19 +203,15 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<bool> {
             Err(error) => return Err(error),
         }
     }
-    let mut made = false;
     for dir in missing.into_iter().rev() {
-        made = match std::fs::create_dir(dir) {
-            Ok(()) => {
-                set_owner_only(dir)?;
-                true
-            }
+        match std::fs::create_dir(dir) {
+            Ok(()) => set_owner_only(dir)?,
             // Another process made it meanwhile: there already, as far as this call goes.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
-        };
+        }
     }
-    Ok(made)
+    Ok(())
 }
 
 /// The owner and DACL of a file or folder on Windows.
@@ -232,7 +230,7 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<bool> {
 /// is not an allow or deny entry, or names no one, is not understood: each is refused.
 #[cfg(windows)]
 mod acl {
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -295,67 +293,153 @@ mod acl {
         )
     }
 
+    /// Why a file or folder fails a check on Windows.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Refused {
+        /// Its owner and DACL cannot be read or vouched for, as said.
+        Unreadable(String),
+        /// It is owned by this SID.
+        Owner(String),
+        /// Its DACL lets `who` write to it, or with `write` false only read it.
+        Grants { who: String, write: bool },
+    }
+
+    impl Refused {
+        /// The refusal of the folder `path`, with what would fix it.
+        pub fn message(&self, path: &Path) -> String {
+            let path = path.display();
+            match self {
+                Self::Unreadable(why) => format!("{path} {why}"),
+                Self::Owner(sid) => format!(
+                    "{path} is owned by {sid}, not this user: remove it and let the harness make it \
+again, or take it with: takeown /f \"{path}\""
+                ),
+                Self::Grants { who, write } => format!(
+                    "{path} lets {who} {}: keep only this user, SYSTEM and the Administrators with \
+icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)(CI)F\" \
+\"Administrators:(OI)(CI)F\", and drop any entry of its own for {who} with icacls \"{path}\" \
+/remove \"*{who}\"",
+                    if *write { "write to it" } else { "read it" }
+                ),
+            }
+        }
+    }
+
+    /// Who a missing or NULL DACL lets in.
+    const EVERYONE: &str = "S-1-1-0";
+
+    /// `path`'s owner and its DACL's grants of writes, and of reads too with `reads`, judged as
+    /// [`super::acl`] says, through a handle that does not follow a link.
+    pub(super) fn check(path: &Path, reads: bool) -> Result<(), Refused> {
+        let sd = descriptor(&open(path)?)?;
+        guarded(|| judge(&sd, me_or_refused()?, reads))
+    }
+
     pub(super) fn owned_by_me(path: &Path) -> bool {
-        holds(path, owner_is_mine)
+        open(path)
+            .and_then(|file| descriptor(&file))
+            .and_then(|sd| guarded(|| owner(&sd, me_or_refused()?)))
+            .is_ok()
     }
 
     pub(super) fn closed_to_others(path: &Path) -> bool {
-        holds(path, closed)
+        open(path)
+            .and_then(|file| descriptor(&file))
+            .and_then(|sd| guarded(|| dacl(&sd, me_or_refused()?, false)))
+            .is_ok()
     }
 
-    /// Whether `check` holds of `path`'s owner and DACL; not when they cannot be read. The
-    /// wrappers panic on what they cannot decode, such as an entry of a type they do not know, and
-    /// that counts as not holding too; catching it needs every profile to keep `panic = "unwind"`.
-    fn holds(path: &Path, check: fn(&SecurityDescriptor, &str) -> io::Result<bool>) -> bool {
-        let (Ok(sd), Ok(me)) = (descriptor(path), me()) else {
-            return false;
-        };
-        matches!(std::panic::catch_unwind(|| check(&sd, me)), Ok(Ok(true)))
+    /// The wrappers panic on what they cannot decode, such as an entry of a type they do not
+    /// know, which refuses too; catching it needs every profile to keep `panic = "unwind"`.
+    fn guarded(
+        check: impl FnOnce() -> Result<(), Refused> + std::panic::UnwindSafe,
+    ) -> Result<(), Refused> {
+        std::panic::catch_unwind(check).unwrap_or_else(|_| {
+            Err(Refused::Unreadable(
+                "has a DACL entry that cannot be read".to_owned(),
+            ))
+        })
     }
 
-    /// `path`'s owner and DACL, read through a handle that does not follow a symlink or junction,
+    fn me_or_refused() -> Result<&'static str, Refused> {
+        me().map_err(|error| Refused::Unreadable(format!("cannot be checked: {error}")))
+    }
+
+    /// `path` opened to read its owner and DACL, without following a symlink or junction and
     /// refusing one: the answer is about what was opened, not a path swapped after a check.
-    fn descriptor(path: &Path) -> io::Result<LocalBox<SecurityDescriptor>> {
+    fn open(path: &Path) -> Result<File, Refused> {
         let file = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        if file.metadata()?.file_type().is_symlink() {
-            return Err(io::Error::other(format!(
-                "{}: is a symlink or junction",
-                path.display()
-            )));
+            .open(path)
+            .map_err(|error| unreadable(&error))?;
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => Err(Refused::Unreadable(
+                "is a symlink or junction, which is refused on Windows".to_owned(),
+            )),
+            Ok(_) => Ok(file),
+            Err(error) => Err(unreadable(&error)),
         }
+    }
+
+    fn descriptor(file: &File) -> Result<LocalBox<SecurityDescriptor>, Refused> {
         GetSecurityInfo(
-            &file,
+            file,
             SeObjectType::SE_FILE_OBJECT,
             SecurityInformation::Owner | SecurityInformation::Dacl,
         )
+        .map_err(|error| unreadable(&error))
     }
 
-    fn owner_is_mine(sd: &SecurityDescriptor, me: &str) -> io::Result<bool> {
+    fn unreadable(error: &io::Error) -> Refused {
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        Refused::Unreadable(if error.raw_os_error() == Some(ERROR_NOT_SUPPORTED) {
+            "is on a volume with no ACLs (FAT or exFAT), where nothing keeps other users out: keep \
+it on an NTFS volume"
+                .to_owned()
+        } else {
+            format!("cannot have its owner and DACL read: {error}")
+        })
+    }
+
+    fn judge(sd: &SecurityDescriptor, me: &str, reads: bool) -> Result<(), Refused> {
+        owner(sd, me)?;
+        dacl(sd, me, reads)
+    }
+
+    fn owner(sd: &SecurityDescriptor, me: &str) -> Result<(), Refused> {
         let Some(owner) = sd.owner() else {
-            return Ok(false);
+            return Err(Refused::Unreadable("has no owner".to_owned()));
         };
         let owner = sid_string(owner)?;
-        Ok(owner == me || OWNERS.contains(&owner.as_str()))
+        if owner == me || OWNERS.contains(&owner.as_str()) {
+            Ok(())
+        } else {
+            Err(Refused::Owner(owner))
+        }
     }
 
-    fn closed(sd: &SecurityDescriptor, me: &str) -> io::Result<bool> {
+    /// Refuses a grant of a write, the first one found, or with `reads` of a read when no write is
+    /// granted.
+    fn dacl(sd: &SecurityDescriptor, me: &str, reads: bool) -> Result<(), Refused> {
+        let everyone = Refused::Grants {
+            who: EVERYONE.to_owned(),
+            write: true,
+        };
         // The wrapper panics on a NULL DACL, which its SDDL names.
-        if sd
-            .as_sddl()?
-            .to_string_lossy()
-            .contains("NO_ACCESS_CONTROL")
-        {
-            return Ok(false);
+        let sddl = sd.as_sddl().map_err(|error| unreadable(&error))?;
+        if sddl.to_string_lossy().contains("NO_ACCESS_CONTROL") {
+            return Err(everyone);
         }
         let Some(dacl) = sd.dacl() else {
-            return Ok(false);
+            return Err(everyone);
         };
+        let mut read = None;
         for i in 0..dacl.len() {
             let Some(ace) = dacl.get_ace(i) else {
-                return Ok(false);
+                return Err(Refused::Unreadable(
+                    "has a DACL entry that cannot be read".to_owned(),
+                ));
             };
             match ace.ace_type() {
                 AceType::ACCESS_ALLOWED_ACE_TYPE
@@ -366,26 +450,43 @@ mod acl {
                 | AceType::ACCESS_DENIED_CALLBACK_ACE_TYPE
                 | AceType::ACCESS_DENIED_OBJECT_ACE_TYPE
                 | AceType::ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
-                _ => return Ok(false),
-            }
-            if ace.mask().bits() & !READ == 0 {
-                continue;
+                other => {
+                    return Err(Refused::Unreadable(format!(
+                        "has a DACL entry of type {other:?}, which is not understood"
+                    )));
+                }
             }
             let Some(sid) = ace.sid() else {
-                return Ok(false);
+                return Err(Refused::Unreadable(
+                    "has a DACL entry that names no one".to_owned(),
+                ));
             };
             let sid = sid_string(sid)?;
-            if sid != me && !WRITERS.contains(&sid.as_str()) {
-                return Ok(false);
+            if sid == me || WRITERS.contains(&sid.as_str()) {
+                continue;
+            }
+            let mask = ace.mask().bits();
+            if mask & !READ != 0 {
+                return Err(Refused::Grants {
+                    who: sid,
+                    write: true,
+                });
+            }
+            if mask != 0 && read.is_none() {
+                read = Some(sid);
             }
         }
-        Ok(true)
+        match read {
+            Some(who) if reads => Err(Refused::Grants { who, write: false }),
+            _ => Ok(()),
+        }
     }
 
-    fn sid_string(sid: &Sid) -> io::Result<String> {
-        ConvertSidToStringSid(sid)?
+    fn sid_string(sid: &Sid) -> Result<String, Refused> {
+        ConvertSidToStringSid(sid)
+            .map_err(|error| unreadable(&error))?
             .into_string()
-            .map_err(|_| io::Error::other("a SID is not UTF-16 text"))
+            .map_err(|_| Refused::Unreadable("has a SID that is not UTF-16 text".to_owned()))
     }
 
     #[cfg(test)]
@@ -396,36 +497,41 @@ mod acl {
             sddl.parse().unwrap()
         }
 
-        fn judged(check: fn(&SecurityDescriptor, &str) -> io::Result<bool>, sddl: &str) -> bool {
-            let sd = sd(sddl);
-            let me = me().unwrap();
-            matches!(std::panic::catch_unwind(|| check(&sd, me)), Ok(Ok(true)))
+        fn mine(sddl: &str) -> Result<(), Refused> {
+            guarded(|| owner(&sd(sddl), me().unwrap()))
+        }
+
+        fn closed(sddl: &str) -> bool {
+            guarded(|| dacl(&sd(sddl), me().unwrap(), false)).is_ok()
         }
 
         #[test]
         fn an_owner_is_this_user_system_or_the_administrators() {
             let me = me().unwrap();
-            assert!(judged(owner_is_mine, &format!("O:{me}")));
-            assert!(judged(owner_is_mine, "O:SY"));
-            assert!(judged(owner_is_mine, "O:BA"));
+            assert_eq!(mine(&format!("O:{me}")), Ok(()));
+            assert_eq!(mine("O:SY"), Ok(()));
+            assert_eq!(mine("O:BA"), Ok(()));
             // BUILTIN\Users, which every user is in.
-            assert!(!judged(owner_is_mine, "O:BU"));
-            assert!(!judged(owner_is_mine, "D:P(A;;FA;;;SY)"));
+            assert_eq!(mine("O:BU"), Err(Refused::Owner("S-1-5-32-545".to_owned())));
+            assert!(matches!(
+                mine("D:P(A;;FA;;;SY)"),
+                Err(Refused::Unreadable(_))
+            ));
         }
 
         #[test]
         fn a_dacl_is_closed_when_only_this_user_system_and_the_administrators_write() {
             let me = me().unwrap();
             let profile = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})");
-            assert!(judged(closed, &profile));
+            assert!(closed(&profile));
             // Reading, as the Users of a folder under C:\ may, is no write; nor is any read right.
-            assert!(judged(closed, &format!("{profile}(A;OICI;0x1200a9;;;BU)")));
+            assert!(closed(&format!("{profile}(A;OICI;0x1200a9;;;BU)")));
             for right in ["FR", "FX", "GR", "GX", "0x1", "0x100000"] {
                 let sddl = format!("{profile}(A;;{right};;;BU)");
-                assert!(judged(closed, &sddl), "{sddl}");
+                assert!(closed(&sddl), "{sddl}");
             }
             // CREATOR OWNER, inherited only by what is made inside.
-            assert!(judged(closed, &format!("{profile}(A;OICIIO;GA;;;CO)")));
+            assert!(closed(&format!("{profile}(A;OICIIO;GA;;;CO)")));
         }
 
         #[test]
@@ -435,31 +541,75 @@ mod acl {
             // Everyone, Authenticated Users' Modify, the adding of folders C:\ gives them, and a
             // single right each: adding a file (`DC`, 0x2), appending or adding a folder (`LC`,
             // 0x4), and a bit no right is named for yet.
-            assert!(!judged(closed, &format!("{mine}(A;;FA;;;WD)")));
-            assert!(!judged(closed, &format!("{mine}(A;OICI;0x1301bf;;;AU)")));
-            assert!(!judged(closed, &format!("{mine}(A;;LC;;;AU)")));
+            assert!(!closed(&format!("{mine}(A;;FA;;;WD)")));
+            assert!(!closed(&format!("{mine}(A;OICI;0x1301bf;;;AU)")));
+            assert!(!closed(&format!("{mine}(A;;LC;;;AU)")));
             for right in [
                 "0x2", "DC", "0x4", "LC", "0x10", "0x40", "0x100", "0x200", "WD", "WO", "SD", "GW",
                 "GA",
             ] {
                 let sddl = format!("{mine}(A;;{right};;;BU)");
-                assert!(!judged(closed, &sddl), "{sddl}");
+                assert!(!closed(&sddl), "{sddl}");
             }
             // Inherited, and applying only to what is made inside.
-            assert!(!judged(closed, &format!("{mine}(A;OICIID;FA;;;BU)")));
-            assert!(!judged(closed, &format!("{mine}(A;OICIIO;FA;;;BU)")));
+            assert!(!closed(&format!("{mine}(A;OICIID;FA;;;BU)")));
+            assert!(!closed(&format!("{mine}(A;OICIIO;FA;;;BU)")));
         }
 
         #[test]
         fn no_dacl_a_null_one_and_a_deny_entry_are_judged_closed_only_when_safe() {
             let me = me().unwrap();
-            assert!(!judged(closed, &format!("O:{me}")));
-            assert!(!judged(closed, "D:NO_ACCESS_CONTROL"));
+            assert!(!closed(&format!("O:{me}")));
             // Judged before the wrapper is asked for it, so nothing panics.
-            assert!(!closed(&sd("D:NO_ACCESS_CONTROL"), me).unwrap());
+            let everyone = Err(Refused::Grants {
+                who: EVERYONE.to_owned(),
+                write: true,
+            });
+            assert_eq!(dacl(&sd("D:NO_ACCESS_CONTROL"), me, false), everyone);
             // A deny entry alone takes away; it does not excuse an allow entry it may cover.
-            assert!(judged(closed, &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})")));
-            assert!(!judged(closed, "D:P(D;;FA;;;WD)(A;;FA;;;WD)"));
+            assert!(closed(&format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})")));
+            assert!(!closed("D:P(D;;FA;;;WD)(A;;FA;;;WD)"));
+        }
+
+        #[test]
+        fn a_read_is_refused_only_when_asked_and_a_write_before_it() {
+            let me = me().unwrap();
+            let read = format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;BU)");
+            assert_eq!(guarded(|| judge(&sd(&read), me, false)), Ok(()));
+            assert_eq!(
+                guarded(|| judge(&sd(&read), me, true)),
+                Err(Refused::Grants {
+                    who: "S-1-5-32-545".to_owned(),
+                    write: false
+                })
+            );
+            let both = format!("{read}(A;OICI;0x1301bf;;;AU)");
+            assert_eq!(
+                guarded(|| judge(&sd(&both), me, true)),
+                Err(Refused::Grants {
+                    who: "S-1-5-11".to_owned(),
+                    write: true
+                })
+            );
+        }
+
+        #[test]
+        fn a_refusal_names_its_fix() {
+            let path = Path::new(r"C:\agents");
+            let open = Refused::Grants {
+                who: "S-1-5-11".to_owned(),
+                write: true,
+            }
+            .message(path);
+            assert!(
+                open.contains(r#"icacls "C:\agents" /inheritance:r"#),
+                "{open}"
+            );
+            assert!(open.contains(r#"/remove "*S-1-5-11""#), "{open}");
+            let fat = unreadable(&io::Error::from_raw_os_error(50)).message(path);
+            assert!(fat.contains("no ACLs (FAT or exFAT)"), "{fat}");
+            let owner = Refused::Owner("S-1-5-21-1".to_owned()).message(path);
+            assert!(owner.contains(r#"takeown /f "C:\agents""#), "{owner}");
         }
 
         fn temp(name: &str) -> std::path::PathBuf {
@@ -485,7 +635,7 @@ mod acl {
 
         /// Whether `path` is this user's and closed to others, as a caller that does not follow
         /// a link asks, with its SDDL to say why on a runner whose folders differ.
-        fn judge(path: &Path) -> (bool, bool, String) {
+        fn look(path: &Path) -> (bool, bool, String) {
             let meta = std::fs::symlink_metadata(path).unwrap();
             let sddl = windows_permissions::wrappers::GetNamedSecurityInfo(
                 path.as_os_str(),
@@ -507,7 +657,7 @@ mod acl {
         #[test]
         fn a_folder_this_user_made_in_the_profile_is_mine_and_closed() {
             let dir = temp("made");
-            let (mine, closed, sddl) = judge(&dir);
+            let (mine, closed, sddl) = look(&dir);
             assert!(mine && closed, "{sddl}");
             std::fs::remove_dir(&dir).unwrap();
         }
@@ -524,7 +674,7 @@ mod acl {
                 &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;WD)"),
             )
             .unwrap();
-            let (mine, closed, sddl) = judge(&dir);
+            let (mine, closed, sddl) = look(&dir);
             assert!(mine && closed, "{sddl}");
             // Everyone may modify.
             set(
@@ -533,11 +683,11 @@ mod acl {
                 &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1301bf;;;WD)"),
             )
             .unwrap();
-            let (mine, closed, sddl) = judge(&dir);
+            let (mine, closed, sddl) = look(&dir);
             assert!(mine && !closed, "{sddl}");
             let child = dir.join("child");
             std::fs::create_dir(&child).unwrap();
-            let (mine, closed, sddl) = judge(&child);
+            let (mine, closed, sddl) = look(&child);
             assert!(mine && !closed, "inherited: {sddl}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -550,7 +700,7 @@ mod acl {
             // covers the judgement then.
             match set(&dir, SecurityInformation::Owner, "O:BU") {
                 Ok(()) => {
-                    let (mine, _, sddl) = judge(&dir);
+                    let (mine, _, sddl) = look(&dir);
                     assert!(!mine, "{sddl}");
                 }
                 Err(error) => {
@@ -572,7 +722,7 @@ mod acl {
             )
             .unwrap();
             super::super::set_owner_only(&dir).unwrap();
-            let (mine, closed, sddl) = judge(&dir);
+            let (mine, closed, sddl) = look(&dir);
             assert!(mine && closed, "{sddl}");
             for grantee in ["SY", "BA"] {
                 assert!(sddl.contains(&format!("(A;OICI;FA;;;{grantee})")), "{sddl}");
@@ -582,7 +732,7 @@ mod acl {
             std::fs::create_dir(&child).unwrap();
             std::fs::write(child.join("file"), "x").unwrap();
             for made in [child.clone(), child.join("file")] {
-                let (mine, closed, sddl) = judge(&made);
+                let (mine, closed, sddl) = look(&made);
                 assert!(mine && closed, "{}: {sddl}", made.display());
             }
             std::fs::remove_dir_all(&dir).unwrap();
@@ -598,19 +748,14 @@ mod acl {
                 &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;WD)"),
             )
             .unwrap();
-            let before = judge(&top).2;
+            let before = look(&top).2;
             let leaf = top.join("a").join("b");
-            assert!(super::super::create_private_dir_all(&leaf).unwrap());
+            super::super::create_private_dir_all(&leaf).unwrap();
             for made in [top.join("a"), leaf.clone()] {
-                assert_eq!(
-                    super::super::not_private_dir(&made),
-                    None,
-                    "{}",
-                    made.display()
-                );
+                assert_eq!(check(&made, true), Ok(()), "{}", made.display());
             }
-            assert_eq!(judge(&top).2, before);
-            assert!(!super::super::create_private_dir_all(&leaf).unwrap());
+            assert_eq!(look(&top).2, before);
+            super::super::create_private_dir_all(&leaf).unwrap();
             std::fs::remove_dir_all(&top).unwrap();
         }
 
@@ -680,7 +825,7 @@ mod acl {
                 .output()
                 .unwrap();
             assert!(made.status.success(), "{made:?}");
-            let (mine, closed, sddl) = judge(&target);
+            let (mine, closed, sddl) = look(&target);
             assert!(mine && closed, "{sddl}");
             // As a caller that follows it sees it, too.
             let meta = std::fs::metadata(&link).unwrap();

@@ -93,13 +93,13 @@ pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
 /// Creates the dashboard's own directory, owner-only, and refuses one another user owns or
 /// others could write to: everything the dashboard writes lives there. On Windows one that was
 /// there already is refused before it is restricted when others could write to it, since they
-/// may have put files in it that restricting it would hide.
+/// may have put files in it that restricting it would hide; one this call made is restricted
+/// already.
 pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     #[cfg(windows)]
-    let made =
-        os::create_private_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    os::create_private_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     // The directory itself, not where a symlink planted in its place points.
     let metadata =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -109,13 +109,12 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
+    #[cfg(unix)]
     if !os::owned_by_me(path, &metadata) {
         return Err(format!("{} is not owned by this user", path.display()));
     }
     #[cfg(windows)]
-    if !made && os::others_may_write(path, &metadata) {
-        return Err(format!("{} is writable by other users", path.display()));
-    }
+    os::check(path, false).map_err(|refused| refused.message(path))?;
     os::set_owner_only(path)
         .map_err(|error| format!("{}: cannot make it owner-only: {error}", path.display()))?;
     let metadata =
@@ -339,18 +338,18 @@ mod windows_tests {
         let dir = TempDir::new();
         let made = dir.path().join("state/dashboard");
         prepare_private_dir(&made).unwrap();
-        assert_eq!(os::not_private_dir(&made), None);
+        assert_eq!(os::check(&made, true), Ok(()));
         let read = dir.path().join("read");
         std::fs::create_dir(&read).unwrap();
         open_to(&read, "(A;OICI;0x1200a9;;;WD)");
         prepare_private_dir(&read).unwrap();
-        assert_eq!(os::not_private_dir(&read), None);
+        assert_eq!(os::check(&read, true), Ok(()));
         let written = dir.path().join("written");
         std::fs::create_dir(&written).unwrap();
         open_to(&written, "(A;OICI;0x1301bf;;;WD)");
         let before = dacl(&written);
         let refused = prepare_private_dir(&written).unwrap_err();
-        assert!(refused.contains("writable by other users"), "{refused}");
+        assert!(refused.contains("lets S-1-1-0 write to it"), "{refused}");
         assert_eq!(dacl(&written), before);
     }
 
