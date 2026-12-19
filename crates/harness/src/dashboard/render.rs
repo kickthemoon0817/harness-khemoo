@@ -2390,7 +2390,12 @@ pub(super) fn account_state(account: &Value) -> String {
         "ready" => ("good", "ready"),
         _ => ("idle", "unknown"),
     };
-    lines([pill(level, word), e(&account["detail"])])
+    let detail = if account["detail"].is_null() {
+        String::new()
+    } else {
+        format!(r#"<span class="sub">{}</span>"#, e(&account["detail"]))
+    };
+    lines([pill(level, word), detail])
 }
 
 /// Each account folder, worst first: its state, its sign-in as last checked and when that ends,
@@ -2940,10 +2945,10 @@ mod tests {
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
             "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
             "<td>max_20x</td>",
-            "<span class=\"pill info\"><i></i>busy</span></span><span>max_20x</span>",
+            "<span class=\"pill info\"><i></i>busy</span></span><span><span class=\"sub\">max_20x</span></span>",
             "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
             "<span class=\"pill critical\"><i></i>signed out</span>",
-            "<span class=\"pill warning\"><i></i>limited</span></span><span>five_hour at 92 %</span>",
+            "<span class=\"pill warning\"><i></i>limited</span></span><span><span class=\"sub\">five_hour at 92 %</span></span>",
             "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
