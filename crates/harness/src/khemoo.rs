@@ -20,7 +20,7 @@ use crate::usage::{self, AgentUsage, Lookup};
 const ACCOUNTS_HELP: &str = "\
 An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
 CLAUDE_CONFIG_DIR, <root>/codex/codex-<name> as CODEX_HOME. The root is AGENT_ACCOUNTS_DIR, else
-$HOME/.khemoo/agents. agy keeps its one sign-in in the OS keychain, so it has one account,
+$HOME/.khemoo/agents; assigned empty, accounts are off and nothing is done. agy keeps its one sign-in in the OS keychain, so it has one account,
 agy@default, and no folder.
 
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
@@ -98,6 +98,14 @@ pub fn run() -> ExitCode {
     let origin = settings.origin();
     eprintln!("khemoo: {}", origin.describe());
     let Command::Accounts(args) = cli.command;
+    if settings.accounts_off() {
+        println!("accounts off: AGENT_ACCOUNTS_DIR is set empty");
+        return if args.command.is_none() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let result = match &args.command {
         None => list(&env, args.json),
         Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
@@ -142,13 +150,30 @@ impl Settings {
         }
     }
 
-    /// A setting's value, the accounts' root defaulting under the home folder.
+    /// A setting's value. The accounts' root defaults under the home folder only where neither
+    /// harness.env nor the environment assigns it: assigned empty, accounts are off.
     fn get(&self, key: &str) -> Option<String> {
         let value = match &self.config {
             Some(config) => config.get(key),
             None => (self.env)(key).filter(|value| !value.is_empty()),
         };
-        value.or_else(|| default_of(key, (self.env)("HOME").filter(|home| !home.is_empty())))
+        value.or_else(|| {
+            (!self.assigned(key))
+                .then(|| default_of(key, (self.env)("HOME").filter(|home| !home.is_empty())))
+                .flatten()
+        })
+    }
+
+    /// Whether harness.env or the environment assigns `key`, even empty.
+    fn assigned(&self, key: &str) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.file_raw(key).is_some())
+            || (self.env)(key).is_some()
+    }
+
+    fn accounts_off(&self) -> bool {
+        self.get("AGENT_ACCOUNTS_DIR").is_none() && self.assigned("AGENT_ACCOUNTS_DIR")
     }
 
     fn origin(&self) -> Origin {
@@ -579,6 +604,24 @@ mod tests {
             Some("/srv/agents"),
             "a key harness.env assigns wins, as for the ticks"
         );
+        assert!(!read.accounts_off() && !bare.accounts_off());
+        let file_off = settings_of(
+            &root.join("file-off"),
+            Some("AGENT_ACCOUNTS_DIR=\n"),
+            &[
+                ("HOME", "/home/dev-a"),
+                ("AGENT_ACCOUNTS_DIR", "/elsewhere"),
+            ],
+        );
+        let env_off = settings_of(
+            &root.join("env-off"),
+            None,
+            &[("HOME", "/home/dev-a"), ("AGENT_ACCOUNTS_DIR", "")],
+        );
+        for off in [&file_off, &env_off] {
+            assert!(off.accounts_off());
+            assert_eq!(off.get("AGENT_ACCOUNTS_DIR"), None);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

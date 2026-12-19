@@ -80,6 +80,12 @@ check "it lists agy@default, unknown" 'grep -q "^agy@default: sign-in unknown (a
 check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
 check "it names what settings it read" 'grep -qxF "khemoo: no harness.env read" <<<"$out"'
 
+k AGENT_ACCOUNTS_DIR= -- add claude work
+check "an empty AGENT_ACCOUNTS_DIR turns accounts off" \
+    '[ "$rc" -ne 0 ] && grep -qxF "accounts off: AGENT_ACCOUNTS_DIR is set empty" <<<"$out" && [ ! -e "$H/.khemoo" ]'
+k AGENT_ACCOUNTS_DIR= --
+check "and the list says so" '[ "$rc" -eq 0 ] && grep -qxF "accounts off: AGENT_ACCOUNTS_DIR is set empty" <<<"$out"'
+
 k -- add claude work
 check "add claude exits 0" '[ "$rc" -eq 0 ]'
 check "the root, claude/ and the folder are mode 700" \

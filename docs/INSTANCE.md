@@ -710,7 +710,8 @@ its folder.
 **khemoo.** `khemoo accounts` manages the folders from the owner's shell. It reads the settings
 above as the ticks do, harness.env's where it sets one (`HARNESS_INSTANCE_DIR` names it, else the
 checkout's `instance/`), else the environment's, and takes `$HOME/.khemoo/agents` for the root when
-`AGENT_ACCOUNTS_DIR` is unset; the harness keeps no default.
+neither assigns `AGENT_ACCOUNTS_DIR`; the harness keeps no default. Assigned empty, accounts are off,
+and khemoo says so and does nothing.
 
 | Command | What it does |
 |---|---|
