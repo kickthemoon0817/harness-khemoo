@@ -3630,10 +3630,75 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
 }
 
 #[test]
+fn the_collector_checks_each_sign_in_again_once_its_check_is_five_minutes_old() {
+    let harness = FixtureHarness::new();
+    let root = harness.home.join("agent-accounts");
+    std::fs::create_dir_all(root.join("claude/claude-work")).ok();
+    let asked = harness.home.join("asked");
+    let claude = harness.home.join("fake-claude");
+    crate::accounts::tests::write_executable(
+        &claude,
+        &format!(
+            "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR ${{ANTHROPIC_API_KEY:-unset}}\" >> '{}'\necho '{{\"loggedIn\": false}}'\n",
+            asked.display()
+        ),
+    );
+    let mut config = harness.config();
+    config.usage_settings = vec![
+        ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
+        ("AGENT_BIN_claude".to_owned(), claude.display().to_string()),
+    ];
+    let clock = Arc::new(Mutex::new(PINNED_EPOCH));
+    let reading = Arc::clone(&clock);
+    let collector = harness.collector_with(config, Box::new(move || *lock(&reading)));
+    let asks = || {
+        std::fs::read_to_string(&asked)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let _ = collector.snapshot();
+    assert_eq!(asks(), 0, "a page never asks a CLI");
+    collector.refresh_accounts_in_place();
+    assert_eq!(asks(), 1);
+    *lock(&clock) = PINNED_EPOCH + 299.0;
+    collector.refresh_accounts_in_place();
+    assert_eq!(asks(), 1, "a check under five minutes old holds");
+    *lock(&clock) = PINNED_EPOCH + 300.0;
+    collector.refresh_accounts_in_place();
+    assert_eq!(asks(), 2, "five minutes on, it is asked again");
+    assert_eq!(
+        std::fs::read_to_string(&asked)
+            .unwrap_or_default()
+            .lines()
+            .next(),
+        Some(format!("{} unset", root.join("claude/claude-work").display()).as_str()),
+        "asked with the account's folder and no credential variable"
+    );
+    let held = crate::accounts::tests::held(&harness.state);
+    *lock(&clock) = PINNED_EPOCH + 900.0;
+    collector.refresh_accounts_in_place();
+    assert_eq!(
+        asks(),
+        2,
+        "while a launcher holds the lock it is the one asking"
+    );
+    drop(held);
+    let snapshot = collector.snapshot();
+    assert_eq!(
+        snapshot["accounts"]["accounts"][0]["sign_in"]["state"],
+        "signed_out"
+    );
+    assert_eq!(snapshot["sources"]["accounts"]["interval_s"], 60.0);
+    assert_eq!(snapshot["sources"]["accounts"]["error"], Value::Null);
+}
+
+#[test]
 fn accounts_off_leave_the_snapshot_and_the_page_as_they_were() {
     let harness = FixtureHarness::new();
     let snapshot = harness.collector().snapshot();
     assert!(snapshot.get("accounts").is_none());
+    assert!(snapshot["sources"].get("accounts").is_none());
     let rendered = page(&snapshot);
     assert!(!rendered.contains("data-section=\"accounts\""));
     assert!(!rendered.contains("id=\"accounts-h\""));

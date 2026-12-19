@@ -801,8 +801,8 @@ answers only claude's `loggedIn`, `authMethod`, `loginExpiresAt` and plan (`plan
 `Logged in using ...` line: never the email, organization or key either prints. Each answer
 is kept, owner-only, in `$HARNESS_STATE/accounts/<agent>@<name>.json` and asked again once it is
 over 5 minutes old: by `harness usage refresh`, which the launcher and the runners run, for the
-accounts of the lists and, with `SUPERVISOR=1`, the supervisor's, and by `harness accounts` for
-every folder; a check dated ahead of this host's clock is asked again, and what the file holds is
+accounts of the lists and, with `SUPERVISOR=1`, the supervisor's, by `harness accounts` and
+`khemoo accounts` for every folder, and by the dashboard's background collector for every folder; a check dated ahead of this host's clock is asked again, and what the file holds is
 held to the fields a check keeps when it is read back. An answer it cannot read (a CLI that hangs
 past its timeout, or output of another shape) leaves a signed-out account signed out, and makes a
 signed-in one `unknown` with the reason `unreadable answer`, since it was not seen signed in. An account found signed out counts as cap 0, and the
@@ -1346,7 +1346,11 @@ harness.env as above (expanded as a path key is) and else from the environment. 
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
 `AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder with its sign-in as last
 checked, a warning when the sign-in ends in under 3 days and a critical mark once it has ended, its
-cap and its reading; the page never asks an agent's CLI itself.
+cap and its reading. The page never asks an agent's CLI; only the dashboard's background collector
+does, every 5 minutes: a thread that wakes each minute checks again, one at a time, each account
+whose kept check is 5 minutes old, as `harness accounts` does (cleared of every credential variable,
+under the accounts' lock and the 20 s timeout), and passes while a launcher holds the lock. So the
+page shows a sign-out or an end without waiting for a tick. Its age shows as the `accounts` source.
 
 The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick

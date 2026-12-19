@@ -1,9 +1,10 @@
 //! Gathers the dashboard's data on a cadence per source; [`super::snapshot`] assembles them.
 //!
 //! The publisher collects the resource status, the process table and local state files at the
-//! page refresh cadence. Local samples, SSH, GitHub, the queue count and fleet have refresh
-//! threads of their own. Each snapshot carries their last results and ages. The only files
-//! written are the dashboard's own, under `data_dir`.
+//! page refresh cadence. Local samples, SSH, GitHub, the queue count, fleet and, with accounts on,
+//! the accounts' sign-in checks have refresh threads of their own. Each snapshot carries their last
+//! results and ages. The only files written are the dashboard's own, under `data_dir`, and the
+//! sign-in checks it keeps in `<state>/accounts` as `harness accounts` does.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -203,6 +204,10 @@ pub struct Config {
     pub fleet_environment: Vec<(String, String)>,
     pub fleet_interval_s: f64,
     pub records_interval_s: f64,
+    /// How often the accounts' thread wakes. It asks a CLI only for a check older than
+    /// [`crate::accounts::STATUS_TTL_S`], so waking more often renews each check soon after it
+    /// expires, whichever process made it.
+    pub accounts_interval_s: f64,
     pub fleet_timeout_s: f64,
     pub net_command: Vec<String>,
     pub net_environment: Vec<(String, String)>,
@@ -269,6 +274,7 @@ impl Config {
             fleet_environment: Vec::new(),
             fleet_interval_s: 30.0,
             records_interval_s: 300.0,
+            accounts_interval_s: 60.0,
             fleet_timeout_s: 45.0,
             net_command: Vec::new(),
             net_environment: Vec::new(),
@@ -356,6 +362,7 @@ pub enum Source {
     Records,
     FleetLeases,
     FleetJobs,
+    Accounts,
     Activity,
     LocalHistory,
     GithubCache,
@@ -375,6 +382,7 @@ impl Source {
             Self::Records => "records",
             Self::FleetLeases => "fleet_leases",
             Self::FleetJobs => "fleet_jobs",
+            Self::Accounts => "accounts",
             Self::Activity => "activity",
             Self::LocalHistory => "local_history",
             Self::GithubCache => "github_cache",
@@ -451,6 +459,7 @@ pub struct Results {
     pub records: Option<Slot<fleet_proto::output::RecordsOutput>>,
     pub fleet_leases: Option<Slot<fleet_proto::output::LeasesOutput>>,
     pub fleet_jobs: Option<Slot<fleet_proto::output::JobsOutput>>,
+    pub accounts: Option<Slot<()>>,
     pub activity: Option<Slot<Activity>>,
     local_history: Option<Slot<()>>,
     github_cache: Option<Slot<()>>,
@@ -470,6 +479,7 @@ impl Results {
             Source::Records => fail_slot(&mut self.records, error, attempted_at),
             Source::FleetLeases => fail_slot(&mut self.fleet_leases, error, attempted_at),
             Source::FleetJobs => fail_slot(&mut self.fleet_jobs, error, attempted_at),
+            Source::Accounts => fail_slot(&mut self.accounts, error, attempted_at),
             Source::Activity => fail_slot(&mut self.activity, error, attempted_at),
             Source::LocalHistory => fail_slot(&mut self.local_history, error, attempted_at),
             Source::GithubCache => fail_slot(&mut self.github_cache, error, attempted_at),
@@ -489,6 +499,7 @@ impl Results {
             Source::Records => meta_of(self.records.as_ref()),
             Source::FleetLeases => meta_of(self.fleet_leases.as_ref()),
             Source::FleetJobs => meta_of(self.fleet_jobs.as_ref()),
+            Source::Accounts => meta_of(self.accounts.as_ref()),
             Source::Activity => meta_of(self.activity.as_ref()),
             Source::LocalHistory => meta_of(self.local_history.as_ref()),
             Source::GithubCache => meta_of(self.github_cache.as_ref()),
@@ -715,6 +726,13 @@ impl Collector {
                 Source::FleetJobs,
                 self.config.fleet_interval_s,
                 Self::refresh_fleet_jobs_in_place,
+            ));
+        }
+        if self.usage_setting("AGENT_ACCOUNTS_DIR").is_some() {
+            sources.push((
+                Source::Accounts,
+                self.config.accounts_interval_s,
+                Self::refresh_accounts_in_place,
             ));
         }
         let mut threads = lock(&self.threads);
@@ -1572,6 +1590,24 @@ impl Collector {
                     Some(Slot::fresh(document, started, Some(duration)));
             }
             Err(error) => self.store_failure(Source::FleetJobs, error, started),
+        }
+    }
+
+    /// Asks the agents' CLIs again, one at a time, for each account whose sign-in check is older
+    /// than [`crate::accounts::STATUS_TTL_S`], as `harness accounts` does: cleared of every
+    /// credential variable, under the accounts' lock and each probe's timeout. The page then shows
+    /// a sign-out or an end without waiting for a tick to check it; it reads only the kept checks.
+    pub fn refresh_accounts_in_place(&self) {
+        let started = self.now();
+        let lookup = |key: &str| self.usage_setting(key);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let now = started.max(0.0) as u64;
+        match crate::accounts::refresh_found(&lookup, &self.config.state_dir(), now) {
+            Ok(()) => {
+                let duration = self.now() - started;
+                lock(&self.results).accounts = Some(Slot::fresh((), started, Some(duration)));
+            }
+            Err(error) => self.store_failure(Source::Accounts, self.describe(&error), started),
         }
     }
 

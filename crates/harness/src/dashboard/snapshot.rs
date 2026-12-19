@@ -521,7 +521,7 @@ impl Collector {
     }
 
     /// Each account folder with its last sign-in check and its usage, never checked again here:
-    /// asking an agent's CLI is the launcher's and `harness accounts`'s to do.
+    /// the accounts' thread asks the agents' CLIs, so a page is never kept waiting on one.
     fn accounts_view(&self, now: f64) -> Value {
         let lookup = |key: &str| self.usage_setting(key);
         match crate::accounts::usages(&lookup) {
@@ -994,6 +994,9 @@ impl Collector {
         }
         if !config.fleet_jobs_command.is_empty() {
             intervals.push((Source::FleetJobs, config.fleet_interval_s));
+        }
+        if self.usage_setting("AGENT_ACCOUNTS_DIR").is_some() {
+            intervals.push((Source::Accounts, config.accounts_interval_s));
         }
         let results = lock(&self.results);
         let mut view = Map::new();
