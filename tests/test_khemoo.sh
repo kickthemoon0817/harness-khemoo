@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Exercises `khemoo accounts` in a scratch home: fake claude, codex and agy on PATH record the
+# arguments, the folder variable and the credential variables each ran with; claude's
+# `auth status --json` and codex's `login status` answer as the real CLIs do, signed in once their
+# sign-in has left `signed-in` in the folder, and the sign-in fails while $FAKE_REFUSE exists.
+# Every credential variable holds a sentinel no sign-in may see and no output may hold. The Trash is
+# the scratch home's: ~/.Trash on macOS, $XDG_DATA_HOME/Trash elsewhere.
+# The checks are strings check() evals, so their variables expand there.
+# shellcheck disable=SC2016
+set -u
+: "${HARNESS_BIN:?tests/run.sh sets it}" "${KHEMOO_BIN:?tests/run.sh sets it}"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+pass=0; fail=0
+check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $out"; fail=$((fail + 1)); fi; }
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+
+H=$T/home S=$T/seen
+A=$H/.khemoo/agents
+mkdir -p "$T/bin" "$S" "$H" "$T/harness-home"
+SENTINEL=sentinel-never-seen-0123456789
+# The variables a sign-in runs without, one of each agent's and the harness's own.
+CREDS=(ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY GEMINI_API_KEY GOOGLE_API_KEY
+    GOOGLE_APPLICATION_CREDENTIALS USAGE_CREDENTIALS_FILE)
+cat > "$T/bin/claude" <<'EOF'
+#!/bin/sh
+case "$*" in
+    "auth status --json")
+        if [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
+            echo '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2099-01-01T00:00:00.000Z", "email": "owner@example.com", "orgName": "Example Org"}'
+        else
+            echo '{"loggedIn": false, "authMethod": "none"}'
+        fi ;;
+    *)
+        echo "$* dir=$CLAUDE_CONFIG_DIR keys=${ANTHROPIC_API_KEY:-unset},${CLAUDE_CODE_OAUTH_TOKEN:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/claude"
+        [ -e "$FAKE_REFUSE" ] && exit 1
+        touch "$CLAUDE_CONFIG_DIR/signed-in" ;;
+esac
+EOF
+cat > "$T/bin/codex" <<'EOF'
+#!/bin/sh
+case "$*" in
+    "login status")
+        if [ -e "$CODEX_HOME/signed-in" ]; then echo "Logged in using ChatGPT" >&2; else echo "Not logged in" >&2; fi ;;
+    *)
+        echo "$* dir=$CODEX_HOME keys=${ANTHROPIC_API_KEY:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/codex"
+        [ -e "$FAKE_REFUSE" ] && exit 1
+        touch "$CODEX_HOME/signed-in" ;;
+esac
+EOF
+cat > "$T/bin/agy" <<'EOF'
+#!/bin/sh
+echo "args=$# keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}" >> "$FAKE_SEEN/agy"
+EOF
+chmod +x "$T/bin"/*
+
+OUT=$T/out out="" rc=0
+: > "$OUT"
+# k ARGS...: khemoo with only the scratch home, the fakes and the system on PATH, the default
+# account's folder variables and every credential variable set, and stdin from /dev/null; its
+# output lands in $out and is kept for the sentinel check.
+k() {
+    local creds=()
+    for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
+    out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
+        HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" \
+        CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" \
+        "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
+    rc=$?
+    printf '%s\n' "$out" >> "$OUT"
+}
+unset_keys() { printf 'unset%.0s,' "$@" | sed 's/,$//'; }
+
+k
+check "a list with no folder exits 0" '[ "$rc" -eq 0 ]'
+check "it names the default root" 'grep -qF "no claude or codex account under $A" <<<"$out"'
+check "it lists agy@default, unknown" 'grep -q "^agy@default: sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
+check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
+
+k add claude work
+check "add claude exits 0" '[ "$rc" -eq 0 ]'
+check "the root, claude/ and the folder are mode 700" \
+    '[ "$(mode_of "$A")" = 700 ] && [ "$(mode_of "$A/claude")" = 700 ] && [ "$(mode_of "$A/claude/claude-work")" = 700 ]'
+check "it notes the providers' terms" 'grep -q "allow several" <<<"$out" && grep -q "not to get around one workload.s rate" <<<"$out"'
+check "claude auth login ran on the folder, every credential unset" \
+    '[ "$(cat "$S/claude")" = "auth login dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
+check "it prints the sign-in found after" 'grep -qxF "claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z" <<<"$out"'
+check "the default account's folders were left alone" '[ ! -e "$H/.claude" ] && [ ! -e "$H/.codex" ]'
+
+k add codex work
+check "add codex exits 0" '[ "$rc" -eq 0 ]'
+check "codex login ran on the folder, every credential unset" \
+    '[ "$(cat "$S/codex")" = "login dir=$A/codex/codex-work keys=$(unset_keys 1 2 3 4)" ]'
+check "it prints codex's sign-in" 'grep -qxF "codex@work: signed in (chatgpt)" <<<"$out"'
+
+k add claude work
+check "an existing account is refused" '[ "$rc" -ne 0 ] && grep -q "claude@work already exists" <<<"$out"'
+check "and signs nothing in" '[ "$(wc -l < "$S/claude")" -eq 1 ]'
+k add agy default
+check "add agy is refused with the reason" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out" && [ ! -e "$A/agy" ]'
+k add claude a_b
+check "a bad name is refused" '[ "$rc" -ne 0 ] && grep -q "is not 1 to 32" <<<"$out" && [ ! -e "$A/claude/claude-a_b" ]'
+k add aider work
+check "a bad agent is refused" '[ "$rc" -ne 0 ] && [ ! -e "$A/aider" ]'
+
+touch "$T/refuse"
+k add claude home
+check "a failed sign-in exits non-zero" '[ "$rc" -ne 0 ]'
+check "it leaves the folder and names login" \
+    '[ -d "$A/claude/claude-home" ] && grep -qF "retry with khemoo accounts login claude@home" <<<"$out"'
+rm "$T/refuse"
+k login claude@home
+check "login signs the folder in" '[ "$rc" -eq 0 ] && grep -qxF "claude@home: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z" <<<"$out"'
+check "login ran claude auth login on it, every credential unset" \
+    '[ "$(tail -1 "$S/claude")" = "auth login dir=$A/claude/claude-home keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
+k login claude@absent
+check "login on a missing folder is refused" '[ "$rc" -ne 0 ] && grep -q "claude-absent" <<<"$out"'
+k login agy@default
+check "login agy@default starts agy, saying so" '[ "$rc" -eq 0 ] && grep -q "agy signs in inside its own session" <<<"$out"'
+check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = "args=0 keys=$(unset_keys 1 2 3 4)" ]'
+
+k
+check "the list exits 0" '[ "$rc" -eq 0 ]'
+check "it lists each account with its sign-in" \
+    '[ "$(cut -d";" -f1 <<<"$out")" = "claude@home: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
+claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
+codex@work: signed in (chatgpt)
+agy@default: sign-in unknown (agy keeps it in the OS keychain)" ]'
+k --json
+check "--json lists agent@account and state" \
+    '[ "$(jq -r ".accounts[] | \"\(.agent)@\(.account) \(.sign_in.state)\"" <<<"$out")" = "claude@home signed_in
+claude@work signed_in
+codex@work signed_in
+agy@default unknown" ]'
+check "--json carries each reading and cap" '[ "$(jq "[.accounts[] | has(\"reading\") and has(\"cap\")] | all" <<<"$out")" = true ]'
+
+k remove claude@work
+check "remove without --yes or a terminal is refused" '[ "$rc" -ne 0 ] && grep -q "needs --yes" <<<"$out" && [ -d "$A/claude/claude-work" ]'
+k remove agy@default --yes
+check "remove agy@default is refused" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out"'
+
+# A live tick on claude@work: this process's sleep, recorded as the runner records one.
+mkdir -p "$T/state/locks"
+sleep 300 & tick=$!
+printf '%s %s claude@work claude-opus-5-5 work\n' "$tick" "$("$HARNESS_BIN" identity "$tick")" > "$T/state/locks/slot1.tick"
+k remove claude@work --yes
+check "remove refuses an account a live tick runs on" '[ "$rc" -ne 0 ] && grep -qF "claude@work runs 1 live tick(s), pid $tick" <<<"$out" && [ -d "$A/claude/claude-work" ]'
+kill "$tick"; wait "$tick" 2>/dev/null
+
+k remove claude@work --yes
+check "remove --yes exits 0" '[ "$rc" -eq 0 ] && [ ! -e "$A/claude/claude-work" ]'
+if [ "$(uname -s)" = Darwin ]; then
+    check "the folder is in ~/.Trash, its sign-in with it" '[ -e "$H/.Trash/claude-work/signed-in" ]'
+else
+    check "the folder is in the Trash's files/, its sign-in with it" '[ -e "$T/xdg/Trash/files/claude-work/signed-in" ]'
+    check "its .trashinfo names where it was" 'grep -qxF "Path=$A/claude/claude-work" "$T/xdg/Trash/info/claude-work.trashinfo"'
+fi
+k add claude work
+k remove claude@work --yes
+if [ "$(uname -s)" = Darwin ]; then trashed=$H/.Trash; else trashed=$T/xdg/Trash/files; fi
+check "a second removal of one name takes a free one" '[ "$rc" -eq 0 ] && [ -d "$trashed/claude-work" ] && [ -d "$trashed/claude-work 2" ]'
+k
+check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'
+
+check "no output holds a credential, an email or an organization" '! grep -qE "$SENTINEL|owner@example.com|Example Org" "$OUT"'
+
+echo "pass=$pass fail=$fail"
+[ "$fail" -eq 0 ]
