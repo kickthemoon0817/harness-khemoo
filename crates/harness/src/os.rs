@@ -210,10 +210,10 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
 /// folder through it in that window.
 #[cfg(windows)]
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    let refuse = |dir: &Path, refused: Refused| {
+    let refuse = |dir: &Path, top: &Path, refused: Refused| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
-            not_made_under(dir, path, &refused),
+            not_made_under(dir, top, path, &refused),
         )
     };
     let mut missing = Vec::new();
@@ -222,7 +222,8 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
         match std::fs::symlink_metadata(at) {
             Ok(_) if missing.is_empty() => return Ok(()),
             Ok(_) => {
-                check(at, false).map_err(|refused| refuse(at, refused))?;
+                let top = missing.last().copied().unwrap_or(path);
+                check(at, false).map_err(|refused| refuse(at, top, refused))?;
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -235,12 +236,14 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    for dir in missing.into_iter().rev() {
+    let order: Vec<&Path> = missing.into_iter().rev().collect();
+    for (i, &dir) in order.iter().enumerate() {
         match std::fs::create_dir(dir) {
             Ok(()) => set_owner_only(dir)?,
             // Another process made it meanwhile: there already, as far as this call goes.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                check(dir, false).map_err(|refused| refuse(dir, refused))?;
+                let top = order.get(i + 1).copied().unwrap_or(dir);
+                check(dir, false).map_err(|refused| refuse(dir, top, refused))?;
             }
             Err(error) => return Err(error),
         }
@@ -248,19 +251,23 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Why nothing of `path` is made under `dir`, a folder the harness did not make, such as `C:\`:
-/// naming no command that would change `dir`, whose entries other programs rely on, only where
-/// else `path` may go or how to make it by hand.
+/// Why nothing of `path` is made under `dir`, a folder the harness did not make, such as `C:\`.
+/// It names no command that would change `dir`, whose entries other programs rely on. Its fix is
+/// `top`, the first folder `path` needs inside `dir`, made by hand and restricted so that all
+/// below it inherits that, for the harness to make the rest privately inside: restricting only
+/// `path` would leave the folders between open to another user, who could rename one and put a
+/// folder of their own in its place.
 #[cfg(windows)]
-fn not_made_under(dir: &Path, path: &Path, refused: &Refused) -> String {
-    let path = path.display();
+fn not_made_under(dir: &Path, top: &Path, path: &Path, refused: &Refused) -> String {
+    let top = top.display();
     format!(
-        "{} {}, so {path} is not made under it: choose a folder under %USERPROFILE% instead, or \
-make {path} by hand and give it only this user, SYSTEM and the Administrators with icacls \
-\"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)(CI)F\" \
-\"Administrators:(OI)(CI)F\"",
+        "{} {}, so {} is not made under it: choose a folder under %USERPROFILE% instead, or make \
+{top} by hand, give it and all below it only this user, SYSTEM and the Administrators with icacls \
+\"{top}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)(CI)F\" \
+\"Administrators:(OI)(CI)F\", and run this again to make the rest inside it",
         dir.display(),
-        refused.reason()
+        refused.reason(),
+        path.display()
     )
 }
 
@@ -666,13 +673,23 @@ it on an NTFS volume"
             ] {
                 let message = super::super::not_made_under(
                     Path::new(r"C:\"),
+                    Path::new(r"C:\agents"),
                     Path::new(r"C:\agents\state"),
                     &refused,
                 );
-                for command in [r#"icacls "C:\""#, "takeown", "/remove"] {
+                for command in [
+                    r#"icacls "C:\""#,
+                    r#"icacls "C:\agents\state""#,
+                    "takeown",
+                    "/remove",
+                ] {
                     assert!(!message.contains(command), "{message}");
                 }
-                assert!(message.contains(r#"icacls "C:\agents\state""#), "{message}");
+                assert!(
+                    message.contains(r#"icacls "C:\agents" /inheritance:r"#),
+                    "{message}"
+                );
+                assert!(message.contains("(OI)(CI)F"), "{message}");
                 assert!(message.contains("%USERPROFILE%"), "{message}");
             }
         }
@@ -861,9 +878,16 @@ it on an NTFS volume"
                 .to_string();
             assert!(refused.contains("lets S-1-1-0 write to it"), "{refused}");
             assert!(!top.join("a").exists());
-            // No command it names acts on the folder it refused, which is not the harness's.
-            let top_text = top.display().to_string();
-            assert!(!refused.contains(&format!("\"{top_text}\"")), "{refused}");
+            // Its command acts on the first folder it would make, not on the folder it refused,
+            // which is not the harness's, nor on the last, which would leave the first open.
+            for (dir, named) in [
+                (top.clone(), false),
+                (top.join("a"), true),
+                (top.join("a").join("b"), false),
+            ] {
+                let quoted = format!("icacls \"{}\"", dir.display());
+                assert_eq!(refused.contains(&quoted), named, "{quoted}: {refused}");
+            }
             assert!(
                 !refused.contains("takeown") && !refused.contains("/remove"),
                 "{refused}"
