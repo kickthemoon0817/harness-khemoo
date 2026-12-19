@@ -284,7 +284,7 @@ fn private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
         if !crate::os::owned_by_me(path, meta) {
             return Err(format!("{} is another user's", path.display()));
         }
-        if crate::os::others_may_write(path, meta) {
+        if crate::os::others_may_write(meta) {
             return Err(format!(
                 "{0} is writable by its group or every user: chmod go-w {0}",
                 path.display()

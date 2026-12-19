@@ -378,7 +378,7 @@ fn trusted(path: &Path, meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.is_file()
         && (meta.uid() == 0 || crate::os::owned_by_me(path, meta))
-        && !crate::os::others_may_write(path, meta)
+        && !crate::os::others_may_write(meta)
 }
 
 /// Windows' ACLs are not read here, so no gh is trusted with the token there.

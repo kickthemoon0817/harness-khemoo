@@ -41,20 +41,12 @@ pub fn file_owned_by_me(file: &File) -> bool {
     }
 }
 
-/// Whether anyone but its owner may write to `path`, read as for [`owned_by_me`]: its group or
-/// every user on Unix; on Windows anyone but this user, SYSTEM and the Administrators ([`acl`]).
-pub fn others_may_write(path: &Path, meta: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = path;
-        meta.mode() & 0o022 != 0
-    }
-    #[cfg(windows)]
-    {
-        let _ = meta;
-        !acl::closed_to_others(path)
-    }
+/// Whether its group or every user may write to it. Windows asks [`check`] instead, which reads
+/// the owner and DACL together and says why.
+#[cfg(unix)]
+pub fn others_may_write(meta: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.mode() & 0o022 != 0
 }
 
 #[cfg(windows)]
@@ -403,13 +395,6 @@ icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)
             .is_ok()
     }
 
-    pub(super) fn closed_to_others(path: &Path) -> bool {
-        open(path)
-            .and_then(|file| descriptor(&file))
-            .and_then(|sd| guarded(|| dacl(&sd, me_or_refused()?, false)))
-            .is_ok()
-    }
-
     /// The wrappers panic on what they cannot decode, such as an entry of a type they do not
     /// know, which refuses too; catching it needs every profile to keep `panic = "unwind"`.
     fn guarded(
@@ -710,7 +695,10 @@ it on an NTFS volume"
             );
             (
                 super::super::owned_by_me(path, &meta),
-                !super::super::others_may_write(path, &meta),
+                open(path)
+                    .and_then(|file| descriptor(&file))
+                    .and_then(|sd| guarded(|| dacl(&sd, me().unwrap(), false)))
+                    .is_ok(),
                 sddl,
             )
         }
@@ -912,7 +900,7 @@ it on an NTFS volume"
             let meta = std::fs::metadata(&link).unwrap();
             assert!(meta.is_dir());
             assert!(!super::super::owned_by_me(&link, &meta));
-            assert!(super::super::others_may_write(&link, &meta));
+            assert!(check(&link, false).is_err());
             assert!(super::super::set_owner_only(&link).is_err());
             std::fs::remove_dir(&link).unwrap();
             std::fs::remove_dir_all(&dir).unwrap();

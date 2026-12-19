@@ -91,13 +91,27 @@ pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
 }
 
 /// Creates the dashboard's own directory, owner-only, and refuses one another user owns or
-/// others could write to: everything the dashboard writes lives there. On Windows one that was
-/// there already is refused before it is restricted when others could write to it, since they
-/// may have put files in it that restricting it would hide; one this call made is restricted
-/// already.
+/// others could write to: everything the dashboard writes lives there. One that was there already
+/// is refused before it is narrowed when others could write to it, since they may have put files
+/// in it that narrowing would hide; one others could only read is narrowed.
 pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
-    std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let made = {
+        use std::os::unix::fs::DirBuilderExt;
+        let fail = |error: io::Error| format!("{}: {error}", path.display());
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(fail)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(fail(error)),
+        }
+    };
+    // A folder this makes is restricted already.
     #[cfg(windows)]
     os::create_private_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     // The directory itself, not where a symlink planted in its place points.
@@ -110,19 +124,22 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
         ));
     }
     #[cfg(unix)]
-    if !os::owned_by_me(path, &metadata) {
-        return Err(format!("{} is not owned by this user", path.display()));
+    {
+        if !os::owned_by_me(path, &metadata) {
+            return Err(format!("{} is not owned by this user", path.display()));
+        }
+        if !made && os::others_may_write(&metadata) {
+            return Err(format!(
+                "{0} is writable by other users, who may have put files in it: look through it \
+and chmod go-w {0}, or remove it",
+                path.display()
+            ));
+        }
     }
     #[cfg(windows)]
     os::check(path, false).map_err(|refused| refused.message(path))?;
     os::set_owner_only(path)
-        .map_err(|error| format!("{}: cannot make it owner-only: {error}", path.display()))?;
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if os::others_may_write(path, &metadata) {
-        return Err(format!("{} is writable by other users", path.display()));
-    }
-    Ok(())
+        .map_err(|error| format!("{}: cannot make it owner-only: {error}", path.display()))
 }
 
 /// Writes a file only its owner can read, never through a symlink planted at its path.
@@ -194,8 +211,9 @@ mod tests {
     fn the_dashboards_files_are_created_owner_only() {
         let directory = TempDir::new();
         let data = directory.path().join("data");
-        std::fs::create_dir_all(&data).ok();
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).ok();
+        prepare_private_dir(&data.join("made")).expect("a new directory");
+        assert_eq!(mode(&data.join("made")), 0o700);
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).ok();
         prepare_private_dir(&data).expect("an owned directory");
         assert_eq!(mode(&data), 0o700);
         let history = data.join("local_history.tsv");
@@ -204,6 +222,19 @@ mod tests {
         let cache = data.join("github_cache.json");
         write_replacing(&cache, "{}").expect("writes");
         assert_eq!(mode(&cache), 0o600);
+    }
+
+    #[test]
+    fn a_directory_others_may_write_to_is_refused_and_left() {
+        let directory = TempDir::new();
+        for open in [0o777, 0o775, 0o757] {
+            let data = directory.path().join(format!("data-{open:o}"));
+            std::fs::create_dir(&data).unwrap();
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(open)).unwrap();
+            let refused = prepare_private_dir(&data).unwrap_err();
+            assert!(refused.contains("chmod go-w"), "{refused}");
+            assert_eq!(mode(&data), open);
+        }
     }
 
     #[test]
