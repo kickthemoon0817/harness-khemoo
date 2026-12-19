@@ -1,4 +1,4 @@
-//! The harness's own tools, one module per `harness` subcommand.
+//! The harness's own tools, one module per `harness` subcommand, and `khemoo`, the owner's.
 
 pub mod accounts;
 mod answer;
@@ -12,6 +12,7 @@ mod gh;
 pub mod health;
 mod home;
 pub mod host;
+pub mod khemoo;
 // The hub's library they lease and queue jobs through is a dependency on Unix only: its lease
 // holder is, and the harness's ticks run on Unix.
 #[cfg(unix)]

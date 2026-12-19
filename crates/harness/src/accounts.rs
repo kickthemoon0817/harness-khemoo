@@ -596,6 +596,40 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
     }
 }
 
+/// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
+/// checked again first when there is a state directory to keep the answer in.
+pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
+    if let Some(state) = usage::state_dir(env) {
+        let accounts: Vec<Account> = found(env)?
+            .iter()
+            .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
+            .collect();
+        if let Some(lock) = lock(&state) {
+            refresh(&lock, env, &state, &accounts, now, false);
+        }
+    }
+    usages(env)
+}
+
+/// An account as one line of text: its sign-in, its cap, and its reading where it has one.
+pub fn line(usage: &AgentUsage, now: u64) -> String {
+    let reading = match &usage.reading {
+        usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
+        usage::Freshness::Stale => ", the reading is stale".to_owned(),
+        _ => String::new(),
+    };
+    let mut windows = String::new();
+    for window in &usage.windows {
+        let _ = write!(windows, " {}={}%", window.name, window.used_pct);
+    }
+    format!(
+        "{}: {}; cap {}{reading}{windows}",
+        usage.key(),
+        describe(usage.sign_in.as_ref(), now),
+        usage.cap
+    )
+}
+
 fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
     if env("AGENT_ACCOUNTS_DIR").is_none() {
         if json {
@@ -606,16 +640,7 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let now = now_s();
-    if let Some(state) = usage::state_dir(env) {
-        let accounts: Vec<Account> = found(env)?
-            .iter()
-            .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
-            .collect();
-        if let Some(lock) = lock(&state) {
-            refresh(&lock, env, &state, &accounts, now, false);
-        }
-    }
-    let usages = usages(env)?;
+    let usages = listed(env, now)?;
     if json {
         println!(
             "{}",
@@ -631,21 +656,7 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         );
     }
     for usage in &usages {
-        let reading = match &usage.reading {
-            usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
-            usage::Freshness::Stale => ", the reading is stale".to_owned(),
-            _ => String::new(),
-        };
-        let mut windows = String::new();
-        for window in &usage.windows {
-            let _ = write!(windows, " {}={}%", window.name, window.used_pct);
-        }
-        println!(
-            "{}: {}; cap {}{reading}{windows}",
-            usage.key(),
-            describe(usage.sign_in.as_ref(), now),
-            usage.cap
-        );
+        println!("{}", line(usage, now));
     }
     Ok(ExitCode::SUCCESS)
 }
