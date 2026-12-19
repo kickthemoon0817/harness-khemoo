@@ -54,7 +54,8 @@ pub fn executable(meta: &Metadata) -> bool {
     }
 }
 
-/// Opens owner-only (0600 on Unix) when it creates the file, and never through a symlink.
+/// Opens owner-only when it creates the file, and never through a symlink: 0600 on Unix; on
+/// Windows the file takes its folder's inherited DACL, which [`set_owner_only`] makes this user's.
 pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
     flags(options.mode_private(), Flags::NoFollow)
 }
@@ -95,10 +96,19 @@ fn flags(options: &mut OpenOptions, flags: Flags) -> &mut OpenOptions {
         };
         options.custom_flags(bits.bits().cast_signed())
     }
-    #[cfg(not(unix))]
+    // A symlink or junction at the path is opened as itself, never followed: a junction, being a
+    // directory, then fails to open as a file, and a file symlink is opened as the link, not its
+    // target. No open blocks here: a named pipe lives only under \\.\pipe\, and its open fails at
+    // once when no instance is free.
+    #[cfg(windows)]
     {
-        let _ = flags;
-        options
+        use std::os::windows::fs::OpenOptionsExt;
+        match flags {
+            Flags::NoFollow | Flags::NoFollowNonBlock => {
+                options.custom_flags(acl::FILE_FLAG_OPEN_REPARSE_POINT)
+            }
+            Flags::NonBlock => options,
+        }
     }
 }
 
@@ -167,7 +177,7 @@ mod acl {
     use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 
     /// Opens a symlink or junction itself instead of what it points to.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// Needed to open a directory at all.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const READ_CONTROL: u32 = 0x0002_0000;
@@ -458,6 +468,53 @@ mod acl {
                 let (mine, closed, sddl) = judge(&made);
                 assert!(mine && closed, "{}: {sddl}", made.display());
             }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_no_follow_open_never_reaches_a_links_target() {
+            use super::super::{no_follow_nonblocking, private};
+            let dir = temp("open");
+            let target = dir.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let junction = dir.join("junction");
+            let made = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let create = || private(OpenOptions::new().write(true).create(true)).open(&junction);
+            assert!(create().is_err());
+            assert!(
+                no_follow_nonblocking(OpenOptions::new().read(true))
+                    .open(&junction)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+            let file = dir.join("file");
+            std::fs::write(&file, "keep").unwrap();
+            let link = dir.join("link");
+            // A file symlink takes developer mode or a privilege; without it, a junction is all
+            // a test can plant.
+            match std::os::windows::fs::symlink_file(&file, &link) {
+                Ok(()) => {
+                    if let Ok(opened) =
+                        private(OpenOptions::new().write(true).truncate(true)).open(&link)
+                    {
+                        assert!(opened.metadata().unwrap().file_type().is_symlink());
+                    }
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+                }
+                Err(error) => eprintln!("skipped the file symlink: {error}"),
+            }
+            assert!(
+                private(OpenOptions::new().write(true).create(true))
+                    .open(dir.join("plain"))
+                    .is_ok()
+            );
+            std::fs::remove_dir(&junction).unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
