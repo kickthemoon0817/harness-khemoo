@@ -285,14 +285,15 @@ check "a claude account without its own fetch runs the built-in one, never claud
 check "the built-in fetch sends the folder's token on curl's stdin only, never another" \
     'grep -qxF "header = \"Authorization: Bearer sk-ant-oat01-bare-sentinel\"" "$H/seen/curl.stdin" && ! grep -q sentinel "$H/seen/curl.args" && ! grep -q "mcp-sentinel\|ort01" "$H/seen/curl.stdin"' \
     "$(cat "$H/seen/curl.args" 2>/dev/null)"
-mode=$(stat -c %a "$B/usage-cache.json" 2>/dev/null || stat -f %Lp "$B/usage-cache.json")
-check "its cache holds the windows, owner-only, and no token" \
-    'jq -e ".data == {fiveHourPercent: 12.5, fiveHourResetsAt: \"2099-01-01T00:00:00Z\", weeklyPercent: 30}" "$B/usage-cache.json" >/dev/null && [ "$mode" = 600 ] && ! grep -q sentinel "$B/usage-cache.json"' \
-    "$(cat "$B/usage-cache.json" 2>/dev/null) mode=$mode"
+R="$S/usage/claude@bare.json"
+mode=$(stat -c %a "$R" 2>/dev/null || stat -f %Lp "$R")
+check "its reading, under the state directory, holds the windows, owner-only, and no token" \
+    'jq -ce "[.windows[] | [.name, .used_pct, .window_minutes, .resets_at]] == [[\"five_hour\", 12.5, 300, \"2099-01-01T00:00:00Z\"], [\"weekly\", 30, 10080, null]]" "$R" >/dev/null && [ "$mode" = 600 ] && ! grep -q sentinel "$R" && [ ! -e "$B/usage-cache.json" ]' \
+    "$(cat "$R" 2>/dev/null) mode=$mode"
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
 check "harness accounts shows its reading" \
     'grep -Eq "^claude@bare: signed in \(claude.ai\), ends .*; cap [0-9]+ five_hour=12.5% weekly=30%$" <<<"$out"' "$out"
-rm -f "$B/.credentials.json" "$B/usage-cache.json"
+rm -f "$B/.credentials.json" "$R"
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
 check "with no sign-in to read it allows nothing, and says why" \
     'grep -qF "claude@bare: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z; cap 0, no reading (the usage fetch failed: no Claude Code sign-in in " <<<"$out" && ! grep -q sentinel <<<"$out"' "$out"

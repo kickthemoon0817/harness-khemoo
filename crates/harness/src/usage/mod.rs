@@ -91,8 +91,8 @@ enum Sub {
     /// or older than its refresh age. Nothing else refreshes a reading but `check`.
     Refresh,
     /// Run the built-in usage fetch of a Claude Code account now, whatever its reading's age: read
-    /// the folder's sign-in, ask Anthropic's usage API and write the account's cache. Exits 1 with
-    /// the reason when it fails.
+    /// the folder's sign-in, ask Anthropic's usage API and write the account's reading under the
+    /// state directory. Exits 1 with the reason when it fails.
     Fetch {
         /// The account, `claude@<name>`.
         account: String,
@@ -125,6 +125,7 @@ pub fn run(args: &Args) -> ExitCode {
                 key.starts_with("USAGE_")
                     || key.starts_with("AGENT_BIN_")
                     || key == "AGENT_ACCOUNTS_DIR"
+                    || key == "HARNESS_STATE"
             }) {
                 Ok(config) => config,
                 Err(message) => {
@@ -433,10 +434,11 @@ impl AgentSource {
     /// An account's: `USAGE_SOURCE_<agent>_<account>` and `USAGE_FETCH_<agent>_<account>`, a `-` of
     /// the name read as `_`, and never the agent's own keys: two seats reading one file would count
     /// one account's usage twice, and the agent's fetch reads the default account's login. Without
-    /// its own source claude reads `<folder>/usage-cache.json` and codex `<folder>/sessions`. A
-    /// Claude cache with no fetch of its own is written by the built-in fetch, which reads this
-    /// folder's sign-in; where that cannot read it, the cache is refused, since nothing of this
-    /// account's would write it.
+    /// its own source codex reads `<folder>/sessions`, and claude `<folder>/usage-cache.json` when
+    /// its own fetch writes it, else the built-in fetch's reading under the state directory
+    /// ([`claude::reading_path`]): neither a tick, which runs with the folder, nor anything else
+    /// that writes there can then feed the gate. A Claude cache that names its own path but no
+    /// fetch of its own is refused, since nothing of this account's would write it.
     pub fn for_account(env: Lookup, account: Account) -> Result<Self, String> {
         let agent = account.agent.clone();
         let own = format!("{agent}_{}", crate::accounts::key_name(&account.name));
@@ -444,26 +446,43 @@ impl AgentSource {
         let own_key = format!("USAGE_SOURCE_{own}");
         let fetch_key = format!("USAGE_FETCH_{own}");
         let mut refusal = None;
+        let mut fetch = env(&fetch_key).map(|path| Fetch::Command(PathBuf::from(path)));
         let source = match env(&own_key) {
             Some(text) => Source::parse(&text, || Some(sessions.clone()))
                 .map_err(|message| format!("{own_key}: {message}"))?,
-            None if agent == "claude" => Source::ClaudeCache(account.dir.join("usage-cache.json")),
+            None if agent == "claude" && fetch.is_some() => {
+                Source::ClaudeCache(account.dir.join("usage-cache.json"))
+            }
+            None if agent == "claude" => {
+                match (state_dir(env), claude::stores(env, &account.dir)) {
+                    (Some(state), Ok(_)) => {
+                        fetch = Some(Fetch::Claude);
+                        Source::Json(claude::reading_path(&state, &account))
+                    }
+                    (None, _) => {
+                        refusal = Some(format!(
+                            "no usage fetch for this account: no state directory to keep the built-in fetch's reading in; set HARNESS_STATE or {fetch_key}"
+                        ));
+                        Source::Unset
+                    }
+                    (_, Err(why)) => {
+                        refusal = Some(format!(
+                            "no usage fetch for this account: {why}; set {fetch_key}"
+                        ));
+                        Source::Unset
+                    }
+                }
+            }
             None => Source::CodexSessions(sessions.clone()),
         };
-        let mut fetch = env(&fetch_key).map(|path| Fetch::Command(PathBuf::from(path)));
         if matches!(
             source,
             Source::ClaudeCache(_) | Source::ClaudeCacheWeekly(_)
         ) && fetch.is_none()
         {
-            match claude::stores(env, &account.dir) {
-                Ok(_) => fetch = Some(Fetch::Claude),
-                Err(why) => {
-                    refusal = Some(format!(
-                        "no usage fetch for this account: {why}; set {fetch_key}"
-                    ));
-                }
-            }
+            refusal = Some(format!(
+                "no usage fetch for this account: the built-in fetch writes only its own reading; set {fetch_key}"
+            ));
         }
         Ok(Self {
             agent,
@@ -725,13 +744,11 @@ fn read_refreshed(
     }
 }
 
-/// The built-in fetch of the account `source` is on, writing its Claude cache.
+/// The built-in fetch of the account `source` is on, writing its reading.
 fn fetch_claude(env: Lookup, source: &AgentSource) -> Result<(), String> {
     match (&source.account, &source.source) {
-        (Some(account), Source::ClaudeCache(cache) | Source::ClaudeCacheWeekly(cache)) => {
-            claude::fetch(env, account, cache)
-        }
-        _ => Err("the built-in fetch writes only a Claude account's Claude cache".to_owned()),
+        (Some(account), Source::Json(reading)) => claude::fetch(env, account, reading),
+        _ => Err("the built-in fetch writes only a Claude account's own reading".to_owned()),
     }
 }
 
@@ -1938,6 +1955,7 @@ mod tests {
         let codex = account_dir(&root, "codex", "client-2");
         let env = env_of(&[
             ("HOME", "/home/dev-a"),
+            ("HARNESS_STATE", "/state"),
             ("USAGE_CACHE", "/default-cache.json"),
             ("USAGE_FETCH", "/f.sh"),
             ("CODEX_HOME", "/default-codex"),
@@ -1945,7 +1963,28 @@ mod tests {
         let of = |account: &Account| AgentSource::for_account(&env, account.clone()).unwrap();
         assert_eq!(
             of(&claude).source,
-            Source::ClaudeCache(claude.dir.join("usage-cache.json"))
+            Source::Json("/state/usage/claude@work.json".into()),
+            "the built-in fetch's reading is the state directory's, not the folder a tick writes in"
+        );
+        let own_fetch = env_of(&[("USAGE_FETCH_claude_work", "/w.sh")]);
+        assert_eq!(
+            AgentSource::for_account(&own_fetch, claude.clone())
+                .unwrap()
+                .source,
+            Source::ClaudeCache(claude.dir.join("usage-cache.json")),
+            "an account's own fetch writes the folder's cache"
+        );
+        let stateless = env_of(&[]);
+        let source = AgentSource::for_account(&stateless, claude.clone()).unwrap();
+        assert_eq!(
+            (source.source, source.fetch, source.refusal.as_deref()),
+            (
+                Source::Unset,
+                None,
+                Some(
+                    "no usage fetch for this account: no state directory to keep the built-in fetch's reading in; set HARNESS_STATE or USAGE_FETCH_claude_work"
+                )
+            )
         );
         assert_eq!(
             (of(&claude).fetch, of(&claude).refusal),
@@ -1995,9 +2034,14 @@ mod tests {
             Source::ClaudeCacheWeekly("/w/usage-cache.json".into())
         );
         assert_eq!(
-            (source.fetch, source.refusal),
-            (Some(Fetch::Claude), None),
-            "the built-in fetch writes a weekly-only cache as any Claude cache"
+            (source.fetch, source.refusal.as_deref()),
+            (
+                None,
+                Some(
+                    "no usage fetch for this account: the built-in fetch writes only its own reading; set USAGE_FETCH_claude_work"
+                )
+            ),
+            "the built-in fetch never writes a path another seat could read"
         );
         let bad = env_of(&[("USAGE_SOURCE_claude_work", "s3://x")]);
         assert!(
@@ -2015,7 +2059,11 @@ mod tests {
         let claude = account_dir(&root, "claude", "work");
         let codex = account_dir(&root, "codex", "home");
         let env = env_of(&[]);
-        let source = AgentSource::for_account(&env, claude.clone()).unwrap();
+        let source = AgentSource::for_account(
+            &env_of(&[("USAGE_FETCH_claude_work", "/w.sh")]),
+            claude.clone(),
+        )
+        .unwrap();
         let cache = claude.dir.join("usage-cache.json").display().to_string();
         let dir = claude.dir.display().to_string();
         assert_eq!(
@@ -2178,11 +2226,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("usage-no-fetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("accounts");
-        let work = account_dir(&root, "claude", "work");
+        account_dir(&root, "claude", "work");
+        let reading = dir.join("state/usage/claude@work.json");
+        std::fs::create_dir_all(reading.parent().unwrap()).unwrap();
         std::fs::write(
-            work.dir.join("usage-cache.json"),
+            &reading,
             format!(
-                r#"{{"timestamp": {}, "data": {{"fiveHourPercent": 10, "weeklyPercent": 10}}}}"#,
+                r#"{{"timestamp": {}, "windows": [{{"name": "weekly", "used_pct": 10, "window_minutes": 10080}}]}}"#,
                 now_ms()
             ),
         )
@@ -2198,9 +2248,9 @@ mod tests {
         assert_eq!(
             (usage.cap, usage.reading),
             (8, Freshness::Fresh),
-            "the cache the built-in fetch writes is read"
+            "the reading the built-in fetch writes is read"
         );
-        std::fs::remove_file(work.dir.join("usage-cache.json")).unwrap();
+        std::fs::remove_file(&reading).unwrap();
         let usage = agent_usage(&env, &settings(&[]), "claude", Some("work"), true).unwrap();
         let Freshness::Unreadable(why) = usage.reading else {
             panic!("{:?}", usage.reading)

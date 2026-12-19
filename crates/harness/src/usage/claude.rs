@@ -1,6 +1,8 @@
 //! The built-in usage fetch of a Claude Code account: reads the access token of the account's own
-//! sign-in, asks Anthropic's usage API with it, and writes the answer to the account's cache in the
-//! `claude-cache` shape.
+//! sign-in, asks Anthropic's usage API with it, and writes the answer as a `json:` reading under the
+//! state directory, `<state>/usage/claude@<name>.json`. The account's folder is the one its ticks
+//! run with, and anything there (a tick, a status line, a hook) could write a file the gate reads;
+//! the state directory is the harness's own.
 //!
 //! It never renews a token itself. Claude Code's refresh tokens rotate: a renewal whose answer is
 //! not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
@@ -8,8 +10,8 @@
 //! Claude Code saves the renewal to its own store; the fetch then reads the store again.
 //!
 //! The token stays in memory: it reaches curl on its stdin, never in an argument, and no error,
-//! log or file holds it, nor the email or organization the store may hold beside it. The cache holds
-//! only the percentages and reset times.
+//! log or file holds it, nor the email or organization the store may hold beside it. The reading
+//! holds only the percentages and reset times.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -153,7 +155,12 @@ impl SignIn {
     }
 }
 
-/// Runs the built-in fetch for `account`, writing `cache`. The renewal, when the token has expired,
+/// Where the built-in fetch keeps `account`'s reading.
+pub fn reading_path(state: &Path, account: &Account) -> PathBuf {
+    state.join("usage").join(format!("{}.json", account.key()))
+}
+
+/// Runs the built-in fetch for `account`, writing `cache`, its [`reading_path`]. The renewal, when the token has expired,
 /// is the account's sign-in check, which runs `claude auth status` on the folder.
 pub fn fetch(env: Lookup, account: &Account, cache: &Path) -> Result<(), String> {
     let renew = || {
@@ -191,7 +198,7 @@ fn fetch_with(
         }
     }
     let answer = ask_usage(tools, &sign_in.token)?;
-    let document = cache_document(&answer, super::now_ms())?;
+    let document = reading_document(&answer, super::now_ms())?;
     files::write_replacing(cache, &document)
         .map_err(|error| format!("{}: {error}", cache.display()))
 }
@@ -200,6 +207,9 @@ fn fetch_with(
 /// tried for a moment first: a process forked elsewhere in this one holds a copy of the lock until
 /// it execs.
 fn single_flight(cache: &Path) -> Result<Option<File>, String> {
+    if let Some(dir) = cache.parent() {
+        files::prepare_private_dir(dir)?;
+    }
     let mut path = cache.as_os_str().to_owned();
     path.push(".lock");
     let path = PathBuf::from(path);
@@ -342,10 +352,12 @@ fn ask_usage(tools: &Tools, token: &Token) -> Result<Value, String> {
     serde_json::from_str(body).map_err(|_| "the usage API's answer is not JSON".to_owned())
 }
 
-/// The usage API's answer in the `claude-cache` shape. A plan without a five-hour limit has no
-/// `five_hour` window and reads 0 there, as the usual fetch writes it; every plan has a weekly one,
-/// so an answer without it is refused rather than read as unused.
-fn cache_document(answer: &Value, now_ms: u64) -> Result<String, String> {
+/// The usage API's answer as a `json:` reading of windows `five_hour` (300 minutes) and `weekly`
+/// (10080), named as a `claude-cache` reading names them, so `USAGE_STEPS_claude_<window>` applies
+/// alike. A plan without a five-hour limit has no `five_hour` window and reads 0 there, as the
+/// usual fetch writes it; every plan has a weekly one, so an answer without it is refused rather
+/// than read as unused.
+fn reading_document(answer: &Value, now_ms: u64) -> Result<String, String> {
     let window = |name: &str| -> Result<Option<(f64, Option<String>)>, String> {
         let Some(window) = answer.get(name).filter(|window| !window.is_null()) else {
             return Ok(None);
@@ -365,17 +377,15 @@ fn cache_document(answer: &Value, now_ms: u64) -> Result<String, String> {
         };
         Ok(Some((used, resets)))
     };
-    let (five_used, five_resets) = window("five_hour")?.unwrap_or((0.0, None));
-    let (week_used, week_resets) =
-        window("seven_day")?.ok_or("the usage API's answer has no seven_day window")?;
-    let mut data = json!({"fiveHourPercent": five_used, "weeklyPercent": week_used});
-    if let Some(at) = five_resets {
-        data["fiveHourResetsAt"] = json!(at);
-    }
-    if let Some(at) = week_resets {
-        data["weeklyResetsAt"] = json!(at);
-    }
-    Ok(json!({"timestamp": now_ms, "data": data}).to_string())
+    let five_hour = window("five_hour")?.unwrap_or((0.0, None));
+    let weekly = window("seven_day")?.ok_or("the usage API's answer has no seven_day window")?;
+    let windows: Vec<Value> = [("five_hour", 300, five_hour), ("weekly", 10_080, weekly)]
+        .into_iter()
+        .map(|(name, minutes, (used, resets))| {
+            json!({"name": name, "used_pct": used, "window_minutes": minutes, "resets_at": resets})
+        })
+        .collect();
+    Ok(json!({"timestamp": now_ms, "windows": windows}).to_string())
 }
 
 /// `2026-05-16T09:00:00.576859+00:00` as `2026-05-16T09:00:00Z`, as the usual fetch writes it;
@@ -507,7 +517,7 @@ mod tests {
                 std::process::id(),
                 getrandom_suffix()
             ));
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir.join("usage")).unwrap();
             Self { dir }
         }
 
@@ -543,7 +553,7 @@ mod tests {
         }
 
         fn cache(&self) -> PathBuf {
-            self.path("usage-cache.json")
+            self.path("usage").join("claude@work.json")
         }
     }
 
@@ -593,16 +603,17 @@ mod tests {
         .unwrap();
         let cache = cache_of(&scratch);
         assert_eq!(
-            cache["data"],
-            json!({"fiveHourPercent": 41.5, "fiveHourResetsAt": "2026-12-20T09:00:00Z",
-                "weeklyPercent": 12.0, "weeklyResetsAt": "2026-12-24T00:00:00Z"})
+            cache["windows"],
+            json!([
+                {"name": "five_hour", "used_pct": 41.5, "window_minutes": 300,
+                    "resets_at": "2026-12-20T09:00:00Z"},
+                {"name": "weekly", "used_pct": 12.0, "window_minutes": 10_080,
+                    "resets_at": "2026-12-24T00:00:00Z"},
+            ])
         );
         assert!(cache["timestamp"].as_u64().unwrap() > 1_700_000_000_000);
-        let reading = super::super::sources::parse_claude_cache(
-            std::fs::read_to_string(scratch.cache()).unwrap().as_bytes(),
-            true,
-        )
-        .unwrap();
+        let reading =
+            crate::usage::sources::read(&crate::usage::Source::Json(scratch.cache())).unwrap();
         assert_eq!(reading.windows.len(), 2);
         let seen = api.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -640,7 +651,9 @@ mod tests {
         for secret in [FRESH, REFRESH, "mcp-secret-token", "max"] {
             assert!(!text.contains(secret), "{text}");
         }
-        assert!(!scratch.path("usage-cache.json.new").exists());
+        assert!(!scratch.path("usage/claude@work.json.new").exists());
+        let dir = std::fs::metadata(scratch.path("usage")).unwrap();
+        assert_eq!(dir.permissions().mode() & 0o777, 0o700);
     }
 
     #[test]
@@ -655,7 +668,7 @@ mod tests {
         std::fs::write(scratch.path("elsewhere"), "kept").unwrap();
         std::os::unix::fs::symlink(
             scratch.path("elsewhere"),
-            scratch.path("usage-cache.json.new"),
+            scratch.path("usage/claude@work.json.new"),
         )
         .unwrap();
         std::fs::write(scratch.cache(), "old").unwrap();
@@ -671,7 +684,7 @@ mod tests {
             std::fs::read_to_string(scratch.path("elsewhere")).unwrap(),
             "kept"
         );
-        assert!(cache_of(&scratch)["data"].is_object());
+        assert!(cache_of(&scratch)["windows"].is_array());
     }
 
     #[test]
@@ -969,10 +982,13 @@ mod tests {
     fn the_answer_is_held_to_its_windows() {
         let weekly_only =
             json!({"five_hour": null, "seven_day": {"utilization": 3, "resets_at": null}});
-        let doc: Value = serde_json::from_str(&cache_document(&weekly_only, 5).unwrap()).unwrap();
+        let doc: Value = serde_json::from_str(&reading_document(&weekly_only, 5).unwrap()).unwrap();
         assert_eq!(
             doc,
-            json!({"timestamp": 5, "data": {"fiveHourPercent": 0.0, "weeklyPercent": 3.0}})
+            json!({"timestamp": 5, "windows": [
+                {"name": "five_hour", "used_pct": 0.0, "window_minutes": 300, "resets_at": null},
+                {"name": "weekly", "used_pct": 3.0, "window_minutes": 10_080, "resets_at": null},
+            ]})
         );
         for (answer, why) in [
             (
@@ -988,7 +1004,7 @@ mod tests {
                 "the usage API's seven_day resets_at is not a time",
             ),
         ] {
-            assert_eq!(cache_document(&answer, 5).unwrap_err(), why);
+            assert_eq!(reading_document(&answer, 5).unwrap_err(), why);
         }
     }
 
