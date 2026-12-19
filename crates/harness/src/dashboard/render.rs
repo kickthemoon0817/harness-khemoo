@@ -2349,19 +2349,52 @@ fn supervisor_panel(snapshot: &Value) -> String {
     )
 }
 
-/// When an account's sign-in ends, warning under 3 days and critical once it has; none when that is
-/// not known.
+/// How long an account's sign-in has left, "in N days".
+pub(super) fn days_text(days: i64) -> String {
+    match days {
+        0 => "in under a day".to_owned(),
+        1 => "in 1 day".to_owned(),
+        days => format!("in {days} days"),
+    }
+}
+
+/// When an account's sign-in ends: a warning while it is `ending`, critical once it has ended;
+/// none when the CLI gives no end.
 pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
-    let ends = clock(&account["sign_in"]["expires_at"], false);
-    Some(match account["sign_in_days_left"].as_i64()? {
-        days if days < 0 => pill("critical", &format!("ended {ends}")),
-        days if days < 3 => pill("warning", &format!("ends {ends}, under 3 days")),
-        _ => format!(r#"<span class="sub">ends {}</span>"#, escape(&ends)),
+    let days = account["days_left"].as_i64()?;
+    let at = clock(&account["sign_in"]["expires_at"], false);
+    Some(match s(&account["state"]) {
+        "ended" => pill("critical", &format!("ended {at}")),
+        "ending" => format!(
+            r#"{} <span class="sub">{}</span>"#,
+            pill("warning", &format!("ends {}", days_text(days))),
+            escape(&at)
+        ),
+        _ => format!(
+            r#"<span class="sub">ends {}, {}</span>"#,
+            days_text(days),
+            escape(&at)
+        ),
     })
 }
 
-/// Each account folder: its sign-in as last checked, when that ends, with a warning under 3 days,
-/// and the ticks its usage allows.
+/// An account's state as a pill, critical once it can run nothing, a warning while it soon will
+/// not, with what decided it beneath.
+pub(super) fn account_state(account: &Value) -> String {
+    let (level, word) = match s(&account["state"]) {
+        "signed-out" => ("critical", "signed out"),
+        "ended" => ("critical", "sign-in ended"),
+        "ending" => ("warning", "sign-in ending"),
+        "limited" => ("warning", "limited"),
+        "busy" => ("info", "busy"),
+        "ready" => ("good", "ready"),
+        _ => ("idle", "unknown"),
+    };
+    lines([pill(level, word), e(&account["detail"])])
+}
+
+/// Each account folder, worst first: its state, its sign-in as last checked and when that ends,
+/// its plan and the ticks its usage allows.
 fn accounts_panel(snapshot: &Value) -> String {
     let view = &snapshot["accounts"];
     let mut rows: String = list(&view["accounts"])
@@ -2370,24 +2403,36 @@ fn accounts_panel(snapshot: &Value) -> String {
             let sign_in = &account["sign_in"];
             let how = sign_in["method"]
                 .as_str()
-                .map(|method| format!(" ({method})"))
+                .map(|method| format!(" ({})", escape(method)))
                 .unwrap_or_default();
-            let state = match s(&sign_in["state"]) {
-                "signed_in" => pill("good", &format!("signed in{how}")),
-                "signed_out" => pill("critical", "signed out"),
-                "unknown" => pill("idle", "unknown"),
-                _ => pill("idle", "not checked yet"),
+            let signed = match s(&sign_in["state"]) {
+                "signed_in" => format!("signed in{how}"),
+                "signed_out" => "signed out".to_owned(),
+                "unknown" => "sign-in unknown".to_owned(),
+                _ => "not checked yet".to_owned(),
             };
-            let ends = sign_in_ends(account)
-                .unwrap_or_else(|| r#"<span class="sub">-</span>"#.to_owned());
+            let ends = sign_in_ends(account).unwrap_or_else(|| {
+                if sign_in["state"] == "signed_in" {
+                    r#"<span class="sub">end not reported</span>"#.to_owned()
+                } else {
+                    String::new()
+                }
+            });
+            let plan = if account["plan"].is_null() {
+                r#"<span class="sub">-</span>"#.to_owned()
+            } else {
+                e(&account["plan"])
+            };
             let key = match account["account"].as_str() {
                 Some(name) => format!("{}@{name}", s(&account["agent"])),
                 None => s(&account["agent"]).to_owned(),
             };
             format!(
-                r#"<tr><td>{}{}</td><td>{state}</td><td>{ends}</td><td class="num">cap {}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td class="num">cap {}</td><td>{}</td></tr>"#,
                 agent_mark(s(&account["agent"])),
                 escape(&key),
+                account_state(account),
+                lines([signed, ends]),
                 t(&account["cap"]),
                 freshness_pill(account)
             )
@@ -2403,9 +2448,9 @@ fn accounts_panel(snapshot: &Value) -> String {
     };
     format!(
         concat!(
-            r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:18%"><col style="width:22%"><col style="width:22%">"#,
-            r#"<col style="width:70px"><col></colgroup>{rows}</table></div></article>"#
+            r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
+            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:18%"><col style="width:16%"><col style="width:24%">"#,
+            r#"<col style="width:80px"><col style="width:70px"><col></colgroup>{rows}</table></div></article>"#
         ),
         error = error,
         rows = rows,
@@ -2867,6 +2912,54 @@ fn window_hours(snapshot: &Value) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn accounts_snapshot(text: &str) -> Value {
+        json!({"accounts": {"error": null, "accounts": [
+            {"agent": "claude", "account": "old", "state": "ended", "days_left": -2, "plan": "max",
+             "sign_in": {"state": "signed_in", "method": "claude.ai", "expires_at": "2025-11-27T10:40:00Z"},
+             "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
+            {"agent": "claude", "account": "work", "state": "ending", "days_left": 6, "plan": text,
+             "sign_in": {"state": "signed_in", "method": text, "expires_at": "2025-12-05T10:40:00Z"},
+             "cap": 2, "reading": {"state": "fresh"}, "age_s": 60},
+            {"agent": "codex", "account": "home", "state": "busy", "days_left": null, "plan": null, "detail": text,
+             "sign_in": {"state": "signed_in", "method": "chatgpt"}, "cap": 1, "reading": {"state": "fresh"}, "age_s": 60},
+            {"agent": "codex", "account": "gone", "state": "signed-out", "days_left": null, "plan": null,
+             "sign_in": {"state": "signed_out"}, "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
+            {"agent": "claude", "account": "full", "state": "limited", "days_left": 20, "plan": "max_20x",
+             "detail": "five_hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
+             "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
+            {"agent": "claude", "account": "new", "state": "unknown", "days_left": null, "plan": null,
+             "cap": 0, "reading": {"state": "fresh"}, "age_s": 60}]}})
+    }
+
+    #[test]
+    fn accounts_show_their_state_end_and_plan() {
+        let panel = accounts_panel(&accounts_snapshot("max_20x"));
+        for text in [
+            "claude@old</td><td><span class=\"lines\"><span><span class=\"pill critical\"><i></i>sign-in ended</span></span></span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>max</td>",
+            "<span class=\"pill warning\"><i></i>sign-in ending</span>",
+            "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
+            "<td>max_20x</td>",
+            "<span class=\"pill info\"><i></i>busy</span></span><span>max_20x</span>",
+            "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
+            "<span class=\"pill critical\"><i></i>signed out</span>",
+            "<span class=\"pill warning\"><i></i>limited</span></span><span>five_hour at 92 %</span>",
+            "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
+            "<span class=\"pill idle\"><i></i>unknown</span>",
+            "<span>not checked yet</span>",
+        ] {
+            assert!(panel.contains(text), "{text}\n{panel}");
+        }
+        let hostile = accounts_panel(&accounts_snapshot("<img src=x onerror=alert(1)>"));
+        assert!(!hostile.contains("<img"), "{hostile}");
+        assert_eq!(
+            hostile
+                .matches("&lt;img src=x onerror=alert(1)&gt;")
+                .count(),
+            3,
+            "the plan, method and detail, each escaped: {hostile}"
+        );
+    }
 
     #[test]
     fn cpu_and_memory_are_graphs_without_bars() {

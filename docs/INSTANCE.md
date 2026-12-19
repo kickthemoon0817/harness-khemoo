@@ -1344,9 +1344,11 @@ The usage panel weighs each agent's windows as `harness usage` does, from the mo
 harness.env as above (expanded as a path key is) and else from the environment. It never runs a
 `USAGE_FETCH` command: refreshing a reading is the launcher's job. It cannot tell whether the
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
-`AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder with its sign-in as last
-checked, a warning when the sign-in ends in under 3 days and a critical mark once it has ended, its
-cap and its reading. The page never asks an agent's CLI; only the dashboard's background collector
+`AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder worst first with its state as
+`khemoo accounts` gives it (`ending` a warning, `ended` and `signed-out` critical, with what made it
+limited or where it is busy), its sign-in as last checked, `ends in N days` where the CLI gives an
+end, its plan, its cap and its reading. Each account of the snapshot's `accounts` carries `state`,
+`days_left` and `plan`. The page never asks an agent's CLI; only the dashboard's background collector
 does, every 5 minutes: a thread that wakes each minute checks again, one at a time, each account
 whose kept check is 5 minutes old, as `harness accounts` does (cleared of every credential variable,
 under the accounts' lock and the 20 s timeout), and passes while a launcher holds the lock. So the
@@ -1355,8 +1357,9 @@ page shows a sign-out or an end without waiting for a tick. Its age shows as the
 The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick
 exited non-zero within the history window, the harness's pause, a `hooks/hold` hold (the launcher
-keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, a seat signed out, a sign-in that ends in
-under 3 days or has ended, a fleet device that cannot be asked (one line when this host's own
+keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, an account signed out, whose
+sign-in has ended or ends within 7 days, each with the command that signs it in again
+(`khemoo accounts login <agent>@<name>`), a seat signed out, a fleet device that cannot be asked (one line when this host's own
 network is down), a machine down, an issue the release holds for a reason other than waiting on a
 dependency or the cap, and an issue parked for an operator. A sidebar (a segmented control on a
 narrow screen) switches between the detail views: Ticks, Queue, Projects, Seats, Devices, Leases,

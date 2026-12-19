@@ -214,8 +214,9 @@ one, `no usage fetch for this account` in the log and on the dashboard says why 
 `signed out` in `allocator.log`, the `account:` lines of `tick.sh check` or the dashboard's Accounts
 panel means that account's ticks start no more: sign in to its folder again
 (`khemoo accounts login claude@work`), and the next launcher firing notices; after a sign-in by
-hand, the first firing after its last check is five minutes old does. The other accounts and agents run on meanwhile. A sign-in ending in
-under 3 days is marked on the dashboard; sign in again before it ends.
+hand, the first firing after its last check is five minutes old does. The other accounts and agents run on meanwhile. A sign-in ending
+within 7 days reads `ending` in `khemoo accounts` and on the dashboard, whose Attention list names
+the `khemoo accounts login` to run; sign in again before it ends.
 
 ## Upgrading
 

@@ -3597,31 +3597,35 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         ]
     );
     assert_eq!(snapshot["usage"]["pool_cap"], 4);
-    let listed: Vec<(Value, Value)> = snapshot["accounts"]["accounts"]
+    let listed: Vec<(Value, Value, Value)> = snapshot["accounts"]["accounts"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|account| {
             (
                 account["account"].clone(),
-                account["sign_in_days_left"].clone(),
+                account["state"].clone(),
+                account["days_left"].clone(),
             )
         })
         .collect();
     assert_eq!(
         listed,
         [
-            (json!("bare"), json!(null)),
-            (json!("home"), json!(null)),
-            (json!("work"), json!(2))
-        ]
+            (json!("home"), json!("signed-out"), json!(null)),
+            (json!("work"), json!("ending"), json!(2)),
+            (json!("bare"), json!("unknown"), json!(null))
+        ],
+        "worst first"
     );
     let rendered = page(&snapshot);
     for text in [
         r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@work</span><div class="uses"><div><span class="w">5-hour</span>"##,
         "Accounts",
         "signed in (claude.ai)",
-        "under 3 days",
+        "ends in 2 days",
+        "sign-in ending</span><span class=\"what\">claude@work in 2 days",
+        "khemoo accounts login claude@home",
         "signed out",
         "no usage fetch for this account: set USAGE_FETCH_claude_bare",
     ] {

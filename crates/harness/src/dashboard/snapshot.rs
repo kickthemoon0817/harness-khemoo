@@ -522,21 +522,36 @@ impl Collector {
 
     /// Each account folder with its last sign-in check and its usage, never checked again here:
     /// the accounts' thread asks the agents' CLIs, so a page is never kept waiting on one.
+    /// Each is listed worst first with its state, days left and plan, as `khemoo accounts` gives
+    /// them.
     fn accounts_view(&self, now: f64) -> Value {
         let lookup = |key: &str| self.usage_setting(key);
-        match crate::accounts::usages(&lookup) {
-            Ok(usages) => {
-                let mut list = to_value(&usages);
-                for usage in list.as_array_mut().into_iter().flatten() {
-                    #[allow(clippy::cast_precision_loss)]
-                    let taken = usage["taken_ms"].as_u64().map(|ms| ms as f64 / 1000.0);
-                    usage["age_s"] = json!(age(taken, now));
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let days = usage["sign_in"]["expires_at"]
-                        .as_str()
-                        .and_then(|at| crate::accounts::days_left(at, now.max(0.0) as u64));
-                    usage["sign_in_days_left"] = json!(days);
-                }
+        let read = crate::accounts::usages(&lookup)
+            .and_then(|usages| Ok((usages, crate::accounts::Activity::read(&lookup)?)));
+        match read {
+            Ok((usages, activity)) => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let now_s = now.max(0.0) as u64;
+                let mut rated: Vec<_> = usages
+                    .iter()
+                    .map(|usage| (usage, crate::accounts::status(usage, &activity, now_s)))
+                    .collect();
+                rated.sort_by_key(|(_, status)| status.state);
+                let list: Vec<Value> = rated
+                    .iter()
+                    .map(|(usage, status)| {
+                        let mut account = to_value(usage);
+                        #[allow(clippy::cast_precision_loss)]
+                        let taken = account["taken_ms"].as_u64().map(|ms| ms as f64 / 1000.0);
+                        account["age_s"] = json!(age(taken, now));
+                        if let (Value::Object(account), Value::Object(status)) =
+                            (&mut account, to_value(status))
+                        {
+                            account.extend(status);
+                        }
+                        account
+                    })
+                    .collect();
                 json!({"error": null, "accounts": list})
             }
             Err(error) => json!({"error": self.describe(&error), "accounts": []}),
