@@ -227,7 +227,9 @@ fn add(env: Lookup, agent: &str, name: &str) -> Result<bool, String> {
         unreachable!("agy was refused above");
     };
     let root = accounts::root(env)?;
-    let parent = root.join(&agent);
+    make_private_dir(&root, true).map_err(|error| format!("{}: {error}", root.display()))?;
+    // An open or foreign root is refused before anything is made in it.
+    let parent = accounts::private_root(env)?.join(&agent);
     make_private_dir(&parent, true).map_err(|error| format!("{}: {error}", parent.display()))?;
     let account = Account::locate(env, &agent, &name)?;
     match make_private_dir(&account.dir, false) {
@@ -656,9 +658,13 @@ esac
             error.contains("writable by its group or every user"),
             "{error}"
         );
-        assert!(!agents.join("claude/claude-work").exists());
+        assert!(
+            !agents.join("claude").exists(),
+            "nothing is made in an open root"
+        );
         std::fs::set_permissions(&agents, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
+        std::fs::create_dir(agents.join("claude")).unwrap();
         let error = login(&env, "claude@absent").unwrap_err();
         assert!(error.contains("claude-absent"), "{error}");
         let error = add(&env_of(&[]), "claude", "work").unwrap_err();

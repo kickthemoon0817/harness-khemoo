@@ -180,11 +180,7 @@ impl Account {
                 "'{name}' is not an account name: 1 to 32 of a-z, 0-9 and -, not starting with -"
             ));
         }
-        let root = root(env)?;
-        let meta =
-            std::fs::metadata(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-        private(&root, &meta)?;
-        let parent = root.join(agent);
+        let parent = private_root(env)?.join(agent);
         let dir = parent.join(format!("{agent}-{name}"));
         own_dir(&parent)?;
         Ok(Self {
@@ -212,6 +208,14 @@ pub(crate) fn root(env: Lookup) -> Result<PathBuf, String> {
         ));
     }
     Ok(PathBuf::from(root))
+}
+
+/// The root, refused unless it is this user's and writable by no one else.
+pub(crate) fn private_root(env: Lookup) -> Result<PathBuf, String> {
+    let root = root(env)?;
+    let meta = std::fs::metadata(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+    private(&root, &meta)?;
+    Ok(root)
 }
 
 fn own_dir(path: &Path) -> Result<(), String> {
