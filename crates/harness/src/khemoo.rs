@@ -39,7 +39,9 @@ unless --yes is given, and refuses while a live tick of this host's harness runs
 a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
 go unseen. It prints the state directories it looked in.
 
-With no subcommand, lists every account, agent@name, worst first, with its state: signed-out,
+With no subcommand, lists every account, agent@name (a claude account with the email its CLI
+names, asked live and never kept; a warning names two accounts signed in to one email), worst
+first, with its state: signed-out,
 ended, ending (within 7 days), limited (a usage window at its ceiling, or cooling after a usage
 limit), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
 unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
@@ -352,11 +354,47 @@ fn list(env: Lookup, json: bool) -> Result<bool, String> {
     if json {
         println!("{}", document(&rated));
     } else {
-        for (usage, status) in &rated {
-            println!("{}", line(usage, status, now));
+        for text in terminal(env, &rated, now) {
+            println!("{text}");
         }
     }
     Ok(true)
+}
+
+/// The list as the terminal shows it: each claude account with the email its CLI names now beside
+/// it, then a warning for each email two accounts are signed in to, which would spend one
+/// account's usage as two. The email is asked for here and never kept or passed on.
+fn terminal(env: Lookup, rated: &[(AgentUsage, Status)], now: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut by_email: Vec<(String, Vec<String>)> = Vec::new();
+    for (usage, status) in rated {
+        let email = usage
+            .account
+            .as_deref()
+            .filter(|_| usage.agent == "claude")
+            .and_then(|name| Account::resolve(env, &usage.agent, name).ok())
+            .and_then(|account| accounts::email(env, &account));
+        let text = line(usage, status, now);
+        let Some(email) = email else {
+            lines.push(text);
+            continue;
+        };
+        let key = usage.key();
+        lines.push(text.replacen(&format!("{key}: "), &format!("{key} ({email}): "), 1));
+        let folded = email.to_ascii_lowercase();
+        match by_email.iter_mut().find(|(known, _)| *known == folded) {
+            Some((_, keys)) => keys.push(key),
+            None => by_email.push((folded, vec![key])),
+        }
+    }
+    for (_, keys) in by_email.iter().filter(|(_, keys)| keys.len() > 1) {
+        lines.push(format!(
+            "warning: {} are signed in to the same email, so their ticks share one account's \
+usage limits",
+            keys.join(" and ")
+        ));
+    }
+    lines
 }
 
 /// What an `agent@name` argument names.
@@ -1863,6 +1901,74 @@ is signed out but was not moved"
                 .starts_with("claude@work: busy (slot 3); signed in"),
             "{rated:?}"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_terminal_list_shows_each_claude_email_live_and_warns_of_one_shared() {
+        let root = scratch("email");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        for dir in [
+            "claude/claude-work",
+            "claude/claude-home",
+            "claude/claude-solo",
+            "codex/codex-work",
+        ] {
+            std::fs::create_dir_all(agents.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+    */claude-solo) email=solo@example.com ;;
+    *) email=Shared@Example.com ;;
+esac
+echo "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"$email\"}"
+"#,
+        );
+        let codex = root.join("codex");
+        accounts::tests::write_executable(
+            &codex,
+            "#!/bin/sh\necho 'Logged in using ChatGPT' >&2\n",
+        );
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("AGENT_BIN_codex", codex.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let now = now_s();
+        let usages = accounts::listed(&env, now).unwrap();
+        let rated = rated(&env, usages, now).unwrap();
+        let lines = terminal(&env, &rated, now);
+        let starts: Vec<&str> = lines
+            .iter()
+            .map(|line| line.split(": ").next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                "claude@home (Shared@Example.com)",
+                "claude@solo (solo@example.com)",
+                "claude@work (Shared@Example.com)",
+                "codex@work",
+                "warning",
+            ]
+        );
+        assert_eq!(
+            lines[4],
+            "warning: claude@home and claude@work are signed in to the same email, so their ticks \
+share one account's usage limits"
+        );
+        let json = document(&rated).to_string();
+        assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
+        for entry in std::fs::read_dir(state.join("accounts")).unwrap() {
+            let kept = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+            assert!(!kept.to_ascii_lowercase().contains("example.com"), "{kept}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

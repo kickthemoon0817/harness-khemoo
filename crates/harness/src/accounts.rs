@@ -374,15 +374,23 @@ pub(crate) fn bin(env: Lookup, agent: &str) -> String {
     env(&format!("AGENT_BIN_{agent}")).unwrap_or_else(|| agent.to_owned())
 }
 
-/// Asks the account's CLI, with its variable set to the folder and every agent's credential
-/// variables unset, whether it is signed in.
-pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
-    let bin = bin(env, &account.agent);
+/// Asks the account's CLI for its sign-in status, with its variable set to the folder and every
+/// agent's credential variables unset.
+fn ask(env: Lookup, account: &Account) -> Option<command::Output> {
     let words: &[&str] = if account.agent == "claude" {
         &["auth", "status", "--json"]
     } else {
         &["login", "status"]
     };
+    let argv: Vec<String> = std::iter::once(bin(env, &account.agent))
+        .chain(words.iter().map(|word| (*word).to_owned()))
+        .collect();
+    let environment = Environment::Exactly(probe_env(std::env::vars(), account));
+    command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT).ok()
+}
+
+/// Asks the account's CLI whether it is signed in.
+pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
     let mut sign_in = SignIn {
         state: SignState::Unknown,
         method: None,
@@ -391,11 +399,7 @@ pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
         checked_at: now,
         reason: Some(UNREADABLE.to_owned()),
     };
-    let argv: Vec<String> = std::iter::once(bin)
-        .chain(words.iter().map(|word| (*word).to_owned()))
-        .collect();
-    let environment = Environment::Exactly(probe_env(std::env::vars(), account));
-    let Ok(output) = command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT) else {
+    let Some(output) = ask(env, account) else {
         return sign_in;
     };
     if account.agent == "claude" {
@@ -413,6 +417,33 @@ pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
         sign_in.reason = None;
     }
     sign_in
+}
+
+/// The email a signed-in claude account's `claude auth status --json` names, asked now and never
+/// kept: only `khemoo accounts`'s terminal list shows it, so no file, log, JSON document, page or
+/// supervisor ever holds one. Codex reports none, and no credential file is read for one.
+pub fn email(env: Lookup, account: &Account) -> Option<String> {
+    if account.agent != "claude" {
+        return None;
+    }
+    let output = ask(env, account)?;
+    email_of(&output.stdout)
+}
+
+fn email_of(stdout: &str) -> Option<String> {
+    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return None;
+    };
+    if doc.get("loggedIn") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    // Printed to a terminal: nothing that could move the cursor or spoof another line.
+    doc.get("email")
+        .and_then(Value::as_str)
+        .filter(|email| {
+            email.len() <= 254 && email.contains('@') && email.chars().all(|c| c.is_ascii_graphic())
+        })
+        .map(str::to_owned)
 }
 
 /// `inherited` without any agent's credential variables, its folder variable naming the account's.
@@ -1591,5 +1622,26 @@ pub(crate) mod tests {
             "no projects folder names none"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_email_is_read_only_from_a_signed_in_answer_and_only_printable() {
+        assert_eq!(
+            email_of(
+                r#"{"loggedIn": true, "email": "owner@example.com", "orgName": "Example Org"}"#
+            )
+            .as_deref(),
+            Some("owner@example.com")
+        );
+        for answer in [
+            r#"{"loggedIn": false, "email": "owner@example.com"}"#,
+            r#"{"loggedIn": true}"#,
+            r#"{"loggedIn": true, "email": "no-at-sign"}"#,
+            r#"{"loggedIn": true, "email": "owner@example.com\u001b[2K"}"#,
+            r#"{"loggedIn": true, "email": "a b@example.com"}"#,
+            "not json",
+        ] {
+            assert_eq!(email_of(answer), None, "{answer}");
+        }
     }
 }
