@@ -350,8 +350,39 @@ Code may take up; delete it first with: security delete-generic-password -s '{se
 fn login(env: Lookup, text: &str) -> Result<bool, String> {
     match target(text)? {
         Target::Agy => sign_in_agy(env),
-        Target::Folder { agent, name } => sign_in(env, &Account::resolve(env, &agent, &name)?),
+        Target::Folder { agent, name } => {
+            narrow(&Account::locate(env, &agent, &name)?.dir)?;
+            sign_in(env, &Account::resolve(env, &agent, &name)?)
+        }
     }
+}
+
+/// Narrows a folder made by hand, which a umask of 022 or 002 leaves open to the group or every
+/// user, to its owner alone, removing bits only, when it is this user's real directory: anything
+/// else is left for [`Account::resolve`] to refuse.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn narrow(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return Ok(());
+        };
+        let mode = meta.permissions().mode() & 0o7777;
+        if !meta.is_dir() || !crate::os::owned_by_me(&meta) || mode & 0o7077 == 0 {
+            return Ok(());
+        }
+        let narrowed = mode & 0o700;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(narrowed))
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
+        println!(
+            "narrowed {} from {mode:04o} to {narrowed:04o}, its owner's alone",
+            dir.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Runs an agent's CLI in this terminal. SIGINT and SIGQUIT from the terminal reach the CLI, whose
@@ -1213,6 +1244,29 @@ esac
                 .file_type()
                 .is_symlink()
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn login_narrows_a_folder_made_by_hand_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("narrow");
+        let agents = root.join("agents");
+        let work = agents.join("codex/codex-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let codex = fake_cli(&root, "codex");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_codex", codex.to_str().unwrap()),
+            ("HARNESS_STATE", root.join("state").to_str().unwrap()),
+        ]);
+        assert_eq!(login(&env, "codex@work"), Ok(true));
+        assert_eq!(mode_of(&work), 0o700);
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o500)).unwrap();
+        narrow(&work).unwrap();
+        assert_eq!(mode_of(&work), 0o500, "only bits are removed, none added");
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
