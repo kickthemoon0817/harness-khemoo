@@ -79,7 +79,7 @@ pub fn read_tail(path: &Path, bytes: u64) -> String {
 /// read only when no other user could have planted it.
 pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
     let file = open_regular(path)?;
-    if !os::owned_by_me(path, &file.metadata()?) {
+    if !os::file_owned_by_me(&file) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is another user's", path.display()),
@@ -351,6 +351,15 @@ mod windows_tests {
         let refused = prepare_private_dir(&written).unwrap_err();
         assert!(refused.contains("lets S-1-1-0 write to it"), "{refused}");
         assert_eq!(dacl(&written), before);
+    }
+
+    #[test]
+    fn an_owned_file_is_read_through_the_handle_it_was_checked_on() {
+        let dir = TempDir::new();
+        let lock = dir.path().join("lock");
+        std::fs::write(&lock, "1234\n").unwrap();
+        assert_eq!(read_owned_text(&lock, 64).unwrap(), "1234\n");
+        assert!(os::file_owned_by_me(&File::open(&lock).unwrap()));
     }
 
     #[test]

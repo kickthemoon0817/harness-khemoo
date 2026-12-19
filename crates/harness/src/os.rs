@@ -25,6 +25,22 @@ pub fn owned_by_me(path: &Path, meta: &Metadata) -> bool {
     }
 }
 
+/// Whether this user owns the open `file`, read from its handle, so the answer is about what is
+/// read through it and not a path swapped since; on Windows SYSTEM and the Administrators count as
+/// this user, as for [`owned_by_me`].
+pub fn file_owned_by_me(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .is_ok_and(|meta| meta.uid() == rustix::process::geteuid().as_raw())
+    }
+    #[cfg(windows)]
+    {
+        acl::file_owned_by_me(file)
+    }
+}
+
 /// Whether anyone but its owner may write to `path`, read as for [`owned_by_me`]: its group or
 /// every user on Unix; on Windows anyone but this user, SYSTEM and the Administrators ([`acl`]).
 pub fn others_may_write(path: &Path, meta: &Metadata) -> bool {
@@ -378,8 +394,11 @@ icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"SYSTEM:(OI)
     }
 
     pub(super) fn owned_by_me(path: &Path) -> bool {
-        open(path)
-            .and_then(|file| descriptor(&file))
+        open(path).is_ok_and(|file| file_owned_by_me(&file))
+    }
+
+    pub(super) fn file_owned_by_me(file: &File) -> bool {
+        descriptor(file)
             .and_then(|sd| guarded(|| owner(&sd, me_or_refused()?)))
             .is_ok()
     }
