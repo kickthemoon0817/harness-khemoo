@@ -296,6 +296,12 @@ check "its reading, under the state directory, holds the windows, owner-only, an
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
 check "harness accounts shows its reading" \
     'grep -Eq "^claude@bare: signed in \(claude.ai\), ends .*; cap [0-9]+ five_hour=12.5% weekly=30%$" <<<"$out"' "$out"
+printf '{"claudeAiOauth": {"accessToken": "sk-ant-oat01-bare-sentinel", "expiresAt": 1000}}\n' > "$B/.credentials.json"
+rm -f "$R" "$H/seen/claude.auth"
+out=$(PATH=/usr/bin:/bin HARNESS_STATE="$S" "$HARNESS_BIN" usage check --agent claude@bare 2>&1)
+check "check --agent renews an expired token with harness.env's AGENT_BIN_claude, never one PATH names" \
+    'grep -qx "$B" "$H/seen/claude.auth" && grep -qF "the sign-in has expired and claude auth status did not renew it" <<<"$out"' \
+    "$out $(cat "$H/seen/claude.auth" 2>/dev/null)"
 rm -f "$B/.credentials.json" "$R"
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
 check "with no sign-in to read it allows nothing" \

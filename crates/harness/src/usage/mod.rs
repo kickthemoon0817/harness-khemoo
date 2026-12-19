@@ -110,6 +110,7 @@ pub fn run(args: &Args) -> ExitCode {
             let config = match crate::config::Config::load(|key| {
                 key.starts_with("USAGE_")
                     || key.starts_with("SEAT_")
+                    || key.starts_with("AGENT_BIN_")
                     || key == "AGENT_ACCOUNTS_DIR"
                     || key == "HARNESS_STATE"
                     || key == "HARNESS_TICK"
