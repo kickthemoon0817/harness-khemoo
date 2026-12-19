@@ -212,18 +212,63 @@ impl Fetcher {
         })
     }
 
-    /// Runs it, each step given at most what is left before `deadline`.
+    /// Runs it, each step given at most what is left before `deadline`, and keeps when and why
+    /// it failed beside the reading ([`last_failure`]), or clears that once it writes one.
     pub fn run(&self, deadline: Instant) -> Result<Fetched, String> {
         let renew = || renew(&self.claude, &self.account, deadline);
-        fetch_with(
+        let fetched = fetch_with(
             &self.tools,
             &self.stores,
             &self.reading,
             &renew,
             super::now_ms(),
             deadline,
-        )
+        );
+        let kept = failure_path(&self.reading);
+        match &fetched {
+            Ok(Fetched::Written) => match std::fs::remove_file(&kept) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {error}", kept.display()));
+                }
+                _ => {}
+            },
+            Ok(Fetched::Busy) => {}
+            Err(why) => {
+                let failure = json!({"at_ms": super::now_ms(), "reason": why}).to_string();
+                files::write_replacing(&kept, &failure)
+                    .map_err(|error| format!("{why}; {}: {error}", kept.display()))?;
+            }
+        }
+        fetched
     }
+}
+
+/// When the built-in fetch of a reading last failed, and why: what no reading shows in its place.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+fn failure_path(reading: &Path) -> PathBuf {
+    let mut path = reading.as_os_str().to_owned();
+    path.push(".failed");
+    PathBuf::from(path)
+}
+
+/// The last failure of the fetch writing `reading`, since its last success.
+pub fn last_failure(reading: &Path) -> Option<Failure> {
+    let text = files::read_text_limited(&failure_path(reading), 4096).ok()?;
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    let reason = doc.get("reason").and_then(Value::as_str)?;
+    Some(Failure {
+        at_ms: doc.get("at_ms").and_then(Value::as_u64)?,
+        reason: reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect(),
+    })
 }
 
 /// Has Claude Code renew the account's expired token: `claude auth status` on the folder, as the
@@ -1080,6 +1125,34 @@ mod tests {
         );
         let child = std::fs::read_to_string(scratch.path("child")).unwrap();
         assert!(gone(child.trim()), "what held the output open is stopped");
+    }
+
+    #[test]
+    fn a_failure_is_kept_beside_the_reading_until_a_fetch_writes_one() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let fetcher = Fetcher {
+            tools: scratch.tools(&api),
+            stores: vec![scratch.store()],
+            claude: "/nonexistent/claude".to_owned(),
+            account: Account {
+                agent: "claude".to_owned(),
+                name: "work".to_owned(),
+                dir: scratch.dir.clone(),
+            },
+            reading: scratch.cache(),
+        };
+        let why = fetcher.run(later()).unwrap_err();
+        let failure = last_failure(&scratch.cache()).unwrap();
+        assert_eq!(failure.reason, why);
+        assert!(why.starts_with("no Claude Code sign-in in "), "{why}");
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        assert_eq!(fetcher.run(later()), Ok(Fetched::Written));
+        assert_eq!(last_failure(&scratch.cache()), None);
     }
 
     #[test]

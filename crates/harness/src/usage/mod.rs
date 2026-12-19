@@ -733,7 +733,7 @@ fn read_refreshed(
         reading.taken_ms > now || (now - reading.taken_ms) / 1000 >= settings.refresh_after_s
     });
     let in_tick = env("HARNESS_TICK").is_some() && source.fetch == Some(Fetch::Claude);
-    if !old || in_tick {
+    if !old || in_tick || backing_off(settings, source, now) {
         return reading;
     }
     let fetched = match Job::of(env, source) {
@@ -745,6 +745,35 @@ fn read_refreshed(
         (Err(_), Err(why)) => Err(format!("the usage fetch failed: {why}")),
         (reading, _) => reading,
     }
+}
+
+/// Whether the built-in fetch of `source` failed less than `USAGE_REFRESH_AFTER` ago, and waits
+/// that long before it tries again: a fetch that fails each firing would ask the API, and run the
+/// renewal, every couple of minutes for nothing.
+fn backing_off(settings: &Settings, source: &AgentSource, now: u64) -> bool {
+    let Source::Json(reading) = &source.source else {
+        return false;
+    };
+    source.fetch == Some(Fetch::Claude)
+        && claude::last_failure(reading).is_some_and(|failure| {
+            failure.at_ms <= now && (now - failure.at_ms) / 1000 < settings.refresh_after_s
+        })
+}
+
+/// The built-in fetch's last failure as the reason an account has no fresh reading, when it
+/// failed after the reading it has was taken: the reason says more than a missing or stale file.
+fn fetch_failure(source: &AgentSource, usage: &AgentUsage) -> Option<String> {
+    let Source::Json(reading) = &source.source else {
+        return None;
+    };
+    if source.fetch != Some(Fetch::Claude) || usage.reading == Freshness::Fresh {
+        return None;
+    }
+    let failure = claude::last_failure(reading)?;
+    usage
+        .taken_ms
+        .is_none_or(|taken| failure.at_ms > taken)
+        .then(|| format!("the usage fetch failed: {}", failure.reason))
 }
 
 /// A fetch to run, with what it needs taken from the settings, so it can run on a thread.
@@ -807,7 +836,7 @@ fn refresh_unread_by(
             let unread = sources::read(&source.source).map_or(true, |reading| {
                 reading.taken_ms > now || (now - reading.taken_ms) / 1000 > settings.max_age_s
             });
-            if !unread || source.refusal.is_some() {
+            if !unread || source.refusal.is_some() || backing_off(&settings, &source, now) {
                 return None;
             }
             Job::of(env, &source).ok().flatten()
@@ -953,6 +982,10 @@ fn seat_usage(
         }
     };
     let mut usage = assess(env, settings, &source, reading, now_ms())?;
+    if let Some(why) = fetch_failure(&source, &usage) {
+        usage.reading = Freshness::Unreadable(why);
+        usage.cap = 0;
+    }
     if let (Some(account), Some(state)) = (&source.account, state_dir(env)) {
         usage.sign_in = crate::accounts::cached(&state, &account.key());
         if usage.signed_out() {
@@ -2475,6 +2508,47 @@ mod tests {
         assert!(
             usage.cap == 0 && why.starts_with("the usage fetch failed: "),
             "with no sign-in to read, its reason is the reading's: {why}"
+        );
+        let first = claude::last_failure(&reading).unwrap();
+        assert_eq!(format!("the usage fetch failed: {}", first.reason), why);
+        let usage = agent_usage(&env, &settings(&[]), "claude", Some("work"), true).unwrap();
+        assert_eq!(
+            (claude::last_failure(&reading).unwrap(), usage.reading),
+            (
+                claude::Failure {
+                    at_ms: first.at_ms,
+                    reason: first.reason.clone()
+                },
+                Freshness::Unreadable(why.clone())
+            ),
+            "within USAGE_REFRESH_AFTER of a failure it is not tried again, and says why"
+        );
+        std::fs::write(
+            &reading,
+            format!(
+                r#"{{"timestamp": {}, "windows": [{{"name": "weekly", "used_pct": 10, "window_minutes": 10080}}]}}"#,
+                first.at_ms - 7_200_000
+            ),
+        )
+        .unwrap();
+        let usage = agent_usage(&env, &settings(&[]), "claude", Some("work"), false).unwrap();
+        assert_eq!(
+            (usage.cap, usage.reading),
+            (0, Freshness::Unreadable(why.clone())),
+            "a stale reading older than the failure shows the failure's reason"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        agent_usage(
+            &env,
+            &settings(&[("USAGE_REFRESH_AFTER", "0")]),
+            "claude",
+            Some("work"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            claude::last_failure(&reading).unwrap().at_ms > first.at_ms,
+            "past USAGE_REFRESH_AFTER it is tried again"
         );
         let state = dir.join("state");
         let lock = crate::accounts::tests::held(&state);
