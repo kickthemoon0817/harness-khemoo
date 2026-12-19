@@ -90,34 +90,46 @@ struct Tools {
     security: String,
     curl: String,
     usage_url: String,
+    /// The protocols curl may use: HTTPS alone but in a test's.
+    proto: &'static str,
 }
 
 impl Tools {
-    fn real() -> Self {
+    /// The system's own security(1) and curl, never ones PATH names. A debug build, which the
+    /// tests run, takes a stand-in for each from `KHEMOO_TEST_SECURITY` and `HARNESS_TEST_CURL`,
+    /// so no test asks the owner's Keychain or Anthropic; a release build has no such door.
+    fn real(env: Lookup) -> Self {
+        let curl = if cfg!(windows) {
+            r"C:\Windows\System32\curl.exe"
+        } else {
+            "/usr/bin/curl"
+        };
         Self {
-            security: security(),
-            curl: "curl".to_owned(),
+            security: stand_in(env, "KHEMOO_TEST_SECURITY", "/usr/bin/security"),
+            curl: stand_in(env, "HARNESS_TEST_CURL", curl),
             // No unit test reaches Anthropic, even one that forgets its stand-in.
             usage_url: if cfg!(test) {
                 "http://127.0.0.1:9/api/oauth/usage".to_owned()
             } else {
                 USAGE_URL.to_owned()
             },
+            proto: "=https",
         }
     }
 }
 
-/// The system's own security(1), never one PATH names. A debug build, which the shell suites run,
-/// takes khemoo's stand-in, so no test asks the owner's Keychain; a release build has no such door.
-fn security() -> String {
+fn stand_in(env: Lookup, key: &str, real: &str) -> String {
     #[cfg(debug_assertions)]
-    if let Some(stand_in) = crate::config::env_nonempty("KHEMOO_TEST_SECURITY") {
+    if let Some(stand_in) = env(key).or_else(|| crate::config::env_nonempty(key)) {
         return stand_in;
     }
+    #[cfg(not(debug_assertions))]
+    let _ = (env, key);
+    // A unit test that forgets its stand-in fails rather than ask the owner's Keychain.
     if cfg!(test) {
-        "/nonexistent/security".to_owned()
+        "/nonexistent/stand-in".to_owned()
     } else {
-        "/usr/bin/security".to_owned()
+        real.to_owned()
     }
 }
 
@@ -175,7 +187,7 @@ impl Fetcher {
     /// The fetch of `account`, writing `reading`, its [`reading_path`].
     pub fn new(env: Lookup, account: &Account, reading: &Path) -> Result<Self, String> {
         Ok(Self {
-            tools: Tools::real(),
+            tools: Tools::real(env),
             stores: stores(env, &account.dir)?,
             claude: crate::accounts::bin(env, "claude"),
             account: account.clone(),
@@ -371,9 +383,14 @@ fn ask_usage(tools: &Tools, token: &Token, deadline: Instant) -> Result<Value, S
     let (status, stdout) = run(
         &tools.curl,
         // -q first, so no .curlrc adds to the request.
+        // No proxy: a proxy variable in the environment would see the token's request.
         &[
             "-q",
             "--silent",
+            "--proto",
+            tools.proto,
+            "--noproxy",
+            "*",
             "--max-time",
             &max_time,
             "--config",
@@ -480,8 +497,8 @@ fn reset_time(text: &str) -> Option<String> {
     (normal.len() == 20 && crate::supervisor::epoch_of(&normal).is_some()).then_some(normal)
 }
 
-/// Runs `program` with `input` on its stdin and without any agent's credential variables, waiting
-/// at most `timeout`: its exit code (`None` when it was stopped or killed by a signal) and at most
+/// Runs `program` with `input` on its stdin and an environment of [`system_env`] alone, waiting at
+/// most `timeout`: its exit code (`None` when it was stopped or killed by a signal) and at most
 /// [`OUTPUT_LIMIT`] bytes of its stdout. stderr is discarded, as it may echo what it was given.
 fn run(
     program: &str,
@@ -494,10 +511,9 @@ fn run(
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for name in crate::accounts::credentials() {
-        command.env_remove(name);
-    }
+        .stderr(Stdio::null())
+        .env_clear()
+        .envs(system_env());
     let mut child = command
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
@@ -536,6 +552,24 @@ fn run(
         return Err(format!("{program} printed more than {OUTPUT_LIMIT} bytes"));
     }
     Ok((status.and_then(|status| status.code()), stdout))
+}
+
+/// What security(1) and curl run with: the system's own directories on PATH, the home folder
+/// (Windows: the system root, which its sockets need), and nothing else. No credential variable,
+/// proxy, CA bundle or TLS key log of the caller's reaches them.
+fn system_env() -> Vec<(String, String)> {
+    let kept = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| (name.to_owned(), value))
+    };
+    if cfg!(windows) {
+        kept("SystemRoot").into_iter().collect()
+    } else {
+        std::iter::once(("PATH".to_owned(), "/usr/bin:/bin".to_owned()))
+            .chain(kept("HOME"))
+            .collect()
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -624,8 +658,9 @@ mod tests {
         fn tools(&self, api: &Api) -> Tools {
             Tools {
                 security: self.security(),
-                curl: "curl".to_owned(),
+                curl: "/usr/bin/curl".to_owned(),
                 usage_url: api.url.clone(),
+                proto: "=http",
             }
         }
 
@@ -987,14 +1022,15 @@ mod tests {
     }
 
     #[test]
-    fn the_token_is_in_no_argument_and_no_error() {
+    fn curl_gets_the_token_on_stdin_only_and_no_environment_of_the_callers() {
         let scratch = Scratch::new();
-        // A curl that records its arguments, then fails as an unreachable API would.
+        // A curl that records its arguments and environment, then fails as an unreachable API
+        // would.
         let curl = scratch.path("curl");
         crate::accounts::tests::write_executable(
             &curl,
             &format!(
-                "#!/bin/sh\necho \"$*\" > '{0}/curl.args'\ncat > '{0}/curl.stdin'\nexit 7\n",
+                "#!/bin/sh\necho \"$*\" > '{0}/curl.args'\nenv > '{0}/curl.env'\ncat > '{0}/curl.stdin'\nexit 7\n",
                 scratch.dir.display()
             ),
         );
@@ -1002,6 +1038,7 @@ mod tests {
             security: scratch.security(),
             curl: curl.display().to_string(),
             usage_url: "http://127.0.0.1:9/api/oauth/usage".to_owned(),
+            proto: "=https",
         };
         std::fs::write(
             scratch.path(".credentials.json"),
@@ -1020,8 +1057,25 @@ mod tests {
         assert_eq!(error, "curl failed asking the usage API (exit 7)");
         let args = std::fs::read_to_string(scratch.path("curl.args")).unwrap();
         assert!(
-            !args.contains(FRESH) && args.contains("--config -"),
+            !args.contains(FRESH)
+                && args.starts_with("-q ")
+                && args.contains("--config -")
+                && args.contains("--proto =https --noproxy *"),
             "{args}"
+        );
+        let env = std::fs::read_to_string(scratch.path("curl.env")).unwrap();
+        let names: Vec<&str> = env
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .filter(|name| !["PWD", "SHLVL", "_", "OLDPWD"].contains(name))
+            .collect();
+        assert!(
+            names.iter().all(|name| ["PATH", "HOME"].contains(name)),
+            "{env}"
+        );
+        assert!(
+            env.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+            "{env}"
         );
         let stdin = std::fs::read_to_string(scratch.path("curl.stdin")).unwrap();
         assert!(stdin.contains(&format!("header = \"Authorization: Bearer {FRESH}\"")));

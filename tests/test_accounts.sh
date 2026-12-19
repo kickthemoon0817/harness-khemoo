@@ -4,9 +4,9 @@
 # its marker, its slot record and its usage check, and end on their usage-limit message while
 # <account folder>/limit exists; claude's `auth status --json` and codex's `login status` answer as
 # the real CLIs do, signed out while <account folder>/signed-out exists (codex: while it has no
-# auth.json). A fake fetch records what it ran with. A fake curl stands for Anthropic's usage API,
-# recording its arguments and stdin, and a fake security(1), which a debug build takes from
-# KHEMOO_TEST_SECURITY, for an empty Keychain. With accounts off, a run must be what it was before
+# auth.json). A fake fetch records what it ran with. A fake curl, which a debug build takes from
+# HARNESS_TEST_CURL, stands for Anthropic's usage API, recording its arguments and stdin, and a fake
+# security(1), taken from KHEMOO_TEST_SECURITY, for an empty Keychain. With accounts off, a run must be what it was before
 # them (fixtures/accounts/off-state.txt and off-state-flow.txt).
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -64,13 +64,15 @@ cat > "$H/fakebin/fetch" <<'EOF'
 #!/usr/bin/env bash
 echo "${CLAUDE_CONFIG_DIR:-unset} ${USAGE_CACHE:-unset} ${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/fetch"
 EOF
-cat > "$H/fakebin/curl" <<'EOF'
+# curl runs with no environment of the caller's, so where it records is written into it.
+cat > "$H/fakebin/curl" <<EOF
 #!/usr/bin/env bash
-echo "$*" >> "$FAKE_SEEN/curl.args"
-cat >> "$FAKE_SEEN/curl.stdin"
+echo "\$*" >> "$H/seen/curl.args"
+env >> "$H/seen/curl.env"
+cat >> "$H/seen/curl.stdin"
 printf '{"five_hour": {"utilization": 12.5, "resets_at": "2099-01-01T00:00:00.123+00:00"}, "seven_day": {"utilization": 30, "resets_at": null}}\n200'
 EOF
-printf '#!/usr/bin/env bash\necho "$*" >> "$FAKE_SEEN/security"\nexit 44\n' > "$H/fakebin/security"
+printf '#!/usr/bin/env bash\nexit 44\n' > "$H/fakebin/security"
 printf '#!/usr/bin/env bash\ncase "$ISSUE_LABEL" in ai) echo 1 ;; *) echo 0 ;; esac\n' > "$H/fakebin/queue"
 printf '#!/usr/bin/env bash\necho "*/2 * * * * $HARNESS_HOME/bin/tick.sh"\n' > "$H/fakebin/crontab"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$H/fakebin/gh"
@@ -107,7 +109,8 @@ unset HARNESS_TICK FLEET_SESSION HARNESS_STATE GH_TOKEN SUPERVISOR CLAUDE_CONFIG
 export HARNESS_HOME="$H" HARNESS_PATH="$H/fakebin:$PATH" PATH="$H/fakebin:$PATH" HOME="$H/home" FAKE_SEEN="$H/seen" \
     ANTHROPIC_API_KEY=sk-ant-default-account CLAUDE_CODE_OAUTH_TOKEN=default-oauth-token OPENAI_API_KEY=sk-default-codex \
     AWS_BEARER_TOKEN_BEDROCK=default-bedrock USAGE_CREDENTIALS_FILE="$H/home/.claude/.credentials.json" \
-    GOOGLE_API_KEY=default-google-key GEMINI_API_KEY=default-gemini-key KHEMOO_TEST_SECURITY="$H/fakebin/security"
+    GOOGLE_API_KEY=default-google-key GEMINI_API_KEY=default-gemini-key KHEMOO_TEST_SECURITY="$H/fakebin/security" \
+    HARNESS_TEST_CURL="$H/fakebin/curl"
 S="$H/state"; LOG="$S/logs/allocator.log"
 pass=0; fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1 :: $3"; fail=$((fail + 1)); fi; }
@@ -282,8 +285,8 @@ launch
 check "a claude account without its own fetch runs the built-in one, never claude's, and runs" \
     '[ ! -e "$H/seen/fetch" ] && grep -qx "dir=$B" "$H/seen/claude.ticks"' \
     "fetch=$(cat "$H/seen/fetch" 2>/dev/null) claude=$(cat "$H/seen/claude.ticks" 2>/dev/null)"
-check "the built-in fetch sends the folder's token on curl's stdin only, never another" \
-    'grep -qxF "header = \"Authorization: Bearer sk-ant-oat01-bare-sentinel\"" "$H/seen/curl.stdin" && ! grep -q sentinel "$H/seen/curl.args" && ! grep -q "mcp-sentinel\|ort01" "$H/seen/curl.stdin"' \
+check "the built-in fetch sends the folder's token on curl's stdin only, never another, and no variable of the caller's" \
+    'grep -qxF "header = \"Authorization: Bearer sk-ant-oat01-bare-sentinel\"" "$H/seen/curl.stdin" && ! grep -q sentinel "$H/seen/curl.args" && ! grep -q "mcp-sentinel\|ort01" "$H/seen/curl.stdin" && ! grep -q "default-oauth-token\|sk-ant-default-account\|FAKE_SEEN" "$H/seen/curl.env"' \
     "$(cat "$H/seen/curl.args" 2>/dev/null)"
 R="$S/usage/claude@bare.json"
 mode=$(stat -c %a "$R" 2>/dev/null || stat -f %Lp "$R")
