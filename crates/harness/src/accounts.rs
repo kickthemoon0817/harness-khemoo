@@ -645,9 +645,19 @@ pub fn try_lock(state: &Path) -> Result<Option<Lock>, String> {
     let dir = status_dir(state);
     files::prepare_private_dir(&dir)?;
     let path = dir.join("lock");
-    let file = crate::os::private(OpenOptions::new().write(true).create(true).truncate(false))
-        .open(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // Without blocking, and only a regular file: a FIFO planted at the path would hang the open,
+    // and a device's lock is not ours.
+    let file =
+        crate::os::private_nonblocking(OpenOptions::new().write(true).create(true).truncate(false))
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock { _held: file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -1564,6 +1574,30 @@ pub(crate) mod tests {
                 "CODEX_HOME=/accounts/codex/codex-work",
             ]
         );
+    }
+
+    #[test]
+    fn a_lock_path_that_is_no_regular_file_is_refused_at_once() {
+        let root = scratch("fifo");
+        std::fs::create_dir_all(root.join("accounts/lock")).unwrap();
+        let error = try_lock(&root).err().unwrap();
+        assert!(error.contains("accounts/lock"), "a folder: {error}");
+        std::fs::remove_dir(root.join("accounts/lock")).unwrap();
+        std::fs::create_dir_all(root.join("accounts")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("accounts/lock"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let started = std::time::Instant::now();
+        // With no reader the open itself fails (ENXIO); with one, the file is no regular file.
+        let error = try_lock(&root).err().unwrap();
+        assert!(error.contains("accounts/lock"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the open did not wait"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
