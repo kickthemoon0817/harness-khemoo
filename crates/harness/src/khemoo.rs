@@ -551,8 +551,10 @@ security delete-generic-password -s '{service}'"
             locked(&state, |lock| accounts::forget(lock, &state, &key));
         }
     };
-    // The folder is checked again as it is now: the prompt and the sign-out leave time to swap it.
-    let moved = Account::resolve(env, &agent, &name)
+    // The ticks and the folder are checked again as they are now: a slow sign-out leaves time for
+    // a tick to start on the account, and the prompt and the sign-out for the folder to be swapped.
+    let moved = idle()
+        .and_then(|()| Account::resolve(env, &agent, &name))
         .and_then(|account| trash.take(&account.dir, now_s()).map(|to| (account, to)));
     let (account, to) = match moved {
         Ok(moved) => moved,
@@ -1493,6 +1495,54 @@ esac
         );
         assert!(agents.join("claude/claude-work").is_dir());
         assert!(!state.join("accounts/claude@work.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tick_that_starts_during_the_sign_out_stops_the_move() {
+        let root = scratch("late-tick");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        // This test's own process stands for a tick the sign-out sees start on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        let record = root.join("slot1.tick");
+        std::fs::write(
+            &record,
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            &format!(
+                "#!/bin/sh\ncp '{}' '{}'\n",
+                record.display(),
+                state.join("locks/slot1.tick").display()
+            ),
+        );
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "claude@work runs 1 live tick(s), pid {pid}: remove it once they end; claude@work \
+is signed out but was not moved"
+            )
+        );
+        assert!(work.is_dir());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
