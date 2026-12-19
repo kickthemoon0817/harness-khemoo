@@ -354,9 +354,10 @@ fn ask_usage(tools: &Tools, token: &Token) -> Result<Value, String> {
 
 /// The usage API's answer as a `json:` reading of windows `five_hour` (300 minutes) and `weekly`
 /// (10080), named as a `claude-cache` reading names them, so `USAGE_STEPS_claude_<window>` applies
-/// alike. A plan without a five-hour limit has no `five_hour` window and reads 0 there, as the
-/// usual fetch writes it; every plan has a weekly one, so an answer without it is refused rather
-/// than read as unused.
+/// alike. Every plan has a weekly limit, so an answer without `seven_day` is refused rather than
+/// read as unused. A null `five_hour` is a plan without a five-hour limit only when the answer's
+/// `limits` says so ([`no_five_hour_limit`]); the reading then lists `weekly` alone, and otherwise
+/// there is none: a missing figure could as well be a broken answer, which must start nothing.
 fn reading_document(answer: &Value, now_ms: u64) -> Result<String, String> {
     let window = |name: &str| -> Result<Option<(f64, Option<String>)>, String> {
         let Some(window) = answer.get(name).filter(|window| !window.is_null()) else {
@@ -377,15 +378,48 @@ fn reading_document(answer: &Value, now_ms: u64) -> Result<String, String> {
         };
         Ok(Some((used, resets)))
     };
-    let five_hour = window("five_hour")?.unwrap_or((0.0, None));
+    let five_hour = window("five_hour")?;
+    if five_hour.is_none() {
+        no_five_hour_limit(answer)?;
+    }
     let weekly = window("seven_day")?.ok_or("the usage API's answer has no seven_day window")?;
-    let windows: Vec<Value> = [("five_hour", 300, five_hour), ("weekly", 10_080, weekly)]
-        .into_iter()
-        .map(|(name, minutes, (used, resets))| {
-            json!({"name": name, "used_pct": used, "window_minutes": minutes, "resets_at": resets})
-        })
-        .collect();
+    let windows: Vec<Value> = [
+        five_hour.map(|five_hour| ("five_hour", 300, five_hour)),
+        Some(("weekly", 10_080, weekly)),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(name, minutes, (used, resets))| {
+        json!({"name": name, "used_pct": used, "window_minutes": minutes, "resets_at": resets})
+    })
+    .collect();
     Ok(json!({"timestamp": now_ms, "windows": windows}).to_string())
+}
+
+/// Whether the answer's `limits`, the plan's limits, shows it has no five-hour one: present, and
+/// every entry of group `weekly`. The five-hour limit is the meter kind and group `session` (as
+/// Claude Code 2.1.353 describes the answer); an entry of any other group might be it under a new
+/// name, so it is refused too.
+fn no_five_hour_limit(answer: &Value) -> Result<(), String> {
+    let limits = answer.get("limits").and_then(Value::as_array).ok_or(
+        "the usage API's answer has no five_hour window and no limits to show the plan has none",
+    )?;
+    for limit in limits {
+        let field = |name: &str| limit.get(name).and_then(Value::as_str);
+        if field("kind") == Some("session") || field("group") == Some("session") {
+            return Err(
+                "the usage API's answer has no five_hour window, though its limits list one"
+                    .to_owned(),
+            );
+        }
+        if field("group") != Some("weekly") {
+            return Err(
+                "the usage API's answer has no five_hour window, and its limits list one that is not weekly"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `2026-05-16T09:00:00.576859+00:00` as `2026-05-16T09:00:00Z`, as the usual fetch writes it;
@@ -978,29 +1012,85 @@ mod tests {
         drop(held);
     }
 
+    /// A Max plan's answer as the API gave it: no five-hour limit, and `limits` listing the weekly
+    /// ones.
+    fn weekly_plan(limits: &Value) -> Value {
+        json!({
+            "five_hour": null,
+            "seven_day": {"utilization": 10.0, "resets_at": "2026-12-24T00:00:00.5+00:00"},
+            "limits": limits,
+        })
+    }
+
     #[test]
-    fn the_answer_is_held_to_its_windows() {
-        let weekly_only =
-            json!({"five_hour": null, "seven_day": {"utilization": 3, "resets_at": null}});
-        let doc: Value = serde_json::from_str(&reading_document(&weekly_only, 5).unwrap()).unwrap();
+    fn a_plan_without_a_five_hour_limit_reads_its_weekly_window_alone() {
+        let answer = weekly_plan(&json!([
+            {"kind": "weekly_all", "group": "weekly", "percent": 10,
+                "resets_at": "2026-12-24T00:00:00+00:00", "is_active": true},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 0,
+                "scope": {"model": {"display_name": "Fable"}}, "is_active": false},
+        ]));
+        let doc: Value = serde_json::from_str(&reading_document(&answer, 5).unwrap()).unwrap();
         assert_eq!(
             doc,
             json!({"timestamp": 5, "windows": [
-                {"name": "five_hour", "used_pct": 0.0, "window_minutes": 300, "resets_at": null},
-                {"name": "weekly", "used_pct": 3.0, "window_minutes": 10_080, "resets_at": null},
+                {"name": "weekly", "used_pct": 10.0, "window_minutes": 10_080,
+                    "resets_at": "2026-12-24T00:00:00Z"},
             ]})
         );
+        let reading = crate::usage::sources::parse_normalized(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(reading.windows.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_five_hour_window_is_no_reading_unless_the_limits_rule_it_out() {
+        let session = json!({"kind": "session", "group": "session", "percent": 4});
+        for (answer, why) in [
+            (
+                json!({"seven_day": {"utilization": 3}}),
+                "the usage API's answer has no five_hour window and no limits to show the plan has none",
+            ),
+            (
+                json!({"five_hour": null, "seven_day": {"utilization": 3}, "limits": {}}),
+                "the usage API's answer has no five_hour window and no limits to show the plan has none",
+            ),
+            (
+                weekly_plan(&json!([session])),
+                "the usage API's answer has no five_hour window, though its limits list one",
+            ),
+            (
+                weekly_plan(&json!([{"kind": "session_scoped", "group": "session"}])),
+                "the usage API's answer has no five_hour window, though its limits list one",
+            ),
+            (
+                weekly_plan(&json!([{"kind": "daily_all", "group": "daily"}])),
+                "the usage API's answer has no five_hour window, and its limits list one that is not weekly",
+            ),
+        ] {
+            assert_eq!(reading_document(&answer, 5).unwrap_err(), why, "{answer}");
+        }
+        let both = json!({"five_hour": {"utilization": 4, "resets_at": null},
+            "seven_day": {"utilization": 3}, "limits": [session]});
+        let doc: Value = serde_json::from_str(&reading_document(&both, 5).unwrap()).unwrap();
+        assert_eq!(
+            doc["windows"][0]["name"], "five_hour",
+            "a five-hour object is read as before"
+        );
+    }
+
+    #[test]
+    fn the_answer_is_held_to_its_windows() {
         for (answer, why) in [
             (
                 json!({"five_hour": {"utilization": 3}}),
                 "the usage API's answer has no seven_day window",
             ),
             (
-                json!({"seven_day": {"utilization": -1}}),
+                json!({"five_hour": {"utilization": 1}, "seven_day": {"utilization": -1}}),
                 "the usage API's seven_day has no utilization",
             ),
             (
-                json!({"seven_day": {"utilization": 1, "resets_at": "tomorrow"}}),
+                json!({"five_hour": {"utilization": 1}, "seven_day": {"utilization": 1, "resets_at": "tomorrow"}}),
                 "the usage API's seven_day resets_at is not a time",
             ),
         ] {
