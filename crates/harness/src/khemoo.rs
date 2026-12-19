@@ -357,9 +357,10 @@ fn login(env: Lookup, text: &str) -> Result<bool, String> {
     }
 }
 
-/// Narrows a folder made by hand, which a umask of 022 or 002 leaves open to the group or every
-/// user, to its owner alone, removing bits only, when it is this user's real directory: anything
-/// else is left for [`Account::resolve`] to refuse.
+/// Narrows a folder made by hand, which a umask of 022 leaves readable by the group and every user,
+/// to its owner alone, removing bits only, when it is this user's real directory. One the group or
+/// every user could write to is refused instead: someone else may already have put files in it, and
+/// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse.
 #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn narrow(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
@@ -371,6 +372,14 @@ fn narrow(dir: &Path) -> Result<(), String> {
         let mode = meta.permissions().mode() & 0o7777;
         if !meta.is_dir() || !crate::os::owned_by_me(&meta) || mode & 0o7077 == 0 {
             return Ok(());
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "{0} is mode {mode:04o}, writable by its group or every user, so others may have \
+put files in it: look through it and chmod go-w {0} by hand, or remove it and run khemoo accounts \
+add again",
+                dir.display()
+            ));
         }
         let narrowed = mode & 0o700;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(narrowed))
@@ -1289,13 +1298,20 @@ esac
         let agents = root.join("agents");
         let work = agents.join("codex/codex-work");
         std::fs::create_dir_all(&work).unwrap();
-        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o775)).unwrap();
         let codex = fake_cli(&root, "codex");
         let env = env_of(&[
             ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
             ("AGENT_BIN_codex", codex.to_str().unwrap()),
             ("HARNESS_STATE", root.join("state").to_str().unwrap()),
         ]);
+        for open in [0o775, 0o757] {
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(open)).unwrap();
+            let error = login(&env, "codex@work").unwrap_err();
+            assert!(error.contains("by hand, or remove it"), "{open:o}: {error}");
+            assert_eq!(mode_of(&work), open, "a writable folder is left as it is");
+        }
+        assert!(!root.join("seen").exists(), "and nothing signed in to it");
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(login(&env, "codex@work"), Ok(true));
         assert_eq!(mode_of(&work), 0o700);
         std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o500)).unwrap();
