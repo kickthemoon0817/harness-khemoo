@@ -437,24 +437,38 @@ fn sign_in(env: Lookup, account: &Account) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The account's sign-in asked of its CLI now, and kept where the harness keeps its checks, so
-/// neither the list nor the launcher goes on showing the answer from before the sign-in. A launcher
-/// holds the accounts' lock only while it checks, so it is waited for briefly.
+/// The account's sign-in asked of its CLI now, and kept in every state folder of this host, so
+/// neither the list nor any project's launcher goes on showing the answer from before the sign-in.
 fn check_now(env: Lookup, account: &Account) -> SignIn {
     let found = accounts::probe(env, account, now_s());
-    if let Some(state) = usage::state_dir(env) {
-        for _ in 0..LOCK_TRIES {
-            if let Some(lock) = accounts::lock(&state) {
-                accounts::record(&lock, &state, &account.key(), found.clone());
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+    for state in states(env).unwrap_or_default() {
+        locked(&state, |lock| {
+            accounts::record(lock, &state, &account.key(), found.clone());
+        });
     }
     found
 }
 
-/// How many times, 100 ms apart, the accounts' lock is tried after a sign-in.
+/// The state folders of this host: the harness's own and, with `HARNESS_PROJECTS_DIR`, every
+/// project's.
+fn states(env: Lookup) -> Result<Vec<PathBuf>, String> {
+    let state = usage::state_dir(env).ok_or("no harness state directory: set HARNESS_STATE")?;
+    crate::host::states(env, &state)
+}
+
+/// Runs `then` under the accounts' lock of `state`. A launcher holds it only while it checks, so it
+/// is waited for briefly; past that, nothing is done.
+fn locked(state: &Path, then: impl FnOnce(&accounts::Lock)) {
+    for _ in 0..LOCK_TRIES {
+        if let Some(lock) = accounts::lock(state) {
+            then(&lock);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// How many times, 100 ms apart, the accounts' lock is tried.
 const LOCK_TRIES: u32 = 30;
 
 fn remove(
@@ -600,8 +614,7 @@ fn keychain_has(_service: &str) -> bool {
 /// printed: `HARNESS_PROJECTS_DIR` comes from the environment only, and a shell without it sees
 /// none of the projects' ticks.
 fn live_ticks(env: Lookup, key: &str) -> Result<Vec<u32>, String> {
-    let state = usage::state_dir(env).ok_or("no harness state directory: set HARNESS_STATE")?;
-    let states = crate::host::states(env, &state)?;
+    let states = states(env)?;
     let shown: Vec<String> = states.iter().map(|s| s.display().to_string()).collect();
     println!("live ticks looked for in {}", shown.join(", "));
     let mut pids = Vec::new();
@@ -1267,6 +1280,39 @@ esac
         narrow(&work).unwrap();
         assert_eq!(mode_of(&work), 0o500, "only bits are removed, none added");
         std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_is_kept_in_every_projects_state() {
+        let root = scratch("projects");
+        let agents = root.join("agents");
+        let projects = root.join("projects");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        for project in ["api", "web"] {
+            std::fs::create_dir_all(projects.join(project)).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_HOME", root.to_str().unwrap()),
+            ("HARNESS_PROJECTS_DIR", projects.to_str().unwrap()),
+            (
+                "HARNESS_STATE",
+                projects.join("api/state").to_str().unwrap(),
+            ),
+        ]);
+        assert_eq!(login(&env, "claude@work"), Ok(true));
+        for project in ["api", "web"] {
+            let kept = accounts::cached(&projects.join(project).join("state"), "claude@work");
+            assert_eq!(
+                kept.map(|kept| kept.state),
+                Some(SignState::SignedIn),
+                "{project}"
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
