@@ -754,7 +754,7 @@ source is `USAGE_SOURCE_<agent>_<account>`, else its folder's own default, and i
 
 | Agent | Source without its own | Fetch command without its own |
 |---|---|---|
-| `claude` | with its own fetch, `claude-cache:<folder>/usage-cache.json`; else `json:$HARNESS_STATE/usage/claude@<name>.json`, the built-in fetch's reading | the built-in fetch (below) |
+| `claude` | with its own fetch, `claude-cache:<folder>/usage-cache.json`; else `json:<state>/usage/claude@<name>.json`, the built-in fetch's reading (below) | the built-in fetch (below) |
 | `codex` | `codex-sessions:<folder>/sessions` | none, and it needs none |
 
 Two seats of the lists whose sources name one file or directory, one of them on an account, are
@@ -796,14 +796,17 @@ of the account is under way. It:
   proxy gets no reading;
 - writes the answer's `five_hour` and `seven_day` (`utilization`, `resets_at`) as a `json:`
   reading of windows `five_hour` (300 min) and `weekly` (10080 min) to
-  `$HARNESS_STATE/usage/claude@<name>.json`, owner-only and replaced whole, and nothing else: no
-  token, email or organization reaches a file, a log or an error. The reading lives in the state
-  directory, not the account's folder, because every tick on the account runs with the folder,
-  and a tick, a status line or a hook writing there would feed the gate. An answer without
+  `<state>/usage/claude@<name>.json`, owner-only and replaced whole, and nothing else: no token,
+  email or organization reaches a file, a log or an error. `<state>` is the host's own state,
+  `$HARNESS_PROJECTS_DIR/state`, on a host serving a projects folder, so every project that runs
+  on the account reads, fetches and renews it once, and `khemoo accounts` (with
+  `HARNESS_PROJECTS_DIR` exported) reads the same file; else `$HARNESS_STATE`. The reading lives in
+  the state directory, not the account's folder, because every tick on the account runs with the
+  folder, and a tick, a status line or a hook writing there would feed the gate. An answer without
   `seven_day` is refused. A null or missing `five_hour` is a plan without a five-hour limit only
-  when the answer's `limits` list is present and every entry is of group `weekly`: then the reading
-  lists `weekly` alone. With no `limits`, or with an entry of kind or group `session` (the
-  five-hour meter) or of any other group, there is no reading;
+  when the answer's `limits` list holds at least one entry and every entry is of group `weekly`:
+  then the reading lists `weekly` alone. With no `limits`, an empty one, or an entry of kind or
+  group `session` (the five-hour meter) or of any other group, there is no reading;
 - never renews a token itself. A Claude Code refresh token works once: a renewal whose answer is
   not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
   the account out. When the access token has expired or ends within 5 minutes, the fetch runs
@@ -813,14 +816,18 @@ of the account is under way. It:
   the store again. A token still expired after that is no reading, never 0 %.
 
 Each program the fetch runs is stopped, with whatever it started, at the fetch's deadline, and its
-output is waited for only a moment after it ends. One fetch of an account runs at a time, under
+output is waited for only a moment after it ends. Each runs in a process group of its own, so a
+Ctrl-C at the terminal does not reach it: a `harness usage fetch` or `khemoo accounts` interrupted
+mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or `claude auth status`
+running until stopped by hand. One fetch of an account runs at a time, under
 `<reading>.lock`. A fetch that fails leaves the reading as it was, keeps when and why it failed in
 `<reading>.failed` (owner-only, the reason only, cleared by the next success) and is not tried again
 for `USAGE_REFRESH_AFTER`. While the reading is not fresh and is older than that failure, its reason
 is the reading's (`no reading (the usage fetch failed: <reason>)` in `harness accounts`,
-`khemoo accounts`, `check` and the dashboard) and the account's cap is 0. The built-in fetch refuses
-an account while `CLAUDE_SECURESTORAGE_CONFIG_DIR` is set (it names one store for every account),
-without a state directory, and on Windows with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` set (Claude Code
+`khemoo accounts`, `check` and the dashboard) and the account's cap is 0. The fetch reads the
+folder's own store whatever `CLAUDE_SECURESTORAGE_CONFIG_DIR` names, since a tick, the sign-in check
+and the renewal all run without it. The built-in fetch refuses an account without a state
+directory, and on Windows with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` set (Claude Code
 then keeps the sign-in in the Credential Manager, which the fetch does not read): the account is
 refused as no reading, and the launcher logs `<agent>@<name>: no usage fetch for this account:
 <why>; set USAGE_FETCH_claude_<account>; none of its ticks start` once. An account that names its own `json:` source needs no fetch. A codex account reads its own
