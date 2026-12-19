@@ -1459,6 +1459,105 @@ pub(crate) mod tests {
         assert_eq!(days_left("2026-11-30T12:00:00Z", now), Some(-1));
     }
 
+    #[test]
+    fn activity_is_read_from_every_state_folder_of_the_host() {
+        let root = scratch("activity");
+        let own = root.join("projects/web/state");
+        let api = root.join("projects/api/state");
+        for (project, state) in [("web", &own), ("api", &api)] {
+            std::fs::create_dir_all(state.join("locks")).unwrap();
+            std::fs::create_dir_all(state.join("model-cooldown")).unwrap();
+            std::fs::write(root.join("projects").join(project).join("harness.env"), "").unwrap();
+        }
+        std::fs::write(api.join("model-cooldown/codex@home:gpt-5.5"), "").unwrap();
+        // This test's own process stands for a live tick and the supervisor.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        let boot = crate::process::boot().unwrap();
+        let record = |key: &str, kind: &str| {
+            format!(
+                "{pid} {} {boot} {key} claude-opus-5-5 {kind}\n",
+                identity.start
+            )
+        };
+        std::fs::write(own.join("locks/slot2.tick"), record("claude@work", "work")).unwrap();
+        std::fs::write(
+            api.join("locks/supervisor.tick"),
+            record("claude@work", "supervisor"),
+        )
+        .unwrap();
+        let env = env_of(&[
+            ("HARNESS_STATE", own.to_str().unwrap()),
+            ("HARNESS_HOME", root.to_str().unwrap()),
+            (
+                "HARNESS_PROJECTS_DIR",
+                root.join("projects").to_str().unwrap(),
+            ),
+            ("USAGE_CEILING_PCT", "95"),
+        ]);
+        let activity = Activity::read(&env).unwrap();
+        assert!((activity.ceiling - 95.0).abs() < f64::EPSILON);
+        assert_eq!(activity.cooling, ["codex@home"]);
+        let mut busy = activity.busy["claude@work"].clone();
+        busy.sort();
+        assert_eq!(busy, ["api supervisor", "web slot 2"]);
+        let short = env_of(&[
+            ("HARNESS_STATE", own.to_str().unwrap()),
+            ("MODEL_COOLDOWN_S", "0"),
+        ]);
+        let alone = Activity::read(&short).unwrap();
+        assert!(alone.cooling.is_empty(), "a cooldown past its length");
+        assert_eq!(
+            alone.busy["claude@work"],
+            ["slot 2"],
+            "no projects folder names none"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn agys_one_account_takes_the_name_of_its_one_folder() {
+        let root = scratch("agy-name");
+        let env = env_of(&[("AGENT_ACCOUNTS_DIR", root.to_str().unwrap())]);
+        assert_eq!(agy_name(&env), Ok(None));
+        std::fs::create_dir_all(root.join("agy/agy-studio")).unwrap();
+        std::fs::create_dir_all(root.join("agy/not-agy")).unwrap();
+        assert_eq!(agy_name(&env).unwrap().as_deref(), Some("studio"));
+        std::fs::create_dir_all(root.join("agy/agy-second")).unwrap();
+        assert!(
+            agy_name(&env)
+                .unwrap_err()
+                .contains("agy holds one sign-in")
+        );
+        std::fs::remove_dir(root.join("agy/agy-second")).unwrap();
+        std::fs::set_permissions(
+            root.join("agy/agy-studio"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(
+            agy_name(&env)
+                .unwrap_err()
+                .contains("writable by its group")
+        );
+        std::fs::remove_dir(root.join("agy/agy-studio")).unwrap();
+        std::os::unix::fs::symlink(root.join("agy/not-agy"), root.join("agy/agy-link")).unwrap();
+        assert!(agy_name(&env).unwrap_err().ends_with("is a symlink"));
+        assert!(
+            agy_marker(&env, "Bad")
+                .unwrap_err()
+                .contains("not an account name")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+// The states, their order and what a check keeps, which need no fake CLI or Unix permission: they
+// run on every OS.
+#[cfg(test)]
+mod logic_tests {
+    use super::*;
+
     /// An account seat as `usages` gives it, signed in as `state` until `expires_at`.
     fn seat(name: &str, state: Option<SignState>, expires_at: Option<&str>) -> AgentUsage {
         AgentUsage {
@@ -1634,62 +1733,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn activity_is_read_from_every_state_folder_of_the_host() {
-        let root = scratch("activity");
-        let own = root.join("projects/web/state");
-        let api = root.join("projects/api/state");
-        for (project, state) in [("web", &own), ("api", &api)] {
-            std::fs::create_dir_all(state.join("locks")).unwrap();
-            std::fs::create_dir_all(state.join("model-cooldown")).unwrap();
-            std::fs::write(root.join("projects").join(project).join("harness.env"), "").unwrap();
-        }
-        std::fs::write(api.join("model-cooldown/codex@home:gpt-5.5"), "").unwrap();
-        // This test's own process stands for a live tick and the supervisor.
-        let pid = std::process::id();
-        let identity = crate::process::identity(pid).unwrap();
-        let boot = crate::process::boot().unwrap();
-        let record = |key: &str, kind: &str| {
-            format!(
-                "{pid} {} {boot} {key} claude-opus-5-5 {kind}\n",
-                identity.start
-            )
-        };
-        std::fs::write(own.join("locks/slot2.tick"), record("claude@work", "work")).unwrap();
-        std::fs::write(
-            api.join("locks/supervisor.tick"),
-            record("claude@work", "supervisor"),
-        )
-        .unwrap();
-        let env = env_of(&[
-            ("HARNESS_STATE", own.to_str().unwrap()),
-            ("HARNESS_HOME", root.to_str().unwrap()),
-            (
-                "HARNESS_PROJECTS_DIR",
-                root.join("projects").to_str().unwrap(),
-            ),
-            ("USAGE_CEILING_PCT", "95"),
-        ]);
-        let activity = Activity::read(&env).unwrap();
-        assert!((activity.ceiling - 95.0).abs() < f64::EPSILON);
-        assert_eq!(activity.cooling, ["codex@home"]);
-        let mut busy = activity.busy["claude@work"].clone();
-        busy.sort();
-        assert_eq!(busy, ["api supervisor", "web slot 2"]);
-        let short = env_of(&[
-            ("HARNESS_STATE", own.to_str().unwrap()),
-            ("MODEL_COOLDOWN_S", "0"),
-        ]);
-        let alone = Activity::read(&short).unwrap();
-        assert!(alone.cooling.is_empty(), "a cooldown past its length");
-        assert_eq!(
-            alone.busy["claude@work"],
-            ["slot 2"],
-            "no projects folder names none"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
     fn an_email_is_read_only_from_a_signed_in_answer_and_only_printable() {
         assert_eq!(
             email_of(
@@ -1711,38 +1754,44 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agys_one_account_takes_the_name_of_its_one_folder() {
-        let root = scratch("agy-name");
-        let env = env_of(&[("AGENT_ACCOUNTS_DIR", root.to_str().unwrap())]);
-        assert_eq!(agy_name(&env), Ok(None));
-        std::fs::create_dir_all(root.join("agy/agy-studio")).unwrap();
-        std::fs::create_dir_all(root.join("agy/not-agy")).unwrap();
-        assert_eq!(agy_name(&env).unwrap().as_deref(), Some("studio"));
-        std::fs::create_dir_all(root.join("agy/agy-second")).unwrap();
-        assert!(
-            agy_name(&env)
-                .unwrap_err()
-                .contains("agy holds one sign-in")
+    fn a_kept_check_holds_no_email_the_answer_named() {
+        let (state, method, expires_at, plan) = parse_claude(
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2099-01-01T00:00:00Z",
+                "email": "owner@example.com", "orgName": "Example Org", "planTier": "max_20x"}"#,
         );
-        std::fs::remove_dir(root.join("agy/agy-second")).unwrap();
-        std::fs::set_permissions(
-            root.join("agy/agy-studio"),
-            std::fs::Permissions::from_mode(0o777),
-        )
+        let sign_in = SignIn {
+            state,
+            method,
+            expires_at,
+            plan,
+            checked_at: 1,
+            reason: None,
+        };
+        let kept = serde_json::to_string(&Kept {
+            sign_in,
+            logged: None,
+        })
         .unwrap();
-        assert!(
-            agy_name(&env)
-                .unwrap_err()
-                .contains("writable by its group")
+        assert!(kept.contains("max_20x"), "{kept}");
+        assert!(!kept.contains("example"), "{kept}");
+        assert!(!kept.contains("Example Org"), "{kept}");
+    }
+
+    #[test]
+    fn agys_one_account_is_listed_by_the_name_given() {
+        let root = std::env::temp_dir()
+            .join(format!("accounts-unnamed-{}", std::process::id()))
+            .display()
+            .to_string();
+        let env = move |name: &str| (name == "AGENT_ACCOUNTS_DIR").then(|| root.clone());
+        assert_eq!(agy_name(&env), Ok(None), "no folder names it");
+        let agy = agy_usage(&env, "studio", 5).unwrap();
+        assert_eq!(agy.key(), "agy@studio");
+        let sign_in = agy.sign_in.unwrap();
+        assert_eq!(sign_in.state, SignState::Unknown);
+        assert_eq!(
+            sign_in.reason.as_deref(),
+            Some("agy keeps it in the OS keychain")
         );
-        std::fs::remove_dir(root.join("agy/agy-studio")).unwrap();
-        std::os::unix::fs::symlink(root.join("agy/not-agy"), root.join("agy/agy-link")).unwrap();
-        assert!(agy_name(&env).unwrap_err().ends_with("is a symlink"));
-        assert!(
-            agy_marker(&env, "Bad")
-                .unwrap_err()
-                .contains("not an account name")
-        );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
