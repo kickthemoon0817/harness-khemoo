@@ -1602,7 +1602,12 @@ impl Collector {
         let lookup = |key: &str| self.usage_setting(key);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let now = started.max(0.0) as u64;
-        match crate::accounts::refresh_found(&lookup, &self.config.state_dir(), now) {
+        match crate::accounts::refresh_found(
+            &lookup,
+            &self.config.state_dir(),
+            now,
+            crate::accounts::CHECKS_PER_ROUND,
+        ) {
             Ok(()) => {
                 let duration = self.now() - started;
                 lock(&self.results).accounts = Some(Slot::fresh((), started, Some(duration)));

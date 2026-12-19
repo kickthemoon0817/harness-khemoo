@@ -667,8 +667,8 @@ fn states(env: Lookup) -> Result<Vec<PathBuf>, String> {
     crate::host::states(env, &state)
 }
 
-/// Runs `then` under the accounts' lock of `state`. A launcher holds it only while it checks, so it
-/// is waited for briefly; a lock that can never be taken there is not, and past either the state
+/// Runs `then` under the accounts' lock of `state`. A launcher, the dashboard or another khemoo
+/// holds it only while it checks, so it is waited for briefly; a lock that can never be taken there is not, and past either the state
 /// folder is skipped, saying so. A state folder that does not exist keeps no checks and is not made.
 fn locked(state: &Path, then: impl FnOnce(&accounts::Lock)) {
     if !state.is_dir() {
@@ -688,7 +688,8 @@ fn locked(state: &Path, then: impl FnOnce(&accounts::Lock)) {
         }
     }
     eprintln!(
-        "khemoo accounts: skipped {}: a launcher held its accounts' lock",
+        "khemoo accounts: skipped {}: another check, a launcher's, the dashboard's or another \
+khemoo's, held its accounts' lock",
         state.display()
     );
 }

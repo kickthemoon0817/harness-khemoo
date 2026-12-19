@@ -726,8 +726,8 @@ and khemoo says so and does nothing.
 | `khemoo accounts remove <agent>@<name>` | for `agy@<name>`, moves only its marker folder to the Trash, so it reads `agy@default` again, and says it signed nothing out: agy has no sign-out command, and its sign-in stays in the OS keychain. For the others, signs the account out first with its own CLI (`claude auth logout` or `codex logout`, run as a sign-in is), so the sign-in its folder holds ends rather than lying in the Trash, and moves nothing when that fails; `--keep-signed-in` skips it. A claude `<folder>/.credentials.json` still there after the sign-out would still sign the folder in (Linux and Windows keep the login there, and macOS falls back to it), so `remove` names it, without reading it, and says it goes to the Trash with the folder. On macOS, where Claude Code keeps a folder's sign-in in the Keychain under the service named below, it then asks `security find-generic-password -s <service>` (never `-w`, so no secret is read) and, when an entry is left, prints the `security delete-generic-password -s <service>` that deletes it; `add` warns of an entry an earlier account at the same path left. Then it moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies, a name taken there becoming `<name> 2` and on, and on Windows the Recycle Bin, through the shell's `ITransferSource::RecycleItem`, which leaves a folder the bin cannot hold (one on a network share, or too large) where it is rather than deleting it. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account; it prints the directories it looked in. `HARNESS_PROJECTS_DIR` is read from the environment only, so on a host serving a projects folder export it in the shell first, or the projects' ticks go unseen. Unless a harness.env was read, `HARNESS_STATE` is set or `HARNESS_PROJECTS_DIR` names a projects folder, where the ticks are kept is a guess, and it refuses. On Unix a folder on another volume than the Trash is left where it is. Once moved, the account's kept sign-in checks and the launcher's marks are deleted from every state folder |
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
-every project's with `HARNESS_PROJECTS_DIR`, so the list and each launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher may
-hold, and keeps nothing past that. `khemoo` reads nothing in the folder and stores no credential:
+every project's with `HARNESS_PROJECTS_DIR`, so the list and each launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher, the dashboard or another
+khemoo may hold for one check, and keeps nothing past that. `khemoo` reads nothing in the folder and stores no credential:
 what the agent's CLI writes there is its own.
 
 **Entries.** `agent@account:model` names an account in `TICK_MODELS`, `LANE_MODEL`,
@@ -1374,10 +1374,12 @@ launcher wants a lane tick, so its pool is shown as at most the cap it gives. Wi
 limited or where it is busy), its sign-in as last checked, `ends in N days` where the CLI gives an
 end, its plan, its cap and its reading. Each account of the snapshot's `accounts` carries `state`,
 `days_left` and `plan`. The page never asks an agent's CLI; only the dashboard's background collector
-does, every 5 minutes: a thread that wakes each minute checks again, one at a time, each account
-whose kept check is 5 minutes old, as `harness accounts` does (cleared of every credential variable,
-under the accounts' lock and the 20 s timeout), and passes while a launcher holds the lock. So the
-page shows a sign-out or an end without waiting for a tick. Its age shows as the `accounts` source.
+does, every 5 minutes: a thread that wakes each minute checks again, one at a time and at most 20 a
+round, each account whose kept check is 5 minutes old, as `harness accounts` does (with only the
+variables **Sign-in** lists and the 20 s timeout). It takes the accounts' lock for each check
+alone, so `khemoo accounts login` and `remove` wait on one CLI at most, and passes over an account
+while a launcher or khemoo holds the lock. So the page shows a sign-out or an end without waiting
+for a tick. Its age, and why a check could not be made, show as the `accounts` source.
 
 The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick

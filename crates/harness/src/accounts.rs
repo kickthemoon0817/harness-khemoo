@@ -729,10 +729,7 @@ pub fn refresh(
     for account in accounts {
         let key = account.key();
         let before = kept(state, &key);
-        let stale = before.as_ref().is_none_or(|last| {
-            let at = last.sign_in.checked_at;
-            at > now || now - at >= STATUS_TTL_S
-        });
+        let stale = stale(before.as_ref(), now);
         let mut after = match before {
             Some(last) if !stale => last,
             Some(last) => {
@@ -773,6 +770,15 @@ pub fn refresh(
         }
     }
     lines
+}
+
+/// Whether a kept check is due again: missing, older than [`STATUS_TTL_S`], or dated ahead of this
+/// host's clock.
+fn stale(kept: Option<&Kept>, now: u64) -> bool {
+    kept.is_none_or(|last| {
+        let at = last.sign_in.checked_at;
+        at > now || now - at >= STATUS_TTL_S
+    })
 }
 
 fn env_command(env: Lookup, keys: &[String]) -> ExitCode {
@@ -1047,24 +1053,39 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 /// be made there is said on stderr, and the list shows the checks kept.
 pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
     if let Some(state) = usage::state_dir(env)
-        && let Err(why) = refresh_found(env, &state, now)
+        && let Err(why) = refresh_found(env, &state, now, usize::MAX)
     {
         eprintln!("sign-ins not checked again: {why}");
     }
     usages(env)
 }
 
-/// Checks again, one at a time, each account folder found whose check in `state` is older than
-/// [`STATUS_TTL_S`]. While another process holds the accounts' lock it is checking them, so
-/// nothing is asked; a lock that cannot be taken at all, as when `<state>/accounts` is a symlink,
-/// is an error.
-pub fn refresh_found(env: Lookup, state: &Path, now: u64) -> Result<(), String> {
+/// How many sign-ins the dashboard checks again a round: each may take a CLI's whole timeout, and
+/// the rest wait for the next round, a minute on.
+pub const CHECKS_PER_ROUND: usize = 20;
+
+/// Checks again, one at a time and at most `most`, each account folder found whose check in
+/// `state` is older than [`STATUS_TTL_S`]. The accounts' lock is taken for each check alone, so a
+/// sign-in or a removal in khemoo waits on one CLI at most; while another process holds it, that
+/// account is passed over. A lock that cannot be taken at all, as when `<state>/accounts` is a
+/// symlink, is an error.
+pub fn refresh_found(env: Lookup, state: &Path, now: u64, most: usize) -> Result<(), String> {
     let accounts: Vec<Account> = found(env)?
         .iter()
         .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
         .collect();
-    if let Some(lock) = try_lock(state)? {
-        refresh(&lock, env, state, &accounts, now, false);
+    let mut asked = 0;
+    for account in &accounts {
+        if asked == most {
+            break;
+        }
+        if !stale(kept(state, &account.key()).as_ref(), now) {
+            continue;
+        }
+        if let Some(lock) = try_lock(state)? {
+            refresh(&lock, env, state, std::slice::from_ref(account), now, false);
+            asked += 1;
+        }
     }
     Ok(())
 }
@@ -1601,6 +1622,56 @@ pub(crate) mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the open did not wait"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_round_checks_at_most_so_many_sign_ins_and_the_next_the_rest() {
+        let root = scratch("round");
+        let state = root.join("state");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(root.join("accounts/codex").join(format!("codex-{name}")))
+                .unwrap();
+        }
+        let fake = root.join("codex");
+        write_executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\necho \"$CODEX_HOME\" >> '{}'\necho 'Logged in using ChatGPT' >&2\n",
+                root.join("asked").display()
+            ),
+        );
+        let env = env_of(&[
+            (
+                "AGENT_ACCOUNTS_DIR",
+                root.join("accounts").to_str().unwrap(),
+            ),
+            ("AGENT_BIN_codex", fake.to_str().unwrap()),
+        ]);
+        let asked = || {
+            std::fs::read_to_string(root.join("asked"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // Waited for before each round: a child another test forked may hold a copy of the lock.
+        drop(held(&state));
+        refresh_found(&env, &state, 1_000, 2).unwrap();
+        assert_eq!(asked(), 2);
+        drop(held(&state));
+        refresh_found(&env, &state, 1_060, 2).unwrap();
+        assert_eq!(asked(), 3, "the next round asks the one left");
+        drop(held(&state));
+        refresh_found(&env, &state, 1_120, 2).unwrap();
+        assert_eq!(asked(), 3, "none is due");
+        let lock = held(&state);
+        refresh_found(&env, &state, 2_000, 2).unwrap();
+        assert_eq!(
+            asked(),
+            3,
+            "while another holds the lock, each is passed over"
+        );
+        drop(lock);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
