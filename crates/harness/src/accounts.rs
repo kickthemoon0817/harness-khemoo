@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::dashboard::command::{self, Environment};
 use crate::dashboard::files;
-use crate::supervisor::{epoch_of, now_s};
+use crate::supervisor::{epoch_of, iso_of, now_s};
 use crate::usage::{self, AgentUsage, Lookup};
 
 /// The agents an account can belong to, each with the variable that points its CLI at a folder.
@@ -793,39 +793,65 @@ pub struct Status {
 #[derive(Clone, Debug, Default)]
 pub struct Activity {
     pub ceiling: f64,
-    /// The keys, `agent@account` or a bare agent, with an entry cooling after a usage limit.
-    pub cooling: Vec<String>,
+    /// The models the lists give each key, `agent@account` or a bare agent: `TICK_MODELS`,
+    /// `LANE_MODEL` and `SUPERVISOR_MODEL`.
+    pub models: BTreeMap<String, Vec<String>>,
+    /// Each key's models cooling after a usage limit, with when each cooldown ends.
+    pub cooling: BTreeMap<String, BTreeMap<String, u64>>,
     /// Where each key runs: `slot <n>` or `supervisor`, after its project's name in a projects
     /// folder.
     pub busy: BTreeMap<String, Vec<String>>,
 }
 
 impl Activity {
-    /// Read now from every state folder of the host, as the usage caps count them: the
-    /// cooldowns of `MODEL_COOLDOWN_S` and `harness ticks`' live ticks. A state folder whose ticks
-    /// cannot be read adds none.
+    /// Read now from the settings and every state folder of the host, as the usage caps count
+    /// them: the lists' models, the cooldowns of `MODEL_COOLDOWN_S` and `harness ticks`' live
+    /// ticks. An entry of a list that does not parse names no model here (`check` refuses it), and
+    /// a state folder whose ticks cannot be read adds none.
     pub fn read(env: Lookup) -> Result<Self, String> {
         let mut activity = Self {
             ceiling: usage::Settings::from_env(env)?.ceiling,
             ..Self::default()
         };
-        let cooldown = Duration::from_secs(usage::number(env, "MODEL_COOLDOWN_S", 1800)?);
+        let agent = env("TICK_AGENT").unwrap_or_else(|| "claude".to_owned());
+        let listed = env("TICK_MODELS").unwrap_or_else(|| "claude-opus-5-5".to_owned());
+        let extra = ["LANE_MODEL", "SUPERVISOR_MODEL"].map(|key| env(key).unwrap_or_default());
+        for text in listed
+            .split_whitespace()
+            .chain(extra.iter().map(|text| text.trim()))
+        {
+            if let Ok(entry) = usage::Entry::parse(text, &agent) {
+                let models = activity.models.entry(entry.key()).or_default();
+                if !models.contains(&entry.model) {
+                    models.push(entry.model);
+                }
+            }
+        }
+        let cooldown = usage::number(env, "MODEL_COOLDOWN_S", 1800)?;
         let Some(own) = usage::state_dir(env) else {
             return Ok(activity);
         };
         for (project, state) in crate::host::named_states(env, &own)? {
             if let Ok(entries) = std::fs::read_dir(state.join("model-cooldown")) {
                 for entry in entries.take(DIR_LIMIT).flatten() {
-                    let fresh = entry
+                    let until = entry
                         .metadata()
                         .and_then(|meta| meta.modified())
-                        .is_ok_and(|at| at.elapsed().unwrap_or_default() < cooldown);
-                    if let Some((key, _)) =
-                        entry.file_name().to_str().and_then(|n| n.split_once(':'))
-                        && fresh
-                        && !activity.cooling.iter().any(|known| known == key)
+                        .ok()
+                        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|at| at.as_secs().saturating_add(cooldown));
+                    let name = entry.file_name();
+                    if let (Some((key, model)), Some(until)) =
+                        (name.to_str().and_then(|n| n.split_once(':')), until)
+                        && until > now_s()
                     {
-                        activity.cooling.push(key.to_owned());
+                        let ends = activity
+                            .cooling
+                            .entry(key.to_owned())
+                            .or_default()
+                            .entry(model.to_owned())
+                            .or_default();
+                        *ends = (*ends).max(until);
                     }
                 }
             }
@@ -845,9 +871,11 @@ impl Activity {
     }
 }
 
-/// The account's state: signed out, ended or ending as its last check says, else limited or busy
-/// as `activity` says, else ready once seen signed in and unknown otherwise. An agent with no
-/// account folders, agy, runs on its one sign-in, so its ticks and cooldowns are its bare name's.
+/// The account's state: signed out, ended or ending as its last check says, else limited while a
+/// usage window is at its ceiling or every model the lists give it cools down, else busy while a
+/// tick runs on it, else ready once seen signed in and unknown otherwise. Some of its models
+/// cooling leave it usable: the detail names them. An agent with no account folders, agy, runs
+/// on its one sign-in, so its ticks and cooldowns are its bare name's.
 pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
     let key = if variable(&usage.agent).is_some() {
         usage.key()
@@ -868,6 +896,25 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
         .iter()
         .find(|window| window.used_pct >= activity.ceiling);
     let busy = activity.busy.get(&key);
+    let cooling = activity.cooling.get(&key);
+    let all_cooling = activity.models.get(&key).is_some_and(|models| {
+        models
+            .iter()
+            .all(|model| cooling.is_some_and(|cooling| cooling.contains_key(model)))
+    });
+    let cooling_text = cooling
+        .filter(|cooling| !cooling.is_empty())
+        .map(|cooling| {
+            cooling
+                .iter()
+                .map(|(model, until)| format!("{model} cooling until {}Z", &iso_of(*until)[11..16]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    let with_cooling = |first: Option<String>| match (first, cooling_text.clone()) {
+        (Some(first), Some(cooling)) => Some(format!("{first}; {cooling}")),
+        (first, cooling) => first.or(cooling),
+    };
     let ending_s = i64::try_from(ENDING_DAYS * 86_400).unwrap_or(i64::MAX);
     let (state, detail) = match (sign_in.map(|sign_in| sign_in.state), left_s) {
         (Some(SignState::SignedOut), _) => (State::SignedOut, None),
@@ -877,13 +924,10 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
             State::Limited,
             full.map(|window| format!("{} at {:.0} %", window.name, window.used_pct)),
         ),
-        _ if activity.cooling.contains(&key) => (
-            State::Limited,
-            Some("cooling after a usage limit".to_owned()),
-        ),
-        _ if busy.is_some() => (State::Busy, busy.map(|at| at.join(", "))),
-        (Some(SignState::SignedIn), _) => (State::Ready, None),
-        _ => (State::Unknown, None),
+        _ if all_cooling => (State::Limited, cooling_text.clone()),
+        _ if busy.is_some() => (State::Busy, with_cooling(busy.map(|at| at.join(", ")))),
+        (Some(SignState::SignedIn), _) => (State::Ready, with_cooling(None)),
+        _ => (State::Unknown, with_cooling(None)),
     };
     Status {
         state,
@@ -1494,10 +1538,39 @@ pub(crate) mod tests {
                 root.join("projects").to_str().unwrap(),
             ),
             ("USAGE_CEILING_PCT", "95"),
+            (
+                "TICK_MODELS",
+                "claude@work:claude-opus-5-5 codex@home:gpt-5.5 Bad@x:model",
+            ),
+            ("LANE_MODEL", "claude@work:claude-sonnet-5"),
+            ("SUPERVISOR_MODEL", "claude@work:claude-opus-5-5"),
         ]);
         let activity = Activity::read(&env).unwrap();
         assert!((activity.ceiling - 95.0).abs() < f64::EPSILON);
-        assert_eq!(activity.cooling, ["codex@home"]);
+        assert_eq!(
+            activity.models,
+            BTreeMap::from([
+                (
+                    "claude@work".to_owned(),
+                    vec!["claude-opus-5-5".to_owned(), "claude-sonnet-5".to_owned()]
+                ),
+                ("codex@home".to_owned(), vec!["gpt-5.5".to_owned()]),
+            ])
+        );
+        let cooling: Vec<(&String, Vec<&String>)> = activity
+            .cooling
+            .iter()
+            .map(|(key, models)| (key, models.keys().collect()))
+            .collect();
+        assert_eq!(
+            cooling,
+            [(&"codex@home".to_owned(), vec![&"gpt-5.5".to_owned()])]
+        );
+        let ends = activity.cooling["codex@home"]["gpt-5.5"];
+        assert!(
+            (now_s() + 1700..=now_s() + 1800).contains(&ends),
+            "it ends MODEL_COOLDOWN_S after the limit: {ends}"
+        );
         let mut busy = activity.busy["claude@work"].clone();
         busy.sort();
         assert_eq!(busy, ["api supervisor", "web slot 2"]);
@@ -1639,12 +1712,68 @@ mod logic_tests {
             ..ends("2026-12-20T00:00:00Z")
         };
         assert_eq!(state(&under, &calm), State::Ready);
-        let cooling = Activity {
+        // 2026-12-01T00:30:00Z and 01:00:00Z.
+        let (half, hour) = (now + 1800, now + 3600);
+        let models = BTreeMap::from([(
+            "claude@work".to_owned(),
+            vec!["claude-opus-5-5".to_owned(), "claude-sonnet-5".to_owned()],
+        )]);
+        let one = Activity {
             ceiling: 90.0,
-            cooling: vec!["claude@work".to_owned()],
+            models: models.clone(),
+            cooling: BTreeMap::from([(
+                "claude@work".to_owned(),
+                BTreeMap::from([("claude-opus-5-5".to_owned(), half)]),
+            )]),
             ..Activity::default()
         };
-        assert_eq!(state(&under, &cooling), State::Limited);
+        let found = status(&under, &one, now);
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (State::Ready, Some("claude-opus-5-5 cooling until 00:30Z")),
+            "another model still runs"
+        );
+        let both = Activity {
+            cooling: BTreeMap::from([(
+                "claude@work".to_owned(),
+                BTreeMap::from([
+                    ("claude-opus-5-5".to_owned(), half),
+                    ("claude-sonnet-5".to_owned(), hour),
+                ]),
+            )]),
+            ..one.clone()
+        };
+        let found = status(&under, &both, now);
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (
+                State::Limited,
+                Some("claude-opus-5-5 cooling until 00:30Z, claude-sonnet-5 cooling until 01:00Z")
+            ),
+            "every listed model cooling"
+        );
+        let busy_one = Activity {
+            busy: BTreeMap::from([("claude@work".to_owned(), vec!["slot 2".to_owned()])]),
+            ..one.clone()
+        };
+        let found = status(&under, &busy_one, now);
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (
+                State::Busy,
+                Some("slot 2; claude-opus-5-5 cooling until 00:30Z")
+            ),
+            "a live tick outranks one model's cooldown"
+        );
+        let unlisted = Activity {
+            models: BTreeMap::new(),
+            ..both.clone()
+        };
+        assert_eq!(
+            state(&under, &unlisted),
+            State::Ready,
+            "an account no list names is not limited by an old cooldown"
+        );
         let busy = Activity {
             ceiling: 90.0,
             busy: BTreeMap::from([(
@@ -1680,7 +1809,11 @@ mod logic_tests {
         };
         let agy_cooling = Activity {
             ceiling: 90.0,
-            cooling: vec!["agy".to_owned()],
+            models: BTreeMap::from([("agy".to_owned(), vec!["gemini-3".to_owned()])]),
+            cooling: BTreeMap::from([(
+                "agy".to_owned(),
+                BTreeMap::from([("gemini-3".to_owned(), hour)]),
+            )]),
             ..Activity::default()
         };
         assert_eq!(

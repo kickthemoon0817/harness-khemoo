@@ -47,8 +47,8 @@ go unseen. It prints the state directories it looked in.
 With no subcommand, lists every account, agent@name (a claude account with the email its CLI
 names, asked live and never kept; a warning names two accounts signed in to one email), worst
 first, with its state: signed-out,
-ended, ending (within 7 days), limited (a usage window at its ceiling, or cooling after a usage
-limit), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
+ended, ending (within 7 days), limited (a usage window at its ceiling, or every model the lists
+give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
 unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
 else when it was last seen signed in (codex), the plan, the command that signs it in again where
 it needs one, and its usage reading. --json gives each its state, days_left and plan too. A
@@ -161,6 +161,10 @@ fn wanted(key: &str) -> bool {
                 | "MAX_SLOTS"
                 | "TICK_WIDTH"
                 | "MODEL_COOLDOWN_S"
+                | "TICK_MODELS"
+                | "TICK_AGENT"
+                | "LANE_MODEL"
+                | "SUPERVISOR_MODEL"
         )
 }
 
