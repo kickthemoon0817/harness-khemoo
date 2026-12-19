@@ -156,7 +156,11 @@ fn wanted(key: &str) -> bool {
         || key.starts_with("AGENT_BIN_")
         || matches!(
             key,
-            "AGENT_ACCOUNTS_DIR" | "HARNESS_STATE" | "MAX_SLOTS" | "TICK_WIDTH"
+            "AGENT_ACCOUNTS_DIR"
+                | "HARNESS_STATE"
+                | "MAX_SLOTS"
+                | "TICK_WIDTH"
+                | "MODEL_COOLDOWN_S"
         )
 }
 
@@ -1050,6 +1054,18 @@ mod tests {
             assert!(off.accounts_off());
             assert_eq!(off.get("AGENT_ACCOUNTS_DIR"), None);
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_cooldown_length_is_harness_envs_as_the_ticks_read_it() {
+        let root = scratch("cooldown");
+        let settings = settings_of(
+            &root,
+            Some("MODEL_COOLDOWN_S=60\n"),
+            &[("MODEL_COOLDOWN_S", "1800")],
+        );
+        assert_eq!(settings.get("MODEL_COOLDOWN_S").as_deref(), Some("60"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
