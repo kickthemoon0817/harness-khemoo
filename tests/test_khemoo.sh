@@ -100,6 +100,9 @@ check "an empty AGENT_ACCOUNTS_DIR turns accounts off" \
     '[ "$rc" -ne 0 ] && grep -qxF "accounts off: AGENT_ACCOUNTS_DIR is set empty" <<<"$out" && [ ! -e "$H/.khemoo" ]'
 k AGENT_ACCOUNTS_DIR= --
 check "and the list says so" '[ "$rc" -eq 0 ] && grep -qxF "accounts off: AGENT_ACCOUNTS_DIR is set empty" <<<"$out"'
+k AGENT_ACCOUNTS_DIR= -- --json
+out=$(grep -v "^khemoo: " <<<"$out")
+check "and --json says so in JSON" '[ "$rc" -eq 0 ] && [ "$(jq -c . <<<"$out")" = "{\"accounts_off\":true,\"accounts\":[]}" ]'
 
 k -- add claude work
 check "add claude exits 0" '[ "$rc" -eq 0 ]'

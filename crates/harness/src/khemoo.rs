@@ -108,7 +108,11 @@ pub fn run() -> ExitCode {
     eprintln!("khemoo: {}", origin.describe());
     let Command::Accounts(args) = cli.command;
     if settings.accounts_off() {
-        println!("accounts off: AGENT_ACCOUNTS_DIR is set empty");
+        if args.json && args.command.is_none() {
+            println!(r#"{{"accounts_off": true, "accounts": []}}"#);
+        } else {
+            println!("accounts off: AGENT_ACCOUNTS_DIR is set empty");
+        }
         return if args.command.is_none() {
             ExitCode::SUCCESS
         } else {
