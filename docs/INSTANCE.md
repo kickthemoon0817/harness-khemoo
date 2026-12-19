@@ -796,7 +796,8 @@ relying on it.
 and name, whether it is signed in and how, when the sign-in ends where the CLI says, and its cap
 and reading. It asks `claude auth status --json` with `CLAUDE_CONFIG_DIR` set and
 `codex login status` with `CODEX_HOME` set (`AGENT_BIN_<agent>`, 20 s each), and keeps from their
-answers only claude's `loggedIn`, `authMethod` and `loginExpiresAt` and the method word of codex's
+answers only claude's `loggedIn`, `authMethod`, `loginExpiresAt` and plan (`planTier`, such as
+`max_20x`, else `subscriptionType`, such as `max`) and the method word of codex's
 `Logged in using ...` line: never the email, organization or key either prints. Each answer
 is kept, owner-only, in `$HARNESS_STATE/accounts/<agent>@<name>.json` and asked again once it is
 over 5 minutes old: by `harness usage refresh`, which the launcher and the runners run, for the

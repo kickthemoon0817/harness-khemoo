@@ -242,6 +242,7 @@ fn agy(env: Lookup, now: u64) -> Result<AgentUsage, String> {
         state: SignState::Unknown,
         method: None,
         expires_at: None,
+        plan: None,
         checked_at: now,
         reason: Some("agy keeps it in the OS keychain".to_owned()),
     });

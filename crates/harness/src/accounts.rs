@@ -10,6 +10,7 @@
 //! answer only the fields [`SignIn`] holds are kept, so no email, organization or token reaches a
 //! file, a log, the dashboard or the supervisor.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -285,6 +286,9 @@ pub struct SignIn {
     pub method: Option<String>,
     /// When the sign-in ends, an ISO time, where the CLI says.
     pub expires_at: Option<String>,
+    /// The plan, a word such as `max_20x`, where the CLI says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     pub checked_at: u64,
     /// Why the state is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,11 +304,15 @@ fn method_word(text: &str) -> Option<String> {
     .then(|| text.to_owned())
 }
 
-/// `claude auth status --json`: its `loggedIn`, `authMethod` and `loginExpiresAt`. The email and
+/// What [`parse_claude`] keeps of an answer: its state, method, end and plan.
+type ClaudeAnswer = (SignState, Option<String>, Option<String>, Option<String>);
+
+/// `claude auth status --json`: its `loggedIn`, `authMethod`, `loginExpiresAt` and plan, the
+/// `planTier` (such as `max_20x`) or else the `subscriptionType` (such as `max`). The email and
 /// organization it prints beside them are never read.
-fn parse_claude(stdout: &str) -> (SignState, Option<String>, Option<String>) {
+fn parse_claude(stdout: &str) -> ClaudeAnswer {
     let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(stdout.trim()) else {
-        return (SignState::Unknown, None, None);
+        return (SignState::Unknown, None, None, None);
     };
     let state = match doc.get("loggedIn") {
         Some(Value::Bool(true)) => SignState::SignedIn,
@@ -320,7 +328,12 @@ fn parse_claude(stdout: &str) -> (SignState, Option<String>, Option<String>) {
         .get("loginExpiresAt")
         .and_then(Value::as_str)
         .and_then(end_time);
-    (state, method, expires_at)
+    let plan = ["planTier", "subscriptionType"].iter().find_map(|field| {
+        doc.get(*field)
+            .and_then(Value::as_str)
+            .and_then(method_word)
+    });
+    (state, method, expires_at, plan)
 }
 
 fn end_time(at: &str) -> Option<String> {
@@ -374,6 +387,7 @@ pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
         state: SignState::Unknown,
         method: None,
         expires_at: None,
+        plan: None,
         checked_at: now,
         reason: Some(UNREADABLE.to_owned()),
     };
@@ -385,7 +399,12 @@ pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
         return sign_in;
     };
     if account.agent == "claude" {
-        (sign_in.state, sign_in.method, sign_in.expires_at) = parse_claude(&output.stdout);
+        (
+            sign_in.state,
+            sign_in.method,
+            sign_in.expires_at,
+            sign_in.plan,
+        ) = parse_claude(&output.stdout);
     } else {
         (sign_in.state, sign_in.method) =
             parse_codex(&format!("{}\n{}", output.stdout, output.stderr));
@@ -433,6 +452,7 @@ fn kept(state: &Path, key: &str) -> Option<Kept> {
     let sign_in = &mut kept.sign_in;
     sign_in.method = sign_in.method.as_deref().and_then(method_word);
     sign_in.expires_at = sign_in.expires_at.as_deref().and_then(end_time);
+    sign_in.plan = sign_in.plan.as_deref().and_then(method_word);
     sign_in.reason = sign_in
         .reason
         .as_deref()
@@ -623,6 +643,160 @@ pub fn days_left(expires_at: &str, now: u64) -> Option<i64> {
     Some((at - now).div_euclid(86_400))
 }
 
+/// How many days before a sign-in ends the account reads [`State::Ending`]: Claude's lasts about a
+/// month, and the owner needs time to sign in again before ticks stop.
+pub const ENDING_DAYS: u64 = 7;
+
+/// An account's one state, the worst that holds, in that order: the variants run worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    /// The CLI says it is not signed in.
+    SignedOut,
+    /// Its sign-in's end has passed.
+    Ended,
+    /// Its sign-in ends within [`ENDING_DAYS`].
+    Ending,
+    /// A usage window at its ceiling, or cooling after a usage limit.
+    Limited,
+    /// A live tick or the supervisor runs on it.
+    Busy,
+    Ready,
+    /// Its sign-in cannot be told: agy's, or a check that failed or has not run.
+    Unknown,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SignedOut => "signed-out",
+            Self::Ended => "ended",
+            Self::Ending => "ending",
+            Self::Limited => "limited",
+            Self::Busy => "busy",
+            Self::Ready => "ready",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// An account's state with what the list and the dashboard show beside it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Status {
+    pub state: State,
+    /// Whole days left before its sign-in ends, negative once it has; null where the CLI gives no
+    /// end.
+    pub days_left: Option<i64>,
+    pub plan: Option<String>,
+    /// Which window is full, or where it runs.
+    pub detail: Option<String>,
+}
+
+/// What the host's state folders say of the accounts beside their sign-ins: the usage ceiling, the
+/// cooldowns and the live ticks.
+#[derive(Clone, Debug, Default)]
+pub struct Activity {
+    pub ceiling: f64,
+    /// The keys, `agent@account` or a bare agent, with an entry cooling after a usage limit.
+    pub cooling: Vec<String>,
+    /// Where each key runs: `slot <n>` or `supervisor`, after its project's name in a projects
+    /// folder.
+    pub busy: BTreeMap<String, Vec<String>>,
+}
+
+impl Activity {
+    /// Read now from every state folder of the host, as the usage caps count them: the
+    /// cooldowns of `MODEL_COOLDOWN_S` and `harness ticks`' live ticks. A state folder whose ticks
+    /// cannot be read adds none.
+    pub fn read(env: Lookup) -> Result<Self, String> {
+        let mut activity = Self {
+            ceiling: usage::Settings::from_env(env)?.ceiling,
+            ..Self::default()
+        };
+        let cooldown = Duration::from_secs(usage::number(env, "MODEL_COOLDOWN_S", 1800)?);
+        let Some(own) = usage::state_dir(env) else {
+            return Ok(activity);
+        };
+        for (project, state) in crate::host::named_states(env, &own)? {
+            if let Ok(entries) = std::fs::read_dir(state.join("model-cooldown")) {
+                for entry in entries.take(DIR_LIMIT).flatten() {
+                    let fresh = entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|at| at.elapsed().unwrap_or_default() < cooldown);
+                    if let Some((key, _)) =
+                        entry.file_name().to_str().and_then(|n| n.split_once(':'))
+                        && fresh
+                        && !activity.cooling.iter().any(|known| known == key)
+                    {
+                        activity.cooling.push(key.to_owned());
+                    }
+                }
+            }
+            for tick in crate::ticks::scan(&state.to_string_lossy()).unwrap_or_default() {
+                let at = match tick.kind {
+                    crate::ticks::Kind::Supervisor => "supervisor".to_owned(),
+                    _ => format!("slot {}", tick.slot),
+                };
+                let at = match &project {
+                    Some(project) => format!("{project} {at}"),
+                    None => at,
+                };
+                activity.busy.entry(tick.key()).or_default().push(at);
+            }
+        }
+        Ok(activity)
+    }
+}
+
+/// The account's state: signed out, ended or ending as its last check says, else limited or busy
+/// as `activity` says, else ready once seen signed in and unknown otherwise. An agent with no
+/// account folders, agy, runs on its one sign-in, so its ticks and cooldowns are its bare name's.
+pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
+    let key = if variable(&usage.agent).is_some() {
+        usage.key()
+    } else {
+        usage.agent.clone()
+    };
+    let sign_in = usage.sign_in.as_ref();
+    let end = sign_in
+        .filter(|sign_in| sign_in.state == SignState::SignedIn)
+        .and_then(|sign_in| sign_in.expires_at.as_deref());
+    let left_s = end
+        .and_then(epoch_of)
+        .and_then(|at| i64::try_from(at).ok())
+        .zip(i64::try_from(now).ok())
+        .map(|(at, now)| at - now);
+    let full = usage
+        .windows
+        .iter()
+        .find(|window| window.used_pct >= activity.ceiling);
+    let busy = activity.busy.get(&key);
+    let ending_s = i64::try_from(ENDING_DAYS * 86_400).unwrap_or(i64::MAX);
+    let (state, detail) = match (sign_in.map(|sign_in| sign_in.state), left_s) {
+        (Some(SignState::SignedOut), _) => (State::SignedOut, None),
+        (_, Some(left)) if left <= 0 => (State::Ended, None),
+        (_, Some(left)) if left < ending_s => (State::Ending, None),
+        _ if full.is_some() => (
+            State::Limited,
+            full.map(|window| format!("{} at {:.0} %", window.name, window.used_pct)),
+        ),
+        _ if activity.cooling.contains(&key) => (
+            State::Limited,
+            Some("cooling after a usage limit".to_owned()),
+        ),
+        _ if busy.is_some() => (State::Busy, busy.map(|at| at.join(", "))),
+        (Some(SignState::SignedIn), _) => (State::Ready, None),
+        _ => (State::Unknown, None),
+    };
+    Status {
+        state,
+        days_left: end.and_then(|at| days_left(at, now)),
+        plan: sign_in.and_then(|sign_in| sign_in.plan.clone()),
+        detail,
+    }
+}
+
 /// The sign-in as one phrase, for a line of text.
 pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
     let Some(sign_in) = sign_in else {
@@ -642,9 +816,9 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
         SignState::SignedIn => match &sign_in.expires_at {
             Some(at) => match days_left(at, now) {
                 Some(days) if days < 0 => format!("signed in{how}, ended {at}"),
-                Some(days) if days < 3 => {
-                    format!("signed in{how}, ends {at}, in under 3 days: sign in again soon")
-                }
+                Some(days) if days < i64::try_from(ENDING_DAYS).unwrap_or(i64::MAX) => format!(
+                    "signed in{how}, ends {at}, in under {ENDING_DAYS} days: sign in again soon"
+                ),
                 _ => format!("signed in{how}, ends {at}"),
             },
             None => format!("signed in{how}"),
@@ -656,15 +830,23 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 /// checked again first when there is a state directory to keep the answer in.
 pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
     if let Some(state) = usage::state_dir(env) {
-        let accounts: Vec<Account> = found(env)?
-            .iter()
-            .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
-            .collect();
-        if let Some(lock) = lock(&state) {
-            refresh(&lock, env, &state, &accounts, now, false);
-        }
+        refresh_found(env, &state, now)?;
     }
     usages(env)
+}
+
+/// Checks again, one at a time, each account folder found whose check in `state` is older than
+/// [`STATUS_TTL_S`]. While another process holds the accounts' lock it is checking them, so
+/// nothing is asked.
+pub fn refresh_found(env: Lookup, state: &Path, now: u64) -> Result<(), String> {
+    let accounts: Vec<Account> = found(env)?
+        .iter()
+        .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
+        .collect();
+    if let Some(lock) = lock(state) {
+        refresh(&lock, env, state, &accounts, now, false);
+    }
+    Ok(())
 }
 
 /// An account as one line of text: its sign-in, its cap, and its reading where it has one.
@@ -860,27 +1042,36 @@ pub(crate) mod tests {
         let signed_in = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
             "loginExpiresAt": "2026-12-15T12:26:36.691Z", "email": "someone@example.com",
             "orgId": "00000000-0000-0000-0000-000000000000", "orgName": "Example Org",
-            "subscriptionType": "max"}"#;
+            "subscriptionType": "max", "planTier": "max_20x"}"#;
         assert_eq!(
             parse_claude(signed_in),
             (
                 SignState::SignedIn,
                 Some("claude.ai".to_owned()),
-                Some("2026-12-15T12:26:36.691Z".to_owned())
+                Some("2026-12-15T12:26:36.691Z".to_owned()),
+                Some("max_20x".to_owned())
             )
         );
+        let no_tier = r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro"}"#;
+        assert_eq!(parse_claude(no_tier).3.as_deref(), Some("pro"));
         let signed_out = r#"{"loggedIn": false, "authMethod": "none", "loginExpiresAt": null}"#;
-        assert_eq!(parse_claude(signed_out), (SignState::SignedOut, None, None));
+        assert_eq!(
+            parse_claude(signed_out),
+            (SignState::SignedOut, None, None, None)
+        );
         let api_key =
             r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}"#;
         assert_eq!(
             parse_claude(api_key),
-            (SignState::SignedIn, Some("api_key".to_owned()), None)
+            (SignState::SignedIn, Some("api_key".to_owned()), None, None)
         );
-        let odd =
-            r#"{"loggedIn": true, "authMethod": "a b@c", "loginExpiresAt": "someone@example.com"}"#;
-        assert_eq!(parse_claude(odd), (SignState::SignedIn, None, None));
-        assert_eq!(parse_claude("not json"), (SignState::Unknown, None, None));
+        let odd = r#"{"loggedIn": true, "authMethod": "a b@c", "loginExpiresAt": "someone@example.com",
+            "planTier": "someone@example.com"}"#;
+        assert_eq!(parse_claude(odd), (SignState::SignedIn, None, None, None));
+        assert_eq!(
+            parse_claude("not json"),
+            (SignState::Unknown, None, None, None)
+        );
         assert_eq!(parse_claude(r#"{"loggedIn": "yes"}"#).0, SignState::Unknown);
     }
 
@@ -998,6 +1189,7 @@ pub(crate) mod tests {
                 state: SignState::SignedOut,
                 method: None,
                 expires_at: None,
+                plan: None,
                 checked_at: 1_800,
                 reason: None,
             },
@@ -1052,13 +1244,13 @@ pub(crate) mod tests {
         std::fs::create_dir_all(state.join("accounts")).unwrap();
         std::fs::write(
             state.join("accounts/claude@work.json"),
-            r#"{"state": "signed_in", "method": "owner@example.com", "expires_at": "Example Org", "checked_at": 9000000000, "reason": "a\nb"}"#,
+            r#"{"state": "signed_in", "method": "owner@example.com", "expires_at": "Example Org", "plan": "a b", "checked_at": 9000000000, "reason": "a\nb"}"#,
         )
         .unwrap();
         let kept = cached(&state, "claude@work").unwrap();
         assert_eq!(
-            (kept.method, kept.expires_at, kept.reason),
-            (None, None, None)
+            (kept.method, kept.expires_at, kept.plan, kept.reason),
+            (None, None, None, None)
         );
         std::fs::create_dir_all(root.join("accounts/codex/codex-a")).unwrap();
         let env = env_of(&[
@@ -1150,6 +1342,7 @@ pub(crate) mod tests {
             state: SignState::SignedIn,
             method: Some("claude.ai".to_owned()),
             expires_at: Some(expires.to_owned()),
+            plan: None,
             checked_at: now,
             reason: None,
         };
@@ -1157,10 +1350,241 @@ pub(crate) mod tests {
             describe(Some(&at("2026-12-15T00:00:00Z")), now),
             "signed in (claude.ai), ends 2026-12-15T00:00:00Z"
         );
-        assert!(describe(Some(&at("2026-12-03T00:00:00Z")), now).contains("under 3 days"));
+        assert!(describe(Some(&at("2026-12-07T00:00:00Z")), now).contains("under 7 days"));
+        assert!(!describe(Some(&at("2026-12-08T00:00:00Z")), now).contains("under"));
         assert!(describe(Some(&at("2026-11-30T00:00:00Z")), now).contains("ended"));
         assert_eq!(describe(None, now), "sign-in not checked yet");
         assert_eq!(days_left("2026-12-04T00:00:00Z", now), Some(3));
         assert_eq!(days_left("2026-11-30T12:00:00Z", now), Some(-1));
+    }
+
+    /// An account seat as `usages` gives it, signed in as `state` until `expires_at`.
+    fn seat(name: &str, state: Option<SignState>, expires_at: Option<&str>) -> AgentUsage {
+        AgentUsage {
+            agent: "claude".to_owned(),
+            account: Some(name.to_owned()),
+            sign_in: state.map(|state| SignIn {
+                state,
+                method: Some("claude.ai".to_owned()),
+                expires_at: expires_at.map(str::to_owned),
+                plan: Some("max_20x".to_owned()),
+                checked_at: 0,
+                reason: None,
+            }),
+            source: "claude-cache".to_owned(),
+            reading: usage::Freshness::Fresh,
+            taken_ms: None,
+            windows: Vec::new(),
+            cap: 1,
+            running: 0,
+            share: None,
+            seat_cap: None,
+        }
+    }
+
+    fn window(used_pct: f64) -> usage::WindowCap {
+        usage::WindowCap {
+            name: "five_hour".to_owned(),
+            used_pct,
+            window_minutes: 300,
+            resets_at: None,
+            long: false,
+            steps: usage::Steps::parse("steps", "70 80 85").unwrap(),
+            cap: 0,
+        }
+    }
+
+    #[test]
+    fn each_account_reads_the_worst_state_that_holds() {
+        let now = epoch_of("2026-12-01T00:00:00Z").unwrap();
+        let calm = Activity {
+            ceiling: 90.0,
+            ..Activity::default()
+        };
+        let state = |usage: &AgentUsage, activity: &Activity| status(usage, activity, now).state;
+        let signed_in = Some(SignState::SignedIn);
+        let ends = |at: &str| seat("work", signed_in, Some(at));
+        assert_eq!(
+            state(&seat("work", Some(SignState::SignedOut), None), &calm),
+            State::SignedOut
+        );
+        assert_eq!(state(&ends("2026-11-30T00:00:00Z"), &calm), State::Ended);
+        assert_eq!(
+            state(&ends("2026-12-01T00:00:00Z"), &calm),
+            State::Ended,
+            "an end at this very second has passed"
+        );
+        assert_eq!(
+            state(&ends("2026-12-01T00:00:01Z"), &calm),
+            State::Ending,
+            "under a day left"
+        );
+        assert_eq!(state(&ends("2026-12-07T23:59:59Z"), &calm), State::Ending);
+        assert_eq!(
+            state(&ends("2026-12-08T00:00:00Z"), &calm),
+            State::Ready,
+            "7 days left is not within 7 days"
+        );
+        let full = AgentUsage {
+            windows: vec![window(90.0)],
+            ..ends("2026-12-20T00:00:00Z")
+        };
+        let found = status(&full, &calm, now);
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (State::Limited, Some("five_hour at 90 %"))
+        );
+        let under = AgentUsage {
+            windows: vec![window(89.0)],
+            ..ends("2026-12-20T00:00:00Z")
+        };
+        assert_eq!(state(&under, &calm), State::Ready);
+        let cooling = Activity {
+            ceiling: 90.0,
+            cooling: vec!["claude@work".to_owned()],
+            ..Activity::default()
+        };
+        assert_eq!(state(&under, &cooling), State::Limited);
+        let busy = Activity {
+            ceiling: 90.0,
+            busy: BTreeMap::from([(
+                "claude@work".to_owned(),
+                vec!["slot 2".to_owned(), "web supervisor".to_owned()],
+            )]),
+            ..Activity::default()
+        };
+        let found = status(&under, &busy, now);
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (State::Busy, Some("slot 2, web supervisor"))
+        );
+        assert_eq!(
+            state(&ends("2026-12-02T00:00:00Z"), &busy),
+            State::Ending,
+            "an ending sign-in outranks a live tick"
+        );
+        assert_eq!(state(&seat("work", None, None), &calm), State::Unknown);
+        assert_eq!(
+            state(&seat("work", Some(SignState::Unknown), None), &calm),
+            State::Unknown
+        );
+        assert_eq!(
+            state(&seat("work", Some(SignState::Unknown), None), &busy),
+            State::Busy,
+            "what is known of it is shown"
+        );
+        let agy = AgentUsage {
+            agent: "agy".to_owned(),
+            account: Some("default".to_owned()),
+            ..seat("default", Some(SignState::Unknown), None)
+        };
+        let agy_cooling = Activity {
+            ceiling: 90.0,
+            cooling: vec!["agy".to_owned()],
+            ..Activity::default()
+        };
+        assert_eq!(
+            state(&agy, &agy_cooling),
+            State::Limited,
+            "agy's cooldowns are its bare name's"
+        );
+        let found = status(&ends("2026-12-04T12:00:00Z"), &calm, now);
+        assert_eq!(
+            (found.days_left, found.plan.as_deref()),
+            (Some(3), Some("max_20x"))
+        );
+        assert_eq!(
+            status(&ends("2026-11-30T12:00:00Z"), &calm, now).days_left,
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn the_states_run_worst_first_and_read_as_their_words() {
+        let mut states = vec![
+            State::Unknown,
+            State::Ready,
+            State::Busy,
+            State::Limited,
+            State::Ending,
+            State::Ended,
+            State::SignedOut,
+        ];
+        states.sort();
+        let words: Vec<&str> = states.iter().map(|state| state.as_str()).collect();
+        assert_eq!(
+            words,
+            [
+                "signed-out",
+                "ended",
+                "ending",
+                "limited",
+                "busy",
+                "ready",
+                "unknown"
+            ]
+        );
+        for state in states {
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                Value::String(state.as_str().to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn activity_is_read_from_every_state_folder_of_the_host() {
+        let root = scratch("activity");
+        let own = root.join("projects/web/state");
+        let api = root.join("projects/api/state");
+        for (project, state) in [("web", &own), ("api", &api)] {
+            std::fs::create_dir_all(state.join("locks")).unwrap();
+            std::fs::create_dir_all(state.join("model-cooldown")).unwrap();
+            std::fs::write(root.join("projects").join(project).join("harness.env"), "").unwrap();
+        }
+        std::fs::write(api.join("model-cooldown/codex@home:gpt-5.5"), "").unwrap();
+        // This test's own process stands for a live tick and the supervisor.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        let boot = crate::process::boot().unwrap();
+        let record = |key: &str, kind: &str| {
+            format!(
+                "{pid} {} {boot} {key} claude-opus-5-5 {kind}\n",
+                identity.start
+            )
+        };
+        std::fs::write(own.join("locks/slot2.tick"), record("claude@work", "work")).unwrap();
+        std::fs::write(
+            api.join("locks/supervisor.tick"),
+            record("claude@work", "supervisor"),
+        )
+        .unwrap();
+        let env = env_of(&[
+            ("HARNESS_STATE", own.to_str().unwrap()),
+            ("HARNESS_HOME", root.to_str().unwrap()),
+            (
+                "HARNESS_PROJECTS_DIR",
+                root.join("projects").to_str().unwrap(),
+            ),
+            ("USAGE_CEILING_PCT", "95"),
+        ]);
+        let activity = Activity::read(&env).unwrap();
+        assert!((activity.ceiling - 95.0).abs() < f64::EPSILON);
+        assert_eq!(activity.cooling, ["codex@home"]);
+        let mut busy = activity.busy["claude@work"].clone();
+        busy.sort();
+        assert_eq!(busy, ["api supervisor", "web slot 2"]);
+        let short = env_of(&[
+            ("HARNESS_STATE", own.to_str().unwrap()),
+            ("MODEL_COOLDOWN_S", "0"),
+        ]);
+        let alone = Activity::read(&short).unwrap();
+        assert!(alone.cooling.is_empty(), "a cooldown past its length");
+        assert_eq!(
+            alone.busy["claude@work"],
+            ["slot 2"],
+            "no projects folder names none"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
