@@ -300,13 +300,34 @@ fn target(text: &str) -> Result<Target, String> {
     }
 }
 
-/// Makes a directory owner-only (0700 on Unix), its missing parents too with `parents`.
+/// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix; on
+/// Windows the directory itself gets a protected DACL as soon as it is made ([`crate::os`]). One
+/// that was there already is left as it is, as on Unix, for the caller's checks to judge.
 fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(parents);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(parents);
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
+    }
+    #[cfg(windows)]
+    {
+        if parents && let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(path) {
+            Ok(()) => crate::os::set_owner_only(path),
+            Err(error)
+                if parents
+                    && error.kind() == std::io::ErrorKind::AlreadyExists
+                    && path.is_dir() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 const TERMS_NOTE: &str = "\

@@ -120,8 +120,9 @@ impl ModePrivate for OpenOptions {
     }
 }
 
-/// Makes the path owner-only: 0700 for a directory, 0600 for a file.
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+/// Makes the path owner-only: 0700 for a directory, 0600 for a file. On Windows it gets a
+/// protected DACL granting this user and SYSTEM full control and no one else anything, which what
+/// is created in a directory inherits; a symlink or junction there is refused, not followed.
 pub fn set_owner_only(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -133,10 +134,9 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
         };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
-        Ok(())
+        fleet_win::acl::restrict(path)
     }
 }
 
@@ -438,6 +438,30 @@ mod acl {
         }
 
         #[test]
+        fn a_folder_made_owner_only_is_mine_and_closed_and_so_is_what_is_made_in_it() {
+            let dir = temp("private");
+            let me = me().unwrap();
+            // Open to everyone first, so what closes it is set_owner_only, not the profile's DACL.
+            set(
+                &dir,
+                SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+                &format!("D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;WD)"),
+            )
+            .unwrap();
+            super::super::set_owner_only(&dir).unwrap();
+            let (mine, closed, sddl) = judge(&dir);
+            assert!(mine && closed, "{sddl}");
+            let child = dir.join("child");
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(child.join("file"), "x").unwrap();
+            for made in [child.clone(), child.join("file")] {
+                let (mine, closed, sddl) = judge(&made);
+                assert!(mine && closed, "{}: {sddl}", made.display());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
         fn a_junction_is_neither_mine_nor_closed() {
             let dir = temp("junction");
             let target = dir.join("target");
@@ -458,6 +482,7 @@ mod acl {
             assert!(meta.is_dir());
             assert!(!super::super::owned_by_me(&link, &meta));
             assert!(super::super::others_may_write(&link, &meta));
+            assert!(super::super::set_owner_only(&link).is_err());
             std::fs::remove_dir(&link).unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
         }
