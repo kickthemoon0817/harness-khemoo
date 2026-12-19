@@ -44,7 +44,7 @@ fleet.workspace = true
 rustix = { workspace = true, features = ["param", "system"] }
 
 [target.'cfg(windows)'.dependencies]
-# This user's SID, and the private DACL fleet gives its own files.
+# This user's SID.
 fleet-win.workspace = true
 # Reading a file's owner and DACL.
 windows-permissions = "0.2.4"

@@ -694,11 +694,15 @@ root and each folder below it.
 
 On Windows the owner is the folder's owner SID and the write check its DACL. The owner may be the
 user, SYSTEM or the Administrators, who own what an elevated shell makes; no entry, inherited or
-not, may let anyone else write. A folder in the user's profile passes as Windows makes it; one under
-`C:\`, where Authenticated Users may modify what is made, does not, and `icacls <folder>` shows
-who may. The account's own folder is refused there too when anyone else may read it, since what its
-CLI writes in it, the sign-in included, takes the folder's entries. A symlink or junction is
-refused for all three, the root included.
+not, may give anyone else any right beyond reading. A folder in the user's profile passes as Windows
+makes it; one under `C:\`, where Authenticated Users may add folders and modify what is made, does
+not, and nothing is made under such a folder either. The refusal names the SID and the `icacls`
+command that leaves only the user, SYSTEM and the Administrators, and says so when the folder is on
+a volume with no ACLs (FAT or exFAT). The account's own folder is refused there too when anyone else
+may read it, since what its CLI writes in it takes the folder's entries, and so is its sign-in file,
+`.credentials.json` or `auth.json`, when anyone else may read or write it. A symlink or junction
+is refused for all three, the root included. The folders khemoo and the harness make get a
+protected DACL of the user, SYSTEM and the Administrators.
 
 An account signs in only through its folder. Its tick, its fetch command and its sign-in check run
 without every agent's credential variables, its own agent's and the others', since a tick may start
