@@ -3706,6 +3706,38 @@ fn the_collector_checks_each_sign_in_again_once_its_check_is_five_minutes_old() 
 }
 
 #[test]
+fn a_sign_in_check_that_cannot_take_the_lock_shows_why_in_the_sources() {
+    let harness = FixtureHarness::new();
+    let root = harness.home.join("agent-accounts");
+    std::fs::create_dir_all(root.join("claude/claude-work")).ok();
+    let elsewhere = harness.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).ok();
+    std::os::unix::fs::symlink(&elsewhere, harness.state.join("accounts")).ok();
+    let mut config = harness.config();
+    config.usage_settings = vec![
+        ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
+        (
+            "AGENT_BIN_claude".to_owned(),
+            "/nonexistent/claude".to_owned(),
+        ),
+    ];
+    let collector = harness.collector_with(config, pinned());
+    collector.refresh_accounts_in_place();
+    let snapshot = collector.snapshot();
+    let error = snapshot["sources"]["accounts"]["error"].clone();
+    assert!(
+        error
+            .as_str()
+            .is_some_and(|error| error.contains("symlink")),
+        "{error}"
+    );
+    assert!(
+        page(&snapshot).contains("<tr><td>accounts</td>"),
+        "the Sources footer lists it"
+    );
+}
+
+#[test]
 fn accounts_off_leave_the_snapshot_and_the_page_as_they_were() {
     let harness = FixtureHarness::new();
     let snapshot = harness.collector().snapshot();

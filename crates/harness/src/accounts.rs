@@ -1043,23 +1043,27 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 }
 
 /// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
-/// checked again first when there is a state directory to keep the answer in.
+/// checked again first when there is a state directory to keep the answer in. A check that cannot
+/// be made there is said on stderr, and the list shows the checks kept.
 pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
-    if let Some(state) = usage::state_dir(env) {
-        refresh_found(env, &state, now)?;
+    if let Some(state) = usage::state_dir(env)
+        && let Err(why) = refresh_found(env, &state, now)
+    {
+        eprintln!("sign-ins not checked again: {why}");
     }
     usages(env)
 }
 
 /// Checks again, one at a time, each account folder found whose check in `state` is older than
 /// [`STATUS_TTL_S`]. While another process holds the accounts' lock it is checking them, so
-/// nothing is asked.
+/// nothing is asked; a lock that cannot be taken at all, as when `<state>/accounts` is a symlink,
+/// is an error.
 pub fn refresh_found(env: Lookup, state: &Path, now: u64) -> Result<(), String> {
     let accounts: Vec<Account> = found(env)?
         .iter()
         .filter_map(|(agent, name)| Account::resolve(env, agent, name).ok())
         .collect();
-    if let Some(lock) = lock(state) {
+    if let Some(lock) = try_lock(state)? {
         refresh(&lock, env, state, &accounts, now, false);
     }
     Ok(())
