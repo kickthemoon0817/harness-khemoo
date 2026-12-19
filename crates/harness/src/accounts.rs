@@ -450,8 +450,74 @@ fn ask(env: Lookup, account: &Account) -> Option<command::Output> {
     let argv: Vec<String> = std::iter::once(bin(env, &account.agent))
         .chain(words.iter().map(|word| (*word).to_owned()))
         .collect();
-    let environment = Environment::Exactly(probe_env(std::env::vars(), account));
+    let environment = Environment::Exactly(check_env(std::env::vars(), account));
     command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT).ok()
+}
+
+/// The variables a sign-in check passes on: what a CLI needs to run, reach the network and the
+/// OS keyring, and nothing else, since a launcher's or the dashboard's environment holds tokens
+/// such as GitHub's. Names are matched without case, as Windows reads them.
+const CHECK_PASSES: [&str; 38] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TMPDIR",
+    "SHELL",
+    "TERM",
+    // Linux's Secret Service, where a CLI may keep a sign-in, is reached over the session bus.
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_SYSTEM_CA",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "CODEX_CA_CERTIFICATE",
+    "LANGUAGE",
+];
+
+/// `inherited` held to [`CHECK_PASSES`] and `LC_*`, its folder variable naming the account's. A
+/// sign-in in the terminal keeps the owner's environment instead ([`probe_env`]), a browser's
+/// display among it.
+pub(crate) fn check_env(
+    inherited: impl Iterator<Item = (String, String)>,
+    account: &Account,
+) -> Vec<(String, String)> {
+    inherited
+        .filter(|(name, _)| {
+            CHECK_PASSES
+                .iter()
+                .any(|passed| passed.eq_ignore_ascii_case(name))
+                || name.starts_with("LC_")
+        })
+        .chain(std::iter::once((
+            account.variable().to_owned(),
+            account.dir.display().to_string(),
+        )))
+        .collect()
 }
 
 /// Asks the account's CLI whether it is signed in.
@@ -1461,6 +1527,43 @@ pub(crate) mod tests {
         ] {
             assert!(credentials().contains(&name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_sign_in_check_passes_on_only_what_a_cli_needs() {
+        let account = Account {
+            agent: "codex".to_owned(),
+            name: "work".to_owned(),
+            dir: PathBuf::from("/accounts/codex/codex-work"),
+        };
+        let inherited = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/dev-a"),
+            ("LC_ALL", "C.UTF-8"),
+            ("https_proxy", "http://proxy.example:3128"),
+            ("SSL_CERT_FILE", "/etc/ssl/ca.pem"),
+            ("GH_TOKEN", "ghp_sentinel"),
+            ("GITHUB_TOKEN", "ghp_sentinel"),
+            ("OPENAI_API_KEY", "sk-default-codex"),
+            ("CODEX_HOME", "/home/dev-a/.codex"),
+            ("HARNESS_STATE", "/srv/state"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let passed: Vec<String> = check_env(inherited.into_iter(), &account)
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        assert_eq!(
+            passed,
+            [
+                "PATH=/usr/bin",
+                "HOME=/home/dev-a",
+                "LC_ALL=C.UTF-8",
+                "https_proxy=http://proxy.example:3128",
+                "SSL_CERT_FILE=/etc/ssl/ca.pem",
+                "CODEX_HOME=/accounts/codex/codex-work",
+            ]
+        );
     }
 
     #[test]

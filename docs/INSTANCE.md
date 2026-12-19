@@ -806,7 +806,17 @@ lists the entry without printing its secret.
 **Sign-in.** `harness accounts [--json]` lists each account folder found under the root: its agent
 and name, whether it is signed in and how, when the sign-in ends where the CLI says, and its cap
 and reading. It asks `claude auth status --json` with `CLAUDE_CONFIG_DIR` set and
-`codex login status` with `CODEX_HOME` set (`AGENT_BIN_<agent>`, 20 s each), and keeps from their
+`codex login status` with `CODEX_HOME` set (`AGENT_BIN_<agent>`, 20 s each). A check passes on
+only what a CLI needs: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`,
+`SHELL`, `TERM`, the session bus Linux's Secret Service is reached over
+(`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`), Windows's own (`SystemRoot`, `SystemDrive`,
+`windir`, `USERPROFILE`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`,
+`ProgramData`, `ProgramFiles`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`), the proxy and CA variables
+(`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`NODE_EXTRA_CA_CERTS`, `NODE_USE_SYSTEM_CA`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+`GIT_SSL_CAINFO`, `CODEX_CA_CERTIFICATE`, any case) and the folder variable, so no token of the
+launcher's or the dashboard's environment, GitHub's among them, reaches it. A sign-in in the
+terminal keeps the owner's environment less the credential variables above. It keeps from their
 answers only claude's `loggedIn`, `authMethod`, `loginExpiresAt` and plan (`planTier`, such as
 `max_20x`, else `subscriptionType`, such as `max`) and the method word of codex's
 `Logged in using ...` line: never the email, organization or key either prints. Only
