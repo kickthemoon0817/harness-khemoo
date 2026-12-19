@@ -92,8 +92,10 @@ Expect `family macos` or `family linux`.
 `<home>/agents` (mode 700), and copies `templates/instance/` into `<home>/harness`: each `.example`
 config under its real name (`harness.env`, `fleet.toml`, `fleetd.toml`), the prompts and the lint
 rules as they are. The hooks keep their `.example` names, since a hook is live the moment it
-exists. A file that exists is never overwritten, so a second run changes nothing. It prints each
-thing it did, then the next steps.
+exists. Once `cargo build --release` has built `target/release/khemoo`, it links
+`~/.local/bin/khemoo` to it, the owner's command for [agent accounts](#6-agent-accounts-optional);
+that folder must be on `PATH`. A file that exists is never overwritten, so a second run changes
+nothing. It prints each thing it did, then the next steps.
 
 ```bash
 bin/install.sh                    # the home is $HOME/.khemoo
@@ -166,7 +168,14 @@ gh label create ai:wip --description "Claimed by a running tick"
 ### 6. Agent accounts (optional)
 
 Read [Accounts](INSTANCE.md#accounts) first, including its note on the providers' terms. An
-account is a folder under `<home>/agents`, signed in to once, by hand:
+account is a folder under `<home>/agents`, signed in to once with the agent's own CLI.
+`khemoo accounts add` makes it and runs that sign-in in the terminal:
+
+```bash
+khemoo accounts add claude work
+```
+
+By hand it is:
 
 ```bash
 mkdir -p "$HOME/.khemoo/agents/claude/claude-work" && chmod 700 "$HOME/.khemoo/agents/claude" "$HOME/.khemoo/agents/claude/claude-work"
@@ -177,10 +186,11 @@ In harness.env, uncomment `AGENT_ACCOUNTS_DIR` (install.sh set it to `<home>/age
 account in `TICK_MODELS` (`claude@work:<model>`), and give a claude account its own
 `USAGE_FETCH_claude_<account>` ([OPERATIONS.md](OPERATIONS.md#accounts)).
 
-Verify (`harness accounts` reads its settings from the environment only, so the subshell exports
-harness.env's keys first):
+Verify (`khemoo accounts` reads harness.env itself; `harness accounts` reads the environment only,
+so the subshell exports harness.env's keys first):
 
 ```bash
+khemoo accounts
 (set -a; . "$HARNESS_INSTANCE_DIR/harness.env"; target/release/harness accounts)
 ```
 

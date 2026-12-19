@@ -60,6 +60,26 @@ Label an issue `ai` and the next firing picks it up. An agent starts nothing unt
 usage reading: Claude's usage cache, Codex's session rollouts, or the source
 `USAGE_SOURCE_<agent>` names (see `harness.env`).
 
+## khemoo
+
+`khemoo` is the owner's own command line, beside the `harness` the ticks run. `bin/install.sh`
+links it into `~/.local/bin` once `cargo build --release` has built it. `khemoo accounts` enrolls
+and manages the coding-agent accounts ticks can run on ([Accounts](docs/INSTANCE.md#accounts)):
+
+```bash
+khemoo accounts                      # each account, agent@name: signed in or out, how, until when, its usage
+khemoo accounts add claude work      # make the folder, owner-only, and run claude auth login in it
+khemoo accounts login codex@work     # sign an account in again; agy@default starts agy to sign in
+khemoo accounts remove claude@work   # move its folder to the Trash; nothing is deleted
+```
+
+An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`, else
+`$HOME/.khemoo/agents`. agy keeps its one sign-in in the OS keychain, so it has one account,
+`agy@default`. A sign-in runs the agent's own CLI in the terminal with every credential variable
+unset: nothing is copied into `~/.claude`, `~/.codex` or `~/.gemini`, and no credential is read or
+printed. Read the providers' terms first: several accounts for separate purposes, not to get around
+one workload's rate limits. `khemoo accounts --help` gives the rest.
+
 ## Core and instance
 
 | Lives in | What |
@@ -113,7 +133,7 @@ Devices and an Agent sessions panel. Unset, the harness runs on one host as abov
 tests/run.sh
 ```
 
-It builds the `harness` binary (unless `HARNESS_BIN` names one) and runs every `tests/test_*.sh`,
+It builds the `harness` and `khemoo` binaries (unless `HARNESS_BIN` names one) and runs every `tests/test_*.sh`,
 plus any suites under `instance/tests/`. The shell suites run on Linux and macOS, with bash 4+,
 `pgrep`, `jq`, `git` and `cargo`; on Linux also a C compiler (`cc`), `bc`, `zstd` and `curl`, and
 util-linux's `flock`, where they check that its lock and the harness's are one. The cases that need

@@ -664,8 +664,9 @@ stands down at `USAGE_TICK_STOP_PCT` (default two under the ceiling) in a short 
 > `CLAUDE_CONFIG_DIR`: it isolates an account in Claude Code 2.1.332, but could change.
 
 Off unless `AGENT_ACCOUNTS_DIR` is set: the core has no default. While it is unset and no entry
-names an account, nothing here happens. An account is a folder the owner creates and signs in to
-once, by hand, with the agent's own CLI. The harness never creates one, signs in or reads a
+names an account, nothing here happens. An account is a folder signed in to once with the agent's
+own CLI. `khemoo accounts add <agent> <name>` makes it and runs that sign-in (**khemoo**, below);
+making it by hand, as below, still works. The ticks' side never creates one, signs in or reads a
 credential: it only picks the folder a tick runs with.
 
 ```
@@ -705,6 +706,22 @@ folder: an agy it starts still signs in through the OS keyring, and a Google SDK
 `~/.config/gcloud/application_default_credentials.json`. The supervisor on an account takes none of
 them into its cut-down environment either. An account signed in with an API key keeps that key in
 its folder.
+
+**khemoo.** `khemoo accounts` manages the folders from the owner's shell. It reads the settings
+above as the ticks do, harness.env's where it sets one (`HARNESS_INSTANCE_DIR` names it, else the
+checkout's `instance/`), else the environment's, and takes `$HOME/.khemoo/agents` for the root when
+`AGENT_ACCOUNTS_DIR` is unset; the harness keeps no default.
+
+| Command | What it does |
+|---|---|
+| `khemoo accounts [--json]` | lists each account folder as `harness accounts` does (below), then `agy@default`, whose sign-in reads `unknown`: agy keeps it in the OS keychain |
+| `khemoo accounts add <agent> <name>` | makes `<root>/<agent>/<agent>-<name>` and its missing parents, mode 700, notes the providers' terms, then runs `claude auth login` or `codex login` in the terminal with the folder's variable set and every variable of the table above unset, and prints the sign-in it then finds. It refuses a folder that exists, a bad name, an agent other than `claude` or `codex`, and `agy`, which cannot be pointed at a folder. A sign-in that fails or is cancelled leaves the folder |
+| `khemoo accounts login <agent>@<name>` | the same sign-in on an existing folder; `agy@default` starts `agy` itself, which signs in inside its own session |
+| `khemoo accounts remove <agent>@<name>` | moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies; a name taken there becomes `<name> 2` and on. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account. A folder on another volume than the Trash is left where it is |
+
+The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, so the
+list and the launcher see it at once. `khemoo` reads nothing in the folder and stores no credential:
+what the agent's CLI writes there is its own.
 
 **Entries.** `agent@account:model` names an account in `TICK_MODELS`, `LANE_MODEL`,
 `SUPERVISOR_MODEL` and `state/tick-model`, as in

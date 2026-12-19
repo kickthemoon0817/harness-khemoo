@@ -1,13 +1,14 @@
 //! `harness accounts`: the agent CLI accounts under `AGENT_ACCOUNTS_DIR`, whether each is signed in,
 //! and the ticks its usage allows.
 //!
-//! An account is a folder the owner signed in to once, by hand, with the agent's own CLI:
-//! `<root>/claude/claude-<name>` is run as `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as
-//! `CODEX_HOME`. agy has none: it keeps its one sign-in in the OS keyring and its config under
-//! `~/.gemini/antigravity-cli`, which no variable moves. The harness never creates
-//! one, signs in or reads a credential: it names the folder a tick runs with, and asks the agent's
-//! CLI whether that folder is signed in. Of the CLI's answer only the fields [`SignIn`] holds are
-//! kept, so no email, organization or token reaches a file, a log, the dashboard or the supervisor.
+//! An account is a folder the owner signed in to once with the agent's own CLI, by hand or through
+//! `khemoo accounts add` ([`crate::khemoo`]): `<root>/claude/claude-<name>` is run as
+//! `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as `CODEX_HOME`. agy has none: it keeps its
+//! one sign-in in the OS keyring and its config under `~/.gemini/antigravity-cli`, which no
+//! variable moves. The ticks' side never creates one, signs in or reads a credential: it names the
+//! folder a tick runs with, and asks the agent's CLI whether that folder is signed in. Of the CLI's
+//! answer only the fields [`SignIn`] holds are kept, so no email, organization or token reaches a
+//! file, a log, the dashboard or the supervisor.
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
