@@ -2,25 +2,13 @@
  "accounts": {
   "accounts": [
    {
-    "account": "work",
-    "age_s": 42,
-    "agent": "claude",
-    "cap": 4,
-    "reading": {
-     "state": "fresh"
-    },
-    "sign_in": {
-     "expires_at": "2026-12-25T10:40:00Z",
-     "method": "oauth",
-     "state": "signed_in"
-    },
-    "sign_in_days_left": 26
-   },
-   {
     "account": "home",
     "age_s": 75,
     "agent": "claude",
     "cap": 2,
+    "days_left": 1,
+    "detail": null,
+    "plan": "max",
     "reading": {
      "state": "fresh"
     },
@@ -29,12 +17,15 @@
      "method": "oauth",
      "state": "signed_in"
     },
-    "sign_in_days_left": 1
+    "state": "ending"
    },
    {
     "age_s": 1260,
     "agent": "codex",
     "cap": 2,
+    "days_left": null,
+    "detail": "slot 2",
+    "plan": null,
     "reading": {
      "state": "stale"
     },
@@ -43,19 +34,40 @@
      "method": "api key",
      "state": "signed_in"
     },
-    "sign_in_days_left": null
+    "state": "busy"
+   },
+   {
+    "account": "work",
+    "age_s": 42,
+    "agent": "claude",
+    "cap": 4,
+    "days_left": 26,
+    "detail": null,
+    "plan": "max_20x",
+    "reading": {
+     "state": "fresh"
+    },
+    "sign_in": {
+     "expires_at": "2026-12-25T10:40:00Z",
+     "method": "oauth",
+     "state": "signed_in"
+    },
+    "state": "ready"
    },
    {
     "age_s": null,
     "agent": "agy",
     "cap": 1,
+    "days_left": null,
+    "detail": null,
+    "plan": null,
     "reading": {
      "state": "unmetered"
     },
     "sign_in": {
      "state": "unknown"
     },
-    "sign_in_days_left": null
+    "state": "unknown"
    }
   ],
   "error": null

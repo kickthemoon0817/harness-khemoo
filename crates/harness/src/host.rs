@@ -143,7 +143,15 @@ fn home_of(env: Lookup) -> Option<PathBuf> {
 /// The state directories whose ticks count toward this host's seats: every project's, `own` among
 /// them, or `own` alone without a projects folder. Two projects that name one state count once.
 pub fn states(env: Lookup, own: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut all = vec![own.to_path_buf()];
+    Ok(named_states(env, own)?
+        .into_iter()
+        .map(|(_, state)| state)
+        .collect())
+}
+
+/// [`states`], each with the name of the project of the folder it is, `own` too when it is one.
+pub fn named_states(env: Lookup, own: &Path) -> Result<Vec<(Option<String>, PathBuf)>, String> {
+    let mut all = vec![(None, own.to_path_buf())];
     if let (Some(dir), Some(home)) = (projects_dir(env)?, home_of(env)) {
         let folder = projects(&dir, &home, env);
         all.extend(
@@ -151,17 +159,25 @@ pub fn states(env: Lookup, own: &Path) -> Result<Vec<PathBuf>, String> {
                 .projects
                 .into_iter()
                 .chain(folder.refused)
-                .map(|p| p.state),
+                .map(|p| (Some(p.name), p.state)),
         );
     }
-    let mut seen: Vec<PathBuf> = Vec::new();
-    all.retain(|state| {
+    let mut kept: Vec<(PathBuf, Option<String>, PathBuf)> = Vec::new();
+    for (name, state) in all {
         let real = state.canonicalize().unwrap_or_else(|_| state.clone());
-        let fresh = !seen.contains(&real);
-        seen.push(real);
-        fresh
-    });
-    Ok(all)
+        match kept.iter_mut().find(|(seen, _, _)| *seen == real) {
+            Some((_, known, _)) => {
+                if known.is_none() {
+                    *known = name;
+                }
+            }
+            None => kept.push((real, name, state)),
+        }
+    }
+    Ok(kept
+        .into_iter()
+        .map(|(_, name, state)| (name, state))
+        .collect())
 }
 
 /// A positive decimal read exactly, `num / 10^scale`: a share or a weight, compared and applied

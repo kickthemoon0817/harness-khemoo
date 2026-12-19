@@ -360,7 +360,7 @@ fn accounts(view: &Value) -> Value {
                 "signed_in": text(&account["sign_in"]["state"], LABEL_CHARS),
                 "method": text(&account["sign_in"]["method"], LABEL_CHARS),
                 "expires_at": text(&account["sign_in"]["expires_at"], LABEL_CHARS),
-                "days_left": account["sign_in_days_left"].as_i64(),
+                "days_left": account["days_left"].as_i64(),
                 "cap": account["cap"].as_u64(),
                 "reading": text(&account["reading"]["state"], LABEL_CHARS),
             })
@@ -750,7 +750,7 @@ mod tests {
             "source": "claude-cache:/home/dev-a/agents/claude/claude-work/usage-cache.json",
             "sign_in": {"state": "signed_in", "method": "claude.ai", "expires_at": "2026-12-01T00:00:00Z",
                         "checked_at": 1, "email": "someone@example.com"},
-            "sign_in_days_left": 2, "email": "someone@example.com"
+            "days_left": 2, "email": "someone@example.com"
         }]});
         let doc = assemble(&local(on), &paths, &|_| None, now);
         assert_eq!(
