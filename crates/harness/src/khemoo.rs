@@ -719,6 +719,17 @@ host, first; {text} was not moved"
     trash.ready(&account.dir)?;
     if !keep_signed_in {
         sign_out(env, &account)?;
+        // Linux and Windows keep a claude login in this file, and macOS falls back to it once the
+        // Keychain item is gone, so one a sign-out leaves would still sign the folder in. Only its presence
+        // is looked at, never its content.
+        let left = account.dir.join(".credentials.json");
+        if account.agent == "claude" && std::fs::symlink_metadata(&left).is_ok() {
+            println!(
+                "{} is still there after the sign-out, and Claude Code would sign in with it: it \
+goes to the Trash with the folder; delete it there to end that sign-in",
+                left.display()
+            );
+        }
         if let Some(service) = keychain_entry(&account) {
             println!(
                 "the Keychain still holds {key}'s sign-in; delete it with: \
@@ -2119,6 +2130,40 @@ share one account's usage limits"
         .unwrap();
         let error = add(&env, "agy", "studio").unwrap_err();
         assert!(error.contains("writable by its group"), "{error}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_credentials_file_the_sign_out_leaves_goes_to_the_trash_with_the_folder() {
+        let root = scratch("left-file");
+        let home = root.join("home");
+        let state = root.join("state");
+        let agents = root.join("agents");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(work.join(".credentials.json"), "{}").unwrap();
+        // A sign-out that succeeds but leaves the file behind.
+        let claude = root.join("claude");
+        accounts::tests::write_executable(&claude, "#!/bin/sh\nexit 0\n");
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let left = work.join(".credentials.json");
+        assert!(std::fs::symlink_metadata(&left).is_ok());
+        assert_eq!(
+            remove(&env, &state_known(), "claude@work", true, false),
+            Ok(true)
+        );
+        assert!(
+            trashed(&home, "claude-work")
+                .join(".credentials.json")
+                .exists(),
+            "the file goes with the folder"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

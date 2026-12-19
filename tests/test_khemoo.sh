@@ -208,8 +208,12 @@ check "remove sees a project's tick with HARNESS_PROJECTS_DIR" \
 kill "$tick"; wait "$tick" 2>/dev/null
 
 if [ "$(uname -s)" = Darwin ]; then trashed=$H/.Trash; else trashed=$T/xdg/Trash/files; fi
+# A login file the fake's sign-out leaves, as a real one might: never read, only noticed.
+echo '{}' > "$A/claude/claude-work/.credentials.json"
 k -- remove claude@work --yes
 check "remove --yes exits 0" '[ "$rc" -eq 0 ] && [ ! -e "$A/claude/claude-work" ]'
+check "it says a login file the sign-out left goes to the Trash" \
+    'grep -qF "$A/claude/claude-work/.credentials.json is still there after the sign-out" <<<"$out" && [ -e "$trashed/claude-work/.credentials.json" ]'
 check "it signed the account out first, every credential unset" \
     '[ "$(tail -1 "$S/claude")" = "auth logout dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
 check "the folder is in the Trash, signed out" '[ -d "$trashed/claude-work" ] && [ ! -e "$trashed/claude-work/signed-in" ]'
@@ -229,6 +233,7 @@ check "a second removal of one name takes a free one" '[ -d "$trashed/claude-wor
 k -- remove codex@work --yes
 check "codex logout signs a codex account out first" \
     '[ "$rc" -eq 0 ] && [ "$(tail -1 "$S/codex")" = "logout dir=$A/codex/codex-work keys=$(unset_keys 1 2 3 4)" ]'
+check "a removal that leaves no login file says nothing of one" '! grep -q "still there" <<<"$out"'
 
 if [ "$(uname -s)" = Darwin ]; then
     svc="Claude Code-credentials-$(printf %s "$A/claude/claude-work" | shasum -a 256 | cut -c1-8)"
