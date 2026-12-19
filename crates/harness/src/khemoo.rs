@@ -38,7 +38,7 @@ sign-in it holds ends rather than lying in the Trash, and stops if that fails; -
 skips it. On macOS Claude Code keeps a folder's sign-in in the Keychain, outside the folder: after
 the sign-out, remove names the security(1) command that deletes an entry left there, and add warns
 of one an earlier account at the same path left. Then it moves the folder to the Trash (macOS's
-~/.Trash, else $XDG_DATA_HOME/Trash), from where moving it back restores the account; nothing is
+~/.Trash, Windows's Recycle Bin, else $XDG_DATA_HOME/Trash), from where moving it back restores the account; nothing is
 deleted. It asks for the account to be typed
 unless --yes is given, and refuses while a live tick of this host's harness runs on the account: on
 a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
@@ -760,7 +760,7 @@ security delete-generic-password -s '{service}'"
     println!(
         "moved {} to {}; moving it back restores {key}",
         account.dir.display(),
-        to.display()
+        to
     );
     Ok(true)
 }
@@ -894,7 +894,7 @@ sign out inside agy"
         "moved {} to {}; agy was not signed out, since agy has no sign-out command: its sign-in \
 stays in the OS keychain, listed as agy@default; sign out inside agy to end it",
         marker.display(),
-        to.display()
+        to
     );
     Ok(true)
 }
@@ -1686,6 +1686,7 @@ esac
         let env = env_of(&[("HOME", home.to_str().unwrap())]);
         match crate::trash::Trash::of_host(&env).unwrap() {
             crate::trash::Trash::Mac(dir) | crate::trash::Trash::FreeDesktop(dir) => dir,
+            crate::trash::Trash::RecycleBin => unreachable!("Unix has no Recycle Bin"),
         }
     }
 
