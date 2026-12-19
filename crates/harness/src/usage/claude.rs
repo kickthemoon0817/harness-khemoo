@@ -67,17 +67,12 @@ impl fmt::Display for Store {
 
 /// The stores Claude Code reads the folder's sign-in from, in its order (seen with Claude Code
 /// 2.1.353, and as its documentation gives them): on macOS the folder's Keychain item, then
-/// `<folder>/.credentials.json`; elsewhere the file. `CLAUDE_SECURESTORAGE_CONFIG_DIR` names one
-/// store in place of every folder's, which can be no one account's, so it is refused; on Windows
-/// `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` moves the sign-in to the Credential Manager, which this
-/// does not read.
+/// `<folder>/.credentials.json`; elsewhere the file. `CLAUDE_SECURESTORAGE_CONFIG_DIR`, which would
+/// name one store in place of every folder's, is not read: a tick, the sign-in check and the
+/// renewal all run without it (`crate::accounts::credentials`), so the folder's own store is the
+/// one Claude Code uses for the account. On Windows `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` moves the
+/// sign-in to the Credential Manager, which this does not read.
 pub fn stores(env: Lookup, dir: &Path) -> Result<Vec<Store>, String> {
-    if env("CLAUDE_SECURESTORAGE_CONFIG_DIR").is_some() {
-        return Err(
-            "CLAUDE_SECURESTORAGE_CONFIG_DIR names one sign-in store for every account, so the built-in fetch cannot tell which is this account's"
-                .to_owned(),
-        );
-    }
     if cfg!(windows) && env("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN").is_some() {
         return Err(
             "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN keeps the sign-in in the Credential Manager, which the built-in fetch does not read"
@@ -1652,10 +1647,10 @@ mod tests {
         }
         let shared =
             |key: &str| (key == "CLAUDE_SECURESTORAGE_CONFIG_DIR").then(|| "/store".to_owned());
-        assert!(
-            stores(&shared, dir)
-                .unwrap_err()
-                .starts_with("CLAUDE_SECURESTORAGE_CONFIG_DIR names one sign-in store")
+        assert_eq!(
+            stores(&shared, dir),
+            stores(&unset, dir),
+            "the folder's own store, whatever the caller's environment names"
         );
     }
 }
