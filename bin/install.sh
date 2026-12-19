@@ -2,6 +2,7 @@
 # Sets up a harness installation's settings home outside the checkout (docs/INSTALL.md):
 #   <home>/harness   HARNESS_INSTANCE_DIR: harness.env, prompts/, hooks/, fleet.toml, fleetd.toml, state/
 #   <home>/agents    AGENT_ACCOUNTS_DIR: <agent>/<agent>-<account>
+#   ~/.local/bin/khemoo   a link to the checkout's release build of khemoo, once it is built
 #
 #   install.sh [--home DIR]            check the prerequisites, then create what is missing
 #   install.sh [--home DIR] --fleetd   also write fleetd's user service and load it
@@ -143,6 +144,17 @@ instance_var() {
     fi
 }
 
+# khemoo is the owner's own command, run from a shell, so it goes where the user's commands are; the
+# harness binary stays in the checkout, where the scripts find it.
+khemoo_link() {
+    local bin=$repo/target/release/khemoo link=$HOME/.local/bin/khemoo
+    if [ ! -x "$bin" ]; then item missing "khemoo binary" "cargo build --release, in $repo, then install.sh again"; return; fi
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "$bin" ]; then item ok "$link"; return; fi
+    if [ -e "$link" ] || [ -L "$link" ]; then item wrong "$link" "not a link to $bin; remove it to have it linked"; return; fi
+    if [ -n "$check" ]; then item missing "$link" "install.sh links it to $bin"; return; fi
+    mkdir -p "$(dirname "$link")" && ln -s "$bin" "$link" && say linked "$link -> $bin"
+}
+
 fleetd_bin() {
     if [ -x "$repo/target/release/fleetd" ]; then echo "$repo/target/release/fleetd"
     else command -v fleetd; fi
@@ -274,6 +286,7 @@ else
     templates
 fi
 instance_var
+khemoo_link
 [ -n "$fleetd" ] && fleetd_service
 
 if [ -n "$check" ]; then
@@ -288,7 +301,8 @@ Next (docs/INSTALL.md):
        export HARNESS_INSTANCE_DIR="$inst"
   2. Set TARGET_REPO and WORKTREE_ROOT in $inst/harness.env, and write the mission in
      $inst/prompts/tick.md.
-  3. Build the binaries if they are missing: cargo build --release, in $repo.
+  3. Build the binaries if they are missing: cargo build --release, in $repo, then run install.sh
+     again to link khemoo into ~/.local/bin; that folder must be on PATH.
   4. Run $repo/bin/tick.sh check.
   Ticks are not scheduled. Schedule them yourself once check prints "instance complete".
 EOF
