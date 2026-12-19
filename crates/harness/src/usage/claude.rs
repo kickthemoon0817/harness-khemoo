@@ -43,6 +43,8 @@ const OUTPUT_LIMIT: usize = 1 << 20;
 const SECURITY_NOT_FOUND: i32 = 44;
 const SECURITY_LOCKED: i32 = 36;
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How long a program's output may stay open after it ended or was stopped.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Where Claude Code keeps a folder's sign-in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +238,7 @@ fn renew(claude: &str, account: &Account, deadline: Instant) -> Result<(), Strin
         within(deadline, RENEW_TIMEOUT)?,
         &env,
         Some(&account.dir),
+        false,
     )
     .map_err(|why| format!("could not run claude auth status to renew the expired token: {why}"))?;
     match status {
@@ -353,6 +356,7 @@ fn read_keychain(
         within(deadline, SECURITY_TIMEOUT)?,
         &system_env(),
         None,
+        true,
     )?;
     match status {
         Some(0) => String::from_utf8(stdout)
@@ -446,6 +450,7 @@ fn ask_usage(tools: &Tools, token: &Token, deadline: Instant) -> Result<Value, S
         timeout,
         &system_env(),
         None,
+        true,
     )?;
     match status {
         Some(0) => {}
@@ -542,8 +547,11 @@ fn reset_time(text: &str) -> Option<String> {
 }
 
 /// Runs `program` with `input` on its stdin, the environment `env` alone and, given one, the working
-/// directory `dir`, waiting at most `timeout`: its exit code (`None` when it was stopped or killed by a signal) and at most
-/// [`OUTPUT_LIMIT`] bytes of its stdout. stderr is discarded, as it may echo what it was given.
+/// directory `dir`, waiting at most `timeout`: its exit code (`None` when it was stopped or killed by
+/// a signal) and, with `output`, at most [`OUTPUT_LIMIT`] bytes of its stdout. stderr is discarded,
+/// as it may echo what it was given. It runs in a process group of its own, so a timeout stops
+/// whatever it started too, and nothing it left holding its stdout can hold the fetch past a short
+/// drain.
 fn run(
     program: &str,
     args: &[&str],
@@ -551,18 +559,25 @@ fn run(
     timeout: Duration,
     env: &[(String, String)],
     dir: Option<&Path>,
+    output: bool,
 ) -> Result<(Option<i32>, Vec<u8>), String> {
     let mut command = Command::new(program);
     command
         .args(args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(if output {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .env_clear()
         .envs(env.iter().cloned());
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
@@ -571,36 +586,67 @@ fn run(
         && let Err(error) = stdin.write_all(input)
         && error.kind() != io::ErrorKind::BrokenPipe
     {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
         return Err(format!("{program}: {error}"));
     }
-    let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(stdout) = stdout {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
             let _ = stdout.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut kept);
-        }
-        kept
-    });
+            let _ = sender.send(kept);
+        });
+    } else {
+        let _ = sender.send(Vec::new());
+    }
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => return Err(format!("{program}: {error}")),
+            Err(error) => {
+                stop(&mut child);
+                return Err(format!("{program}: {error}"));
+            }
         }
     };
-    let stdout = reader.join().unwrap_or_default();
+    let stdout = if let Ok(stdout) = receiver.recv_timeout(DRAIN_GRACE) {
+        stdout
+    } else {
+        // Something it started still holds the pipe, so its group still exists and its id
+        // cannot have been reused.
+        kill_group(&child);
+        receiver
+            .recv_timeout(DRAIN_GRACE)
+            .map_err(|_| format!("{program} left its output open"))?
+    };
     if stdout.len() > OUTPUT_LIMIT {
         return Err(format!("{program} printed more than {OUTPUT_LIMIT} bytes"));
     }
     Ok((status.and_then(|status| status.code()), stdout))
+}
+
+/// Stops the child and everything in its group while the child is still unreaped, so the group
+/// id is still its.
+fn stop(child: &mut std::process::Child) {
+    kill_group(child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn kill_group(child: &std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id())
+        && let Some(pid) = rustix::process::Pid::from_raw(pid)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 /// What security(1) and curl run with: the system's own directories on PATH, the home folder
@@ -940,6 +986,100 @@ mod tests {
                 .unwrap()
                 .contains("mcp-secret-token")
         );
+    }
+
+    /// Whether `pid` is gone, waiting a moment for whoever inherited it to reap it.
+    fn gone(pid: &str) -> bool {
+        (0..100).any(|_| {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if alive {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            !alive
+        })
+    }
+
+    #[test]
+    fn a_renewal_that_hangs_is_stopped_at_the_deadline_with_what_it_started() {
+        let scratch = Scratch::new();
+        let account = Account {
+            agent: "claude".to_owned(),
+            name: "work".to_owned(),
+            dir: scratch.dir.clone(),
+        };
+        let claude = scratch.path("claude");
+        crate::accounts::tests::write_executable(
+            &claude,
+            &format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nsleep 60\n",
+                scratch.path("child").display()
+            ),
+        );
+        let start = Instant::now();
+        let error = renew(
+            &claude.display().to_string(),
+            &account,
+            start + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            error,
+            "claude auth status was stopped before it renewed the expired token"
+        );
+        let child = std::fs::read_to_string(scratch.path("child")).unwrap();
+        assert!(gone(child.trim()), "what it started is stopped too");
+    }
+
+    #[test]
+    fn output_left_open_by_what_curl_started_holds_the_fetch_only_a_moment() {
+        let scratch = Scratch::new();
+        let curl = scratch.path("curl");
+        crate::accounts::tests::write_executable(
+            &curl,
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\nsleep 60 &\necho $! > '{}'\nprintf '%s\\n200' '{}'\n",
+                scratch.path("child").display(),
+                USAGE.replace('\n', " ")
+            ),
+        );
+        let tools = Tools {
+            security: scratch.security(),
+            curl: curl.display().to_string(),
+            usage_url: "http://127.0.0.1:9/api/oauth/usage".to_owned(),
+            proto: "=https",
+        };
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, NOW + 3_600_000),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let fetched = fetch_with(
+            &tools,
+            &[scratch.store()],
+            &scratch.cache(),
+            &no_renewal,
+            NOW,
+            later(),
+        );
+        assert_eq!(fetched, Ok(Fetched::Written));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        let child = std::fs::read_to_string(scratch.path("child")).unwrap();
+        assert!(gone(child.trim()), "what held the output open is stopped");
     }
 
     #[test]
