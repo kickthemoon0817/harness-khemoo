@@ -1374,7 +1374,7 @@ launcher wants a lane tick, so its pool is shown as at most the cap it gives. Wi
 limited or where it is busy), its sign-in as last checked, `ends in N days` where the CLI gives an
 end, its plan, its cap and its reading. Each account of the snapshot's `accounts` carries `state`,
 `days_left` and `plan`. The page never asks an agent's CLI; only the dashboard's background collector
-does, every 5 minutes: a thread that wakes each minute checks again, one at a time and at most 20 a
+does, every 5 minutes, and once on `--once`: a thread that wakes each minute checks again, one at a time and at most 20 a
 round, each account whose kept check is 5 minutes old, as `harness accounts` does (with only the
 variables **Sign-in** lists and the 20 s timeout). It takes the accounts' lock for each check
 alone, so `khemoo accounts login` and `remove` wait on one CLI at most, and passes over an account
