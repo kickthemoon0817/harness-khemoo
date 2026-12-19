@@ -3,8 +3,9 @@
 # arguments, the folder variable and the credential variables each ran with; claude's
 # `auth status --json` and codex's `login status` answer as the real CLIs do, signed in once their
 # sign-in has left `signed-in` in the folder, and the sign-in fails while $FAKE_REFUSE exists. Their
-# sign-out removes it, and fails while $FAKE_REFUSE_LOGOUT exists. On macOS a fake security(1)
-# stands for the Keychain: it holds an entry while $FAKE_SEEN/keychain/<service> exists.
+# sign-out removes it, and fails while $FAKE_REFUSE_LOGOUT exists. On macOS a fake security(1),
+# which a debug build of khemoo takes from KHEMOO_TEST_SECURITY, stands for the Keychain: it holds
+# an entry while $FAKE_SEEN/keychain/<service> exists. tests/run.sh builds debug.
 # Every credential variable holds a sentinel no sign-in may see and no output may hold. The Trash is
 # the scratch home's: ~/.Trash on macOS, $XDG_DATA_HOME/Trash elsewhere.
 # The checks are strings check() evals, so their variables expand there.
@@ -62,12 +63,12 @@ cat > "$T/bin/agy" <<'EOF'
 #!/bin/sh
 echo "args=$# keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}" >> "$FAKE_SEEN/agy"
 EOF
-cat > "$T/bin/security" <<'EOF'
+cat > "$T/security" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE_SEEN/security"
 [ "$1" = find-generic-password ] && [ "$2" = -s ] && [ -e "$FAKE_SEEN/keychain/$3" ]
 EOF
-chmod +x "$T/bin"/*
+chmod +x "$T/bin"/* "$T/security"
 
 OUT=$T/out out="" rc=0
 : > "$OUT"
@@ -80,7 +81,7 @@ k() {
     shift
     for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
     out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
-        HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" \
+        HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
         CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
         "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
     rc=$?

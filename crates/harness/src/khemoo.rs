@@ -651,7 +651,14 @@ fn keychain_entry(account: &Account) -> Option<String> {
 #[cfg(all(target_os = "macos", not(test)))]
 fn keychain_has(service: &str) -> bool {
     use std::process::Stdio;
-    Process::new("security")
+    // The system's own, never one PATH names. A debug build, which the shell suite runs, takes a
+    // stand-in, so no test asks the owner's Keychain; a release build has no such door.
+    #[cfg(debug_assertions)]
+    let security = crate::config::env_nonempty("KHEMOO_TEST_SECURITY")
+        .unwrap_or_else(|| "/usr/bin/security".to_owned());
+    #[cfg(not(debug_assertions))]
+    let security = "/usr/bin/security";
+    Process::new(security)
         .args(["find-generic-password", "-s", service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
