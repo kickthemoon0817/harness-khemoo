@@ -41,6 +41,15 @@ pub fn others_may_write(path: &Path, meta: &Metadata) -> bool {
     }
 }
 
+/// Why the directory `path` is not private to this user, or `None` when it is: on Windows, where
+/// what is made in a folder takes its entries, any entry letting anyone but this user, SYSTEM and
+/// the Administrators reach it at all is a reason, and so is one that cannot be read
+/// (`fleet_win::acl::dir_not_private`).
+#[cfg(windows)]
+pub fn not_private_dir(path: &Path) -> Option<String> {
+    fleet_win::acl::dir_not_private(path).unwrap_or_else(|error| Some(error.to_string()))
+}
+
 /// Whether it is a file anyone may execute; on Windows, any file.
 pub fn executable(meta: &Metadata) -> bool {
     #[cfg(unix)]

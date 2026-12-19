@@ -161,9 +161,21 @@ impl Account {
     /// else: whoever could write there would choose the login a tick runs with. On macOS every user
     /// shares the `staff` group, so a group-writable folder is as open as a world-writable one. The
     /// root itself may be a symlink, except on Windows, which reads an owner without following one.
+    /// There the account's folder is refused too when anyone else may read it: what its CLI writes
+    /// there, the sign-in included, takes the folder's entries, where on Unix it takes the CLI's
+    /// own mode.
     pub fn resolve(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
         let account = Self::locate(env, agent, name)?;
         own_dir(&account.dir)?;
+        #[cfg(windows)]
+        if let Some(why) = crate::os::not_private_dir(&account.dir) {
+            return Err(format!(
+                "{} {why}, so others may read its sign-in: khemoo accounts login {} narrows it to \
+this user, or reset its permissions",
+                account.dir.display(),
+                account.key()
+            ));
+        }
         Ok(account)
     }
 

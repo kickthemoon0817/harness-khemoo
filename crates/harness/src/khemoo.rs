@@ -386,8 +386,9 @@ fn login(env: Lookup, text: &str) -> Result<bool, String> {
 /// Narrows a folder made by hand, which a umask of 022 leaves readable by the group and every user,
 /// to its owner alone, removing bits only, when it is this user's real directory. One the group or
 /// every user could write to is refused instead: someone else may already have put files in it, and
-/// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse.
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+/// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse. On Windows a
+/// folder made by hand takes its parent's entries, which may let others read it; one that no one
+/// else may write to is given the protected DACL of [`crate::os::set_owner_only`] instead.
 fn narrow(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -415,8 +416,28 @@ add again",
             dir.display()
         );
     }
-    #[cfg(not(unix))]
-    let _ = dir;
+    #[cfg(windows)]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return Ok(());
+        };
+        if !meta.is_dir()
+            || !crate::os::owned_by_me(dir, &meta)
+            || crate::os::not_private_dir(dir).is_none()
+        {
+            return Ok(());
+        }
+        if crate::os::others_may_write(dir, &meta) {
+            return Err(format!(
+                "{0} lets someone other than this user, SYSTEM and the Administrators write to it, \
+so others may have put files in it: look through it and remove their entries by hand (icacls {0} \
+lists them), or remove it and run khemoo accounts add again",
+                dir.display()
+            ));
+        }
+        crate::os::set_owner_only(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        println!("narrowed {} to this user and SYSTEM alone", dir.display());
+    }
     Ok(())
 }
 
