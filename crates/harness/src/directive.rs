@@ -1041,6 +1041,9 @@ fn notes(env: Lookup, paths: &Paths, issue: u64, tick: u32) -> Result<ExitCode, 
     let Status::Active(directive) = status(paths, &context) else {
         return Ok(ExitCode::SUCCESS);
     };
+    // The supervisor's folder is made private first: made here under a umask such as 002, it would
+    // be group-writable, and every later prepare would refuse it.
+    paths.prepare()?;
     let dir = paths.dir().join("notes-seen");
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let seen_path = dir.join(format!("{issue}.{tick}"));
@@ -1111,6 +1114,7 @@ fn enforce(env: Lookup, paths: &Paths) -> Result<ExitCode, String> {
     if due.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
+    paths.prepare()?;
     let dir = paths.dir().join("stopped");
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let live = live_ticks(paths);

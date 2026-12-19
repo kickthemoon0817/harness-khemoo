@@ -514,6 +514,7 @@ dependencies = [
  "flate2",
  "fleet",
  "fleet-proto",
+ "fleet-win",
  "getrandom",
  "glob",
  "http-body-util",
@@ -531,6 +532,7 @@ dependencies = [
  "time",
  "tokio",
  "trash",
+ "windows-permissions",
 ]
 
 [[package]]

@@ -867,7 +867,7 @@ queue_depth() {  # $1 = the label to count
     # With the supervisor on, the queue's count also leaves the open queue issues, claimed ones
     # included, in $SUP/queue.new: its queue event weighs that number, which a claim never moves.
     if [ -n "$supervisor" ] && [ "$1" = "$ISSUE_LABEL" ]; then
-        mkdir -p "$SUP" && total="$SUP/queue.new" && rm -f "$total"
+        (umask 077 && mkdir -p "$SUP") && total="$SUP/queue.new" && rm -f "$total"
     fi
     # gh reads the config's token, so the count gets it, through its environment only: a token in
     # argv shows in /proc/<pid>/cmdline, which ps and the dashboard read. A tick never gets it.
@@ -1597,7 +1597,7 @@ if [ "${1:-}" = plan ]; then
 fi
 if harness_paused; then
     # The supervisor's unpause event is the first firing that no longer finds this.
-    [ -n "$supervisor" ] && mkdir -p "$SUP" && touch "$SUP/paused"
+    [ -n "$supervisor" ] && (umask 077 && mkdir -p "$SUP") && touch "$SUP/paused"
     exit 0
 fi
 missing=$(instance_missing)

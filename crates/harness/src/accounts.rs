@@ -163,15 +163,57 @@ pub struct Account {
     pub dir: PathBuf,
 }
 
+/// The file in an account's folder that holds its CLI's sign-in.
+#[cfg(windows)]
+fn sign_in_file(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some(".credentials.json"),
+        "codex" => Some("auth.json"),
+        _ => None,
+    }
+}
+
 impl Account {
     /// `<AGENT_ACCOUNTS_DIR>/<agent>/<agent>-<name>`, refused unless both folders below the root
     /// are real directories, not symlinks, and all three are this user's and writable by no one
     /// else: whoever could write there would choose the login a tick runs with. On macOS every user
     /// shares the `staff` group, so a group-writable folder is as open as a world-writable one. The
-    /// root itself may be a symlink.
+    /// root itself may be a symlink, except on Windows, which reads an owner without following one.
+    /// There the account's folder is refused too when anyone else may read it: what its CLI writes
+    /// there, the sign-in included, takes the folder's entries, where on Unix it takes the CLI's
+    /// own mode.
     pub fn resolve(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
         let account = Self::locate(env, agent, name)?;
         own_dir(&account.dir)?;
+        #[cfg(windows)]
+        match crate::os::check(&account.dir, true) {
+            Ok(()) => {}
+            Err(crate::os::Refused::Grants { who, write: false }) => {
+                return Err(format!(
+                    "{} lets {who} read it, and with it the sign-in kept there: khemoo accounts \
+login {} narrows it to this user, SYSTEM and the Administrators",
+                    account.dir.display(),
+                    account.key()
+                ));
+            }
+            Err(refused) => return Err(refused.message(&account.dir)),
+        }
+        // A file keeps entries of its own when the folder is narrowed, and Everyone may pass
+        // through a folder it cannot list, so the sign-in file is checked itself.
+        #[cfg(windows)]
+        if let Some(name) = sign_in_file(&account.agent) {
+            let file = account.dir.join(name);
+            if let Err(refused) = crate::os::check_file(&file) {
+                return Err(format!(
+                    "{} {}, so others may have its sign-in: remove it, or give it the folder's \
+entries with icacls \"{0}\" /reset, then sign in again with khemoo accounts login {} so the token \
+changes",
+                    file.display(),
+                    refused.reason(),
+                    account.key()
+                ));
+            }
+        }
         Ok(account)
     }
 
@@ -239,16 +281,25 @@ pub(crate) fn own_dir(path: &Path) -> Result<(), String> {
 }
 
 fn private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
-    if !crate::os::owned_by_me(meta) {
-        return Err(format!("{} is another user's", path.display()));
+    // Windows reads the owner without following a link, so there the root may not be one.
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        crate::os::check(path, false).map_err(|refused| refused.message(path))
     }
-    if crate::os::others_may_write(meta) {
-        return Err(format!(
-            "{0} is writable by its group or every user: chmod go-w {0}",
-            path.display()
-        ));
+    #[cfg(unix)]
+    {
+        if !crate::os::owned_by_me(path, meta) {
+            return Err(format!("{} is another user's", path.display()));
+        }
+        if crate::os::others_may_write(meta) {
+            return Err(format!(
+                "{0} is writable by its group or every user: chmod go-w {0}",
+                path.display()
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Every `<agent>-<name>` entry under the root's agent folders whose name is an account name, as

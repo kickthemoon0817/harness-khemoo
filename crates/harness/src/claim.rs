@@ -317,7 +317,7 @@ fn slot_holds(locks: &Path, holder: &str) -> bool {
     // `pid start boot`, the first line of a file of this user's that names this boot.
     let fields = |path: &Path| {
         let owned = std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && crate::os::owned_by_me(&meta));
+            .is_ok_and(|meta| meta.is_file() && crate::os::owned_by_me(path, &meta));
         let line = read_record(path).filter(|_| owned)?;
         let mut words = line.lines().next()?.split_whitespace();
         let (pid, start, file_boot) = (words.next()?, words.next()?, words.next()?);

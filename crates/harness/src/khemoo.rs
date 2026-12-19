@@ -455,13 +455,30 @@ fn target(text: &str) -> Result<Target, String> {
     }
 }
 
-/// Makes a directory owner-only (0700 on Unix), its missing parents too with `parents`.
+/// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix, and on
+/// Windows a protected DACL set on each as soon as it is made ([`crate::os::set_owner_only`]). One
+/// that was there already is left as it is, for the caller's checks to judge.
 fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(parents);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(parents);
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
+    }
+    #[cfg(windows)]
+    {
+        if parents {
+            crate::os::create_private_dir_all(path)?;
+            return if path.is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::AlreadyExists.into())
+            };
+        }
+        std::fs::create_dir(path)?;
+        crate::os::set_owner_only(path)
+    }
 }
 
 const TERMS_NOTE: &str = "\
@@ -559,8 +576,10 @@ fn login(env: Lookup, text: &str) -> Result<bool, String> {
 /// Narrows a folder made by hand, which a umask of 022 leaves readable by the group and every user,
 /// to its owner alone, removing bits only, when it is this user's real directory. One the group or
 /// every user could write to is refused instead: someone else may already have put files in it, and
-/// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse.
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+/// narrowing would hide that. Anything else is left for [`Account::resolve`] to refuse. On Windows a
+/// folder made by hand takes its parent's entries, which may let others read it; an empty one that
+/// no one else may write to is given the protected DACL of [`crate::os::set_owner_only`] instead,
+/// and one that holds files already is refused.
 fn narrow(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -569,7 +588,7 @@ fn narrow(dir: &Path) -> Result<(), String> {
             return Ok(());
         };
         let mode = meta.permissions().mode() & 0o7777;
-        if !meta.is_dir() || !crate::os::owned_by_me(&meta) || mode & 0o7077 == 0 {
+        if !meta.is_dir() || !crate::os::owned_by_me(dir, &meta) || mode & 0o7077 == 0 {
             return Ok(());
         }
         if mode & 0o022 != 0 {
@@ -588,8 +607,43 @@ add again",
             dir.display()
         );
     }
-    #[cfg(not(unix))]
-    let _ = dir;
+    #[cfg(windows)]
+    {
+        use crate::os::Refused;
+        if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(());
+        }
+        match crate::os::check(dir, true) {
+            // Narrowing replaces the entries its files inherit but not their own, and a handle
+            // opened while they could be read stays open: only an empty folder is narrowed.
+            Err(refused @ Refused::Grants { write: false, .. }) => {
+                let mut entries = std::fs::read_dir(dir)
+                    .map_err(|error| format!("{}: {error}", dir.display()))?;
+                if entries.next().is_some() {
+                    return Err(format!(
+                        "{} {} and holds files already, which others may have read or keep open: \
+remove it and run khemoo accounts add again, or fix its permissions and its files' by hand and sign \
+out and in again so the token changes",
+                        dir.display(),
+                        refused.reason()
+                    ));
+                }
+            }
+            Err(refused @ Refused::Grants { write: true, .. }) => {
+                return Err(format!(
+                    "{}. Others may have put files in it already: look through it first, or \
+remove it and run khemoo accounts add again",
+                    refused.message(dir)
+                ));
+            }
+            Ok(()) | Err(_) => return Ok(()),
+        }
+        crate::os::set_owner_only(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        println!(
+            "narrowed {} to this user, SYSTEM and the Administrators",
+            dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -2291,5 +2345,142 @@ mod logic_tests {
         let rated = rated(&env, vec![agy], now).unwrap();
         assert!(line(&rated[0].0, &rated[0].1, now).starts_with("agy@studio: unknown; "));
         assert_eq!(document(&rated)["accounts"][0]["account"], "studio");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::PathBuf;
+
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
+    use windows_permissions::{LocalBox, SecurityDescriptor};
+
+    use super::*;
+
+    /// An accounts root in the temporary folder, whose profile entries let no one else write, and
+    /// `claude@work`'s folder in it, given `extra` besides this user's full control.
+    fn account(name: &str, extra: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("khemoo-win-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("claude/claude-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        set_dacl(&dir, "OICI", extra);
+        (root, dir)
+    }
+
+    /// Gives `path` a protected DACL of this user's full control and `extra`.
+    fn set_dacl(path: &Path, inherit: &str, extra: &str) {
+        let me = fleet_win::identity::me().unwrap();
+        let sd: LocalBox<SecurityDescriptor> = format!("D:P(A;{inherit};FA;;;{me}){extra}")
+            .parse()
+            .unwrap();
+        SetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            sd.dacl(),
+            None,
+        )
+        .unwrap();
+    }
+
+    fn dacl(path: &Path) -> String {
+        GetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl,
+        )
+        .unwrap()
+        .as_sddl()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    fn resolve(root: &Path) -> Result<Account, String> {
+        let root = root.display().to_string();
+        let env = move |key: &str| (key == "AGENT_ACCOUNTS_DIR").then(|| root.clone());
+        Account::resolve(&env, "claude", "work")
+    }
+
+    #[test]
+    fn a_folder_everyone_may_read_is_refused_until_login_narrows_it() {
+        let (root, dir) = account("read", "(A;OICI;0x1200a9;;;WD)");
+        let refused = resolve(&root).unwrap_err();
+        assert!(
+            refused.contains("khemoo accounts login claude@work"),
+            "{refused}"
+        );
+        narrow(&dir).unwrap();
+        let narrowed = dacl(&dir);
+        assert!(!narrowed.contains(";WD)"), "{narrowed}");
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_readable_folder_that_holds_files_is_not_narrowed() {
+        let (root, dir) = account("full", "(A;OICI;0x1200a9;;;WD)");
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let before = dacl(&dir);
+        let refused = narrow(&dir).unwrap_err();
+        assert!(refused.contains("holds files already"), "{refused}");
+        assert_eq!(dacl(&dir), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_file_others_may_read_is_refused_in_a_private_folder() {
+        let (root, dir) = account("token", "");
+        let token = dir.join(".credentials.json");
+        std::fs::write(&token, "{}").unwrap();
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        set_dacl(&token, "", "(A;;FR;;;WD)");
+        let refused = resolve(&root).unwrap_err();
+        assert!(
+            refused.contains(".credentials.json lets S-1-1-0 read it"),
+            "{refused}"
+        );
+        assert!(refused.contains("/reset"), "{refused}");
+        set_dacl(&token, "", "");
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_everyone_may_write_to_stays_refused_and_unchanged() {
+        let (root, dir) = account("write", "(A;OICI;0x1301bf;;;WD)");
+        assert!(resolve(&root).is_err());
+        let before = dacl(&dir);
+        let refused = narrow(&dir).unwrap_err();
+        assert!(refused.contains("write to it"), "{refused}");
+        assert_eq!(dacl(&dir), before);
+        assert!(resolve(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn add_makes_each_missing_parent_private_too() {
+        let (root, _) = account("parents", "");
+        let made = root.join("codex/codex-work");
+        make_private_dir(&made, true).unwrap();
+        for dir in [root.join("codex"), made] {
+            assert_eq!(crate::os::check(&dir, true), Ok(()), "{}", dir.display());
+        }
+        make_private_dir(&root.join("codex"), true).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_add_makes_is_private_at_once() {
+        let (root, dir) = account("add", "");
+        std::fs::remove_dir(&dir).unwrap();
+        make_private_dir(&dir, false).unwrap();
+        assert_eq!(resolve(&root).unwrap().dir, dir);
+        assert_eq!(crate::os::check(&dir, true), Ok(()));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -1948,7 +1948,7 @@ impl Collector {
         history.drain(..excess);
         let header = format!("{}\n", HISTORY_COLUMNS.join("\t"));
         let written = (|| -> io::Result<()> {
-            std::fs::create_dir_all(&self.config.data_dir)?;
+            files::prepare_private_dir(&self.config.data_dir).map_err(io::Error::other)?;
             if !self.local_history_path.exists() {
                 files::write_replacing(&self.local_history_path, &header)?;
             }
@@ -2009,7 +2009,8 @@ impl Collector {
     /// Saves the last GitHub read so a restart serves it at once, marked with its age.
     fn save_github_cache(&self, reads: &[ProjectRead], fetched_at: f64) {
         let document = serde_json::json!({"fetched_at": fetched_at, "reads": reads});
-        let saved = std::fs::create_dir_all(&self.config.data_dir)
+        let saved = files::prepare_private_dir(&self.config.data_dir)
+            .map_err(io::Error::other)
             .and_then(|()| files::write_replacing(&self.github_cache_path, &document.to_string()));
         if let Err(error) = saved {
             self.store_failure(

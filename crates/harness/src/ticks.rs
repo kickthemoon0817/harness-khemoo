@@ -247,7 +247,7 @@ fn scan_in(state: &Path) -> io::Result<Vec<Tick>> {
 /// the shell's `-O` tests. Windows keeps its owners in ACLs, which this does not read: there every
 /// file counts, so a tick's tools work at all, and what a slot file grants stays its own tick's
 /// claims. What would grant more, such as a runner record holding a dead tick's claim
-/// (`crate::claim`), checks its owner through `crate::os`, which fails closed there.
+/// (`crate::claim`), checks its owner through `crate::os`, which reads the ACL there.
 #[cfg(unix)]
 pub(crate) fn owned(meta: &std::fs::Metadata, effective: bool) -> bool {
     use std::os::unix::fs::MetadataExt;

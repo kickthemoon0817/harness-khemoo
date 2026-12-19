@@ -558,5 +558,13 @@ check "a run that ends well resets the failures" '[ "$(cat "$SUP/failures")" = 0
 sleep 3.5; event 5
 check "and with them the backoff: the next event is due after the minimum interval alone" '[[ "$(due)" == "due "* ]]' "$(due)"
 
+# --- a umask that leaves new folders group-writable -----------------------------------------------
+reset_supervisor
+apply "{\"version\": 1, \"reason\": \"steer\", \"expires_at\": \"$(at 3600)\", \"notes\": {\"42\": \"rebase first\"}}"
+umasked=$( (umask 002 && "$HARNESS_BIN" directive notes --issue 42 --tick 1 && "$HARNESS_BIN" directive effective) 2>&1); rc=$?
+check "under umask 002 a tick's notes leave the supervisor's folder its owner's, and effective reads it" \
+    '[ "$rc" -eq 0 ] && [ "$(mode "$SUP")" = 700 ]' "rc=$rc mode=$(mode "$SUP") $umasked"
+reset_supervisor
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

@@ -326,7 +326,7 @@ fn trusted_gh(config: &Config) -> Result<PathBuf, String> {
         .collect();
     dirs.iter()
         .map(|dir| dir.join("gh"))
-        .find(|gh| std::fs::metadata(gh).is_ok_and(|meta| trusted(&meta)))
+        .find(|gh| std::fs::metadata(gh).is_ok_and(|meta| trusted(gh, &meta)))
         .ok_or_else(|| {
             let searched: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
             format!("no trusted gh in {}", searched.join(":"))
@@ -374,16 +374,16 @@ fn password_home() -> Option<String> {
 }
 
 #[cfg(unix)]
-fn trusted(meta: &std::fs::Metadata) -> bool {
+fn trusted(path: &Path, meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.is_file()
-        && (meta.uid() == 0 || crate::os::owned_by_me(meta))
+        && (meta.uid() == 0 || crate::os::owned_by_me(path, meta))
         && !crate::os::others_may_write(meta)
 }
 
 /// Windows' ACLs are not read here, so no gh is trusted with the token there.
 #[cfg(not(unix))]
-fn trusted(_meta: &std::fs::Metadata) -> bool {
+fn trusted(_path: &Path, _meta: &std::fs::Metadata) -> bool {
     false
 }
 
