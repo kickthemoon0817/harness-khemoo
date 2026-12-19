@@ -274,7 +274,7 @@ pub fn last_failure(reading: &Path) -> Option<Failure> {
 /// sign-in check runs it, and in the folder, so no project's `.claude/settings.json` of the
 /// caller's working directory applies. Claude Code saves the renewal to its own store.
 fn renew(claude: &str, account: &Account, deadline: Instant) -> Result<(), String> {
-    let env = crate::accounts::probe_env(std::env::vars(), account);
+    let env = crate::accounts::check_env(std::env::vars(), account);
     let (status, _) = run(
         claude,
         &["auth", "status", "--json"],

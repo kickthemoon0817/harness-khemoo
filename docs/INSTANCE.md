@@ -676,9 +676,14 @@ $AGENT_ACCOUNTS_DIR/            for example $HOME/.agents-accounts
   codex/codex-<name>/           run as CODEX_HOME          (sign in: CODEX_HOME=<folder> codex login)
 ```
 
-agy has no accounts: it keeps one sign-in in the OS keyring and its config under
+agy has no accounts for ticks: it keeps one sign-in in the OS keyring and its config under
 `~/.gemini/antigravity-cli`, which no variable moves, so `check` refuses an `agy@<name>` entry and
-says so.
+says so, and ticks name agy plainly (`agy:<model>`). For the owner, that one sign-in may carry a
+name: `khemoo accounts add agy <name>` makes `<root>/agy/agy-<name>/`, mode 700 and empty, a marker
+meaning "the agy sign-in in the OS keychain is this account", and khemoo and the dashboard's
+Accounts panel then list it as `agy@<name>` in place of `agy@default`. The marker is checked as an
+account folder is (a private root, no symlink, the name rule), and two of them are refused: agy
+holds one sign-in. No tick reads it.
 
 A name is 1 to 32 of `a-z`, `0-9` and `-`, not starting with `-`. The root is an absolute path;
 write it with `$HOME`, not `~`, since the dashboard expands only `$HOME` in a path key. An account
@@ -716,14 +721,14 @@ and khemoo says so and does nothing.
 
 | Command | What it does |
 |---|---|
-| `khemoo accounts [--json]` | lists each account folder as `harness accounts` does (below), then `agy@default`, whose sign-in reads `unknown`: agy keeps it in the OS keychain |
-| `khemoo accounts add <agent> <name>` | makes `<root>/<agent>/<agent>-<name>` and its missing parents, mode 700, notes the providers' terms, then runs `claude auth login` or `codex login` in the terminal with the folder's variable set and every variable of the table above unset, and prints the sign-in it then finds. It refuses a folder that exists, a bad name, an agent other than `claude` or `codex`, and `agy`, which cannot be pointed at a folder. A sign-in that fails or is cancelled leaves the folder |
-| `khemoo accounts login <agent>@<name>` | the same sign-in on an existing folder. One made by hand that its group or every user can read but not write, such as 755, is first narrowed to 700 (bits removed only) with a line saying so; one they can write to is refused, since others may have put files in it: look through it and `chmod go-w` it by hand, or remove it and `add` again; `agy@default` starts `agy` itself, which signs in inside its own session, and exits 0 only if `agy` did, which says nothing of its sign-in |
-| `khemoo accounts remove <agent>@<name>` | signs the account out first with its own CLI (`claude auth logout` or `codex logout`, run as a sign-in is), so the sign-in its folder holds ends rather than lying in the Trash, and moves nothing when that fails; `--keep-signed-in` skips it. On macOS, where Claude Code keeps a folder's sign-in in the Keychain under the service named below, it then asks `security find-generic-password -s <service>` (never `-w`, so no secret is read) and, when an entry is left, prints the `security delete-generic-password -s <service>` that deletes it; `add` warns of an entry an earlier account at the same path left. Then it moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies; a name taken there becomes `<name> 2` and on. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account; it prints the directories it looked in. `HARNESS_PROJECTS_DIR` is read from the environment only, so on a host serving a projects folder export it in the shell first, or the projects' ticks go unseen. Unless a harness.env was read, `HARNESS_STATE` is set or `HARNESS_PROJECTS_DIR` names a projects folder, where the ticks are kept is a guess, and it refuses. A folder on another volume than the Trash is left where it is. Once moved, the account's kept sign-in checks and the launcher's marks are deleted from every state folder |
+| `khemoo accounts [--json]` | lists each account folder found as `harness accounts` does (below), and `agy@default`, whose sign-in reads `unknown`: agy keeps it in the OS keychain. Each has one state, the worst that holds, and the list runs worst first: `signed-out` (the CLI says it is not signed in), `ended` (Claude's sign-in end has passed), `ending` (it ends within 7 days), `limited` (a usage window at `USAGE_CEILING_PCT`, or every model `TICK_MODELS`, `LANE_MODEL` and `SUPERVISOR_MODEL` give the account cooling after a usage limit, `model-cooldown/<agent>@<name>:<model>`; while only some cool, the others still run, and the detail names each cooling model and until when, `claude-opus-5-5 cooling until 14:05Z`, beside its state), `busy` (a live tick or the supervisor runs on it, named `slot <n>` or `supervisor`, after its project's name with `HARNESS_PROJECTS_DIR`), `ready`, else `unknown` (agy, or a check that failed or has not run). A claude account shows `ends YYYY-MM-DD (in N days)` and its plan; a codex account, whose CLI reports no end, `signed in, end not reported` and when that was last confirmed. A signed-out, ended or ending account names `khemoo accounts login <agent>@<name>`. Without `--json` and only while its output is a terminal, each signed-in claude account shows its email, asked live and never kept (**Sign-in**, below); piped or redirected, as to a file or a log, the list shows none. Either way a `warning:` line names any two accounts signed in to the same email, which would spend one account's usage limits as two, without naming the email; the default `~/.claude` sign-in is not compared. `--json` adds `state`, `days_left` (null without an end) and `plan` to each account, and `detail`: the full window, where it runs, and each model cooling until when. The dashboard reads the same states |
+| `khemoo accounts add <agent> <name>` | makes `<root>/<agent>/<agent>-<name>` and its missing parents, mode 700, notes the providers' terms, then runs `claude auth login` or `codex login` in the terminal with the folder's variable set and every variable of the table above unset, and prints the sign-in it then finds. It refuses a folder that exists, a bad name and an agent other than `claude`, `codex` or `agy`. A sign-in that fails or is cancelled leaves the folder. `add agy <name>` only names agy's one account: it makes the empty marker folder above, runs no sign-in, and is refused while one is named |
+| `khemoo accounts login <agent>@<name>` | the same sign-in on an existing folder. One made by hand that its group or every user can read but not write, such as 755, is first narrowed to 700 (bits removed only) with a line saying so; one they can write to is refused, since others may have put files in it: look through it and `chmod go-w` it by hand, or remove it and `add` again; `agy@default`, or `agy@<name>` once named, starts `agy` itself, which signs in inside its own session, and exits 0 only if `agy` did, which says nothing of its sign-in |
+| `khemoo accounts remove <agent>@<name>` | for `agy@<name>`, moves only its marker folder to the Trash, so it reads `agy@default` again, and says it signed nothing out: agy has no sign-out command, and its sign-in stays in the OS keychain. For the others, signs the account out first with its own CLI (`claude auth logout` or `codex logout`, run as a sign-in is), so the sign-in its folder holds ends rather than lying in the Trash, and moves nothing when that fails; `--keep-signed-in` skips it. A claude `<folder>/.credentials.json` still there after the sign-out would still sign the folder in (Linux and Windows keep the login there, and macOS falls back to it), so `remove` names it, without reading it, and says it goes to the Trash with the folder. On macOS, where Claude Code keeps a folder's sign-in in the Keychain under the service named below, it then asks `security find-generic-password -s <service>` (never `-w`, so no secret is read) and, when an entry is left, prints the `security delete-generic-password -s <service>` that deletes it; `add` warns of an entry an earlier account at the same path left. Then it moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies, a name taken there becoming `<name> 2` and on, and on Windows the Recycle Bin, through the shell's `ITransferSource::RecycleItem`, which leaves a folder the bin cannot hold (one too large) where it is rather than deleting it; a folder on a network share, a mapped drive's included, has no Recycle Bin and is refused before the sign-out. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account; it prints the directories it looked in. `HARNESS_PROJECTS_DIR` is read from the environment only, so on a host serving a projects folder export it in the shell first, or the projects' ticks go unseen. Unless a harness.env was read, `HARNESS_STATE` is set or `HARNESS_PROJECTS_DIR` names a projects folder, where the ticks are kept is a guess, and it refuses. On Unix a folder on another volume than the Trash is left where it is. Once moved, the account's kept sign-in checks and the launcher's marks are deleted from every state folder |
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
-every project's with `HARNESS_PROJECTS_DIR`, so the list and each launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher may
-hold, and keeps nothing past that. `khemoo` reads nothing in the folder and stores no credential:
+every project's with `HARNESS_PROJECTS_DIR`, so the list and each launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher, the dashboard or another
+khemoo may hold for one check, and keeps nothing past that. `khemoo` reads nothing in the folder and stores no credential:
 what the agent's CLI writes there is its own.
 
 **Entries.** `agent@account:model` names an account in `TICK_MODELS`, `LANE_MODEL`,
@@ -842,21 +847,48 @@ folder's sessions and needs none; the default entry, without `@`, keeps claude's
 | `USAGE_CACHE` | the file the account's source reads, by default, with a fetch of its own, `<folder>/usage-cache.json` in Claude Code's cache shape (the `claude-cache` row of [Usage windows](#usage-windows)); unset when the source is no file |
 | `USAGE_CREDENTIALS_FILE` | `<folder>/.credentials.json`, only when that file exists; otherwise unset, even if the environment set one for the default account |
 
-It must read the account's own login and no other, from the stores the built-in fetch reads (the
-default folder's Keychain service is `Claude Code-credentials`), and leave renewing it to Claude
-Code, as the built-in fetch does, or save every renewal back where it read it: a renewal not saved
-signs the account out.
+It must read the account's own login and no other. Where Claude Code keeps a folder's login
+depends on the OS:
+
+| OS | Where |
+|---|---|
+| Linux | `<folder>/.credentials.json` |
+| macOS | the Keychain first, under the service `Claude Code-credentials-<first 8 hex digits of the SHA-256 of the folder's path>` (the default folder's is `Claude Code-credentials`), then `<folder>/.credentials.json` as a fallback: a file left in a folder signs it in when the Keychain item is gone |
+| Windows | `<folder>\.credentials.json`, as Claude Code's documentation gives it; the Credential Manager only with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN=1`, which is undocumented |
+
+The macOS service name and the order were confirmed against real signed-in accounts with Claude
+Code 2.1.353; a later release may change them. `claude auth status --json` answers alike on all
+three, so a sign-in check needs no OS of its own. `security find-generic-password -s '<service>'`
+lists the entry without printing its secret.
+
+A fetch of its own must leave renewing the login to Claude Code, as the built-in fetch does, or
+save every renewal back where it read it: a renewal not saved signs the account out.
 
 **Sign-in.** `harness accounts [--json]` lists each account folder found under the root: its agent
 and name, whether it is signed in and how, when the sign-in ends where the CLI says, and its cap
 and reading. It asks `claude auth status --json` with `CLAUDE_CONFIG_DIR` set and
-`codex login status` with `CODEX_HOME` set (`AGENT_BIN_<agent>`, 20 s each), and keeps from their
-answers only claude's `loggedIn`, `authMethod` and `loginExpiresAt` and the method word of codex's
-`Logged in using ...` line: never the email, organization or key either prints. Each answer
+`codex login status` with `CODEX_HOME` set (`AGENT_BIN_<agent>`, 20 s each). A check passes on
+only what a CLI needs: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`,
+`SHELL`, `TERM`, the session bus Linux's Secret Service is reached over
+(`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`), Windows's own (`SystemRoot`, `SystemDrive`,
+`windir`, `USERPROFILE`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`,
+`ProgramData`, `ProgramFiles`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`), the proxy and CA variables
+(`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`NODE_EXTRA_CA_CERTS`, `NODE_USE_SYSTEM_CA`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+`GIT_SSL_CAINFO`, `CODEX_CA_CERTIFICATE`, any case) and the folder variable, so no token of the
+launcher's or the dashboard's environment, GitHub's among them, reaches it. A sign-in in the
+terminal keeps the owner's environment less the credential variables above. It keeps from their
+answers only claude's `loggedIn`, `authMethod`, `loginExpiresAt` and plan (`planTier`, such as
+`max_20x`, else `subscriptionType`, such as `max`) and the method word of codex's
+`Logged in using ...` line: never the email, organization or key either prints. Only
+`khemoo accounts`'s list, and only while its output is a terminal, shows a claude account's email, live: it asks
+`claude auth status --json` again on each run, as a check is asked, and prints the `email` beside
+the account without keeping it, so no kept check, `--json`, log, dashboard or supervisor holds one.
+Codex shows none: `codex login status` names none, and no credential file is read. Each answer
 is kept, owner-only, in `$HARNESS_STATE/accounts/<agent>@<name>.json` and asked again once it is
 over 5 minutes old: by `harness usage refresh`, which the launcher and the runners run, for the
-accounts of the lists and, with `SUPERVISOR=1`, the supervisor's, and by `harness accounts` for
-every folder; a check dated ahead of this host's clock is asked again, and what the file holds is
+accounts of the lists and, with `SUPERVISOR=1`, the supervisor's, by `harness accounts` and
+`khemoo accounts` for every folder, and by the dashboard's background collector for every folder; a check dated ahead of this host's clock is asked again, and what the file holds is
 held to the fields a check keeps when it is read back. An answer it cannot read (a CLI that hangs
 past its timeout, or output of another shape) leaves a signed-out account signed out, and makes a
 signed-in one `unknown` with the reason `unreadable answer`, since it was not seen signed in. An account found signed out counts as cap 0, and the
@@ -1398,15 +1430,24 @@ The usage panel weighs each agent's windows as `harness usage` does, from the mo
 harness.env as above (expanded as a path key is) and else from the environment. It never runs a
 `USAGE_FETCH` command or the built-in fetch: refreshing a reading is the launcher's job. It cannot tell whether the
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
-`AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder with its sign-in as last
-checked, a warning when the sign-in ends in under 3 days and a critical mark once it has ended, its
-cap and its reading; the page never asks an agent's CLI itself.
+`AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder worst first with its state as
+`khemoo accounts` gives it (`ending` a warning, `ended` and `signed-out` critical, with what made it
+limited or where it is busy), its sign-in as last checked, `ends in N days` where the CLI gives an
+end, its plan, its cap and its reading. Each account of the snapshot's `accounts` carries `state`,
+`days_left` and `plan`. The page never asks an agent's CLI; only the dashboard's background collector
+does, every 5 minutes, and once on `--once`: a thread that wakes each minute checks again, one at a time and at most 20 a
+round, each account whose kept check is 5 minutes old, as `harness accounts` does (with only the
+variables **Sign-in** lists and the 20 s timeout). It takes the accounts' lock for each check
+alone, so `khemoo accounts login` and `remove` wait on one CLI at most, and passes over an account
+while a launcher or khemoo holds the lock. So the page shows a sign-out or an end without waiting
+for a tick. Its age, and why a check could not be made, show as the `accounts` source.
 
 The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick
 exited non-zero within the history window, the harness's pause, a `hooks/hold` hold (the launcher
-keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, a seat signed out, a sign-in that ends in
-under 3 days or has ended, a fleet device that cannot be asked (one line when this host's own
+keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, an account signed out, whose
+sign-in has ended or ends within 7 days, each with the command that signs it in again
+(`khemoo accounts login <agent>@<name>`), a seat signed out, a fleet device that cannot be asked (one line when this host's own
 network is down), a machine down, an issue the release holds for a reason other than waiting on a
 dependency or the cap, and an issue parked for an operator. A sidebar (a segmented control on a
 narrow screen) switches between the detail views: Ticks, Queue, Projects, Seats, Devices, Leases,

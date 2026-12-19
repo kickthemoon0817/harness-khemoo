@@ -31,7 +31,7 @@ log() { echo "$* dir=$CLAUDE_CONFIG_DIR keys=${ANTHROPIC_API_KEY:-unset},${CLAUD
 case "$*" in
     "auth status --json")
         if [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
-            echo '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2099-01-01T00:00:00.000Z", "email": "owner@example.com", "orgName": "Example Org"}'
+            echo '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2099-01-01T00:00:00.000Z", "email": "owner@example.com", "orgName": "Example Org", "subscriptionType": "max", "planTier": "max_20x"}'
         else
             echo '{"loggedIn": false, "authMethod": "none"}'
         fi ;;
@@ -92,7 +92,7 @@ unset_keys() { printf 'unset%.0s,' "$@" | sed 's/,$//'; }
 k --
 check "a list with no folder exits 0" '[ "$rc" -eq 0 ]'
 check "it names the default root" 'grep -qF "no claude or codex account under $A" <<<"$out"'
-check "it lists agy@default, unknown" 'grep -q "^agy@default: sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
+check "it lists agy@default, unknown" 'grep -q "^agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
 check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
 check "it names what settings it read" 'grep -qxF "khemoo: no harness.env read" <<<"$out"'
 
@@ -125,7 +125,7 @@ k -- add claude work
 check "an existing account is refused" '[ "$rc" -ne 0 ] && grep -q "claude@work already exists" <<<"$out"'
 check "and signs nothing in" '[ "$(wc -l < "$S/claude")" -eq 1 ]'
 k -- add agy default
-check "add agy is refused with the reason" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out" && [ ! -e "$A/agy" ]'
+check "add agy default is refused with the reason" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out" && [ ! -e "$A/agy" ]'
 k -- add claude a_b
 check "a bad name is refused" '[ "$rc" -ne 0 ] && grep -q "is not 1 to 32" <<<"$out" && [ ! -e "$A/claude/claude-a_b" ]'
 k -- add aider work
@@ -150,11 +150,12 @@ check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = 
 
 k --
 check "the list exits 0" '[ "$rc" -eq 0 ]'
-check "it lists each account with its sign-in" \
-    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1)" = "claude@home: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
-claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
-codex@work: signed in (chatgpt)
-agy@default: sign-in unknown (agy keeps it in the OS keychain)" ]'
+check "it lists each account with its state and sign-in" \
+    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1,2 | sed "s/ (in [0-9]* days)//; s/last confirmed [0-9TZ:-]*/last confirmed TIME/")" = "claude@home: ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
+claude@work: ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
+codex@work: ready; signed in (chatgpt), end not reported, last confirmed TIME
+agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain)
+warning: claude@home and claude@work are signed in to the same email, so their ticks share one account'\''s usage limits" ]'
 k -- --json
 out=$(grep -v "^khemoo: " <<<"$out")
 check "--json lists agent@account and state" \
@@ -163,6 +164,8 @@ claude@work signed_in
 codex@work signed_in
 agy@default unknown" ]'
 check "--json carries each reading and cap" '[ "$(jq "[.accounts[] | has(\"reading\") and has(\"cap\")] | all" <<<"$out")" = true ]'
+check "--json carries each state, days left and plan" \
+    '[ "$(jq -c "[.accounts[] | [.state, (.days_left > 365), .plan]]" <<<"$out")" = "[[\"ready\",true,\"max_20x\"],[\"ready\",true,\"max_20x\"],[\"ready\",false,null],[\"unknown\",false,null]]" ]'
 
 k -- remove claude@work
 check "remove without --yes or a terminal is refused" '[ "$rc" -ne 0 ] && grep -q "needs --yes" <<<"$out" && [ -d "$A/claude/claude-work" ]'
@@ -171,6 +174,20 @@ check "remove is refused while the state folder is a guess" \
     '[ "$rc" -ne 0 ] && grep -q "export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects host, first" <<<"$out" && [ -d "$A/claude/claude-work" ]'
 k -- remove agy@default --yes
 check "remove agy@default is refused" '[ "$rc" -ne 0 ] && grep -q "OS keychain" <<<"$out"'
+k -- add agy studio
+check "add agy names agy's one account with an empty owner-only folder, signing nothing in" \
+    '[ "$rc" -eq 0 ] && [ "$(mode_of "$A/agy/agy-studio")" = 700 ] && [ -z "$(ls -A "$A/agy/agy-studio")" ] && [ "$(wc -l < "$S/agy")" -eq 1 ]'
+k -- add agy other
+check "a second agy name is refused" '[ "$rc" -ne 0 ] && grep -q "agy holds one sign-in" <<<"$out" && [ ! -e "$A/agy/agy-other" ]'
+k --
+check "the list shows agy@studio in place of agy@default" 'grep -q "^agy@studio: unknown; " <<<"$out" && ! grep -q "agy@default" <<<"$out"'
+k -- --json
+check "and so does --json" '[ "$(grep -v "^khemoo: " <<<"$out" | jq -r ".accounts[-1] | \"\(.agent)@\(.account)\"")" = agy@studio ]'
+k -- remove agy@studio --yes
+check "remove agy@studio moves only the folder and says agy was not signed out" \
+    '[ "$rc" -eq 0 ] && [ ! -e "$A/agy/agy-studio" ] && grep -q "agy was not signed out" <<<"$out"'
+k --
+check "unnamed again, it is agy@default" 'grep -q "^agy@default: unknown; " <<<"$out"'
 
 # A live tick on claude@work: this process's sleep, recorded as the runner records one.
 mkdir -p "$T/state/locks"
@@ -191,8 +208,12 @@ check "remove sees a project's tick with HARNESS_PROJECTS_DIR" \
 kill "$tick"; wait "$tick" 2>/dev/null
 
 if [ "$(uname -s)" = Darwin ]; then trashed=$H/.Trash; else trashed=$T/xdg/Trash/files; fi
+# A login file the fake's sign-out leaves, as a real one might: never read, only noticed.
+echo '{}' > "$A/claude/claude-work/.credentials.json"
 k -- remove claude@work --yes
 check "remove --yes exits 0" '[ "$rc" -eq 0 ] && [ ! -e "$A/claude/claude-work" ]'
+check "it says a login file the sign-out left goes to the Trash" \
+    'grep -qF "$A/claude/claude-work/.credentials.json is still there after the sign-out" <<<"$out" && [ -e "$trashed/claude-work/.credentials.json" ]'
 check "it signed the account out first, every credential unset" \
     '[ "$(tail -1 "$S/claude")" = "auth logout dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
 check "the folder is in the Trash, signed out" '[ -d "$trashed/claude-work" ] && [ ! -e "$trashed/claude-work/signed-in" ]'
@@ -212,6 +233,7 @@ check "a second removal of one name takes a free one" '[ -d "$trashed/claude-wor
 k -- remove codex@work --yes
 check "codex logout signs a codex account out first" \
     '[ "$rc" -eq 0 ] && [ "$(tail -1 "$S/codex")" = "logout dir=$A/codex/codex-work keys=$(unset_keys 1 2 3 4)" ]'
+check "a removal that leaves no login file says nothing of one" '! grep -q "still there" <<<"$out"'
 
 if [ "$(uname -s)" = Darwin ]; then
     svc="Claude Code-credentials-$(printf %s "$A/claude/claude-work" | shasum -a 256 | cut -c1-8)"
@@ -227,7 +249,10 @@ fi
 k --
 check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'
 
-check "no output holds a credential, an email or an organization" '! grep -qE "$SENTINEL|owner@example.com|Example Org" "$OUT"'
+check "no output holds a credential or an organization" '! grep -qE "$SENTINEL|Example Org" "$OUT"'
+check "output that is no terminal shows no email, the warning of a shared one included" \
+    '! grep -q "owner@example.com" "$OUT"'
+check "no kept check holds an email" '! grep -rq "example.com" "$T/state"'
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

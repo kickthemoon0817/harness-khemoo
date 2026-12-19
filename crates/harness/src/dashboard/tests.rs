@@ -3546,6 +3546,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         std::fs::create_dir_all(&dir).ok();
         write_usage_cache(&dir.join("usage-cache.json"), 10, 20);
     }
+    std::fs::create_dir_all(root.join("agy/agy-studio")).ok();
     std::fs::create_dir_all(harness.state.join("accounts")).ok();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3597,31 +3598,37 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         ]
     );
     assert_eq!(snapshot["usage"]["pool_cap"], 4);
-    let listed: Vec<(Value, Value)> = snapshot["accounts"]["accounts"]
+    let listed: Vec<(Value, Value, Value)> = snapshot["accounts"]["accounts"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|account| {
             (
                 account["account"].clone(),
-                account["sign_in_days_left"].clone(),
+                account["state"].clone(),
+                account["days_left"].clone(),
             )
         })
         .collect();
     assert_eq!(
         listed,
         [
-            (json!("bare"), json!(null)),
-            (json!("home"), json!(null)),
-            (json!("work"), json!(2))
-        ]
+            (json!("home"), json!("signed-out"), json!(null)),
+            (json!("work"), json!("ending"), json!(2)),
+            (json!("bare"), json!("unknown"), json!(null)),
+            (json!("studio"), json!("unknown"), json!(null))
+        ],
+        "worst first"
     );
     let rendered = page(&snapshot);
     for text in [
         r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@work</span><div class="uses"><div><span class="w">5-hour</span>"##,
         "Accounts",
         "signed in (claude.ai)",
-        "under 3 days",
+        "ends in 2 days",
+        "sign-in ending</span><span class=\"what\">claude@work in 2 days",
+        "khemoo accounts login claude@home",
+        "</svg>agy@studio</td>",
         "signed out",
     ] {
         assert!(rendered.contains(text), "{text}");
@@ -3629,10 +3636,118 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
 }
 
 #[test]
+fn the_collector_checks_each_sign_in_again_once_its_check_is_five_minutes_old() {
+    let harness = FixtureHarness::new();
+    let root = harness.home.join("agent-accounts");
+    std::fs::create_dir_all(root.join("claude/claude-work")).ok();
+    let asked = harness.home.join("asked");
+    let claude = harness.home.join("fake-claude");
+    crate::accounts::tests::write_executable(
+        &claude,
+        &format!(
+            "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR ${{ANTHROPIC_API_KEY:-unset}}\" >> '{}'\necho '{{\"loggedIn\": false}}'\n",
+            asked.display()
+        ),
+    );
+    let mut config = harness.config();
+    config.usage_settings = vec![
+        ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
+        ("AGENT_BIN_claude".to_owned(), claude.display().to_string()),
+    ];
+    let clock = Arc::new(Mutex::new(PINNED_EPOCH));
+    let reading = Arc::clone(&clock);
+    let collector = harness.collector_with(config, Box::new(move || *lock(&reading)));
+    let asks = || {
+        std::fs::read_to_string(&asked)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // A refresh passes over an account while the accounts' lock is held, as a child another test
+    // thread forked may hold it for a moment: a refresh that must ask is repeated until it has.
+    let refresh_until = |count: usize| {
+        for _ in 0..200 {
+            collector.refresh_accounts_in_place();
+            if asks() >= count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let _ = collector.snapshot();
+    assert_eq!(asks(), 0, "a page never asks a CLI");
+    refresh_until(1);
+    assert_eq!(asks(), 1);
+    *lock(&clock) = PINNED_EPOCH + 299.0;
+    collector.refresh_accounts_in_place();
+    assert_eq!(asks(), 1, "a check under five minutes old holds");
+    *lock(&clock) = PINNED_EPOCH + 300.0;
+    refresh_until(2);
+    assert_eq!(asks(), 2, "five minutes on, it is asked again");
+    assert_eq!(
+        std::fs::read_to_string(&asked)
+            .unwrap_or_default()
+            .lines()
+            .next(),
+        Some(format!("{} unset", root.join("claude/claude-work").display()).as_str()),
+        "asked with the account's folder and no credential variable"
+    );
+    let held = crate::accounts::tests::held(&harness.state);
+    *lock(&clock) = PINNED_EPOCH + 900.0;
+    collector.refresh_accounts_in_place();
+    assert_eq!(
+        asks(),
+        2,
+        "while a launcher holds the lock it is the one asking"
+    );
+    drop(held);
+    let snapshot = collector.snapshot();
+    assert_eq!(
+        snapshot["accounts"]["accounts"][0]["sign_in"]["state"],
+        "signed_out"
+    );
+    assert_eq!(snapshot["sources"]["accounts"]["interval_s"], 60.0);
+    assert_eq!(snapshot["sources"]["accounts"]["error"], Value::Null);
+}
+
+#[test]
+fn a_sign_in_check_that_cannot_take_the_lock_shows_why_in_the_sources() {
+    let harness = FixtureHarness::new();
+    let root = harness.home.join("agent-accounts");
+    std::fs::create_dir_all(root.join("claude/claude-work")).ok();
+    let elsewhere = harness.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).ok();
+    std::os::unix::fs::symlink(&elsewhere, harness.state.join("accounts")).ok();
+    let mut config = harness.config();
+    config.usage_settings = vec![
+        ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
+        (
+            "AGENT_BIN_claude".to_owned(),
+            "/nonexistent/claude".to_owned(),
+        ),
+    ];
+    let collector = harness.collector_with(config, pinned());
+    collector.refresh_accounts_in_place();
+    let snapshot = collector.snapshot();
+    let error = snapshot["sources"]["accounts"]["error"].clone();
+    assert!(
+        error
+            .as_str()
+            .is_some_and(|error| error.contains("symlink")),
+        "{error}"
+    );
+    assert!(
+        page(&snapshot).contains("<tr><td>accounts</td>"),
+        "the Sources footer lists it"
+    );
+}
+
+#[test]
 fn accounts_off_leave_the_snapshot_and_the_page_as_they_were() {
     let harness = FixtureHarness::new();
     let snapshot = harness.collector().snapshot();
     assert!(snapshot.get("accounts").is_none());
+    assert!(snapshot["sources"].get("accounts").is_none());
     let rendered = page(&snapshot);
     assert!(!rendered.contains("data-section=\"accounts\""));
     assert!(!rendered.contains("id=\"accounts-h\""));

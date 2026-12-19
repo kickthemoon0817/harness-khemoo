@@ -23,8 +23,10 @@ echo "Work the queue." > "$H/instance/prompts/tick.md"
 cat > "$H/fakebin/claude" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = auth ]; then
-    echo "${CLAUDE_CONFIG_DIR:-default}" >> "$FAKE_SEEN/claude.auth"
-    echo "key=${ANTHROPIC_API_KEY:-unset} token=${CLAUDE_CODE_OAUTH_TOKEN:-unset} codex=${OPENAI_API_KEY:-unset} file=${USAGE_CREDENTIALS_FILE:-unset} google=${GOOGLE_API_KEY:-unset}" >> "$FAKE_SEEN/claude.auth-keys"
+    # A sign-in check passes on no FAKE_SEEN: the log is found beside this script.
+    seen=${0%/fakebin/claude}/seen
+    echo "${CLAUDE_CONFIG_DIR:-default}" >> "$seen/claude.auth"
+    echo "key=${ANTHROPIC_API_KEY:-unset} token=${CLAUDE_CODE_OAUTH_TOKEN:-unset} codex=${OPENAI_API_KEY:-unset} file=${USAGE_CREDENTIALS_FILE:-unset} google=${GOOGLE_API_KEY:-unset} harness=${HARNESS_STATE:-unset}" >> "$seen/claude.auth-keys"
     if [ -e "$CLAUDE_CONFIG_DIR/signed-out" ]; then
         echo '{"loggedIn": false, "authMethod": "none", "loginExpiresAt": null}'
         exit 1
@@ -227,7 +229,7 @@ check "the trailer names the account" 'grep -qE "^\[tick.sh\] exit=0 .*agent=cla
 check "a tick on an account gets none of the default account's credential variables" \
     'grep -qx "keys=unset unset unset unset unset unset unset" "$H/seen/claude.ticks"' "$(cat "$H/seen/claude.ticks")"
 check "nor does its sign-in check, another agent's key and the default credentials file included" \
-    '[ "$(sort -u "$H/seen/claude.auth-keys")" = "key=unset token=unset codex=unset file=unset google=unset" ]' "$(sort -u "$H/seen/claude.auth-keys")"
+    '[ "$(sort -u "$H/seen/claude.auth-keys")" = "key=unset token=unset codex=unset file=unset google=unset harness=unset" ]' "$(sort -u "$H/seen/claude.auth-keys")"
 
 touch "$A/claude/claude-work/limit"
 launch

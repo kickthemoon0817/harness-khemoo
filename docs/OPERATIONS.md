@@ -203,7 +203,7 @@ one, make its folder and sign in to it once, then name it in `TICK_MODELS`:
 
 ```bash
 khemoo accounts add claude work      # the folder, owner-only, and claude auth login in it
-khemoo accounts                      # each account: signed in or out, how, until when, its cap
+khemoo accounts                      # each account's state, worst first: signed in or out, until when, its plan and cap
 khemoo accounts remove claude@work   # sign it out and move its folder to the Trash, once no tick runs on it
 ```
 
@@ -218,8 +218,9 @@ starts no tick until it has one. A failed fetch is tried again after `USAGE_REFR
 `signed out` in `allocator.log`, the `account:` lines of `tick.sh check` or the dashboard's Accounts
 panel means that account's ticks start no more: sign in to its folder again
 (`khemoo accounts login claude@work`), and the next launcher firing notices; after a sign-in by
-hand, the first firing after its last check is five minutes old does. The other accounts and agents run on meanwhile. A sign-in ending in
-under 3 days is marked on the dashboard; sign in again before it ends.
+hand, the first firing after its last check is five minutes old does. The other accounts and agents run on meanwhile. A sign-in ending
+within 7 days reads `ending` in `khemoo accounts` and on the dashboard, whose Attention list names
+the `khemoo accounts login` to run; sign in again before it ends.
 
 ## Upgrading
 
