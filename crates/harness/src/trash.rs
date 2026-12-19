@@ -49,6 +49,12 @@ impl Trash {
                 "{} is on another volume than the Trash; nothing was moved",
                 path.display()
             ),
+            // Some file systems, NFS among them, cannot rename without replacing.
+            io::ErrorKind::InvalidInput => format!(
+                "the file system cannot move {} to the Trash without risking another entry \
+there; nothing was moved",
+                path.display()
+            ),
             _ => format!("moving {} to the Trash: {error}", path.display()),
         };
         let files = match self {
