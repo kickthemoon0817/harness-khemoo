@@ -789,13 +789,19 @@ default entry, without `@`, keeps claude's fetch as before.
 | `USAGE_CACHE` | the file the account's source reads, by default `<folder>/usage-cache.json` in Claude Code's cache shape (the `claude-cache` row of [Usage windows](#usage-windows)); unset when the source is no file |
 | `USAGE_CREDENTIALS_FILE` | `<folder>/.credentials.json`, only when that file exists; otherwise unset, even if the environment set one for the default account |
 
-It must read the account's own login and no other. On Linux Claude Code keeps a folder's login in
-`<folder>/.credentials.json`. On macOS it keeps it in the Keychain, under the service
-`Claude Code-credentials-<first 8 hex digits of the SHA-256 of the folder's path>`; the default
-folder's is `Claude Code-credentials`. That name was read from the Claude Code 2.1.332 binary and
-is unconfirmed: no account was signed in to check it, and a later release may change it. Verify it
-(`security find-generic-password -s '<service>'` lists the entry without printing its secret) before
-relying on it.
+It must read the account's own login and no other. Where Claude Code keeps a folder's login
+depends on the OS:
+
+| OS | Where |
+|---|---|
+| Linux | `<folder>/.credentials.json` |
+| macOS | the Keychain first, under the service `Claude Code-credentials-<first 8 hex digits of the SHA-256 of the folder's path>` (the default folder's is `Claude Code-credentials`), then `<folder>/.credentials.json` as a fallback: a file left in a folder signs it in when the Keychain item is gone |
+| Windows | `<folder>\.credentials.json`, as Claude Code's documentation gives it; the Credential Manager only with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN=1`, which is undocumented |
+
+The macOS service name and the order were confirmed against real signed-in accounts with Claude
+Code 2.1.353; a later release may change them. `claude auth status --json` answers alike on all
+three, so a sign-in check needs no OS of its own. `security find-generic-password -s '<service>'`
+lists the entry without printing its secret.
 
 **Sign-in.** `harness accounts [--json]` lists each account folder found under the root: its agent
 and name, whether it is signed in and how, when the sign-in ends where the CLI says, and its cap
