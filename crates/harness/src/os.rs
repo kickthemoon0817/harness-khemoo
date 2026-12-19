@@ -4,7 +4,7 @@
 //! does not follow a symlink or junction, so there a path that is one counts as neither this
 //! user's nor closed to others. Whatever a check cannot read or vouch for counts the same way.
 
-use std::fs::{Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
@@ -65,13 +65,13 @@ pub fn executable(meta: &Metadata) -> bool {
 
 /// Opens owner-only when it creates the file, and never through a symlink: 0600 on Unix; on
 /// Windows the file takes its folder's inherited DACL, which [`set_owner_only`] makes this user's.
-pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
-    flags(options.mode_private(), Flags::NoFollow)
+pub fn private(options: &mut OpenOptions) -> NoFollow<'_> {
+    NoFollow(flags(options.mode_private(), Flags::NoFollow))
 }
 
 /// As [`private`], and without blocking, so a FIFO planted at the path cannot hang the open.
-pub fn private_nonblocking(options: &mut OpenOptions) -> &mut OpenOptions {
-    flags(options.mode_private(), Flags::NoFollowNonBlock)
+pub fn private_nonblocking(options: &mut OpenOptions) -> NoFollow<'_> {
+    NoFollow(flags(options.mode_private(), Flags::NoFollowNonBlock))
 }
 
 /// Opens without blocking, so a FIFO planted at the path cannot hang the open.
@@ -80,8 +80,26 @@ pub fn nonblocking(options: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 /// Opens never through a symlink and without blocking.
-pub fn no_follow_nonblocking(options: &mut OpenOptions) -> &mut OpenOptions {
-    flags(options, Flags::NoFollowNonBlock)
+pub fn no_follow_nonblocking(options: &mut OpenOptions) -> NoFollow<'_> {
+    NoFollow(flags(options, Flags::NoFollowNonBlock))
+}
+
+/// An open that refuses a symlink or junction at the path. `O_NOFOLLOW` fails such an open on
+/// Unix; Windows' flag opens the link itself instead, which [`NoFollow::open`] then refuses.
+pub struct NoFollow<'a>(&'a mut OpenOptions);
+
+impl NoFollow<'_> {
+    pub fn open(self, path: impl AsRef<Path>) -> io::Result<File> {
+        let file = self.0.open(path.as_ref())?;
+        #[cfg(windows)]
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: is a symlink or junction", path.as_ref().display()),
+            ));
+        }
+        Ok(file)
+    }
 }
 
 /// The open flags of one call: `custom_flags` replaces what an earlier call set, so each open
@@ -107,7 +125,7 @@ fn flags(options: &mut OpenOptions, flags: Flags) -> &mut OpenOptions {
     }
     // A symlink or junction at the path is opened as itself, never followed: a junction, being a
     // directory, then fails to open as a file, and a file symlink is opened as the link, not its
-    // target. No open blocks here: a named pipe lives only under \\.\pipe\, and its open fails at
+    // target, for `NoFollow::open` to refuse. No open blocks here: a named pipe lives only under \\.\pipe\, and its open fails at
     // once when no instance is free.
     #[cfg(windows)]
     {
@@ -597,7 +615,7 @@ mod acl {
         }
 
         #[test]
-        fn a_no_follow_open_never_reaches_a_links_target() {
+        fn a_no_follow_open_refuses_a_link_and_never_reaches_its_target() {
             use super::super::{no_follow_nonblocking, private};
             let dir = temp("open");
             let target = dir.join("target");
@@ -625,11 +643,16 @@ mod acl {
             // a test can plant.
             match std::os::windows::fs::symlink_file(&file, &link) {
                 Ok(()) => {
-                    if let Ok(opened) =
-                        private(OpenOptions::new().write(true).truncate(true)).open(&link)
-                    {
-                        assert!(opened.metadata().unwrap().file_type().is_symlink());
-                    }
+                    assert!(
+                        private(OpenOptions::new().write(true).truncate(true))
+                            .open(&link)
+                            .is_err()
+                    );
+                    assert!(
+                        no_follow_nonblocking(OpenOptions::new().read(true))
+                            .open(&link)
+                            .is_err()
+                    );
                     assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
                 }
                 Err(error) => eprintln!("skipped the file symlink: {error}"),
