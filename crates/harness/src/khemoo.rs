@@ -535,6 +535,8 @@ host, first; {text} was not moved"
         // A tick may have started while the prompt waited.
         idle()?;
     }
+    // Whatever can refuse the move is asked before the sign-out, which cannot be undone.
+    trash.ready(&account.dir)?;
     if !keep_signed_in {
         sign_out(env, &account)?;
         if let Some(service) = keychain_entry(&account) {
@@ -544,12 +546,24 @@ security delete-generic-password -s '{service}'"
             );
         }
     }
+    let forget = || {
+        for state in states(env).unwrap_or_default() {
+            locked(&state, |lock| accounts::forget(lock, &state, &key));
+        }
+    };
     // The folder is checked again as it is now: the prompt and the sign-out leave time to swap it.
-    let account = Account::resolve(env, &agent, &name)?;
-    let to = trash.take(&account.dir, now_s())?;
-    for state in states(env).unwrap_or_default() {
-        locked(&state, |lock| accounts::forget(lock, &state, &key));
-    }
+    let moved = Account::resolve(env, &agent, &name)
+        .and_then(|account| trash.take(&account.dir, now_s()).map(|to| (account, to)));
+    let (account, to) = match moved {
+        Ok(moved) => moved,
+        // Its kept checks would go on showing it signed in, and ticks would be sent to it.
+        Err(why) if !keep_signed_in => {
+            forget();
+            return Err(format!("{why}; {key} is signed out but was not moved"));
+        }
+        Err(why) => return Err(why),
+    };
+    forget();
     println!(
         "moved {} to {}; moving it back restores {key}",
         account.dir.display(),
@@ -1292,7 +1306,7 @@ esac
             ("HARNESS_STATE", state.to_str().unwrap()),
         ]);
         let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
-        assert!(error.ends_with("is a symlink"), "{error}");
+        assert!(error.contains("claude-work is a symlink"), "{error}");
         assert!(
             std::fs::symlink_metadata(&work)
                 .unwrap()
@@ -1407,6 +1421,78 @@ esac
         std::fs::remove_file(&slot).unwrap();
         assert_eq!(remove(&env, &origin, "claude@work", true, false), Ok(true));
         assert!(!agents.join("claude/claude-work").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Trash `remove` would use in a test whose HOME is `home`.
+    fn trash_of(home: &Path) -> PathBuf {
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+        match crate::trash::Trash::of_host(&env).unwrap() {
+            crate::trash::Trash::Mac(dir) | crate::trash::Trash::FreeDesktop(dir) => dir,
+        }
+    }
+
+    #[test]
+    fn a_trash_that_would_refuse_the_move_is_found_before_the_sign_out() {
+        let root = scratch("trash-first");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        let work = agents.join("claude/claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("signed-in"), "").unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let trash = trash_of(&root);
+        std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &trash).unwrap();
+        let claude = fake_cli(&root, "claude");
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert!(error.contains("is a symlink"), "{error}");
+        assert!(work.join("signed-in").exists(), "nothing was signed out");
+        assert!(!root.join("seen").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_fails_after_the_sign_out_drops_the_kept_checks() {
+        let root = scratch("trash-after");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        std::fs::create_dir_all(state.join("accounts")).unwrap();
+        std::fs::write(state.join("accounts/claude@work.json"), "{}").unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let trash = trash_of(&root);
+        // A sign-out during which the Trash is swapped for a symlink.
+        let claude = root.join("claude");
+        accounts::tests::write_executable(
+            &claude,
+            &format!(
+                "#!/bin/sh\nrm -rf '{0}' && ln -s '{1}' '{0}'\n",
+                trash.display(),
+                elsewhere.display()
+            ),
+        );
+        let env = env_of(&[
+            ("HOME", root.to_str().unwrap()),
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        let error = remove(&env, &state_known(), "claude@work", true, false).unwrap_err();
+        assert!(
+            error.ends_with("claude@work is signed out but was not moved"),
+            "{error}"
+        );
+        assert!(agents.join("claude/claude-work").is_dir());
+        assert!(!state.join("accounts/claude@work.json").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -37,26 +37,17 @@ impl Trash {
         Ok(Self::FreeDesktop(data.join("Trash")))
     }
 
-    /// Moves `path` into the Trash under its own name, or the first of `<name> 2`, `<name> 3` and
-    /// on that is free there, and returns where it went. `now` dates a freedesktop.org entry.
-    pub fn take(&self, path: &Path, now: u64) -> Result<PathBuf, String> {
-        let base = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("{} has no name to keep in the Trash", path.display()))?;
-        let failed = |error: io::Error| match error.kind() {
-            io::ErrorKind::CrossesDevices => format!(
-                "{} is on another volume than the Trash; nothing was moved",
-                path.display()
-            ),
-            // Some file systems, NFS among them, cannot rename without replacing.
-            io::ErrorKind::InvalidInput => format!(
-                "the file system cannot move {} to the Trash without risking another entry \
-there; nothing was moved",
-                path.display()
-            ),
-            _ => format!("moving {} to the Trash: {error}", path.display()),
-        };
+    /// Whether `path` can be moved into the Trash: its folders made, each the owner's alone, on the
+    /// same volume as `path`. [`Trash::take`] checks this again; asking first lets a caller refuse
+    /// before it does anything it cannot undo.
+    pub fn ready(&self, path: &Path) -> Result<(), String> {
+        self.prepare(path).map(drop)
+    }
+
+    /// Makes the Trash's folders and checks them for `path`: where its entries go, and where their
+    /// info files go.
+    fn prepare(&self, path: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+        let failed = |error: io::Error| failure(path, &error);
         let files = match self {
             Self::Mac(dir) => dir.clone(),
             Self::FreeDesktop(dir) => dir.join("files"),
@@ -81,6 +72,27 @@ there; nothing was moved",
             crate::accounts::own_dir(dir)
                 .map_err(|why| format!("the Trash: {why}; nothing was moved"))?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let here = std::fs::symlink_metadata(path).map_err(failed)?;
+            let there = std::fs::metadata(&files).map_err(failed)?;
+            if here.dev() != there.dev() {
+                return Err(failed(io::ErrorKind::CrossesDevices.into()));
+            }
+        }
+        Ok((files, info))
+    }
+
+    /// Moves `path` into the Trash under its own name, or the first of `<name> 2`, `<name> 3` and
+    /// on that is free there, and returns where it went. `now` dates a freedesktop.org entry.
+    pub fn take(&self, path: &Path, now: u64) -> Result<PathBuf, String> {
+        let base = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{} has no name to keep in the Trash", path.display()))?;
+        let failed = |error: io::Error| failure(path, &error);
+        let (files, info) = self.prepare(path)?;
         for n in 1..=NAMES {
             let name = if n == 1 {
                 base.to_owned()
@@ -115,6 +127,23 @@ there; nothing was moved",
         Err(format!(
             "no free name for {base} in the Trash after {NAMES} tries; nothing was moved"
         ))
+    }
+}
+
+/// Why `path` could not be moved to the Trash.
+fn failure(path: &Path, error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::CrossesDevices => format!(
+            "{} is on another volume than the Trash; nothing was moved",
+            path.display()
+        ),
+        // Some file systems, NFS among them, cannot rename without replacing.
+        io::ErrorKind::InvalidInput => format!(
+            "the file system cannot move {} to the Trash without risking another entry there; \
+nothing was moved",
+            path.display()
+        ),
+        _ => format!("moving {} to the Trash: {error}", path.display()),
     }
 }
 
