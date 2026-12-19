@@ -851,6 +851,16 @@ pub fn refresh_found(env: Lookup, state: &Path, now: u64) -> Result<(), String> 
 
 /// An account as one line of text: its sign-in, its cap, and its reading where it has one.
 pub fn line(usage: &AgentUsage, now: u64) -> String {
+    format!(
+        "{}: {}; {}",
+        usage.key(),
+        describe(usage.sign_in.as_ref(), now),
+        usage_text(usage)
+    )
+}
+
+/// An account's cap, its reading where it has none to trust, and each window's use.
+pub fn usage_text(usage: &AgentUsage) -> String {
     let reading = match &usage.reading {
         usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
         usage::Freshness::Stale => ", the reading is stale".to_owned(),
@@ -860,12 +870,7 @@ pub fn line(usage: &AgentUsage, now: u64) -> String {
     for window in &usage.windows {
         let _ = write!(windows, " {}={}%", window.name, window.used_pct);
     }
-    format!(
-        "{}: {}; cap {}{reading}{windows}",
-        usage.key(),
-        describe(usage.sign_in.as_ref(), now),
-        usage.cap
-    )
+    format!("cap {}{reading}{windows}", usage.cap)
 }
 
 fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {

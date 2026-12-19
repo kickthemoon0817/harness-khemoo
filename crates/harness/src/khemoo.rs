@@ -12,9 +12,9 @@ use std::process::{Command as Process, ExitCode, ExitStatus};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use crate::accounts::{self, Account, SignIn, SignState};
+use crate::accounts::{self, Account, SignIn, SignState, State, Status};
 use crate::config::Config;
-use crate::supervisor::now_s;
+use crate::supervisor::{epoch_of, iso_of, now_s};
 use crate::usage::{self, AgentUsage, Lookup};
 
 const ACCOUNTS_HELP: &str = "\
@@ -39,9 +39,13 @@ unless --yes is given, and refuses while a live tick of this host's harness runs
 a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
 go unseen. It prints the state directories it looked in.
 
-With no subcommand, lists every account, agent@name: whether it is signed in and how, when the
-sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
-ago is checked again first; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
+With no subcommand, lists every account, agent@name, worst first, with its state: signed-out,
+ended, ending (within 7 days), limited (a usage window at its ceiling, or cooling after a usage
+limit), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
+unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
+else when it was last seen signed in (codex), the plan, the command that signs it in again where
+it needs one, and its usage reading. --json gives each its state, days_left and plan too. A
+sign-in checked more than five minutes ago is checked again first; agy's reads unknown. The harness's settings (AGENT_ACCOUNTS_DIR,
 AGENT_BIN_<agent>, HARNESS_STATE and the USAGE_* keys of docs/INSTANCE.md) are read as its ticks
 read them: harness.env's where it sets one, else the environment's. Each command names on stderr
 the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environment only) it read.";
@@ -249,8 +253,89 @@ fn agy(env: Lookup, now: u64) -> Result<AgentUsage, String> {
     Ok(agy)
 }
 
-fn document(usages: &[AgentUsage]) -> Value {
-    serde_json::json!({ "accounts": usages })
+/// Each account with its state, worst first.
+fn rated(
+    env: Lookup,
+    usages: Vec<AgentUsage>,
+    now: u64,
+) -> Result<Vec<(AgentUsage, Status)>, String> {
+    let activity = accounts::Activity::read(env)?;
+    let mut rated: Vec<(AgentUsage, Status)> = usages
+        .into_iter()
+        .map(|usage| {
+            let status = accounts::status(&usage, &activity, now);
+            (usage, status)
+        })
+        .collect();
+    rated.sort_by_key(|(_, status)| status.state);
+    Ok(rated)
+}
+
+fn document(rated: &[(AgentUsage, Status)]) -> Value {
+    let accounts: Vec<Value> = rated
+        .iter()
+        .map(|(usage, status)| {
+            let mut account = serde_json::to_value(usage).unwrap_or(Value::Null);
+            if let (Value::Object(account), Value::Object(status)) = (
+                &mut account,
+                serde_json::to_value(status).unwrap_or(Value::Null),
+            ) {
+                account.extend(status);
+            }
+            account
+        })
+        .collect();
+    serde_json::json!({ "accounts": accounts })
+}
+
+/// An account as one line: its state, its sign-in with when it ends where the CLI says, else when
+/// it was last seen signed in, the command that signs it in again where it needs one, and its
+/// usage.
+fn line(usage: &AgentUsage, status: &Status, now: u64) -> String {
+    let key = usage.key();
+    let state = match &status.detail {
+        Some(detail) => format!("{} ({detail})", status.state.as_str()),
+        None => status.state.as_str().to_owned(),
+    };
+    let date =
+        |at: &str| epoch_of(at).map_or_else(|| at.to_owned(), |at| iso_of(at)[..10].to_owned());
+    let mut sign_in = match usage.sign_in.as_ref() {
+        Some(sign_in) if sign_in.state == SignState::SignedIn => {
+            let how = sign_in
+                .method
+                .as_ref()
+                .map(|method| format!(" ({method})"))
+                .unwrap_or_default();
+            match (&sign_in.expires_at, status.days_left) {
+                (Some(at), _) if status.state == State::Ended => {
+                    format!("signed in{how}, ended {}", date(at))
+                }
+                (Some(at), Some(days)) => {
+                    let left = match days {
+                        0 => "under a day".to_owned(),
+                        1 => "1 day".to_owned(),
+                        days => format!("{days} days"),
+                    };
+                    format!("signed in{how}, ends {} (in {left})", date(at))
+                }
+                _ => format!(
+                    "signed in{how}, end not reported, last confirmed {}",
+                    iso_of(sign_in.checked_at)
+                ),
+            }
+        }
+        other => accounts::describe(other, now),
+    };
+    if let Some(plan) = &status.plan {
+        let _ = write!(sign_in, ", plan {plan}");
+    }
+    if matches!(
+        status.state,
+        State::SignedOut | State::Ended | State::Ending
+    ) {
+        let _ = write!(sign_in, "; sign in again: khemoo accounts login {key}");
+    }
+    format!("{key}: {state}; {sign_in}; {}", accounts::usage_text(usage))
 }
 
 fn list(env: Lookup, json: bool) -> Result<bool, String> {
@@ -263,11 +348,12 @@ fn list(env: Lookup, json: bool) -> Result<bool, String> {
         );
     }
     usages.push(agy(env, now)?);
+    let rated = rated(env, usages, now)?;
     if json {
-        println!("{}", document(&usages));
+        println!("{}", document(&rated));
     } else {
-        for usage in &usages {
-            println!("{}", accounts::line(usage, now));
+        for (usage, status) in &rated {
+            println!("{}", line(usage, status, now));
         }
     }
     Ok(true)
@@ -1159,7 +1245,8 @@ esac
         ]);
         let mut usages = accounts::listed(&env, 1_000).unwrap();
         usages.push(agy(&env, 1_000).unwrap());
-        let doc = document(&usages);
+        let rated = rated(&env, usages, 1_000).unwrap();
+        let doc = document(&rated);
         let listed = doc["accounts"].as_array().unwrap();
         let keys: Vec<(&str, &str, &str)> = listed
             .iter()
@@ -1176,19 +1263,27 @@ esac
             [("codex", "work", "unknown"), ("agy", "default", "unknown")]
         );
         for account in listed {
-            for field in ["source", "reading", "windows", "cap"] {
+            for field in [
+                "source",
+                "reading",
+                "windows",
+                "cap",
+                "state",
+                "days_left",
+                "plan",
+            ] {
                 assert!(account.get(field).is_some(), "{field} in {account}");
             }
+            assert_eq!(account["state"], "unknown");
         }
         assert_eq!(
             listed[1]["sign_in"]["reason"],
             "agy keeps it in the OS keychain"
         );
-        assert!(
-            accounts::line(&usages[1], 1_000).starts_with(
-                "agy@default: sign-in unknown (agy keeps it in the OS keychain); cap "
-            )
-        );
+        let (agy, status) = &rated[1];
+        assert!(line(agy, status, 1_000).starts_with(
+            "agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap "
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1605,5 +1700,169 @@ is signed out but was not moved"
             keychain_service(Path::new("/home/dev-a/.khemoo/agents/claude/claude-work")),
             "Claude Code-credentials-defb4768"
         );
+    }
+
+    /// An account seat as `accounts::usages` gives it, with its last check.
+    fn seat(agent: &str, name: &str, sign_in: Option<SignIn>) -> AgentUsage {
+        AgentUsage {
+            agent: agent.to_owned(),
+            account: Some(name.to_owned()),
+            sign_in,
+            source: "none".to_owned(),
+            reading: usage::Freshness::Unmetered,
+            taken_ms: None,
+            windows: Vec::new(),
+            cap: 1,
+            running: 0,
+            share: None,
+            seat_cap: None,
+        }
+    }
+
+    fn signed(
+        state: SignState,
+        method: &str,
+        expires_at: Option<&str>,
+        plan: Option<&str>,
+    ) -> SignIn {
+        SignIn {
+            state,
+            method: Some(method.to_owned()),
+            expires_at: expires_at.map(str::to_owned),
+            plan: plan.map(str::to_owned),
+            checked_at: crate::supervisor::epoch_of("2026-11-30T22:15:00Z").unwrap(),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn the_list_shows_each_state_worst_first_with_its_end_or_last_check() {
+        let now = crate::supervisor::epoch_of("2026-12-01T00:00:00Z").unwrap();
+        let env = env_of(&[("HARNESS_STATE", "/nonexistent/state")]);
+        let usages = vec![
+            seat(
+                "claude",
+                "fresh",
+                Some(signed(
+                    SignState::SignedIn,
+                    "claude.ai",
+                    Some("2026-12-31T00:00:00Z"),
+                    Some("max_20x"),
+                )),
+            ),
+            seat(
+                "codex",
+                "home",
+                Some(signed(SignState::SignedIn, "chatgpt", None, None)),
+            ),
+            seat(
+                "claude",
+                "soon",
+                Some(signed(
+                    SignState::SignedIn,
+                    "claude.ai",
+                    Some("2026-12-04T12:00:00Z"),
+                    Some("max"),
+                )),
+            ),
+            seat("claude", "new", None),
+            seat(
+                "claude",
+                "old",
+                Some(signed(
+                    SignState::SignedIn,
+                    "claude.ai",
+                    Some("2026-11-28T00:00:00Z"),
+                    None,
+                )),
+            ),
+            seat(
+                "codex",
+                "gone",
+                Some(signed(SignState::SignedOut, "chatgpt", None, None)),
+            ),
+        ];
+        let rated = rated(&env, usages, now).unwrap();
+        let lines: Vec<String> = rated
+            .iter()
+            .map(|(usage, status)| line(usage, status, now))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "codex@gone: signed-out; signed out; sign in again: khemoo accounts login codex@gone; cap 1",
+                "claude@old: ended; signed in (claude.ai), ended 2026-11-28; sign in again: khemoo accounts login claude@old; cap 1",
+                "claude@soon: ending; signed in (claude.ai), ends 2026-12-04 (in 3 days), plan max; sign in again: khemoo accounts login claude@soon; cap 1",
+                "claude@fresh: ready; signed in (claude.ai), ends 2026-12-31 (in 30 days), plan max_20x; cap 1",
+                "codex@home: ready; signed in (chatgpt), end not reported, last confirmed 2026-11-30T22:15:00Z; cap 1",
+                "claude@new: unknown; sign-in not checked yet; cap 1",
+            ]
+        );
+        let doc = document(&rated);
+        let fields: Vec<(Value, Value, Value)> = doc["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| {
+                (
+                    account["state"].clone(),
+                    account["days_left"].clone(),
+                    account["plan"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (Value::from("signed-out"), Value::Null, Value::Null),
+                (Value::from("ended"), Value::from(-3), Value::Null),
+                (Value::from("ending"), Value::from(3), Value::from("max")),
+                (
+                    Value::from("ready"),
+                    Value::from(30),
+                    Value::from("max_20x")
+                ),
+                (Value::from("ready"), Value::Null, Value::Null),
+                (Value::from("unknown"), Value::Null, Value::Null),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tick_on_an_account_reads_busy_naming_its_slot() {
+        let root = scratch("busy");
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        // This test's own process stands for a live tick on claude@work.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        std::fs::write(
+            state.join("locks/slot3.tick"),
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start,
+                crate::process::boot().unwrap()
+            ),
+        )
+        .unwrap();
+        let env = env_of(&[("HARNESS_STATE", state.to_str().unwrap())]);
+        let now = crate::supervisor::epoch_of("2026-12-01T00:00:00Z").unwrap();
+        let work = seat(
+            "claude",
+            "work",
+            Some(signed(
+                SignState::SignedIn,
+                "claude.ai",
+                Some("2026-12-31T00:00:00Z"),
+                None,
+            )),
+        );
+        let rated = rated(&env, vec![work], now).unwrap();
+        assert!(
+            line(&rated[0].0, &rated[0].1, now)
+                .starts_with("claude@work: busy (slot 3); signed in"),
+            "{rated:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

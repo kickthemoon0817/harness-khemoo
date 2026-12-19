@@ -31,7 +31,7 @@ log() { echo "$* dir=$CLAUDE_CONFIG_DIR keys=${ANTHROPIC_API_KEY:-unset},${CLAUD
 case "$*" in
     "auth status --json")
         if [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
-            echo '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2099-01-01T00:00:00.000Z", "email": "owner@example.com", "orgName": "Example Org"}'
+            echo '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2099-01-01T00:00:00.000Z", "email": "owner@example.com", "orgName": "Example Org", "subscriptionType": "max", "planTier": "max_20x"}'
         else
             echo '{"loggedIn": false, "authMethod": "none"}'
         fi ;;
@@ -92,7 +92,7 @@ unset_keys() { printf 'unset%.0s,' "$@" | sed 's/,$//'; }
 k --
 check "a list with no folder exits 0" '[ "$rc" -eq 0 ]'
 check "it names the default root" 'grep -qF "no claude or codex account under $A" <<<"$out"'
-check "it lists agy@default, unknown" 'grep -q "^agy@default: sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
+check "it lists agy@default, unknown" 'grep -q "^agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
 check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
 check "it names what settings it read" 'grep -qxF "khemoo: no harness.env read" <<<"$out"'
 
@@ -150,11 +150,11 @@ check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = 
 
 k --
 check "the list exits 0" '[ "$rc" -eq 0 ]'
-check "it lists each account with its sign-in" \
-    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1)" = "claude@home: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
-claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z
-codex@work: signed in (chatgpt)
-agy@default: sign-in unknown (agy keeps it in the OS keychain)" ]'
+check "it lists each account with its state and sign-in" \
+    '[ "$(grep -v "^khemoo: " <<<"$out" | cut -d";" -f1,2 | sed "s/ (in [0-9]* days)//; s/last confirmed [0-9TZ:-]*/last confirmed TIME/")" = "claude@home: ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
+claude@work: ready; signed in (claude.ai), ends 2099-01-01, plan max_20x
+codex@work: ready; signed in (chatgpt), end not reported, last confirmed TIME
+agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain)" ]'
 k -- --json
 out=$(grep -v "^khemoo: " <<<"$out")
 check "--json lists agent@account and state" \
@@ -163,6 +163,8 @@ claude@work signed_in
 codex@work signed_in
 agy@default unknown" ]'
 check "--json carries each reading and cap" '[ "$(jq "[.accounts[] | has(\"reading\") and has(\"cap\")] | all" <<<"$out")" = true ]'
+check "--json carries each state, days left and plan" \
+    '[ "$(jq -c "[.accounts[] | [.state, (.days_left > 365), .plan]]" <<<"$out")" = "[[\"ready\",true,\"max_20x\"],[\"ready\",true,\"max_20x\"],[\"ready\",false,null],[\"unknown\",false,null]]" ]'
 
 k -- remove claude@work
 check "remove without --yes or a terminal is refused" '[ "$rc" -ne 0 ] && grep -q "needs --yes" <<<"$out" && [ -d "$A/claude/claude-work" ]'
