@@ -203,8 +203,8 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<bool> {
 /// any file anyway, and an elevated process of this user makes what it creates the
 /// Administrators'.
 ///
-/// It is closed to others when its DACL lets no one but this user, SYSTEM and the Administrators
-/// change it, what is in it, or who may ([`WRITE`]), so a folder in this user's profile, whose
+/// It is closed to others when its DACL grants no one but this user, SYSTEM and the Administrators
+/// any right outside reading it ([`READ`]), so a folder in this user's profile, whose
 /// entries name only those three, passes. CREATOR OWNER and OWNER RIGHTS may too: the one stands
 /// for whoever creates something inside, the other for the owner. Every entry counts, inherited
 /// or set on the file itself, and so does one that applies only to what is created inside. A deny
@@ -230,21 +230,12 @@ mod acl {
     const READ_CONTROL: u32 = 0x0002_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 
-    /// Every right that changes a file or folder, what is in it, or who may: writing, appending
-    /// or adding an entry (`0x1`, `0x2`), its extended attributes (`0x10`), deleting an entry
-    /// (`0x40`), its attributes (`0x100`), `DELETE`, `WRITE_DAC`, `WRITE_OWNER`,
-    /// `MAXIMUM_ALLOWED`, `GENERIC_ALL` and `GENERIC_WRITE`.
-    const WRITE: u32 = 0x0001
-        | 0x0002
-        | 0x0010
-        | 0x0040
-        | 0x0100
-        | 0x0001_0000
-        | 0x0004_0000
-        | 0x0008_0000
-        | 0x0200_0000
-        | 0x1000_0000
-        | 0x4000_0000;
+    /// The rights that only read a file or folder: its data or entries (`0x1`), its extended
+    /// attributes (`0x8`), executing it or passing through it (`0x20`), its attributes (`0x80`),
+    /// `READ_CONTROL`, `SYNCHRONIZE`, `GENERIC_READ` and `GENERIC_EXECUTE`. Any other bit, one
+    /// Windows may give a meaning later included, counts as a write.
+    const READ: u32 =
+        0x0001 | 0x0008 | 0x0020 | 0x0080 | 0x0002_0000 | 0x0010_0000 | 0x2000_0000 | 0x8000_0000;
     const OWNERS: [&str; 2] = [SYSTEM, ADMINISTRATORS];
     /// SYSTEM, the Administrators, CREATOR OWNER and OWNER RIGHTS.
     const WRITERS: [&str; 4] = [SYSTEM, ADMINISTRATORS, "S-1-3-0", "S-1-3-4"];
@@ -314,7 +305,7 @@ mod acl {
                 | AceType::ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
                 _ => return Ok(false),
             }
-            if ace.mask().bits() & WRITE == 0 {
+            if ace.mask().bits() & !READ == 0 {
                 continue;
             }
             let Some(sid) = ace.sid() else {
@@ -364,8 +355,12 @@ mod acl {
             let me = me().unwrap();
             let profile = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})");
             assert!(judged(closed, &profile));
-            // Reading, as the Users of a folder under C:\ may, is no write.
+            // Reading, as the Users of a folder under C:\ may, is no write; nor is any read right.
             assert!(judged(closed, &format!("{profile}(A;OICI;0x1200a9;;;BU)")));
+            for right in ["FR", "FX", "GR", "GX", "0x1", "0x100000"] {
+                let sddl = format!("{profile}(A;;{right};;;BU)");
+                assert!(judged(closed, &sddl), "{sddl}");
+            }
             // CREATOR OWNER, inherited only by what is made inside.
             assert!(judged(closed, &format!("{profile}(A;OICIIO;GA;;;CO)")));
         }
@@ -374,10 +369,16 @@ mod acl {
         fn a_dacl_that_lets_anyone_else_write_is_open() {
             let me = me().unwrap();
             let mine = format!("D:P(A;OICI;FA;;;{me})");
-            // Everyone, Authenticated Users' Modify, and a single right each.
+            // Everyone, Authenticated Users' Modify, the adding of folders C:\ gives them, and a
+            // single right each: adding a file (`DC`, 0x2), appending or adding a folder (`LC`,
+            // 0x4), and a bit no right is named for yet.
             assert!(!judged(closed, &format!("{mine}(A;;FA;;;WD)")));
             assert!(!judged(closed, &format!("{mine}(A;OICI;0x1301bf;;;AU)")));
-            for right in ["0x2", "0x40", "WD", "WO", "SD", "GW", "GA"] {
+            assert!(!judged(closed, &format!("{mine}(A;;LC;;;AU)")));
+            for right in [
+                "0x2", "DC", "0x4", "LC", "0x10", "0x40", "0x100", "0x200", "WD", "WO", "SD", "GW",
+                "GA",
+            ] {
                 let sddl = format!("{mine}(A;;{right};;;BU)");
                 assert!(!judged(closed, &sddl), "{sddl}");
             }
