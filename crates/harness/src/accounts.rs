@@ -218,7 +218,7 @@ pub(crate) fn private_root(env: Lookup) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn own_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn own_dir(path: &Path) -> Result<(), String> {
     let meta =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if meta.file_type().is_symlink() {

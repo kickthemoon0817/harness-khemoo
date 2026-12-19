@@ -70,6 +70,17 @@ there; nothing was moved",
                 Some(info)
             }
         };
+        // Whoever could write to the Trash, or point it elsewhere by a symlink, could take what
+        // is moved there, an account's sign-in among it.
+        let mut held = vec![files.clone()];
+        if let Self::FreeDesktop(dir) = self {
+            held.push(dir.clone());
+        }
+        held.extend(info.clone());
+        for dir in &held {
+            crate::accounts::own_dir(dir)
+                .map_err(|why| format!("the Trash: {why}; nothing was moved"))?;
+        }
         for n in 1..=NAMES {
             let name = if n == 1 {
                 base.to_owned()
@@ -292,6 +303,39 @@ mod tests {
             .unwrap_err();
         assert!(error.starts_with("moving "), "{error}");
         assert_eq!(std::fs::read_dir(dir.join("info")).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_trash_others_could_write_to_or_a_symlink_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("open");
+        let account = root.join("agents/claude/claude-work");
+        folder(&account, "one");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(".Trash")).unwrap();
+        let error = Trash::Mac(root.join(".Trash"))
+            .take(&account, 0)
+            .unwrap_err();
+        assert!(error.contains("is a symlink"), "{error}");
+        let xdg = root.join("Trash");
+        std::fs::create_dir_all(xdg.join("files")).unwrap();
+        std::fs::set_permissions(xdg.join("files"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        let error = Trash::FreeDesktop(xdg.clone())
+            .take(&account, 0)
+            .unwrap_err();
+        assert!(
+            error.contains("writable by its group or every user"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(xdg.join("info")).unwrap().count(), 0);
+        assert!(
+            account.join("kept").is_file(),
+            "a refused Trash moves nothing"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
