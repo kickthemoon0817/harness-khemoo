@@ -375,7 +375,7 @@ fn narrow(dir: &Path) -> Result<(), String> {
             return Ok(());
         };
         let mode = meta.permissions().mode() & 0o7777;
-        if !meta.is_dir() || !crate::os::owned_by_me(&meta) || mode & 0o7077 == 0 {
+        if !meta.is_dir() || !crate::os::owned_by_me(dir, &meta) || mode & 0o7077 == 0 {
             return Ok(());
         }
         if mode & 0o022 != 0 {

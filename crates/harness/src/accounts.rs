@@ -160,7 +160,7 @@ impl Account {
     /// are real directories, not symlinks, and all three are this user's and writable by no one
     /// else: whoever could write there would choose the login a tick runs with. On macOS every user
     /// shares the `staff` group, so a group-writable folder is as open as a world-writable one. The
-    /// root itself may be a symlink.
+    /// root itself may be a symlink, except on Windows, which reads an owner without following one.
     pub fn resolve(env: Lookup, agent: &str, name: &str) -> Result<Self, String> {
         let account = Self::locate(env, agent, name)?;
         own_dir(&account.dir)?;
@@ -231,14 +231,28 @@ pub(crate) fn own_dir(path: &Path) -> Result<(), String> {
 }
 
 fn private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
-    if !crate::os::owned_by_me(meta) {
-        return Err(format!("{} is another user's", path.display()));
+    if !crate::os::owned_by_me(path, meta) {
+        // Windows reads the owner without following a link, so there the root may not be one.
+        let link = if cfg!(windows) {
+            ", or a symlink or junction"
+        } else {
+            ""
+        };
+        return Err(format!("{} is another user's{link}", path.display()));
     }
-    if crate::os::others_may_write(meta) {
-        return Err(format!(
-            "{0} is writable by its group or every user: chmod go-w {0}",
-            path.display()
-        ));
+    if crate::os::others_may_write(path, meta) {
+        return Err(if cfg!(windows) {
+            format!(
+                "{0} lets someone other than this user, SYSTEM and the Administrators write to it: \
+icacls {0} lists who may",
+                path.display()
+            )
+        } else {
+            format!(
+                "{0} is writable by its group or every user: chmod go-w {0}",
+                path.display()
+            )
+        });
     }
     Ok(())
 }

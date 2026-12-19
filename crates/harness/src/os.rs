@@ -1,37 +1,43 @@
-//! What the harness's file handling needs that Unix and Windows give differently: an owner, a mode
-//! and opens that never follow a symlink or block. Windows keeps a file's access in its ACL, which
-//! this does not read, so there a check of an owner or of who may write fails closed: what needs one
-//! (the dashboard's private files, an account's folder) is refused on Windows until it reads ACLs.
+//! What the harness's file handling needs that Unix and Windows give differently: an owner, who
+//! else may write, and opens that never follow a symlink or block. Unix keeps the first two in a
+//! file's uid and mode; Windows in its owner SID and DACL, which are read through a handle that
+//! does not follow a symlink or junction, so there a path that is one counts as neither this
+//! user's nor closed to others. Whatever a check cannot read or vouch for counts the same way.
 
 use std::fs::{Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
-/// Whether this user owns the file: the effective user on Unix.
-pub fn owned_by_me(meta: &Metadata) -> bool {
+/// Whether this user owns `path`, whose metadata the caller read as `meta`: its effective user on
+/// Unix, which answers from `meta`. Windows, whose metadata holds no owner, reads `path` again, and
+/// takes SYSTEM and the Administrators for this user too ([`acl`]).
+pub fn owned_by_me(path: &Path, meta: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         meta.uid() == rustix::process::geteuid().as_raw()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = meta;
-        false
+        acl::owned_by_me(path)
     }
 }
 
-/// Whether its group or every user may write to it.
-pub fn others_may_write(meta: &Metadata) -> bool {
+/// Whether anyone but its owner may write to `path`, read as for [`owned_by_me`]: its group or
+/// every user on Unix; on Windows anyone but this user, SYSTEM and the Administrators ([`acl`]).
+pub fn others_may_write(path: &Path, meta: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         meta.mode() & 0o022 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = meta;
-        true
+        !acl::closed_to_others(path)
     }
 }
 
@@ -131,6 +137,330 @@ pub fn set_owner_only(path: &Path) -> io::Result<()> {
     {
         let _ = path;
         Ok(())
+    }
+}
+
+/// The owner and DACL of a file or folder on Windows.
+///
+/// Its owner is this user's when it is this user, or SYSTEM or the Administrators: either can take
+/// any file anyway, and an elevated process of this user makes what it creates the
+/// Administrators'.
+///
+/// It is closed to others when its DACL lets no one but this user, SYSTEM and the Administrators
+/// change it, what is in it, or who may ([`WRITE`]), so a folder in this user's profile, whose
+/// entries name only those three, passes. CREATOR OWNER and OWNER RIGHTS may too: the one stands
+/// for whoever creates something inside, the other for the owner. Every entry counts, inherited
+/// or set on the file itself, and so does one that applies only to what is created inside. A deny
+/// entry is passed over, taking nothing away from an allow entry, so a file is never judged more
+/// closed than it is. No DACL, or a NULL one, grants everyone everything, and an entry that
+/// is not an allow or deny entry, or names no one, is not understood: each is refused.
+#[cfg(windows)]
+mod acl {
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    use fleet_win::identity::{ADMINISTRATORS, SYSTEM, me};
+    use windows_permissions::constants::{AceType, SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::{ConvertSidToStringSid, GetSecurityInfo};
+    use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
+
+    /// Opens a symlink or junction itself instead of what it points to.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// Needed to open a directory at all.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+
+    /// Every right that changes a file or folder, what is in it, or who may: writing, appending
+    /// or adding an entry (`0x1`, `0x2`), its extended attributes (`0x10`), deleting an entry
+    /// (`0x40`), its attributes (`0x100`), `DELETE`, `WRITE_DAC`, `WRITE_OWNER`,
+    /// `MAXIMUM_ALLOWED`, `GENERIC_ALL` and `GENERIC_WRITE`.
+    const WRITE: u32 = 0x0001
+        | 0x0002
+        | 0x0010
+        | 0x0040
+        | 0x0100
+        | 0x0001_0000
+        | 0x0004_0000
+        | 0x0008_0000
+        | 0x0200_0000
+        | 0x1000_0000
+        | 0x4000_0000;
+    const OWNERS: [&str; 2] = [SYSTEM, ADMINISTRATORS];
+    /// SYSTEM, the Administrators, CREATOR OWNER and OWNER RIGHTS.
+    const WRITERS: [&str; 4] = [SYSTEM, ADMINISTRATORS, "S-1-3-0", "S-1-3-4"];
+
+    pub(super) fn owned_by_me(path: &Path) -> bool {
+        holds(path, owner_is_mine)
+    }
+
+    pub(super) fn closed_to_others(path: &Path) -> bool {
+        holds(path, closed)
+    }
+
+    /// Whether `check` holds of `path`'s owner and DACL; not when they cannot be read. The
+    /// wrappers panic on what they cannot decode, such as a NULL DACL or an entry of a type they
+    /// do not know, and that counts as not holding too.
+    fn holds(path: &Path, check: fn(&SecurityDescriptor, &str) -> io::Result<bool>) -> bool {
+        let (Ok(sd), Ok(me)) = (descriptor(path), me()) else {
+            return false;
+        };
+        matches!(std::panic::catch_unwind(|| check(&sd, me)), Ok(Ok(true)))
+    }
+
+    /// `path`'s owner and DACL, read through a handle that does not follow a symlink or junction,
+    /// refusing one: the answer is about what was opened, not a path swapped after a check.
+    fn descriptor(path: &Path) -> io::Result<LocalBox<SecurityDescriptor>> {
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(io::Error::other(format!(
+                "{}: is a symlink or junction",
+                path.display()
+            )));
+        }
+        GetSecurityInfo(
+            &file,
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Owner | SecurityInformation::Dacl,
+        )
+    }
+
+    fn owner_is_mine(sd: &SecurityDescriptor, me: &str) -> io::Result<bool> {
+        let Some(owner) = sd.owner() else {
+            return Ok(false);
+        };
+        let owner = sid_string(owner)?;
+        Ok(owner == me || OWNERS.contains(&owner.as_str()))
+    }
+
+    fn closed(sd: &SecurityDescriptor, me: &str) -> io::Result<bool> {
+        let Some(dacl) = sd.dacl() else {
+            return Ok(false);
+        };
+        for i in 0..dacl.len() {
+            let Some(ace) = dacl.get_ace(i) else {
+                return Ok(false);
+            };
+            match ace.ace_type() {
+                AceType::ACCESS_ALLOWED_ACE_TYPE
+                | AceType::ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                | AceType::ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                | AceType::ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {}
+                AceType::ACCESS_DENIED_ACE_TYPE
+                | AceType::ACCESS_DENIED_CALLBACK_ACE_TYPE
+                | AceType::ACCESS_DENIED_OBJECT_ACE_TYPE
+                | AceType::ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
+                _ => return Ok(false),
+            }
+            if ace.mask().bits() & WRITE == 0 {
+                continue;
+            }
+            let Some(sid) = ace.sid() else {
+                return Ok(false);
+            };
+            let sid = sid_string(sid)?;
+            if sid != me && !WRITERS.contains(&sid.as_str()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn sid_string(sid: &Sid) -> io::Result<String> {
+        ConvertSidToStringSid(sid)?
+            .into_string()
+            .map_err(|_| io::Error::other("a SID is not UTF-16 text"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sd(sddl: &str) -> LocalBox<SecurityDescriptor> {
+            sddl.parse().unwrap()
+        }
+
+        fn judged(check: fn(&SecurityDescriptor, &str) -> io::Result<bool>, sddl: &str) -> bool {
+            let sd = sd(sddl);
+            let me = me().unwrap();
+            matches!(std::panic::catch_unwind(|| check(&sd, me)), Ok(Ok(true)))
+        }
+
+        #[test]
+        fn an_owner_is_this_user_system_or_the_administrators() {
+            let me = me().unwrap();
+            assert!(judged(owner_is_mine, &format!("O:{me}")));
+            assert!(judged(owner_is_mine, "O:SY"));
+            assert!(judged(owner_is_mine, "O:BA"));
+            // BUILTIN\Users, which every user is in.
+            assert!(!judged(owner_is_mine, "O:BU"));
+            assert!(!judged(owner_is_mine, "D:P(A;;FA;;;SY)"));
+        }
+
+        #[test]
+        fn a_dacl_is_closed_when_only_this_user_system_and_the_administrators_write() {
+            let me = me().unwrap();
+            let profile = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})");
+            assert!(judged(closed, &profile));
+            // Reading, as the Users of a folder under C:\ may, is no write.
+            assert!(judged(closed, &format!("{profile}(A;OICI;0x1200a9;;;BU)")));
+            // CREATOR OWNER, inherited only by what is made inside.
+            assert!(judged(closed, &format!("{profile}(A;OICIIO;GA;;;CO)")));
+        }
+
+        #[test]
+        fn a_dacl_that_lets_anyone_else_write_is_open() {
+            let me = me().unwrap();
+            let mine = format!("D:P(A;OICI;FA;;;{me})");
+            // Everyone, Authenticated Users' Modify, and a single right each.
+            assert!(!judged(closed, &format!("{mine}(A;;FA;;;WD)")));
+            assert!(!judged(closed, &format!("{mine}(A;OICI;0x1301bf;;;AU)")));
+            for right in ["0x2", "0x40", "WD", "WO", "SD", "GW", "GA"] {
+                let sddl = format!("{mine}(A;;{right};;;BU)");
+                assert!(!judged(closed, &sddl), "{sddl}");
+            }
+            // Inherited, and applying only to what is made inside.
+            assert!(!judged(closed, &format!("{mine}(A;OICIID;FA;;;BU)")));
+            assert!(!judged(closed, &format!("{mine}(A;OICIIO;FA;;;BU)")));
+        }
+
+        #[test]
+        fn no_dacl_a_null_one_and_a_deny_entry_are_judged_closed_only_when_safe() {
+            let me = me().unwrap();
+            assert!(!judged(closed, &format!("O:{me}")));
+            assert!(!judged(closed, "D:NO_ACCESS_CONTROL"));
+            // A deny entry alone takes away; it does not excuse an allow entry it may cover.
+            assert!(judged(closed, &format!("D:P(D;;FA;;;WD)(A;;FA;;;{me})")));
+            assert!(!judged(closed, "D:P(D;;FA;;;WD)(A;;FA;;;WD)"));
+        }
+
+        fn temp(name: &str) -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("harness-acl-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        }
+
+        fn set(path: &Path, what: SecurityInformation, sddl: &str) -> io::Result<()> {
+            let sd = sd(sddl);
+            windows_permissions::wrappers::SetNamedSecurityInfo(
+                path.as_os_str(),
+                SeObjectType::SE_FILE_OBJECT,
+                what,
+                sd.owner(),
+                None,
+                sd.dacl(),
+                None,
+            )
+        }
+
+        /// Whether `path` is this user's and closed to others, as a caller that does not follow
+        /// a link asks, with its SDDL to say why on a runner whose folders differ.
+        fn judge(path: &Path) -> (bool, bool, String) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            let sddl = windows_permissions::wrappers::GetNamedSecurityInfo(
+                path.as_os_str(),
+                SeObjectType::SE_FILE_OBJECT,
+                SecurityInformation::Owner | SecurityInformation::Dacl,
+            )
+            .and_then(|sd| sd.as_sddl())
+            .map_or_else(
+                |error| error.to_string(),
+                |sddl| sddl.to_string_lossy().into(),
+            );
+            (
+                super::super::owned_by_me(path, &meta),
+                !super::super::others_may_write(path, &meta),
+                sddl,
+            )
+        }
+
+        #[test]
+        fn a_folder_this_user_made_in_the_profile_is_mine_and_closed() {
+            let dir = temp("made");
+            let (mine, closed, sddl) = judge(&dir);
+            assert!(mine && closed, "{sddl}");
+            std::fs::remove_dir(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_folder_everyone_may_write_to_is_open_and_so_is_what_inherits_that() {
+            let dir = temp("everyone");
+            let me = me().unwrap();
+            let dacl = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
+            // Everyone may read and execute: no write.
+            set(
+                &dir,
+                dacl,
+                &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;WD)"),
+            )
+            .unwrap();
+            let (mine, closed, sddl) = judge(&dir);
+            assert!(mine && closed, "{sddl}");
+            // Everyone may modify.
+            set(
+                &dir,
+                dacl,
+                &format!("D:P(A;OICI;FA;;;{me})(A;OICI;0x1301bf;;;WD)"),
+            )
+            .unwrap();
+            let (mine, closed, sddl) = judge(&dir);
+            assert!(mine && !closed, "{sddl}");
+            let child = dir.join("child");
+            std::fs::create_dir(&child).unwrap();
+            let (mine, closed, sddl) = judge(&child);
+            assert!(mine && !closed, "inherited: {sddl}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_folder_another_user_owns_is_not_mine() {
+            let dir = temp("owner");
+            // Naming an owner other than this user or a group it may own for takes
+            // SeRestorePrivilege enabled, which a test run does not have; the SDDL test above
+            // covers the judgement then.
+            match set(&dir, SecurityInformation::Owner, "O:BU") {
+                Ok(()) => {
+                    let (mine, _, sddl) = judge(&dir);
+                    assert!(!mine, "{sddl}");
+                }
+                Err(error) => {
+                    eprintln!("skipped: cannot give the folder to BUILTIN\\Users: {error}");
+                }
+            }
+            std::fs::remove_dir(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_junction_is_neither_mine_nor_closed() {
+            let dir = temp("junction");
+            let target = dir.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let link = dir.join("link");
+            // A junction needs no privilege, unlike a symlink.
+            let made = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let (mine, closed, sddl) = judge(&target);
+            assert!(mine && closed, "{sddl}");
+            // As a caller that follows it sees it, too.
+            let meta = std::fs::metadata(&link).unwrap();
+            assert!(meta.is_dir());
+            assert!(!super::super::owned_by_me(&link, &meta));
+            assert!(super::super::others_may_write(&link, &meta));
+            std::fs::remove_dir(&link).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
 

@@ -79,7 +79,7 @@ pub fn read_tail(path: &Path, bytes: u64) -> String {
 /// read only when no other user could have planted it.
 pub fn read_owned_text(path: &Path, limit: u64) -> io::Result<String> {
     let file = open_regular(path)?;
-    if !os::owned_by_me(&file.metadata()?) {
+    if !os::owned_by_me(path, &file.metadata()?) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is another user's", path.display()),
@@ -103,14 +103,14 @@ pub fn prepare_private_dir(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    if !os::owned_by_me(&metadata) {
+    if !os::owned_by_me(path, &metadata) {
         return Err(format!("{} is not owned by this user", path.display()));
     }
     os::set_owner_only(path)
         .map_err(|error| format!("{}: cannot make it owner-only: {error}", path.display()))?;
     let metadata =
         std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if os::others_may_write(&metadata) {
+    if os::others_may_write(path, &metadata) {
         return Err(format!("{} is writable by other users", path.display()));
     }
     Ok(())
