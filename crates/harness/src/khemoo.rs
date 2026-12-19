@@ -27,7 +27,9 @@ default account never signs in in its place. Nothing here copies, reads or print
 
 remove moves an account's folder to the Trash (macOS's ~/.Trash, else $XDG_DATA_HOME/Trash), from
 where moving it back restores the account; nothing is deleted. It asks for the account to be typed
-unless --yes is given, and refuses while a live tick of this host's harness runs on the account.
+unless --yes is given, and refuses while a live tick of this host's harness runs on the account: on
+a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
+go unseen. It prints the state directories it looked in.
 
 With no subcommand, lists every account, agent@name: whether it is signed in and how, when the
 sign-in ends where the CLI says, and its usage reading. A sign-in checked more than five minutes
@@ -336,19 +338,27 @@ sign out inside agy"
     };
     let account = Account::resolve(env, &agent, &name)?;
     let key = account.key();
-    let live = live_ticks(env, &key)?;
-    if !live.is_empty() {
+    let idle = || -> Result<(), String> {
+        let live = live_ticks(env, &key)?;
+        if live.is_empty() {
+            return Ok(());
+        }
         let pids: Vec<String> = live.iter().map(u32::to_string).collect();
-        return Err(format!(
+        Err(format!(
             "{key} runs {} live tick(s), pid {}: remove it once they end",
             live.len(),
             pids.join(" ")
-        ));
-    }
+        ))
+    };
+    idle()?;
     let trash = crate::trash::Trash::of_host(env)?;
-    if !yes && !confirmed(&account)? {
-        eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
-        return Ok(false);
+    if !yes {
+        if !confirmed(&account)? {
+            eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
+            return Ok(false);
+        }
+        // A tick may have started while the prompt waited.
+        idle()?;
     }
     let to = trash.take(&account.dir, now_s())?;
     println!(
@@ -360,14 +370,19 @@ sign out inside agy"
 }
 
 /// The pids of the live ticks on the account `key` that this host's harness records: in its state
-/// directory and, with `HARNESS_PROJECTS_DIR`, every project's.
+/// directory and, with `HARNESS_PROJECTS_DIR`, every project's. Which directories were looked in is
+/// printed: `HARNESS_PROJECTS_DIR` comes from the environment only, and a shell without it sees
+/// none of the projects' ticks.
 fn live_ticks(env: Lookup, key: &str) -> Result<Vec<u32>, String> {
     let Some(state) = usage::state_dir(env) else {
         eprintln!("khemoo accounts: no harness state directory, so no live tick was looked for");
         return Ok(Vec::new());
     };
+    let states = crate::host::states(env, &state)?;
+    let shown: Vec<String> = states.iter().map(|s| s.display().to_string()).collect();
+    println!("live ticks looked for in {}", shown.join(", "));
     let mut pids = Vec::new();
-    for state in crate::host::states(env, &state)? {
+    for state in states {
         let ticks = crate::ticks::scan(&state.to_string_lossy()).map_err(|error| {
             format!("cannot read the live ticks of {}: {error}", state.display())
         })?;
