@@ -474,15 +474,14 @@ pub fn first_time(_lock: &Lock, state: &Path, key: &str, what: &str, holds: bool
     !mark.exists() && files::write_private(&mark, "").is_ok()
 }
 
-/// Dates the kept check of the account `key` long past, so the next [`refresh`] asks its CLI again
-/// and still logs a change against what the launcher last logged: an owner who has just signed in
-/// should not be shown the old answer for five minutes.
-pub fn expire(_lock: &Lock, state: &Path, key: &str) {
-    if let Some(mut kept) = kept(state, key) {
-        kept.sign_in.checked_at = 0;
-        if let Ok(text) = serde_json::to_string(&kept) {
-            let _ = files::write_replacing(&status_dir(state).join(format!("{key}.json")), &text);
-        }
+/// Keeps `sign_in` as the account `key`'s last check, with what the launcher last logged, so the
+/// launcher still logs the change: an owner who has just signed in should not be shown the old
+/// answer for five minutes. Unlike [`refresh`], an unreadable answer replaces a signed-out one,
+/// since a sign-in has just succeeded.
+pub fn record(_lock: &Lock, state: &Path, key: &str, sign_in: SignIn) {
+    let logged = kept(state, key).and_then(|kept| kept.logged);
+    if let Ok(text) = serde_json::to_string(&Kept { sign_in, logged }) {
+        let _ = files::write_replacing(&status_dir(state).join(format!("{key}.json")), &text);
     }
 }
 

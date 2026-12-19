@@ -720,7 +720,8 @@ checkout's `instance/`), else the environment's, and takes `$HOME/.khemoo/agents
 | `khemoo accounts remove <agent>@<name>` | moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies; a name taken there becomes `<name> 2` and on. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account. A folder on another volume than the Trash is left where it is |
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, so the
-list and the launcher see it at once. `khemoo` reads nothing in the folder and stores no credential:
+list and the launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher may
+hold, and keeps nothing past that. `khemoo` reads nothing in the folder and stores no credential:
 what the agent's CLI writes there is its own.
 
 **Entries.** `agent@account:model` names an account in `TICK_MODELS`, `LANE_MODEL`,

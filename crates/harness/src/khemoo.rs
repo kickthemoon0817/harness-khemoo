@@ -307,27 +307,24 @@ fn sign_in(env: Lookup, account: &Account) -> Result<bool, String> {
 }
 
 /// The account's sign-in asked of its CLI now, and kept where the harness keeps its checks, so
-/// neither the list nor the launcher goes on showing the answer from before the sign-in.
+/// neither the list nor the launcher goes on showing the answer from before the sign-in. A launcher
+/// holds the accounts' lock only while it checks, so it is waited for briefly.
 fn check_now(env: Lookup, account: &Account) -> SignIn {
-    let now = now_s();
-    if let Some(state) = usage::state_dir(env)
-        && let Some(lock) = accounts::lock(&state)
-    {
-        accounts::expire(&lock, &state, &account.key());
-        accounts::refresh(
-            &lock,
-            env,
-            &state,
-            std::slice::from_ref(account),
-            now,
-            false,
-        );
-        if let Some(found) = accounts::cached(&state, &account.key()) {
-            return found;
+    let found = accounts::probe(env, account, now_s());
+    if let Some(state) = usage::state_dir(env) {
+        for _ in 0..LOCK_TRIES {
+            if let Some(lock) = accounts::lock(&state) {
+                accounts::record(&lock, &state, &account.key(), found.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    accounts::probe(env, account, now)
+    found
 }
+
+/// How many times, 100 ms apart, the accounts' lock is tried after a sign-in.
+const LOCK_TRIES: u32 = 30;
 
 fn remove(env: Lookup, text: &str, yes: bool) -> Result<bool, String> {
     let Target::Folder { agent, name } = target(text)? else {
@@ -628,6 +625,38 @@ esac
         std::fs::remove_file(root.join("refuse")).unwrap();
         assert_eq!(login(&env, "claude@home"), Ok(true));
         assert!(agents.join("claude/claude-home/signed-in").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_whose_check_cannot_be_read_is_not_kept_signed_out() {
+        let root = scratch("unread");
+        let agents = root.join("agents");
+        let state = root.join("state");
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        std::fs::create_dir_all(state.join("accounts")).unwrap();
+        std::fs::write(
+            state.join("accounts/claude@work.json"),
+            r#"{"state": "signed_out", "method": null, "expires_at": null, "checked_at": 1, "logged": "signed_out"}"#,
+        )
+        .unwrap();
+        let claude = root.join("claude");
+        accounts::tests::write_executable(&claude, "#!/bin/sh\necho 'not json'\n");
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        assert_eq!(login(&env, "claude@work"), Ok(true));
+        assert_eq!(
+            accounts::cached(&state, "claude@work").unwrap().state,
+            SignState::Unknown
+        );
+        let kept = std::fs::read_to_string(state.join("accounts/claude@work.json")).unwrap();
+        assert!(
+            kept.contains(r#""logged":"signed_out""#),
+            "the launcher still logs the change: {kept}"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
