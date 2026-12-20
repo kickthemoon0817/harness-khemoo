@@ -109,6 +109,9 @@ echo "[$(claim_comment stranger false)]" > "$FX/comments.7"
 out=$(count); check "a stranger's claim comment holds nothing" '[ "$out" = 2 ]' "$out"
 echo "[$(claim_comment stranger false),$(claim_comment harness-bot true)]" > "$FX/comments.7"
 out=$(count); check "the tick account's claim comment holds its issue" '[ "$out" = 1 ]' "$out"
+echo "[$(claim_comment harness-bot true | jq -c 'del(.viewerDidAuthor)')]" > "$FX/comments.7"
+out=$(count 2>/dev/null); rc=$?
+check "comments that do not say who wrote them fail the count" '[ -z "$out" ] && [ "$rc" -ne 0 ]' "rc=$rc out=$out"
 
 reset; touch "$FX/fail"
 out=$(count 2>/dev/null); rc=$?

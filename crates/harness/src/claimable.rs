@@ -75,8 +75,8 @@ struct Comment {
     /// GitHub gives none for a deleted account.
     #[serde(default)]
     author: Option<Author>,
-    /// Whether the token's own account wrote it.
-    #[serde(default)]
+    /// Whether the token's own account wrote it. Required: a gh that leaves it out would make every
+    /// claim look like a stranger's, so the count fails instead.
     viewer_did_author: bool,
 }
 
@@ -582,6 +582,12 @@ mod tests {
         assert!(!signalled(Err(Errno::PERM), false));
         assert!(signalled(Err(Errno::PERM), true));
         assert!(!signalled(Err(Errno::SRCH), true));
+    }
+
+    #[test]
+    fn a_comment_that_does_not_say_who_wrote_it_does_not_read() {
+        let text = r#"[{"author":{"login":"harness-bot"},"body":"x"}]"#;
+        assert!(serde_json::from_str::<Vec<Comment>>(text).is_err());
     }
 
     #[test]

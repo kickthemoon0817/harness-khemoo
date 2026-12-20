@@ -884,8 +884,8 @@ static CLAIMING: LazyLock<Regex> = LazyLock::new(|| {
 struct Comment {
     url: String,
     body: Option<String>,
-    /// Whether the token's own account wrote it.
-    #[serde(default)]
+    /// Whether the token's own account wrote it. Required: without it no comment is known to be
+    /// the tick's.
     viewer_did_author: bool,
 }
 
@@ -894,9 +894,13 @@ struct Comment {
 /// and a token with admin rights may edit any comment, so a stranger's copy of the line is never
 /// the one picked.
 fn own_claim(lines: &str, pid: &str) -> Option<(u64, String)> {
-    lines
+    let comments: Vec<Comment> = lines
         .lines()
-        .filter_map(|l| serde_json::from_str::<Comment>(l).ok())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    comments
+        .into_iter()
         .filter(|c| c.viewer_did_author)
         .filter_map(|c| {
             let id = c.url.rsplit_once("#issuecomment-")?.1.parse().ok()?;
@@ -1009,6 +1013,13 @@ mod tests {
         .join("\n");
         assert_eq!(own_claim(&lines, "4242").map(|(id, _)| id), Some(555));
         assert_eq!(own_claim(&comment_line(666, false, "4242"), "4242"), None);
+    }
+
+    #[test]
+    fn a_gh_that_does_not_say_who_wrote_a_comment_picks_none() {
+        let line = comment_line(555, true, "4242").replace(",\"viewerDidAuthor\":true", "");
+        assert!(!line.contains("viewerDidAuthor"), "{line}");
+        assert_eq!(own_claim(&line, "4242"), None);
     }
 
     #[test]
