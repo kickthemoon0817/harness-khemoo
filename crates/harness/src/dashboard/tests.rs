@@ -3806,6 +3806,27 @@ fn the_collector_fetches_each_accounts_and_agys_reading_and_a_page_only_reads_th
 }
 
 #[test]
+fn a_host_without_agy_lists_no_agy_account() {
+    let harness = FixtureHarness::new();
+    let root = harness.home.join("agent-accounts");
+    std::fs::create_dir_all(root.join("codex/codex-work")).ok();
+    let mut config = harness.config();
+    config.usage_settings = vec![
+        ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
+        ("AGENT_BIN_agy".to_owned(), "agy".to_owned()),
+        ("PATH".to_owned(), "/nonexistent".to_owned()),
+    ];
+    let snapshot = harness.collector_with(config, pinned()).snapshot();
+    let agents: Vec<&str> = snapshot["accounts"]["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|account| account["agent"].as_str())
+        .collect();
+    assert_eq!(agents, ["codex"]);
+}
+
+#[test]
 fn a_sign_in_check_that_cannot_take_the_lock_shows_why_in_the_sources() {
     let harness = FixtureHarness::new();
     let root = harness.home.join("agent-accounts");

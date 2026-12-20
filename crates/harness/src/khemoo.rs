@@ -1581,9 +1581,10 @@ esac
             ] {
                 assert!(account.get(field).is_some(), "{field} in {account}");
             }
-            // Neither has a reading here: no fetch of either can run.
-            assert_eq!(account["state"], "no-reading");
         }
+        // The codex account's fetch cannot run; agy is not installed, so it has no windows to read.
+        let states: Vec<&str> = listed.iter().filter_map(|a| a["state"].as_str()).collect();
+        assert_eq!(states, ["no-reading", "unknown"]);
         assert_eq!(
             listed[1]["sign_in"]["reason"],
             "agy keeps it in the OS keychain"
@@ -1591,8 +1592,9 @@ esac
         let (agy, status) = &rated[1];
         let text = line(agy, status, 1_000);
         assert!(
-            text.starts_with("agy@default: no-reading (the usage fetch failed: ")
-                && text.contains("; sign-in unknown (agy keeps it in the OS keychain); cap "),
+            text.starts_with(
+                "agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap "
+            ),
             "{text}"
         );
         std::fs::remove_dir_all(&root).unwrap();

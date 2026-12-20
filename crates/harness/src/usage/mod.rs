@@ -116,6 +116,8 @@ pub fn run(args: &Args) -> ExitCode {
                     || key == "AGENT_ACCOUNTS_DIR"
                     || key == "HARNESS_STATE"
                     || key == "HARNESS_TICK"
+                    // Where agy is found, as the launcher finds it.
+                    || key == "PATH"
             }) {
                 Ok(config) => config,
                 Err(message) => {
@@ -453,8 +455,9 @@ impl AgentSource {
                 },
                 _ => Source::CodexSessions(need_codex_home()?.join("sessions")),
             },
+            // A host without agy has no quota of agy's to read, and runs no agy tick.
             (None, "agy") => match (&fetch, &defaults.reading) {
-                (None, Some(reading)) => Source::AgyUsage(reading.clone()),
+                (None, Some(reading)) if agy_installed(env) => Source::AgyUsage(reading.clone()),
                 _ => Source::None,
             },
             (None, _) => Source::Unset,
@@ -609,6 +612,26 @@ fn built_in(
     }
     *fetch = Some(built_in);
     Ok(())
+}
+
+/// Whether agy's CLI resolves here: `AGENT_BIN_agy` as a path, or its name on `PATH`.
+pub fn agy_installed(env: Lookup) -> bool {
+    let bin = crate::accounts::bin(env, "agy");
+    if Path::new(&bin).components().count() > 1 {
+        return executable(Path::new(&bin));
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
+    env("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            names
+                .iter()
+                .any(|ext| executable(&dir.join(format!("{bin}{ext}"))))
+        })
+    })
 }
 
 /// The agent's CLI a built-in fetch runs: `AGENT_BIN_<agent>`, else its name on PATH. A unit test
@@ -2237,7 +2260,26 @@ mod tests {
 
     #[test]
     fn agy_reads_its_built_in_fetch_where_a_state_directory_keeps_it() {
-        let stated = env_of(&[("HOME", "/home/dev-a"), ("HARNESS_STATE", "/st")]);
+        let dir = std::env::temp_dir().join(format!("usage-agy-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let path = dir.display().to_string();
+        let without = env_of(&[("HARNESS_STATE", "/st"), ("PATH", "/nonexistent")]);
+        assert_eq!(
+            AgentSource::from_env(&without, "agy").unwrap().source,
+            Source::None,
+            "no agy here: nothing to read, no tick to gate"
+        );
+        let stated = env_of(&[
+            ("HOME", "/home/dev-a"),
+            ("HARNESS_STATE", "/st"),
+            ("PATH", path.as_str()),
+        ]);
+        assert!(agy_installed(&stated));
         let agy = AgentSource::from_env(&stated, "agy").unwrap();
         assert_eq!(agy.source.describe(), "agy-usage");
         assert_eq!(
@@ -2247,7 +2289,11 @@ mod tests {
                 Some(Fetch::Agy)
             )
         );
-        let own = env_of(&[("HARNESS_STATE", "/st"), ("USAGE_FETCH_agy", "/g.sh")]);
+        let own = env_of(&[
+            ("HARNESS_STATE", "/st"),
+            ("PATH", path.as_str()),
+            ("USAGE_FETCH_agy", "/g.sh"),
+        ]);
         assert_eq!(
             AgentSource::from_env(&own, "agy").unwrap().source,
             Source::None,
@@ -2278,6 +2324,7 @@ mod tests {
                 .unwrap_err()
                 .contains("reads agy's usage, not codex's")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A fetch runs a stand-in CLI.

@@ -623,8 +623,12 @@ reads needs neither: that fetch tells a plan without a five-hour limit from the 
 ([Accounts](#accounts)).
 
 Claude, codex and agy have a reading by default. `codex-app` and `agy-usage` are defaults only where
-a state directory keeps their readings and the agent has no `USAGE_FETCH_<agent>` of its own: then
-codex reads `codex-sessions` and agy `none`, gated by its usage-limit cooldown alone, as
+a state directory keeps their readings and the agent has no `USAGE_FETCH_<agent>` of its own, and
+`agy-usage` only where agy's CLI resolves (`AGENT_BIN_agy` as a path, else `agy` on `PATH`): a host
+without agy runs no agy tick, so agy reads `none` there and the dashboard lists no `agy@default`.
+Where agy is installed, its reading fails closed: an `agy usage` that fails, as one too old to have
+the command, leaves agy no reading and a cap of 0. Without a state directory or with a fetch of its
+own, codex reads `codex-sessions` and agy `none`, gated by its usage-limit cooldown alone, as
 `USAGE_SOURCE_agy=none` keeps it. Either source beside a `USAGE_FETCH_<agent>` is refused, since only
 the built-in fetch writes it, and so is either on another agent. Every other agent, any fleet
 adapter included, must set `USAGE_SOURCE_<agent>`, to `none` when only the cooldown is to gate it:
@@ -1574,7 +1578,7 @@ never runs a `USAGE_FETCH` command or a built-in fetch: the seats' readings are 
 refresh. It cannot tell whether the
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
 `AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder, and agy's one sign-in
-(`agy@default`, or `agy@<name>` once a marker names it), worst first, in one table whose columns
+(`agy@<name>` once a marker names it, else `agy@default` where agy is installed), worst first, in one table whose columns
 are Account, State, Sign-in, Plan, Usage, Cap and Detail, with its state as
 `khemoo accounts` gives it (`ending` and `no-reading` warnings, `ended` and `signed-out` critical, with what made it
 limited or where it is busy), its sign-in as last checked (with why where it cannot be told, as agy's), `ends in N days`

@@ -81,14 +81,16 @@ rm -f "$H/fifo.json"
 rm -f "$H/sessions/2026/11/28/rollout-a.jsonl"
 check "no rollout: codex starts nothing" '[ "$(pool codex:gpt-5.5)" = "0 codex=0" ]' "$(pool codex:gpt-5.5)"
 check "an agent without a default source allows nothing" '[ "$(pool aider:model-x)" = "0 aider=0" ]' "$(pool aider:model-x)"
-check "agy's default source is agy usage: before its first fetch it allows nothing" '[ "$(pool agy:model-flash)" = "0 agy=0" ]' "$(pool agy:model-flash)"
+check "without agy, agy's source is none: it has the full width" '[ "$(AGENT_BIN_agy=$H/no-agy pool agy:model-flash)" = "8 agy=8" ]' "$(AGENT_BIN_agy=$H/no-agy pool agy:model-flash)"
 cat > "$H/agy" <<'EOF'
 #!/bin/sh
 [ "$*" = "usage --json" ] || exit 64
-echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9},{"id":"gemini-5h","window":"5h","remaining_fraction":0.35}]}]}}}'
+echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9},{"id":"gemini-5h","window":"5h","remaining_fraction":0.35}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}'
 EOF
 chmod +x "$H/agy"
-TICK_MODELS=agy:model-flash AGENT_BIN_agy="$H/agy" "$HARNESS_BIN" usage refresh
+export AGENT_BIN_agy="$H/agy"
+check "with agy, its source is agy usage: before its first fetch it allows nothing" '[ "$(pool agy:model-flash)" = "0 agy=0" ]' "$(pool agy:model-flash)"
+TICK_MODELS=agy:model-flash "$HARNESS_BIN" usage refresh
 check "usage refresh reads agy's quota, a window per group and length" '[ "$(pool agy:model-flash)" = "4 agy=4" ]' "$(pool agy:model-flash)"
 check "USAGE_SOURCE_agy=none gives agy the full width" '[ "$(USAGE_SOURCE_agy=none pool agy:model-flash)" = "8 agy=8" ]' "$(USAGE_SOURCE_agy=none pool agy:model-flash)"
 
@@ -139,7 +141,7 @@ check "usage-ok.sh in a tick of an agent without a source starts nothing" '[ "$r
 USAGE_SOURCE_agy=none ok agy
 check "usage-ok.sh in an agy tick, with no windows, goes on" '[ "$rc" -eq 0 ] && [[ "$out" == "agy: no windows "*": go on" ]]' "rc=$rc $out"
 ok agy
-check "usage-ok.sh in an agy tick reads agy's windows" '[ "$rc" -eq 0 ] && [[ "$out" == "agy: gemini_weekly=10% gemini_five_hour=65% "*": go on" ]]' "rc=$rc $out"
+check "usage-ok.sh in an agy tick reads agy's windows" '[ "$rc" -eq 0 ] && [[ "$out" == "agy: gemini_weekly=10% gemini_five_hour=65% other_weekly=0% other_five_hour=0% "*": go on" ]]' "rc=$rc $out"
 rollout 89 3600 0
 out=$(FLEET_ADAPTER=codex "$H/libexec/usage-ok.sh"); rc=$?
 check "usage-ok.sh under fleetd reads the adapter's agent" '[ "$rc" -eq 1 ] && [[ "$out" == "codex: "* ]]' "rc=$rc $out"
