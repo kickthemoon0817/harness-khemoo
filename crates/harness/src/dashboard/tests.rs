@@ -4063,10 +4063,7 @@ fn projects_show_each_ones_weight_ticks_pause_hold_counts_and_release() {
     let web = folder.join("web");
     let collector = bare_collector(&web, |config| {
         config.harness_state = Some(web.join("state"));
-        config.usage_settings = vec![(
-            "HARNESS_PROJECTS_DIR".to_owned(),
-            folder.display().to_string(),
-        )];
+        config.projects_dir = Some(folder.display().to_string());
     });
     let snapshot = collector.snapshot();
     let view = &snapshot["projects"];
@@ -4230,10 +4227,6 @@ fn the_own_project_in_its_projects_folder_is_listed_and_read_once() {
             .config;
         assert_eq!(real(&config.state_dir()), real(&state));
         config.crontab_command = vec![harness.home.join("bin/crontab").display().to_string()];
-        config.usage_settings.push((
-            "HARNESS_PROJECTS_DIR".to_owned(),
-            folder.display().to_string(),
-        ));
         let collector = harness.collector_with(config, pinned());
         collector.refresh_github_in_place();
         let snapshot = collector.snapshot();
@@ -4329,10 +4322,6 @@ fn of_two_projects_sharing_a_state_the_own_is_the_instance_directorys() {
     .expect("config reads")
     .config;
     config.crontab_command = vec![harness.home.join("bin/crontab").display().to_string()];
-    config.usage_settings.push((
-        "HARNESS_PROJECTS_DIR".to_owned(),
-        folder.display().to_string(),
-    ));
     let collector = harness.collector_with(config, pinned());
     collector.refresh_github_in_place();
     let snapshot = collector.snapshot();
@@ -4390,10 +4379,7 @@ fn a_projects_folder_reads_every_projects_github_in_turn_and_one_failing_keeps_t
     )
     .ok();
     let mut config = harness.config();
-    config.usage_settings = vec![(
-        "HARNESS_PROJECTS_DIR".to_owned(),
-        folder.display().to_string(),
-    )];
+    config.projects_dir = Some(folder.display().to_string());
     let collector = harness.collector_with(config, pinned());
     // Its own project every refresh, the others one a refresh in turn: api first, broken next.
     collector.refresh_github_in_place();

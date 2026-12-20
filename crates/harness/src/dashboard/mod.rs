@@ -388,6 +388,7 @@ impl App {
         let mut config = Config::new(harness_home, data_dir);
         config.harness_state = Some(harness_state);
         config.instance_dir = resolve(&instance);
+        config.projects_dir = lookup("HARNESS_PROJECTS_DIR");
         if let Some((_, seconds)) = usage_settings
             .iter()
             .find(|(key, _)| key == "MODEL_COOLDOWN_S")

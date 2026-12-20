@@ -152,6 +152,8 @@ pub struct Config {
     pub harness_state: Option<PathBuf>,
     /// The instance the dashboard serves: `HARNESS_INSTANCE_DIR`, else `<harness home>/instance`.
     pub instance_dir: PathBuf,
+    /// `HARNESS_PROJECTS_DIR` as the dashboard was started with it.
+    pub projects_dir: Option<String>,
     pub harness_bin: String,
     pub title: String,
     pub lane_model: String,
@@ -222,6 +224,7 @@ impl Config {
     pub fn new(harness_home: PathBuf, data_dir: PathBuf) -> Self {
         Self {
             instance_dir: harness_home.join("instance"),
+            projects_dir: None,
             harness_home,
             data_dir,
             repo: None,
@@ -1872,10 +1875,11 @@ impl Collector {
 
     /// A setting as the launcher hands it to `harness usage`: harness.env's, else the
     /// environment's; the model list is `state/tick-model` when that is set, the lane counts only
-    /// while `LANE_LABEL` turns it on, and the state directory and the claude cache are the
-    /// dashboard's own.
+    /// while `LANE_LABEL` turns it on, and the state directory, the claude cache and the projects
+    /// folder are the dashboard's own.
     pub fn usage_setting(&self, key: &str) -> Option<String> {
         match key {
+            "HARNESS_PROJECTS_DIR" => self.config.projects_dir.clone(),
             "HARNESS_STATE" => Some(self.config.state_dir().display().to_string()),
             "USAGE_CACHE" => Some(self.config.usage_cache.display().to_string()),
             "TICK_MODELS" => {
