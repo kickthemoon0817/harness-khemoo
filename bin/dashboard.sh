@@ -9,9 +9,10 @@
 # HARNESS_HOME names the harness it reads (default: this script's repo), DASHBOARD_PORT its port (8787,
 # or --port), DASHBOARD_DATA_DIR where its own history, cache, pid file, URL and log go (default:
 # <state>/dashboard, the state directory being HARNESS_STATE from the environment, else from harness.env,
-# else <home>/state). It writes nothing else, and nothing there is readable by other users. HARNESS_ENV
-# and HARNESS_INSTANCE_DIR reach the dashboard, which finds the config with them. HARNESS_BIN names the
-# harness binary (default: <home>/target/release/harness when it is executable, else harness on PATH).
+# else <instance>/state with HARNESS_PROJECTS_DIR set, else <home>/state). It writes nothing else, and
+# nothing there is readable by other users. HARNESS_ENV and HARNESS_INSTANCE_DIR reach the dashboard,
+# which finds the config with them. HARNESS_BIN names the harness binary (default:
+# <home>/target/release/harness when it is executable, else harness on PATH).
 set -u
 umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -73,6 +74,17 @@ open_page() {
 opening=""
 [ "${1:-}" = open ] && { opening=1; shift; }
 
+case "${1:-}" in
+  status | stop)
+    # Under a projects folder, a dashboard started before its data moved to its project's state
+    # keeps its pid file in the home's; without this, stop misses it and the next start finds
+    # its port taken. Only a live dashboard there is taken, as running_pid checks.
+    if [ -z "${DASHBOARD_DATA_DIR:-}" ] && [ -n "${HARNESS_PROJECTS_DIR:-}" ] && ! running_pid > /dev/null \
+      && [ "$DATA" = "$(cd "${HARNESS_INSTANCE_DIR:-$H/instance}" 2>/dev/null && pwd -P)/state/dashboard" ]; then
+      PIDFILE="$H/state/dashboard/dashboard.pid"
+      if running_pid > /dev/null; then URLFILE="$H/state/dashboard/dashboard.url"; else PIDFILE="$DATA/dashboard.pid"; fi
+    fi ;;
+esac
 case "${1:-}" in
   status)
     if p=$(running_pid); then echo "running pid $p $(running_url)"; exit 0; fi

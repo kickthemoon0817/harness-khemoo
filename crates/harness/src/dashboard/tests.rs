@@ -1092,6 +1092,31 @@ fn counts_taken_while_the_own_read_fails_are_unverified() {
 }
 
 #[test]
+fn the_queue_count_reads_the_claims_of_the_dashboards_state() {
+    let harness = FixtureHarness::new();
+    let state = harness.home.join("projects/web/state");
+    let seen = harness.home.join("count-state");
+    let count = harness.home.join("bin/count");
+    write_script(
+        &count,
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s' \"$HARNESS_STATE\" > '{}'\necho 2\n",
+            seen.display()
+        ),
+    );
+    let mut config = harness.config();
+    config.harness_state = Some(state.clone());
+    config.queue_depth_command = vec![count.display().to_string()];
+    harness
+        .collector_with(config, pinned())
+        .refresh_claimable_in_place();
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap_or_default(),
+        state.display().to_string()
+    );
+}
+
+#[test]
 fn claimable_has_no_count_until_github_is_read() {
     let harness = FixtureHarness::new();
     let collector = harness.collector();
@@ -4052,10 +4077,7 @@ fn projects_show_each_ones_weight_ticks_pause_hold_counts_and_release() {
     let web = folder.join("web");
     let collector = bare_collector(&web, |config| {
         config.harness_state = Some(web.join("state"));
-        config.usage_settings = vec![(
-            "HARNESS_PROJECTS_DIR".to_owned(),
-            folder.display().to_string(),
-        )];
+        config.projects_dir = Some(folder.display().to_string());
     });
     let snapshot = collector.snapshot();
     let view = &snapshot["projects"];
@@ -4139,6 +4161,210 @@ fn without_a_projects_folder_every_item_carries_the_repository_and_the_page_is_a
 }
 
 #[test]
+fn the_dashboard_refuses_the_projects_folder_as_its_instance() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    std::fs::create_dir_all(folder.join("web")).ok();
+    let home = harness.home.display().to_string();
+    let arguments = args(&["--harness-home", &home]);
+    let folder_text = folder.display().to_string();
+    let refused = App::new(
+        &arguments,
+        &environment(&[
+            ("HARNESS_PROJECTS_DIR", folder_text.clone()),
+            ("HARNESS_INSTANCE_DIR", format!("{folder_text}/")),
+        ]),
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(refused.contains("name one project's folder"), "{refused}");
+    assert!(
+        App::new(
+            &arguments,
+            &environment(&[
+                ("HARNESS_PROJECTS_DIR", folder_text.clone()),
+                (
+                    "HARNESS_INSTANCE_DIR",
+                    folder.join("web").display().to_string()
+                ),
+            ]),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn the_own_project_in_its_projects_folder_is_listed_and_read_once() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    for (name, repo) in [("web", "example/repo"), ("api", "example/api")] {
+        std::fs::create_dir_all(folder.join(name).join("state/locks")).ok();
+        std::fs::write(
+            folder.join(name).join("harness.env"),
+            format!("GH_REPO={repo}\n"),
+        )
+        .ok();
+    }
+    std::fs::write(folder.join("host.env"), "").ok();
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let home = harness.home.display().to_string();
+    let data = harness.home.join("data").display().to_string();
+    let usage = harness.home.join("usage-cache.json").display().to_string();
+    let arguments = args(&[
+        "--harness-home",
+        &home,
+        "--data-dir",
+        &data,
+        "--usage-cache",
+        &usage,
+        "--remote-interval",
+        "0",
+    ]);
+    let started = [
+        ("HARNESS_PROJECTS_DIR", folder.display().to_string()),
+        (
+            "HARNESS_INSTANCE_DIR",
+            folder.join("web").display().to_string(),
+        ),
+    ];
+    // As documented, its state is the project's; with the environment's HARNESS_STATE elsewhere,
+    // the instance directory still names its own project.
+    let mut elsewhere = started.to_vec();
+    elsewhere.push(("HARNESS_STATE", harness.state.display().to_string()));
+    for (variables, state) in [
+        (started.to_vec(), folder.join("web/state")),
+        (elsewhere, harness.state.clone()),
+    ] {
+        std::fs::write(&harness.calls_log, "").ok();
+        let mut config = App::new(&arguments, &environment(&variables))
+            .expect("config reads")
+            .config;
+        assert_eq!(real(&config.state_dir()), real(&state));
+        config.crontab_command = vec![harness.home.join("bin/crontab").display().to_string()];
+        let collector = harness.collector_with(config, pinned());
+        collector.refresh_github_in_place();
+        let snapshot = collector.snapshot();
+
+        let summary: Vec<(String, String, bool)> = snapshot["queue"]["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|project| {
+                (
+                    project["project"].as_str().unwrap_or_default().to_owned(),
+                    project["repo"].as_str().unwrap_or_default().to_owned(),
+                    project["own"] == true,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("api".to_owned(), "example/api".to_owned(), false),
+                ("web".to_owned(), "example/repo".to_owned(), true),
+            ]
+        );
+        let panel: Vec<(Value, Value)> = snapshot["projects"]["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|project| (project["name"].clone(), project["own"].clone()))
+            .collect();
+        assert_eq!(
+            panel,
+            [(json!("api"), json!(false)), (json!("web"), json!(true))]
+        );
+        for key in ["pulls", "landings"] {
+            let mut items: Vec<(i64, String)> = snapshot[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    (
+                        item["number"].as_i64().unwrap_or_default(),
+                        item["project"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            assert!(items.iter().any(|(_, project)| project == "web"), "{key}");
+            assert!(items.iter().any(|(_, project)| project == "api"), "{key}");
+            let listed = items.len();
+            items.sort();
+            items.dedup();
+            assert_eq!(items.len(), listed, "{key} lists an item twice");
+        }
+        let own_pull_reads = harness
+            .calls()
+            .iter()
+            .filter(|call| call.contains("pullRequests(") && call.contains("\"name=repo\""))
+            .count();
+        assert_eq!(own_pull_reads, 1);
+        let rendered = page(&snapshot);
+        assert!(rendered.contains(r#"<span class="sub">2 projects</span>"#));
+    }
+}
+
+#[test]
+fn of_two_projects_sharing_a_state_the_own_is_the_instance_directorys() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    // api sorts first, so a state match alone would take it for the own.
+    for (name, repo) in [("api", "example/api"), ("web", "example/repo")] {
+        std::fs::create_dir_all(folder.join(name)).ok();
+        std::fs::write(
+            folder.join(name).join("harness.env"),
+            format!(
+                "HARNESS_STATE={}\nGH_REPO={repo}\n",
+                harness.state.display()
+            ),
+        )
+        .ok();
+    }
+    std::fs::write(folder.join("host.env"), "").ok();
+    let home = harness.home.display().to_string();
+    let usage = harness.home.join("usage-cache.json").display().to_string();
+    let mut config = App::new(
+        &args(&["--harness-home", &home, "--usage-cache", &usage]),
+        &environment(&[
+            ("HARNESS_PROJECTS_DIR", folder.display().to_string()),
+            (
+                "HARNESS_INSTANCE_DIR",
+                folder.join("web").display().to_string(),
+            ),
+        ]),
+    )
+    .expect("config reads")
+    .config;
+    config.crontab_command = vec![harness.home.join("bin/crontab").display().to_string()];
+    let collector = harness.collector_with(config, pinned());
+    collector.refresh_github_in_place();
+    let snapshot = collector.snapshot();
+    let listed = |key: &str, name: &str| -> Vec<(Value, Value)> {
+        snapshot[key]["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|project| (project[name].clone(), project["own"].clone()))
+            .collect()
+    };
+    let expected = [(json!("api"), json!(false)), (json!("web"), json!(true))];
+    assert_eq!(listed("queue", "project"), expected);
+    assert_eq!(listed("projects", "name"), expected);
+    assert_eq!(snapshot["queue"]["projects"][0]["repo"], "example/api");
+    let pull_reads = |name: &str| {
+        harness
+            .calls()
+            .iter()
+            .filter(|call| call.contains("pullRequests(") && call.contains(name))
+            .count()
+    };
+    assert_eq!(
+        (pull_reads("\"name=repo\""), pull_reads("\"name=api\"")),
+        (1, 1)
+    );
+}
+
+#[test]
 fn a_projects_folder_reads_every_projects_github_in_turn_and_one_failing_keeps_the_rest() {
     let harness = FixtureHarness::new();
     let folder = harness.home.join("projects");
@@ -4167,10 +4393,7 @@ fn a_projects_folder_reads_every_projects_github_in_turn_and_one_failing_keeps_t
     )
     .ok();
     let mut config = harness.config();
-    config.usage_settings = vec![(
-        "HARNESS_PROJECTS_DIR".to_owned(),
-        folder.display().to_string(),
-    )];
+    config.projects_dir = Some(folder.display().to_string());
     let collector = harness.collector_with(config, pinned());
     // Its own project every refresh, the others one a refresh in turn: api first, broken next.
     collector.refresh_github_in_place();

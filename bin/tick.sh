@@ -41,6 +41,13 @@ if [ -n "${HARNESS_PROJECTS_DIR:-}" ]; then
     HARNESS_PROJECTS_DIR=$(cd "$HARNESS_PROJECTS_DIR" 2>/dev/null && pwd) \
         || { echo "tick.sh: HARNESS_PROJECTS_DIR names no directory" >&2; exit 1; }
     export HARNESS_PROJECTS_DIR
+    # Run as one project, the folder would take the host's state/ for its own and pass over the
+    # host's pause.
+    if [ -n "${HARNESS_INSTANCE_DIR:-}" ] \
+        && [ "$(cd "$HARNESS_INSTANCE_DIR" 2>/dev/null && pwd -P)" = "$(cd "$HARNESS_PROJECTS_DIR" && pwd -P)" ]; then
+        echo "tick.sh: HARNESS_INSTANCE_DIR names the projects folder $HARNESS_PROJECTS_DIR itself, whose state/ is the host's: name one project's folder, such as $HARNESS_PROJECTS_DIR/<project>" >&2
+        exit 1
+    fi
     TICK_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
     # These name one instance's files; under a projects folder each project's harness.env names its own.
     [ -z "${HARNESS_INSTANCE_DIR:-}" ] && unset HARNESS_ENV HARNESS_STATE GH_REPO TARGET_REPO WORKTREE_ROOT

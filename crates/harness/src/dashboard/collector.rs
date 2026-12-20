@@ -150,6 +150,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub repo: Option<String>,
     pub harness_state: Option<PathBuf>,
+    /// The instance the dashboard serves: `HARNESS_INSTANCE_DIR`, else `<harness home>/instance`.
+    pub instance_dir: PathBuf,
+    /// `HARNESS_PROJECTS_DIR` as the dashboard was started with it.
+    pub projects_dir: Option<String>,
     pub harness_bin: String,
     pub title: String,
     pub lane_model: String,
@@ -219,6 +223,8 @@ impl Config {
     /// A config with the dashboard's defaults and no optional source.
     pub fn new(harness_home: PathBuf, data_dir: PathBuf) -> Self {
         Self {
+            instance_dir: harness_home.join("instance"),
+            projects_dir: None,
             harness_home,
             data_dir,
             repo: None,
@@ -288,6 +294,22 @@ impl Config {
         self.harness_state
             .clone()
             .unwrap_or_else(|| self.harness_home.join("state"))
+    }
+
+    /// Which of a projects folder's projects is the dashboard's own instance: the one whose
+    /// directory is the instance's, else the first whose state is the dashboard's. The directory
+    /// comes first, as two projects may name one state.
+    pub fn own_project(&self, projects: &[crate::host::Project]) -> Option<usize> {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let (instance, state) = (real(&self.instance_dir), real(&self.state_dir()));
+        projects
+            .iter()
+            .position(|project| real(&project.dir) == instance)
+            .or_else(|| {
+                projects
+                    .iter()
+                    .position(|project| real(&project.state) == state)
+            })
     }
 
     /// True when the instance names a local or a remote build lock.
@@ -1290,7 +1312,8 @@ impl Collector {
 
     /// The projects whose GitHub the dashboard reads: its own instance, and with a projects
     /// folder every project of it, each with the repository and labels its harness.env names.
-    /// Its own is the project whose state is its own; it keeps the options it was started with.
+    /// Its own is listed once, as the folder's project that [`Config::own_project`] names, and
+    /// keeps the options it was started with.
     fn github_projects(&self) -> Vec<ProjectRead> {
         let state = self.config.state_dir();
         let mut own = Some(ProjectRead {
@@ -1306,12 +1329,12 @@ impl Collector {
         let Ok(Some(dir)) = crate::host::projects_dir(&lookup) else {
             return own.into_iter().collect();
         };
-        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let own_state = real(&state);
         let home = &self.config.harness_home;
         let mut reads = Vec::new();
-        for project in crate::host::projects(&dir, home, &lookup).projects {
-            if real(&project.state) == own_state
+        let projects = crate::host::projects(&dir, home, &lookup).projects;
+        let own_at = self.config.own_project(&projects);
+        for (at, project) in projects.into_iter().enumerate() {
+            if own_at == Some(at)
                 && let Some(mut read) = own.take()
             {
                 read.project = Some(project.name);
@@ -1436,9 +1459,12 @@ impl Collector {
         };
         let labels = &self.config.labels;
         let home = self.config.harness_home.display().to_string();
+        // `harness claimable` finds the claims under it, else under the home's state.
+        let state = self.config.state_dir().display().to_string();
         let environment = github.child_environment(&[
             ("GH_REPO", &github.repo),
             ("HARNESS_HOME", &home),
+            ("HARNESS_STATE", &state),
             ("ISSUE_LABEL", &labels.queue),
             ("WIP_LABEL", &labels.wip),
             ("SIGNOFF_LABEL", &labels.signoff),
@@ -1849,10 +1875,11 @@ impl Collector {
 
     /// A setting as the launcher hands it to `harness usage`: harness.env's, else the
     /// environment's; the model list is `state/tick-model` when that is set, the lane counts only
-    /// while `LANE_LABEL` turns it on, and the state directory and the claude cache are the
-    /// dashboard's own.
+    /// while `LANE_LABEL` turns it on, and the state directory, the claude cache and the projects
+    /// folder are the dashboard's own.
     pub fn usage_setting(&self, key: &str) -> Option<String> {
         match key {
+            "HARNESS_PROJECTS_DIR" => self.config.projects_dir.clone(),
             "HARNESS_STATE" => Some(self.config.state_dir().display().to_string()),
             "USAGE_CACHE" => Some(self.config.usage_cache.display().to_string()),
             "TICK_MODELS" => {

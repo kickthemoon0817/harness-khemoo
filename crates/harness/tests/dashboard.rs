@@ -77,6 +77,7 @@ fn dashboard() -> Command {
     for name in [
         "HARNESS_ENV",
         "HARNESS_INSTANCE_DIR",
+        "HARNESS_PROJECTS_DIR",
         "HARNESS_STATE",
         "HARNESS_HOME",
         "HARNESS_BIN",

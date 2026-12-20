@@ -308,7 +308,12 @@ harness.env:
 bin/dashboard.sh stop; bin/dashboard.sh
 ```
 
-It prints its URL, which carries an access token. Verify that it runs:
+Under a projects folder, a project's dashboard keeps its data in the project's state
+(`<project>/state/dashboard`, unless `HARNESS_STATE` names another). `stop` also finds one still
+running from the home's `state/dashboard`; its history stays behind there, and the restarted
+dashboard starts a new one.
+
+The start prints the dashboard's URL, which carries an access token. Verify that it runs:
 
 ```bash
 bin/dashboard.sh status >/dev/null; echo $?
