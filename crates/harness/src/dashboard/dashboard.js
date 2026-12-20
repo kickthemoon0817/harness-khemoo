@@ -231,7 +231,7 @@
 
     function setAlertsOpen(group, open) {
         group.classList.toggle("open", open);
-        group.setAttribute("aria-expanded", String(open));
+        group.querySelector(":scope > button").setAttribute("aria-expanded", String(open));
         if (open) pinnedAlerts.add(group.dataset.key);
         else pinnedAlerts.delete(group.dataset.key);
     }
@@ -248,11 +248,10 @@
             const group = document.createElement("span");
             group.className = "fold";
             group.dataset.key = alertKey(parent);
-            group.tabIndex = 0;
-            group.setAttribute("role", "button");
-            group.setAttribute("aria-label", pills.length + " warnings and errors");
-            const count = document.createElement("span");
+            const count = document.createElement("button");
+            count.type = "button";
             count.className = "pill " + worst;
+            count.setAttribute("aria-label", pills.length + " warnings and errors");
             count.append(document.createElement("i"), String(pills.length));
             const list = document.createElement("span");
             list.className = "fold-list";
@@ -268,13 +267,15 @@
         for (const open of document.querySelectorAll(".fold.open")) {
             if (open !== group) setAlertsOpen(open, false);
         }
-        if (group && !event.target.closest(".fold-list")) setAlertsOpen(group, !group.classList.contains("open"));
+        if (event.target.closest(".fold > button")) setAlertsOpen(group, !group.classList.contains("open"));
     });
+    // Escape closes every open list, and focus inside one goes back to its count.
     document.addEventListener("keydown", event => {
-        const group = event.target.closest?.(".fold");
-        if (!group || (event.key !== "Enter" && event.key !== " ")) return;
-        event.preventDefault();
-        setAlertsOpen(group, !group.classList.contains("open"));
+        if (event.key !== "Escape") return;
+        for (const open of document.querySelectorAll(".fold.open")) {
+            setAlertsOpen(open, false);
+            if (open.contains(document.activeElement)) open.querySelector(":scope > button").focus();
+        }
     });
 
     // Over several projects, a row of their names narrows the Queue view to one. The choice is kept

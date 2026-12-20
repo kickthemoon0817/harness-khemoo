@@ -206,20 +206,21 @@ tr.dim td{color:var(--ink2)}
 .pill.serious i{background:var(--serious);border-radius:1px;transform:rotate(45deg) scale(.85)}
 .pill.critical i{background:var(--critical);border-radius:1px}
 .pill.idle i{background:transparent;border:1.5px solid var(--idle)}
-/* Past two warnings and errors in one place, the page script folds them into their count; the list
-   shows on hover, or stays open from a click or tap until one lands elsewhere. */
-.fold{position:relative;display:inline-flex;cursor:pointer;border-radius:6px}
-.fold>.pill{font-weight:600;font-variant-numeric:tabular-nums}
+/* Past two warnings and errors in one place, the page script folds them into their count, a button; the
+   list shows on hover, or stays open from a click, tap or key until one lands elsewhere or Escape. */
+.fold{position:relative;display:inline-flex}
+.fold>button{appearance:none;margin:0;padding:0;border:0;border-radius:6px;background:none;color:var(--ink);
+font:600 13px/1.3 var(--sans);font-variant-numeric:tabular-nums;cursor:pointer}
 /* A ring of page colour past the border keeps what lies under a hover box off its line, so the box
    reads as in front. */
 .fold-list{display:none;position:absolute;z-index:5;top:calc(100% + 6px);left:0;flex-direction:column;gap:6px;
 width:max-content;max-width:min(360px,80vw);padding:8px 10px;border-radius:10px;background:var(--under,var(--bg));
 border:1px solid var(--hair);box-shadow:0 0 0 8px var(--under,var(--bg));cursor:auto}
-.fold.open .fold-list,.fold:focus-visible .fold-list{display:flex}
+.fold.open .fold-list{display:flex}
 @media (hover:hover){.fold:hover .fold-list{display:flex}}
 .pills .fold-list{left:auto;right:0}
 /* A clipped row paints in a layer of its own, which a later row covers; one with a list open rises. */
-:is(.figures,.panel):has(.fold:hover,.fold.open,.fold:focus-visible){position:relative;z-index:2}
+:is(.figures,.panel):has(.fold:hover,.fold.open){position:relative;z-index:2}
 .chip{display:inline-block;max-width:100%;font-size:12px;line-height:1.4;color:var(--ink2);margin-right:8px}
 .chip.strong{color:var(--ink);font-weight:500}
 .card-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-bottom:4px}
