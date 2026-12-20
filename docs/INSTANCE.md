@@ -822,9 +822,11 @@ marker written. They count toward no seat.
 
 *The owner's commands.* `add`, `login`, `remove` (with `--yes` too) and `open` are the owner's, at
 a terminal: each is refused without a terminal on stdin (`open`: stdin and stdout) and in a Claude
-Code session, whose shells carry `CLAUDECODE`, so an agent session cannot sign accounts in or out,
-move their folders or start an agent interactively on the owner's behalf, whatever a skill's text
-says. `khemoo accounts use` takes the same check. In Claude Code's permission rules, allow only
+Code session, whose shells carry `CLAUDECODE`, so an agent session does not sign accounts in or
+out, move their folders or start an agent interactively on the owner's behalf by mistake, whatever a
+skill's text says. These checks guard against mistakes, as the tick's does; they are no boundary: a
+session that unsets `CLAUDECODE` and runs khemoo under a terminal it makes, as `script -qec` does,
+passes them. In Claude Code's permission rules, allow only
 `Bash(khemoo accounts run *)` and `Bash(khemoo status *)`, never `Bash(khemoo accounts *)`, which
 would let a session run all of them without asking. The first does not pre-approve a run that
 reaches past the project: `--allow-any-cwd` and `--pass-env` are the owner's at a terminal, and so

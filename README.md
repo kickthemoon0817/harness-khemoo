@@ -117,7 +117,7 @@ it stops the agent with all it started at its timeout or when
 interrupted; and it refuses an honest tick (`HARNESS_TICK` set), since ticks run only on the
 accounts the harness counts, though a tick running as the same user could still run an agent CLI
 itself. `add`, `login`, `remove` and `open` are the owner's: they are refused without a
-terminal and inside a Claude Code session. Allow a session only `Bash(khemoo accounts run *)` and
+terminal and inside a Claude Code session, a guard against mistakes rather than a boundary. Allow a session only `Bash(khemoo accounts run *)` and
 `Bash(khemoo status *)`: a session's `run` gets neither `--allow-any-cwd` nor `--pass-env`, and runs
 in no home or private folder ([Accounts](docs/INSTANCE.md#accounts)).
 

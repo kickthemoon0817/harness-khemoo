@@ -641,8 +641,8 @@ fn target(text: &str) -> Result<Target, String> {
 /// Refuses `what`, one of the owner's own commands, unless the owner runs it at a terminal: never
 /// in a Claude Code session, whose shells carry `CLAUDECODE`, and only with a terminal on stdin,
 /// and on stdout too with `stdout`. An agent session must not run these on the owner's behalf:
-/// they sign accounts in and out, move their folders, and start an agent interactively.
-/// `khemoo accounts use` takes the same check.
+/// they sign accounts in and out, move their folders, and start an agent interactively. It guards
+/// against a mistake, not a determined caller, which can make a terminal of its own.
 fn owners_terminal(what: &str, stdout: bool) -> Result<(), String> {
     use std::io::IsTerminal;
     let terminal = test_terminal()
