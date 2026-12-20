@@ -1751,19 +1751,29 @@ all, so the launcher, which refreshes only the seats of its lists, is not needed
 the page shows a sign-out, an end or any account's usage without waiting for a tick. Its age, and
 why a check or a fetch could not be made, show as the `accounts` source.
 
-The page opens on an overview: the headline figures (ticks live, claimable, the pool, the account
-whose sign-in ends soonest, each seat's usage, and under the seats a row per agent of every account
-and agy's sign-in the seats leave out, each with its fullest window and when its sign-in ends) and
-an Attention list of what needs the operator now, worst first: a slot whose newest tick
-exited non-zero within the history window, the harness's pause, a `hooks/hold` hold (the launcher
-keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, an account signed out, whose
-sign-in has ended or ends within 7 days, each with the command that signs it in again
-(`khemoo accounts login <agent>@<name>`), a seat signed out, a fleet device that cannot be asked (one line when this host's own
-network is down), a machine down, an issue the release holds for a reason other than waiting on a
-dependency or the cap, and an issue parked for an operator. A sidebar (a segmented control on a
-narrow screen) switches between the detail views: Ticks, Queue, Projects, Seats, Devices, Leases,
-Jobs, Records, Accounts, Supervisor, Flow and Logs; a view whose sources are off is not listed.
-Without scripts the page shows every view, stacked, and the links scroll to them.
+Over every view a masthead names the page (`DASHBOARD_TITLE`) and links its repository, shows a
+state pill (`Paused` while the harness or the host is paused, `Held` while a `hooks/hold` hold
+lasts, else `Running`), when the snapshot was taken, and a time-zone picker, showing the zone's
+short name, for every time on the page. The page opens on an overview. When the Attention list holds
+anything it comes first, under the masthead: what needs the operator now, worst first: a slot whose
+newest tick exited non-zero within the history window, with the name of its log, the harness's
+pause, a `hooks/hold` hold (the launcher keeps its reason in `$HARNESS_STATE/held` while it lasts),
+a host or project pause, each pause with how to resume it (`rm state/paused`, adding or uncommenting
+the `bin/tick.sh` line in `crontab -e`, removing `HOST_PAUSED=1` from `host.env`, removing the
+project's `state/paused`), an account signed out, whose sign-in has ended or ends within 7 days,
+each with the command that signs it in again (`khemoo accounts login <agent>@<name>`), a seat signed
+out, a fleet device that cannot be asked (one line when this host's own network is down), a machine
+down, an issue the release holds for a reason other than waiting on a dependency or the cap, and an
+issue parked for an operator. With nothing to list it reads `Nothing needs you now`, after the
+figures. The headline figures are ticks live, with the issue and model of each live tick, each
+linked to the Ticks view; claimable, with no count until GitHub has been read; the pool; the account
+whose sign-in ends soonest; each seat's usage; and under the seats a row per agent of every account
+and agy's sign-in the seats leave out, each with its fullest window and when its sign-in ends. A
+sidebar (a strip of views on a narrow screen) switches between the detail views: Ticks, Queue,
+Projects, Seats, Devices, Leases, Jobs, Records, Accounts, Supervisor, Flow and Logs; a view whose
+sources are off is not listed. The sidebar shows from 900 px wide, and its pin folds it away until
+the pointer or keyboard focus reaches it. Without scripts the page shows every view, stacked, and
+the links scroll to them.
 
 The Seats panel lists each agent and account seat: its live ticks against its cap, the host's
 `SEAT_SHARE_<seat>` and `SEAT_CAP_<seat>` of it, its usage windows, its sign-in and its reading.
@@ -1781,8 +1791,9 @@ are kept; only its own project's failure fails the GitHub source. Every issue of
 `queue.groups`, every landing, PR and flow card carries its `project` (null without a projects
 folder) and `repo`; `queue.groups`, `queue.counts`, `queue.claimable_count`, `landings` and
 `pulls` hold every project's, and `queue.projects` lists each project's repository, labels,
-counts, read time and error. The flow board, `harness.waiting_count` and the ticks stay the own
-project's. On the page each such row and card carries `data-project`, and with more than one
+counts, read time and error. The flow board, `harness.waiting_count` (null until GitHub has
+been read) and the ticks stay the own project's. On the page each such row and card carries
+`data-project`, and with more than one
 project its number shows after the project's name. The Jobs panel lists this host's job
 files (`$HARNESS_STATE/jobs`), never their cancel tokens, queued, running and recent, each with
 its exit, wait and run once fleet reports them. A snapshot key appears only with its source:

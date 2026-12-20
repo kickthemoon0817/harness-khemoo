@@ -1,16 +1,17 @@
-/* The state colours are one ladder: yellow, orange and red step down in lightness as the state worsens, so
-   each neighbour stays apart for colour-blind readers too. Each state also keeps its own shape. */
+/* Each state colour holds at least 3:1 against the page, the panels and the meter track in its theme, so a
+   pill's shape and a meter's fill read on either. Each state also keeps its own shape, which tells the
+   warm ones apart for colour-blind readers. */
 :root{color-scheme:light;
 --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display",system-ui,"Segoe UI",Roboto,sans-serif;
 --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
 --bg:#ffffff;--surface:#f5f5f7;--raised:#ffffff;--ink:#1d1d1f;--ink2:#636366;--hair:#d2d2d7;
 --fill:rgba(29,29,31,.06);--track:#e3e3e8;--accent:#0071e3;--accent-fill:rgba(0,113,227,.12);--link:#0066cc;
---good:#7bb662;--warning:#ffd301;--serious:#f06f00;--critical:#e03c32;--idle:#86868b;
+--good:#248a3d;--warning:#b25000;--serious:#c93400;--critical:#d70015;--idle:#86868b;
 --gut:48px;--ease:cubic-bezier(.2,.8,.2,1)}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;
 --bg:#000000;--surface:#1c1c1e;--raised:#2c2c2e;--ink:#f5f5f7;--ink2:#a1a1a6;--hair:#38383a;
 --fill:rgba(245,245,247,.08);--track:#3a3a3c;--accent:#2997ff;--accent-fill:rgba(41,151,255,.2);--link:#2997ff;
---good:#7bb662;--warning:#ffd301;--serious:#ff9423;--critical:#e03c32;--idle:#8e8e93}}
+--good:#7bb662;--warning:#ffd301;--serious:#ff9423;--critical:#ff6961;--idle:#8e8e93}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased;
@@ -22,6 +23,12 @@ a:hover{text-decoration-color:currentColor}
 summary{cursor:pointer}
 .sub,.note{color:var(--ink2)}.num{font-variant-numeric:tabular-nums}
 .mono{font-family:var(--mono);font-size:.93em}
+.nowrap{white-space:nowrap}
+/* Read by a screen reader, not shown: the column names of a table whose rows read plainly without them. */
+.vh{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+/* Each name is placed within its cell, so a table that scrolls sideways clips it rather than the page
+   widening to hold it. */
+thead.unseen th{position:relative;padding:0;border:0}
 .lines{display:inline-grid;gap:2px}
 .filter{display:flex;flex-wrap:wrap;gap:4px 20px;font-size:14px}
 .filter[hidden]{display:none}
@@ -41,33 +48,29 @@ color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 .side a{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px;padding:0 12px;
 border-radius:8px;color:var(--ink2);font-size:14px;text-decoration:none;transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .side a:hover{background:var(--fill);color:var(--ink)}
-.side a[aria-current]{background:var(--fill);color:var(--ink);font-weight:600}
+/* The view on show takes the page's one accent. */
+.side a[aria-current]{background:var(--accent-fill);color:var(--link);font-weight:600}
+.side a[aria-current] .count{color:inherit}
 .side .count{color:var(--ink2);font-size:13px;font-variant-numeric:tabular-nums}
 main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
 .pin{display:none}
-/* With a pointer that can hover, the content takes the whole width and the full-height sidebar waits off
-   screen, a clear 12px of it left at the window's edge; reaching that slides it in, and the content
-   slides aside on the same curve, so their edges keep one gap as they move. The content moves whole
-   rather than narrowing, so nothing re-wraps and every block keeps its height on the page; its right
-   side passes the window's edge until the panel closes, clipped so no scrollbar shows. The curve slows
-   into place without passing it. The panel must stretch: WebKit applies the grid item's
-   align-self:start to a fixed box too, shrinking it to its content's height and leaving most of the
-   edge dead. Pinned, the panel stays open and the content is laid out beside it, re-wrapping once when
-   pinned rather than on every reveal. Keyboard focus inside also holds it open, but not the focus a
+/* The sidebar stands beside the content. With a pointer that can hover, its pin collapses it: the content
+   then takes the whole width and the full-height sidebar waits off screen, a clear 12px of it left at the
+   window's edge; reaching that slides it in, and the content slides aside on the same curve, so their
+   edges keep one gap as they move. The content moves whole rather than narrowing, so nothing re-wraps
+   and every block keeps its height on the page; its right side passes the window's edge until the panel
+   closes, clipped so no scrollbar shows. The curve slows into place without passing it. The panel must
+   stretch: WebKit applies the grid item's align-self:start to a fixed box too, shrinking it to its
+   content's height and leaving most of the edge dead. It is the same fixed box open or collapsed, so
+   collapsing moves no link. Keyboard focus inside also holds a collapsed one open, but not the focus a
    mouse click leaves on a link or the pin, or it would stay open after the pointer goes. Touch screens
    keep the sidebar in place. */
 @media (min-width:900px) and (hover:hover) and (pointer:fine){
 .shell{grid-template-columns:minmax(0,1fr);max-width:none;overflow-x:clip}
-main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
+main{padding-left:calc(232px + 32px)}
 .side{position:fixed;z-index:4;top:0;bottom:0;left:0;width:232px;max-height:none;overflow:visible;
-align-self:stretch;padding:56px 12px 24px;background-color:transparent;box-shadow:none;
-transform:translateX(-220px);
-transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,background-color 0s linear 440ms,box-shadow 0s linear 440ms}
+align-self:stretch;padding:56px 12px 24px;background-color:var(--bg);box-shadow:1px 0 0 var(--hair)}
 .side ul{max-height:100%;overflow:auto}
-.side:hover,.side:has(:focus-visible){transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);
-transition:transform 420ms cubic-bezier(.22,1,.36,1)}
-.side:hover~main,.side:has(:focus-visible)~main{transform:translateX(calc(232px + 32px - var(--gut)));
-transition:transform 420ms cubic-bezier(.22,1,.36,1)}
 .pin{position:absolute;top:14px;right:12px;display:grid;place-items:center;width:28px;height:28px;padding:0;
 border:0;border-radius:8px;background:none;color:var(--ink2);cursor:pointer;
 transition:background-color 150ms var(--ease),color 150ms var(--ease)}
@@ -77,29 +80,44 @@ transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .pin[aria-pressed=true]{color:var(--accent)}
 .pin[aria-pressed=true] svg{transform:none}
 .pin[aria-pressed=true] .head{fill:currentColor}
-html.pinned .side{transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);transition:none}
-html.pinned .side~main{padding-left:calc(232px + 32px);transform:none;transition:none}}
+html.collapsed main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
+html.collapsed .side{background-color:transparent;box-shadow:none;transform:translateX(-220px);
+transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,background-color 0s linear 440ms,box-shadow 0s linear 440ms}
+html.collapsed .side:hover,html.collapsed .side:has(:focus-visible){transform:none;background-color:var(--bg);
+box-shadow:1px 0 0 var(--hair);transition:transform 420ms cubic-bezier(.22,1,.36,1)}
+html.collapsed .side:hover~main,html.collapsed .side:has(:focus-visible)~main{
+transform:translateX(calc(232px + 32px - var(--gut)));transition:transform 420ms cubic-bezier(.22,1,.36,1)}}
 @media (min-width:900px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:reduce){
-.side,.side:hover,.side:has(:focus-visible),main,.side:hover~main,.side:has(:focus-visible)~main{transition:none}}
+html.collapsed :is(.side,.side:hover,.side:has(:focus-visible),main,.side:hover~main,.side:has(:focus-visible)~main){
+transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
+/* Past about 1160px lines and tables grow too long to read across; the flow diagram is drawn to its own
+   width and keeps it. */
+.masthead,.view:not(#flow){max-width:1160px}
 .view+.view{margin-top:72px}
 html.views .view:not(.current){display:none}
+/* A view's anchor lands at the page's top, as its link does once the page script shows it. */
+html.views .view{scroll-margin-top:100vh}
 html.views .view+.view{margin-top:0}
 header{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
-.masthead{display:flex;justify-content:flex-end;align-items:baseline;gap:12px;min-height:24px;font-size:13px}
+/* The title leads every view, the harness's state beside it; when the page was read sits at the far end. */
+.masthead{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;min-height:32px;margin:0 0 40px;font-size:13px}
 .masthead>*{min-width:0}
-.state{position:relative;padding:6px;margin:-6px}
-.state::after{content:attr(data-label);position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);
-padding:3px 8px;border-radius:6px;background:var(--bg);color:var(--ink);font-size:12px;white-space:nowrap;
-border:1px solid var(--hair);box-shadow:0 0 0 8px var(--bg);opacity:0;pointer-events:none;
-transition:opacity 150ms var(--ease)}
-.state:hover::after,.state:focus-visible::after{opacity:1}
-/* Only the chevron shows; the zone's name is in the open list and the tooltip. WebKit still lays the
-   hidden name out past the box, widening the page, unless the box clips it. */
-.tz{appearance:none;-webkit-appearance:none;width:20px;height:20px;padding:0;border:0;border-radius:4px;overflow:hidden;
-color:transparent;cursor:pointer;opacity:.7;transition:opacity 150ms var(--ease);
-background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center}
-.tz:hover{opacity:1}
+.masthead h1{margin:0;font-size:22px;line-height:1.2;font-weight:600;letter-spacing:-.015em}
+.masthead .repo{margin-left:4px;font-size:14px;font-weight:400;letter-spacing:0;color:var(--ink2)}
+.masthead .state{padding:4px 10px;border-radius:999px;background:var(--fill);font-weight:500}
+.masthead .updated{margin-left:auto}
+/* The zone's short name shows beside the chevron, and the select lies unseen over both, so a click on
+   either opens the list. WebKit still lays the select's own text out past its box, widening the page,
+   unless the box clips it. */
+.zone{position:relative;display:inline-flex;align-items:center;min-width:32px;min-height:32px;padding:0 24px 0 8px;
+border-radius:8px;color:var(--ink2);cursor:pointer;transition:background-color 150ms var(--ease),color 150ms var(--ease);
+background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 9px center}
+.zone[hidden]{display:none}
+.zone:hover{background-color:var(--fill);color:var(--ink)}
+.zone:has(.tz:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+.tz{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;overflow:hidden;
+font:inherit;cursor:pointer}
 .tz option,.tz optgroup{color:var(--ink);background:var(--raised)}
 /* A hairline sits midway in the gap before each figure; the one before a row's first figure falls
    outside the box and is clipped, so rules only ever run between neighbours. Only the sides clip, so
@@ -113,6 +131,8 @@ header>.figures+.figures{margin-top:16px}
 .figure .k{font-size:13px;color:var(--ink2)}
 .figure .v{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
 .figure .meter{width:168px;max-width:100%;margin-top:4px}
+.figure .live{display:grid;gap:2px;margin:2px 0 0;padding:0;list-style:none;font-size:13px}
+.figure .live a{display:inline-flex;align-items:baseline;gap:6px;min-height:24px}
 /* One row per window; the rows share columns, so an account's bars line up under each other. A row
    centres its items, not their baselines, so the two-line cap and reset sit level with the label. */
 .figure .uses{display:grid;grid-template-columns:auto 140px auto auto;gap:10px 12px;align-items:center;margin-top:4px}
@@ -129,6 +149,11 @@ header>.figures+.figures{margin-top:16px}
 .uses.compact .w,.uses.compact .note{font-size:12px;color:var(--ink2);white-space:nowrap}
 .uses.compact .meter{width:100%;margin:0}
 .figure .uses.compact .v,.uses.compact .v{font-size:13px;font-weight:600;line-height:1.3;text-align:right}
+/* In a table the reset goes under its meter, so the cell needs only a label, a bar and a figure across and
+   the bar takes what the column leaves. */
+td .uses.compact{grid-template-columns:auto minmax(56px,1fr) auto;justify-content:stretch;gap:4px 10px}
+td .uses.compact .note{grid-column:2/-1;margin:-4px 0 2px}
+td .uses.compact .note:empty{display:none}
 .grid{display:grid;gap:56px 48px}
 .machines{grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:16px}
 .split{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
@@ -141,13 +166,24 @@ header>.figures+.figures{margin-top:16px}
 .side{z-index:2;max-height:none;padding:8px var(--gut);background:var(--bg);border-bottom:1px solid var(--hair)}
 .side ul{display:flex;gap:2px;padding:2px;border-radius:12px;background:var(--fill);overflow-x:auto;scrollbar-width:none}
 .side ul::-webkit-scrollbar{display:none}
+/* The page script marks a side with more views past it, which then fades out. */
+.side ul.more-end{mask-image:linear-gradient(to right,#000 calc(100% - 40px),transparent)}
+.side ul.more-start{mask-image:linear-gradient(to left,#000 calc(100% - 40px),transparent)}
+.side ul.more-start.more-end{mask-image:linear-gradient(to right,transparent,#000 40px,#000 calc(100% - 40px),transparent)}
 .side a{min-height:44px;padding:0 14px;border-radius:10px;white-space:nowrap}
-.side a[aria-current]{background:var(--raised);box-shadow:0 0 0 1px var(--hair)}
+.side a[aria-current]{background:var(--raised);color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 main{padding:24px var(--gut) 56px}}
 @media (max-width:639px){:root{--gut:16px}header{gap:16px}main{padding-top:16px}.view{gap:48px}
-.figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px;--rule:-8px}.figure .v{font-size:26px}}
+.figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px;--rule:-8px}.figure .v{font-size:26px}
+/* An account's windows take the whole width, their meters what their words leave. */
+.figures>.figure.usage{grid-column:1/-1}
+.figure .uses,.uses.compact{grid-template-columns:auto minmax(48px,1fr) auto auto;gap:8px 10px}}
 .panel{min-width:0;border-top:1px solid var(--hair);padding-top:16px}
 html.views .view>[data-section]:first-child>.panel{border-top:0;padding-top:0}
+/* A calm attention line follows the figures on screen. It holds no link, so its place in the page's
+   order, first, changes no one's path through it. */
+.view>[data-section]>.attention.quiet{order:1}
+html.views .view>[data-section]>.panel.attention.quiet{border-top:1px solid var(--hair);padding-top:16px}
 .machines .panel{border:0;border-radius:18px;background:var(--surface);padding:20px 24px;--under:var(--surface)}
 @media (max-width:639px){.machines .panel{padding:20px 16px}}
 .panel h2{margin:0 0 16px;font-size:19px;line-height:1.25;font-weight:600;letter-spacing:-.01em;
@@ -172,37 +208,36 @@ tr.dim td{color:var(--ink2)}
 .pill.serious i{background:var(--serious);border-radius:1px;transform:rotate(45deg) scale(.85)}
 .pill.critical i{background:var(--critical);border-radius:1px}
 .pill.idle i{background:transparent;border:1.5px solid var(--idle)}
-/* Past two warnings and errors in one place, the page script folds them into their count; the list
-   shows on hover, or stays open from a click or tap until one lands elsewhere. */
-.fold{position:relative;display:inline-flex;cursor:pointer;border-radius:6px}
-.fold>.pill{font-weight:600;font-variant-numeric:tabular-nums}
+/* Past two warnings and errors in one place, the page script folds them into their count, a button; the
+   list shows on hover, or stays open from a click, tap or key until one lands elsewhere or Escape. */
+.fold{position:relative;display:inline-flex}
+.fold>button{appearance:none;margin:0;padding:0;border:0;border-radius:6px;background:none;color:var(--ink);
+font:600 13px/1.3 var(--sans);font-variant-numeric:tabular-nums;cursor:pointer}
 /* A ring of page colour past the border keeps what lies under a hover box off its line, so the box
    reads as in front. */
 .fold-list{display:none;position:absolute;z-index:5;top:calc(100% + 6px);left:0;flex-direction:column;gap:6px;
 width:max-content;max-width:min(360px,80vw);padding:8px 10px;border-radius:10px;background:var(--under,var(--bg));
 border:1px solid var(--hair);box-shadow:0 0 0 8px var(--under,var(--bg));cursor:auto}
-.fold.open .fold-list,.fold:focus-visible .fold-list{display:flex}
+.fold.open .fold-list{display:flex}
 @media (hover:hover){.fold:hover .fold-list{display:flex}}
 .pills .fold-list{left:auto;right:0}
 /* A clipped row paints in a layer of its own, which a later row covers; one with a list open rises. */
-:is(.figures,.panel):has(.fold:hover,.fold.open,.fold:focus-visible){position:relative;z-index:2}
+:is(.figures,.panel):has(.fold:hover,.fold.open){position:relative;z-index:2}
 .chip{display:inline-block;max-width:100%;font-size:12px;line-height:1.4;color:var(--ink2);margin-right:8px}
 .chip.strong{color:var(--ink);font-weight:500}
 .card-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-bottom:4px}
 .card-head b{font-size:17px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pills{display:flex;gap:4px 12px;flex-wrap:wrap;justify-content:flex-end}
 .meters{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px 12px;align-items:baseline;margin:16px 0}
-.meters .meter{top:-1px}
+.meters .meter{top:-2px}
 .meters span.k{color:var(--ink2);font-size:13px}
-/* A meter is an axis: a hairline with marks at its ends and steps, the usage a bold line along it.
-   Both sit on whole pixels around row 3 of the 7, so no engine rounds one off the other's centre. */
-.meter{display:block;height:7px;position:relative;
-background:linear-gradient(var(--hair),var(--hair)) 0 3px/100% 1px no-repeat,
-linear-gradient(var(--hair),var(--hair)) 0 0/1px 100% no-repeat,
-linear-gradient(var(--hair),var(--hair)) 100% 0/1px 100% no-repeat}
-.meter b{position:absolute;left:0;top:2px;height:3px;background:var(--ink)}
+/* A meter is a filled track. Its steps cut it in the colour of what lies under it, so they read on the
+   track and on the fill alike. */
+.meter{display:block;height:4px;position:relative;border-radius:2px;background:var(--track)}
+.meter b{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--ink)}
 .meter b.none{width:0}
-.meter .tick{position:absolute;top:0;bottom:0;width:1px;background:var(--ink2);opacity:.6}
+.meter.warning b{background:var(--warning)}.meter.critical b{background:var(--critical)}
+.meter .tick{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--under,var(--bg))}
 .meters em{font-style:normal;font-size:13px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .spark{display:grid;grid-template-columns:96px minmax(0,1fr) 72px;gap:12px;align-items:center;margin-top:12px}
 .spark .k{color:var(--ink2);font-size:12px;line-height:1.3}
@@ -239,6 +274,10 @@ padding:12px 0;border-top:1px solid var(--hair);font-size:14px}
 .empty{color:var(--ink2);padding:4px 0}
 .hscroll{overflow-x:auto}.hscroll table{min-width:500px}
 @media (max-width:639px){.hscroll table{min-width:880px}}
+/* A table of many columns keeps each one readable and scrolls sideways once the page is narrower; its
+   first column stays in place to name each row. */
+.hscroll table.wide{min-width:880px}
+.wide th:first-child,.wide td:first-child{position:sticky;left:0;z-index:1;background:var(--bg)}
 .flow-legend{display:flex;gap:8px 20px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--ink2);margin:0 0 12px}
 .flow-legend svg{vertical-align:middle;margin-right:4px}
 .flow-scroll{overflow:auto;max-width:100%;border-radius:18px;background:var(--surface)}

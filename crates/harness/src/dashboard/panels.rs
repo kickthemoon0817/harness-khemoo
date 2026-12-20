@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link, lines, list,
-    many_projects, model_order, percent, pill, project_prefix, reset_text, s, sample_time,
-    sign_in_ends, t, truthy, window_label,
+    account_key, agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link,
+    lines, list, many_projects, meter_role, model_order, percent, pill, project_prefix, reset_text,
+    s, sample_time, sign_in_ends, t, truthy, usage_level, window_label,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -42,11 +42,19 @@ fn has(snapshot: &Value, key: &str) -> bool {
 fn alerts(snapshot: &Value) -> Vec<Alert> {
     let mut alerts = Vec::new();
     for tick in list(&snapshot["failed_ticks"]) {
+        let log = if truthy(&tick["log"]) {
+            format!(
+                r#"; its log is <span class="mono">{}</span>"#,
+                e(&tick["log"])
+            )
+        } else {
+            String::new()
+        };
         alerts.push(Alert {
             level: "critical",
             label: "tick failed".to_owned(),
             text: format!(
-                "slot {} exited {} after {} on {} {}, {}",
+                "slot {} exited {} after {} on {} {}, {}{log}",
                 e(&tick["slot"]),
                 e(&tick["exit"]),
                 duration(&tick["duration_s"]),
@@ -59,10 +67,18 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
     }
     let harness = &snapshot["harness"];
     if truthy(&harness["paused"]) {
+        // How to resume each pause the collector reports; the page itself changes nothing.
+        let resume = match s(&harness["paused_reason"]) {
+            "state/paused present" => r#": resume with <span class="mono">rm state/paused</span>"#,
+            "no active bin/tick.sh cron line" => {
+                r#": resume by adding or uncommenting the <span class="mono">bin/tick.sh</span> line in <span class="mono">crontab -e</span>"#
+            }
+            _ => "",
+        };
         alerts.push(Alert {
             level: "warning",
             label: "paused".to_owned(),
-            text: e(&harness["paused_reason"]),
+            text: format!("{}{resume}", e(&harness["paused_reason"])),
             view: ("ticks", "Ticks"),
         });
     }
@@ -79,7 +95,9 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
         alerts.push(Alert {
             level: "warning",
             label: "host paused".to_owned(),
-            text: "HOST_PAUSED=1 in host.env: no project starts a tick".to_owned(),
+            text:
+                "HOST_PAUSED=1 in host.env: no project starts a tick; resume by removing that line"
+                    .to_owned(),
             view: ("projects", "Projects"),
         });
     }
@@ -91,7 +109,10 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
             alerts.push(Alert {
                 level: "warning",
                 label: "paused".to_owned(),
-                text: format!("project {}", e(&project["name"])),
+                text: format!(
+                    r#"project {}: resume by removing its <span class="mono">state/paused</span>"#,
+                    e(&project["name"])
+                ),
                 view: ("projects", "Projects"),
             });
         }
@@ -254,7 +275,7 @@ pub fn attention_panel(snapshot: &Value) -> String {
     let alerts = alerts(snapshot);
     if alerts.is_empty() {
         return concat!(
-            r#"<article class="panel attention"><h2 id="attention-h">Attention</h2>"#,
+            r#"<article class="panel attention quiet"><h2 id="attention-h">Attention</h2>"#,
             r#"<p class="calm">"#,
             r#"<span class="pill good"><i></i>Nothing needs you now</span></p></article>"#
         )
@@ -370,8 +391,8 @@ pub fn projects_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:26%"><col style="width:120px"><col style="width:90px">"#,
                 r#"<col style="width:80px"><col style="width:150px"><col></colgroup>"#,
-                "<tr><th>Project</th><th>Running / weight</th><th>Claimable</th><th>Queued</th>",
-                "<th>Implementing of cap</th><th>State</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Project</th><th scope=\"col\">Running / weight</th><th scope=\"col\">Claimable</th><th scope=\"col\">Queued</th>",
+                "<th scope=\"col\">Implementing of cap</th><th scope=\"col\">State</th></tr>{}</table>"
             ),
             rows
         )
@@ -424,10 +445,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
     }
     let mut rows = String::new();
     for seat in list(&usage["agents"]) {
-        let name = match seat["account"].as_str() {
-            Some(account) => escape(&format!("{}@{account}", s(&seat["agent"]))),
-            None => e(&seat["agent"]),
-        };
+        let name = account_key(s(&seat["agent"]), seat["account"].as_str());
         let sign_in = match s(&seat["sign_in"]["state"]) {
             "signed_in" => pill("good", "signed in"),
             "signed_out" => pill("critical", "signed out"),
@@ -461,7 +479,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
                 let resets = reset_text(&window["resets_at"])
                     .map_or_else(String::new, |at| format!("resets {at}"));
                 format!(
-                    r#"<div class="window">{}<span class="meter"><b style="width:{:.0}%"></b></span></div>"#,
+                    r#"<div class="window">{}<span class="meter{}"{}><b style="width:{:.0}%"></b></span></div>"#,
                     lines([
                         format!(
                             r#"{} <b class="num">{}</b>"#,
@@ -470,6 +488,12 @@ pub fn seats_panel(snapshot: &Value) -> String {
                         ),
                         resets
                     ]),
+                    usage_level(window),
+                    meter_role(
+                        &escape(&window_label(window)),
+                        used,
+                        &percent(&window["used_pct"])
+                    ),
                     used.clamp(0.0, 100.0)
                 )
             })
@@ -499,10 +523,10 @@ pub fn seats_panel(snapshot: &Value) -> String {
     } else {
         format!(
             concat!(
-                r#"<table><colgroup><col style="width:18%"><col style="width:120px"><col style="width:190px">"#,
-                r#"<col><col style="width:200px"><col style="width:130px"></colgroup>"#,
-                "<tr><th>Seat</th><th>Running</th><th>Host limits</th><th>Usage windows</th>",
-                "<th>Sign-in</th><th>Reading</th></tr>{}</table>"
+                r#"<table class="wide"><colgroup><col style="width:18%"><col style="width:96px"><col style="width:120px">"#,
+                r#"<col><col style="width:180px"><col style="width:120px"></colgroup>"#,
+                "<tr><th scope=\"col\">Seat</th><th scope=\"col\">Running</th><th scope=\"col\">Host limits</th><th scope=\"col\">Usage windows</th>",
+                "<th scope=\"col\">Sign-in</th><th scope=\"col\">Reading</th></tr>{}</table>"
             ),
             rows
         )
@@ -599,7 +623,7 @@ pub fn fleet_leases_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:20%"><col style="width:20%"><col style="width:90px">"#,
                 r#"<col style="width:90px"><col><col style="width:90px"></colgroup>"#,
-                "<tr><th>Device</th><th>Resource</th><th>Kind</th><th>Held</th><th>Waiting</th><th>Max hold</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Resource</th><th scope=\"col\">Kind</th><th scope=\"col\">Held</th><th scope=\"col\">Waiting</th><th scope=\"col\">Max hold</th></tr>{}</table>"
             ),
             resources
         )
@@ -611,7 +635,7 @@ pub fn fleet_leases_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:20%"><col style="width:24%"><col style="width:130px">"#,
                 r#"<col><col style="width:150px"></colgroup>"#,
-                "<tr><th>Device</th><th>Resource</th><th>Holder</th><th>Project and issue</th><th>Expires</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Resource</th><th scope=\"col\">Holder</th><th scope=\"col\">Project and issue</th><th scope=\"col\">Expires</th></tr>{}</table>"
             ),
             leases
         )
@@ -693,7 +717,7 @@ fn jobs_table(jobs: &[&Value]) -> String {
         concat!(
             r#"<table><colgroup><col style="width:20%"><col style="width:17%"><col style="width:12%"><col>"#,
             r#"<col style="width:120px"><col style="width:64px"><col style="width:64px"><col style="width:90px"></colgroup>"#,
-            "<tr><th>Job</th><th>Device</th><th>Runner</th><th>Issue</th><th>State</th><th>Wait</th><th>Run</th><th>Submitted</th></tr>{}</table>"
+            "<tr><th scope=\"col\">Job</th><th scope=\"col\">Device</th><th scope=\"col\">Runner</th><th scope=\"col\">Issue</th><th scope=\"col\">State</th><th scope=\"col\">Wait</th><th scope=\"col\">Run</th><th scope=\"col\">Submitted</th></tr>{}</table>"
         ),
         rows
     )
@@ -782,7 +806,7 @@ mod tests {
             "harness": {"paused": true, "paused_reason": "state/paused present"},
             "hold": "the build farm is down",
             "failed_ticks": [{"slot": "2", "exit": 1, "duration_s": 42, "agent": "claude", "model": "opus",
-                              "at": "2026-11-29T10:00:00Z"}],
+                              "at": "2026-11-29T10:00:00Z", "log": "tick-20261129T100000Z-slot2.log"}],
             "usage": {"available": true, "agents": [
                 {"agent": "claude", "account": "work", "sign_in": {"state": "signed_out"}, "windows": [], "cap": 0}]},
             "accounts": {"accounts": [
@@ -806,7 +830,8 @@ mod tests {
         let panel = attention_panel(&troubled());
         for text in [
             "tick failed</span><span class=\"what\">slot 2 exited 1 after 42s on claude opus",
-            "paused</span><span class=\"what\">state/paused present",
+            r#"</time>; its log is <span class="mono">tick-20261129T100000Z-slot2.log</span></span>"#,
+            "paused</span><span class=\"what\">state/paused present: resume with <span class=\"mono\">rm state/paused</span>",
             "held</span><span class=\"what\">the build farm is down",
             "signed out</span><span class=\"what\">claude@work allows no tick until it signs in again: <span class=\"mono\">khemoo accounts login claude@work</span>",
             "sign-in ending</span><span class=\"what\">codex@home in 1 day, at 11-30 12:00Z: <span class=\"mono\">khemoo accounts login codex@home</span>",
@@ -839,6 +864,26 @@ mod tests {
     }
 
     #[test]
+    fn each_pause_says_how_to_resume_it() {
+        let mut snapshot = json!({
+            "harness": {"paused": true, "paused_reason": "no active bin/tick.sh cron line"},
+            "projects": {"paused": true, "projects": [{"name": "api", "own": false, "paused": true}]},
+        });
+        let panel = attention_panel(&snapshot);
+        for text in [
+            r#"no active bin/tick.sh cron line: resume by adding or uncommenting the <span class="mono">bin/tick.sh</span> line in <span class="mono">crontab -e</span>"#,
+            "no project starts a tick; resume by removing that line",
+            r#"project api: resume by removing its <span class="mono">state/paused</span>"#,
+        ] {
+            assert!(panel.contains(text), "{text}\n{panel}");
+        }
+        snapshot["harness"]["paused_reason"] = json!("crontab unreadable");
+        assert!(
+            attention_panel(&snapshot).contains(r#"<span class="what">crontab unreadable</span>"#)
+        );
+    }
+
+    #[test]
     fn a_device_cut_off_by_the_local_network_is_one_calm_line() {
         let mut snapshot = troubled();
         snapshot["fleet"]["local_network_down"] = json!(true);
@@ -851,6 +896,11 @@ mod tests {
     fn nothing_to_look_at_reads_as_such() {
         let panel = attention_panel(&json!({}));
         assert!(panel.contains("Nothing needs you now"), "{panel}");
+        assert!(
+            panel.starts_with(r#"<article class="panel attention quiet">"#),
+            "a calm line follows the figures: {panel}"
+        );
+        assert!(!attention_panel(&troubled()).contains("quiet"));
         assert_eq!(attention_count(&json!({})), 0);
     }
 
@@ -858,6 +908,7 @@ mod tests {
     fn every_attention_string_is_escaped() {
         let mut snapshot = troubled();
         snapshot["hold"] = json!(HOSTILE);
+        snapshot["failed_ticks"][0]["log"] = json!(HOSTILE);
         snapshot["fleet"]["devices"][0]["name"] = json!(HOSTILE);
         snapshot["release"]["held"][0]["reason"] = json!(HOSTILE);
         snapshot["queue"]["groups"]["operator"][0]["url"] = json!("javascript:alert(1)");
@@ -888,7 +939,7 @@ mod tests {
             "<span class=\"pill good\"><i></i>serving</span>",
             "<b>api</b>",
             "<td class=\"num\">-</td><td class=\"num\">-</td><td class=\"num\">-</td>",
-            "<span class=\"pill idle\"><i></i>paused</span> <span class=\"pill warning\"><i></i>held: overlaps #39 in lib.rs</span>",
+            "<span class=\"pill warning\"><i></i>paused</span> <span class=\"pill warning\"><i></i>held: overlaps #39 in lib.rs</span>",
             "host paused",
             "api is not served",
             "PROJECT_WEIGHT_x",
@@ -915,9 +966,9 @@ mod tests {
         for text in [
             "Seats <span class=\"sub\">pool at most 3 of 4, room for 1</span>",
             "<p class=\"flag sub\"><span>Model order: default</span></p>",
-            "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
+            "<b>claude@<wbr>work</b> <span class=\"pill warning\"><i></i>cooling</span>",
             "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td><span class=\"lines\"><span>share 0.5</span><span>SEAT_CAP 2</span></span></td>",
-            "<div class=\"window\"><span class=\"lines\"><span>5-hour <b class=\"num\">42 %</b></span><span>resets ",
+            "<div class=\"window\"><span class=\"lines\"><span>5-hour <b class=\"num\">42%</b></span><span>resets ",
             "<b style=\"width:42%\"></b>",
             "<span class=\"pill good\"><i></i>signed in</span>",
             "<b>codex</b></td><td class=\"num\">0 <span class=\"sub\">of cap 1</span></td><td><span class=\"sub\">-</span>",
@@ -939,7 +990,7 @@ mod tests {
              "sign_in": {"state": "signed_in", "expires_at": "2027-01-30T10:40:00Z"}}]});
         let panel = seats_panel(&snapshot);
         assert!(
-            panel.contains(r#"<span class="pill warning"><i></i>ends in 1 day</span> <span class="sub">12-25 10:40Z</span>"#),
+            panel.contains(r#"<span class="pill warning"><i></i>ends in 1 day</span> <span class="sub nowrap">12-25 10:40Z</span>"#),
             "{panel}"
         );
         assert!(

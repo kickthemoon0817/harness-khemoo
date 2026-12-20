@@ -31,9 +31,10 @@ pub(super) fn status_level(status: &str) -> Option<&'static str> {
     Some(match status {
         "ok" | "alive" | "running" => "good",
         "held" => "info",
-        "free" | "unknown" | "paused" => "idle",
+        "free" | "unknown" => "idle",
         "orphan" | "down" => "critical",
-        "slow" => "warning",
+        // Paused stops every tick until someone resumes it, so it warns wherever it shows.
+        "slow" | "paused" => "warning",
         "demoted" => "serious",
         _ => return None,
     })
@@ -318,7 +319,7 @@ fn number_of(value: f64, decimals: usize) -> String {
 pub(super) fn percent(value: &Value) -> String {
     value
         .as_f64()
-        .map_or_else(|| "-".to_owned(), |value| format!("{value:.0} %"))
+        .map_or_else(|| "-".to_owned(), |value| format!("{value:.0}%"))
 }
 
 fn gb(megabytes: &Value) -> String {
@@ -368,7 +369,8 @@ fn query_of(access_token: &str) -> String {
 /// The page's views, in the navigation's order: each one's anchor, its name and the sections it
 /// shows. A view is listed while any of its sections has content.
 const VIEWS: [(&str, &str, &[&str]); 13] = [
-    ("overview", "Overview", &["header", "attention"]),
+    // Attention leads while it lists anything; with nothing, its calm line moves after the figures.
+    ("overview", "Overview", &["attention", "header"]),
     ("ticks", "Ticks", &["ticks"]),
     ("queue", "Queue", &["queue", "pulls", "landings"]),
     ("projects", "Projects", &["projects"]),
@@ -392,6 +394,7 @@ const VIEWS: [(&str, &str, &[&str]); 13] = [
 pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
     let query = query_of(access_token);
     let mut sections = vec![
+        ("masthead".to_owned(), masthead(snapshot)),
         ("header".to_owned(), header(snapshot)),
         ("attention".to_owned(), panels::attention_panel(snapshot)),
     ];
@@ -527,11 +530,11 @@ pub fn document(
             r#"<style>{style}</style><script defer src="/dashboard.js{query}"></script></head>"#,
             r##"<body data-refresh="{refresh}">{marks}{github_marks}<a class="skip" href="#main">Skip to content</a>"##,
             r#"<div class="shell"><nav class="side" aria-label="Views">"#,
-            // Shown by the page script, which keeps the choice; without it the sidebar opens on hover.
-            r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
+            // Shown by the page script, which keeps the choice; without it the sidebar stays open.
+            r#"<button class="pin" type="button" aria-pressed="true" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
             r#"<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">"#,
             r#"<path class="head" d="M10 3v6l-3 4h10l-3-4V3z"/><path d="M8 3h8M12 13v8"/></svg></button>{nav}</nav>"#,
-            r#"<main id="main" tabindex="-1">{views}</main></div></body></html>"#
+            r#"<main id="main" tabindex="-1">{masthead}{views}</main></div></body></html>"#
         ),
         refresh = refresh_s,
         query = query,
@@ -544,6 +547,7 @@ pub fn document(
         marks = AGENT_MARKS,
         github_marks = GITHUB_MARKS,
         nav = slot("nav"),
+        masthead = slot("masthead"),
         views = views,
     )
 }
@@ -556,19 +560,79 @@ fn figure(label: &str, value: &str, detail: &str) -> String {
     )
 }
 
-/// The top bar: harness state, tick width, work waiting, usage windows and models.
+/// The page's title over every view: the dashboard's title and the repository it reads, whether
+/// the harness runs, and when the snapshot was taken.
+fn masthead(snapshot: &Value) -> String {
+    let harness = &snapshot["harness"];
+    // Why it is paused or held is the attention list's to say; here only the state shows.
+    let (level, label) = if truthy(&harness["paused"]) || truthy(&snapshot["projects"]["paused"]) {
+        ("warning", "Paused")
+    } else if truthy(&snapshot["hold"]) {
+        ("warning", "Held")
+    } else {
+        ("good", "Running")
+    };
+    let title = s(&snapshot["title"]);
+    format!(
+        concat!(
+            r#"<div class="masthead"><h1>{title} <span class="repo">{repo}</span></h1>"#,
+            r#"<span class="pill {level} state"><i></i>{label}</span>"#,
+            r#"<span class="sub num updated">updated {updated}</span>"#,
+            // Filled and shown by the page script, which converts every UTC clock on the page into
+            // the zone picked here and names it; without the script the page stays in UTC.
+            r#"<label class="zone" data-keep hidden><span class="zone-name"></span>"#,
+            r#"<select class="tz" aria-label="Time zone"></select></label></div>"#
+        ),
+        title = escape(if title.is_empty() {
+            "Harness status"
+        } else {
+            title
+        }),
+        repo = repo_name(snapshot),
+        level = level,
+        label = label,
+        updated = clock(&snapshot["generated_at"], true),
+    )
+}
+
+/// Each live tick's issue and model, a line each, linked to the Ticks view; nothing while none runs.
+fn live_list(snapshot: &Value) -> String {
+    let items: String = list(&snapshot["ticks"])
+        .iter()
+        .map(|tick| {
+            let issue = if !tick["issue"].is_null() {
+                format!("#{}", e(&tick["issue"]))
+            } else if truthy(&tick["choosing"]) {
+                "choosing an issue".to_owned()
+            } else {
+                "issue unknown".to_owned()
+            };
+            let kind = s(&tick["kind"]);
+            let model = format!(
+                "{}{}",
+                tick["model_label"].as_str().unwrap_or("?"),
+                if kind.is_empty() || kind == "work" {
+                    String::new()
+                } else {
+                    format!(" {kind}")
+                }
+            );
+            format!(
+                r##"<li><a href="#ticks">{issue} <span class="sub">{}{}</span></a></li>"##,
+                agent_mark(s(&tick["agent"])),
+                escape(&model)
+            )
+        })
+        .collect();
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(r#"<ul class="live" aria-label="Live ticks">{items}</ul>"#)
+}
+
+/// The overview's figures: live ticks, work waiting, the pool, usage windows and sign-ins.
 fn header(snapshot: &Value) -> String {
     let harness = &snapshot["harness"];
-    // The page shows only the state; why it is paused stays in the JSON and the logs.
-    let (level, label) = if truthy(&harness["paused"]) {
-        ("paused", "Paused")
-    } else {
-        ("running", "Running")
-    };
-    let state_pill = format!(
-        r#"<span class="pill {} state" tabindex="0" role="img" aria-label="{label}" data-label="{label}"><i></i></span>"#,
-        status_level(level).unwrap_or(level)
-    );
     let allowed = if harness["last_allowed"].is_null() {
         String::new()
     } else {
@@ -581,48 +645,33 @@ fn header(snapshot: &Value) -> String {
     let ticks = figure(
         "Ticks live",
         &t(or(&harness["live_ticks"], &Value::from(0))),
-        &allowed,
+        &format!("{allowed}{}", live_list(snapshot)),
     );
     let count_note = if truthy(&harness["waiting_count_from_failing_read"]) {
         r#"<span class="note">at the last good read</span>"#
     } else {
         ""
     };
-    let waiting = if truthy(&harness["work_waiting"]) {
+    let idle = if truthy(&harness["work_waiting"]) {
+        pill("warning", "work waiting, slots idle")
+    } else {
+        String::new()
+    };
+    let waiting = if harness["waiting_count"].is_null() {
+        r#"<div class="figure"><span class="k">Claimable</span><span class="note">GitHub not read yet</span></div>"#.to_owned()
+    } else {
         figure(
             "Claimable",
             &t(&harness["waiting_count"]),
-            &format!(
-                "{count_note}{}",
-                pill("warning", "work waiting, slots idle")
-            ),
+            &format!("{count_note}{idle}"),
         )
-    } else if truthy(&harness["waiting_count"]) {
-        figure("Claimable", &t(&harness["waiting_count"]), count_note)
-    } else {
-        String::new()
     };
     let (mut pool, mut agents) = usage_block(&snapshot["usage"]);
     pool.push_str(&soonest_end(&snapshot["accounts"]));
     if truthy(&snapshot["usage"]["available"]) {
         agents.push_str(&others_block(&snapshot["usage"], &snapshot["accounts"]));
     }
-    format!(
-        concat!(
-            r#"<header><div class="masthead">{state}"#,
-            r#"<span class="sub num updated">updated {updated}</span>"#,
-            // Filled and shown by the page script, which converts every UTC clock on the page into
-            // the zone picked here; without the script the page stays in UTC.
-            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
-            r#"<div class="figures">{ticks}{waiting}{pool}</div>{agents}</header>"#
-        ),
-        state = state_pill,
-        ticks = ticks,
-        waiting = waiting,
-        pool = pool,
-        agents = agents,
-        updated = clock(&snapshot["generated_at"], true),
-    )
+    format!(r#"<header><div class="figures">{ticks}{waiting}{pool}</div>{agents}</header>"#)
 }
 
 /// The model priority list, best first, with the entries cooling down and the lane's model.
@@ -664,6 +713,15 @@ pub(super) fn model_order(harness: &Value) -> String {
         models.join(" &gt; ")
     };
     format!(r#"<p class="flag sub"><span>Model order: {models_text}</span>{cooling}{lane}</p>"#)
+}
+
+/// An agent's account as `agent@account`, escaped, with a line break allowed after its `@`. A
+/// hyphen allows one already, so a narrow column breaks a name at either and never inside a word.
+pub(super) fn account_key(agent: &str, account: Option<&str>) -> String {
+    match account {
+        Some(account) => format!("{}@<wbr>{}", escape(agent), escape(account)),
+        None => escape(agent),
+    }
 }
 
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.
@@ -745,10 +803,36 @@ fn ordered(windows: &[Value]) -> Vec<&Value> {
     ordered
 }
 
+/// How full a usage window reads, as a meter's class: a warning from its first step, where it
+/// allows fewer ticks, critical from its last or once it allows none (its ceiling).
+pub(super) fn usage_level(window: &Value) -> &'static str {
+    let used = window["used_pct"].as_f64().unwrap_or(0.0);
+    let steps: Vec<f64> = list(&window["steps"])
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    if window["cap"].as_u64() == Some(0) || steps.last().is_some_and(|last| used >= *last) {
+        " critical"
+    } else if steps.first().is_some_and(|first| used >= *first) {
+        " warning"
+    } else {
+        ""
+    }
+}
+
 /// A window's reset, as a span, when the reading gives one.
 fn resets_span(window: &Value) -> String {
     reset_text(&window["resets_at"])
         .map_or_else(String::new, |at| format!("<span>resets {at}</span>"))
+}
+
+/// What makes a meter's bar one to a screen reader: its name, its value of 100 and how that reads.
+/// Callers escape `label` and `text`.
+pub(super) fn meter_role(label: &str, percent: f64, text: &str) -> String {
+    format!(
+        r#" role="meter" aria-label="{label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{:.0}" aria-valuetext="{text}""#,
+        percent.clamp(0.0, 100.0)
+    )
 }
 
 /// An account's windows, compact: a row each of its label, a bar of its use, the use and its reset.
@@ -760,10 +844,16 @@ pub(super) fn compact_uses(windows: &[Value]) -> String {
             format!(
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter"><b style="width:{width:.0}%"></b></span>"#,
+                    r#"<span class="meter{level}"{role}><b style="width:{width:.0}%"></b></span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num">{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
+                level = usage_level(window),
+                role = meter_role(
+                    &escape(&window_label(window)),
+                    used,
+                    &percent(&window["used_pct"])
+                ),
                 width = used.clamp(0.0, 100.0),
                 percent = percent(&window["used_pct"]),
                 resets = resets_span(window),
@@ -797,7 +887,7 @@ fn others_block(usage: &Value, accounts: &Value) -> String {
                 groups.push((agent, String::new()));
                 groups.len() - 1
             });
-        let name = escape(&format!("{agent}@{}", s(&account["account"])));
+        let name = account_key(agent, account["account"].as_str());
         let fullest = list(&account["windows"]).iter().max_by(|a, b| {
             let used = |window: &Value| window["used_pct"].as_f64().unwrap_or(0.0);
             used(a).total_cmp(&used(b))
@@ -871,11 +961,11 @@ fn usage_block(usage: &Value) -> (String, String) {
                 groups.len() - 1
             });
         let rows = &mut groups[at].1;
-        let name = match agent["account"].as_str() {
-            Some(account) => escape(&format!("{}@{account}", s(&agent["agent"]))),
-            None => e(&agent["agent"]),
-        };
-        let name = format!("{}{name}", agent_mark(s(&agent["agent"])));
+        let name = format!(
+            "{}{}",
+            agent_mark(s(&agent["agent"])),
+            account_key(s(&agent["agent"]), agent["account"].as_str())
+        );
         let mut cooling = if truthy(&agent["cooling"]) {
             format!(" {}", pill("warning", "every entry cooling"))
         } else {
@@ -889,7 +979,7 @@ fn usage_block(usage: &Value) -> (String, String) {
         if windows.is_empty() {
             write!(
                 rows,
-                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">{}</span></div>"#,
+                r#"<div class="figure"><span class="k">{name}</span><span class="meter" aria-hidden="true"><b class="none"></b></span><span class="note num">{}</span></div>"#,
                 lines([
                     format!("cap {}", t(&agent["cap"])),
                     format!("{}{cooling}", freshness_pill(agent))
@@ -898,8 +988,18 @@ fn usage_block(usage: &Value) -> (String, String) {
             .ok();
             continue;
         }
+        // A stale reading allows no tick and a holding one at most one, whatever its windows
+        // allow: each window's cap says so, and why.
+        let reading = s(&agent["reading"]["state"]);
+        let seat_cap = agent["cap"]
+            .as_u64()
+            .filter(|_| matches!(reading, "stale" | "holding"));
         let mut uses = String::new();
         for window in ordered(windows) {
+            let cap = match (seat_cap, window["cap"].as_u64()) {
+                (Some(seat), Some(own)) if seat < own => format!("{seat} ({reading})"),
+                _ => t(&window["cap"]),
+            };
             let steps: Vec<f64> = list(&window["steps"])
                 .iter()
                 .filter_map(Value::as_f64)
@@ -909,20 +1009,29 @@ fn usage_block(usage: &Value) -> (String, String) {
                 .iter()
                 .map(|step| format!(r#"<span class="tick" style="left:{step:.0}%"></span>"#))
                 .collect();
-            let step_text: Vec<String> = list(&window["steps"]).iter().map(t).collect();
+            let step_text: Vec<String> = list(&window["steps"])
+                .iter()
+                .map(|step| format!("{}%", t(step)))
+                .collect();
             write!(
                 uses,
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="meter{level}" title="steps {steps}"{role}><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
+                level = usage_level(window),
                 steps = step_text.join(", "),
+                role = meter_role(
+                    &escape(&window_label(window)),
+                    used,
+                    &format!("{}, cap {cap}", percent(&window["used_pct"]))
+                ),
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
-                cap = t(&window["cap"]),
+                cap = cap,
                 resets = resets_span(window),
             )
             .ok();
@@ -936,29 +1045,23 @@ fn usage_block(usage: &Value) -> (String, String) {
         )
         .ok();
     }
-    let pool = pill(
-        if usage["pool_cap"].as_u64().is_some_and(|cap| cap > 0) {
-            "info"
-        } else {
-            "warning"
-        },
-        // The launcher leaves out a lane-only agent while no lane tick is wanted, which this page
-        // cannot tell, so its cap is shown as the bound it is.
-        &format!(
-            "pool at most {} of {}, room for {}",
-            text_of(&usage["pool_cap"]),
-            text_of(&usage["width"]),
-            text_of(&usage["room"])
-        ),
+    // The launcher leaves out a lane-only agent while no lane tick is wanted, which this page
+    // cannot tell, so its cap is shown as the bound it is.
+    let bound = format!(
+        "at most, of {}; room for {}",
+        text_of(&usage["width"]),
+        text_of(&usage["room"])
     );
+    let bound = if usage["pool_cap"].as_u64().is_some_and(|cap| cap > 0) {
+        format!(r#"<span class="note">{}</span>"#, escape(&bound))
+    } else {
+        pill("warning", &bound)
+    };
     let rows = groups
         .iter()
         .map(|(_, figures)| format!(r#"<div class="figures">{figures}</div>"#))
         .collect();
-    (
-        format!(r#"<div class="figure"><span class="k">Pool</span>{pool}</div>"#),
-        rows,
-    )
+    (figure("Pool", &t(&usage["pool_cap"]), &bound), rows)
 }
 
 pub(super) fn meter_row(label: &str, value: &Value, total: &Value, text: &str) -> String {
@@ -966,14 +1069,15 @@ pub(super) fn meter_row(label: &str, value: &Value, total: &Value, text: &str) -
         (Some(value), Some(total)) => Some(value / total),
         _ => None,
     };
-    let bar = match fraction {
+    let meter = match fraction {
         Some(fraction) => format!(
-            r#"<b style="width:{:.1}%"></b>"#,
+            r#"<span class="meter"{}><b style="width:{:.1}%"></b></span>"#,
+            meter_role(label, fraction * 100.0, text),
             (fraction * 100.0).clamp(0.0, 100.0)
         ),
-        None => r#"<b class="none"></b>"#.to_owned(),
+        None => r#"<span class="meter" aria-hidden="true"><b class="none"></b></span>"#.to_owned(),
     };
-    format!(r#"<span class="k">{label}</span><span class="meter">{bar}</span><em>{text}</em>"#)
+    format!(r#"<span class="k">{label}</span>{meter}<em>{text}</em>"#)
 }
 
 /// One machine: status, meters, sparklines, slots, device processes and containers; the device
@@ -1190,6 +1294,9 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         )
         .ok();
     }
+    if !details.is_empty() {
+        details = format!(r#"<ul class="list">{details}</ul>"#);
+    }
     let error = if truthy(&machine["probe_error"]) {
         format!(
             r#"<div class="err">live read: {}</div>"#,
@@ -1220,7 +1327,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         concat!(
             r#"<article class="panel"><div class="card-head"><b title="{name}">{name}</b><span class="pills">{pills}</span></div>"#,
             r#"<div class="note">{facts}</div>{meters}{link}{sparks}{slots}"#,
-            r#"<ul class="list">{details}</ul>{error}{sampled}</article>"#
+            r#"{details}{error}{sampled}</article>"#
         ),
         name = e(&machine["name"]),
         pills = pills.concat(),
@@ -1277,7 +1384,11 @@ fn spark_row(
         None if reading.is_some() => "no history yet".to_owned(),
         None => "no data".to_owned(),
     };
-    let svg = sparkline(points, now, hours, fixed_max, reference, unit, down);
+    let name = escape(&format!(
+        "{label}, last {} h: now {current}, {peak}",
+        float_g(hours)
+    ));
+    let svg = sparkline(&name, points, now, hours, fixed_max, reference, unit, down);
     format!(
         r#"<div class="spark"><span class="k">{label}<br>{window_text}</span>{svg}<span class="v"><b>{current}</b><br>{peak}</span></div>"#
     )
@@ -1285,8 +1396,11 @@ fn spark_row(
 
 /// A time-scaled sparkline: area, line, optional reference line, down marks and hover targets.
 /// A gap longer than three times the typical sample spacing breaks the line, so a missing
-/// stretch of probes reads as missing rather than as a straight ramp.
+/// stretch of probes reads as missing rather than as a straight ramp. `name`, escaped, says what
+/// it shows and its values to a screen reader.
+#[allow(clippy::too_many_arguments)]
 fn sparkline(
+    name: &str,
     points: &[(f64, f64)],
     now: f64,
     hours: f64,
@@ -1421,10 +1535,20 @@ fn sparkline(
         .ok();
     }
     format!(
-        r#"<svg viewBox="0 0 {} {height_text}" preserveAspectRatio="none" role="img" aria-label="{} samples">{parts}</svg>"#,
+        r#"<svg viewBox="0 0 {} {height_text}" preserveAspectRatio="none" role="img" aria-label="{name}, {} samples">{parts}</svg>"#,
         float_g(width),
         visible.len()
     )
+}
+
+/// Column names a screen reader announces, for a table whose rows read plainly on screen without
+/// them.
+fn unseen_head(names: &[&str]) -> String {
+    let cells: String = names
+        .iter()
+        .map(|name| format!(r#"<th scope="col"><span class="vh">{name}</span></th>"#))
+        .collect();
+    format!(r#"<thead class="unseen"><tr>{cells}</tr></thead>"#)
 }
 
 /// The live ticks.
@@ -1513,14 +1637,18 @@ fn ticks_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:34%"><col style="width:140px"><col style="width:40px">"#,
                 r#"<col style="width:56px">{}<col><col style="width:118px"></colgroup>"#,
-                "<tr><th>Issue</th><th>Model</th><th>Slot</th><th>Age</th>{}<th>Now</th><th>PID / from</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Issue</th><th scope=\"col\">Model</th><th scope=\"col\">Slot</th><th scope=\"col\">Age</th>{}<th scope=\"col\">Now</th><th scope=\"col\">PID / from</th></tr>{}</table>"
             ),
             if with_leases {
                 r#"<col style="width:64px">"#
             } else {
                 ""
             },
-            if with_leases { "<th>Leases</th>" } else { "" },
+            if with_leases {
+                "<th scope=\"col\">Leases</th>"
+            } else {
+                ""
+            },
             rows
         )
     };
@@ -1580,7 +1708,7 @@ fn leases_panel(snapshot: &Value) -> String {
         concat!(
             r#"<table><colgroup><col style="width:36px"><col style="width:27%"><col style="width:74px">"#,
             r#"<col style="width:58px"><col><col style="width:64px"></colgroup>"#,
-            "<tr><th>Slot</th><th>Host</th><th>State</th><th>Issue</th><th>Holder and tags</th><th>Held</th></tr>{}</table>"
+            "<tr><th scope=\"col\">Slot</th><th scope=\"col\">Host</th><th scope=\"col\">State</th><th scope=\"col\">Issue</th><th scope=\"col\">Holder and tags</th><th scope=\"col\">Held</th></tr>{}</table>"
         ),
         rows
     );
@@ -1793,7 +1921,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:18%"><col style="width:60px"><col style="width:110px">"#,
                 r#"<col style="width:150px"><col style="width:110px"><col><col style="width:22%"></colgroup>"#,
-                "<tr><th>Device</th><th>Via</th><th>State</th><th>CPU</th><th>Memory</th><th>GPUs</th><th>Adapters</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Via</th><th scope=\"col\">State</th><th scope=\"col\">CPU</th><th scope=\"col\">Memory</th><th scope=\"col\">GPUs</th><th scope=\"col\">Adapters</th></tr>{}</table>"
             ),
             rows
         )
@@ -1881,7 +2009,7 @@ fn fleet_sessions_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:14%"><col style="width:16%"><col style="width:16%">"#,
                 r#"<col style="width:100px"><col style="width:64px"><col><col style="width:110px"></colgroup>"#,
-                "<tr><th>Device</th><th>Adapter</th><th>Session</th><th>State</th><th>Age</th><th>Workdir</th><th>Issue</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Adapter</th><th scope=\"col\">Session</th><th scope=\"col\">State</th><th scope=\"col\">Age</th><th scope=\"col\">Workdir</th><th scope=\"col\">Issue</th></tr>{}</table>"
             ),
             rows
         )
@@ -1945,7 +2073,7 @@ fn records_panel(snapshot: &Value) -> String {
         };
         let held = share("held_s");
         let used =
-            share("used_s").map_or_else(String::new, |used| format!("card in use {used:.0} %"));
+            share("used_s").map_or_else(String::new, |used| format!("card in use {used:.0}%"));
         let of = span.map_or_else(String::new, |span| {
             let hours = span / 3600.0;
             if hours.fract() == 0.0 {
@@ -1963,9 +2091,18 @@ fn records_panel(snapshot: &Value) -> String {
         };
         figures.push_str(&figure(
             &lines([e(&resource["device"]), e(&resource["resource"])]),
-            &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0} %")),
+            &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0}%")),
             &format!(
-                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
+                r#"<span class="meter"{}><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
+                meter_role(
+                    &escape(&format!(
+                        "{} {} slot held",
+                        s(&resource["device"]),
+                        s(&resource["resource"])
+                    )),
+                    held.unwrap_or(0.0),
+                    &held.map_or_else(|| "unknown".to_owned(), |held| format!("{held:.0}%"))
+                ),
                 held.unwrap_or(0.0),
                 lines([format!("slot held{of}"), used, short])
             ),
@@ -2077,7 +2214,7 @@ fn records_today(day: &Value) -> String {
             body,
             concat!(
                 r#"<table><colgroup><col><col style="width:64px"><col style="width:96px"><col style="width:96px"></colgroup>"#,
-                "<tr><th>Runner</th><th>Jobs</th><th>Mean wait</th><th>Mean run</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Runner</th><th scope=\"col\">Jobs</th><th scope=\"col\">Mean wait</th><th scope=\"col\">Mean run</th></tr>{}</table>"
             ),
             runners
         )
@@ -2142,7 +2279,8 @@ fn queue_section(snapshot: &Value) -> String {
         panels.push((
             name,
             format!(
-                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{sub}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#
+                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{sub}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{head}{rows}</table></div></article>"#,
+                head = unseen_head(&["Issue", "Last comment"]),
             ),
         ));
     }
@@ -2315,10 +2453,11 @@ fn landings_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">none in the last 24 h</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{}</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{}</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{}{rows}</table></div></article>"#,
         github_mark("gh-github"),
         repo_name(snapshot),
-        landings.len()
+        landings.len(),
+        unseen_head(&["Pull request", "Branch", "Merged"])
     )
 }
 
@@ -2367,12 +2506,13 @@ fn pulls_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{}</span> <span class="sub">{} open</span></h2>"#,
-            r#"<div class="scroll" role="region" aria-labelledby="pulls-h"><table>"#,
-            r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
+            r#"<div class="scroll hscroll" role="region" aria-labelledby="pulls-h"><table>"#,
+            r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{head}{rows}</table></div></article>"#
         ),
         github_mark("gh-github"),
         repo_name(snapshot),
         pulls.len(),
+        head = unseen_head(&["Pull request", "Review", "Checks", "Updated"]),
         rows = rows
     )
 }
@@ -2409,7 +2549,8 @@ fn stalls_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">no stall logged</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="stalls-h">Stalls <span class="sub">state/stalls.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="stalls-h"><table><colgroup><col style="width:76px"><col style="width:120px"><col></colgroup>{rows}</table></div></article>"#
+        r#"<article class="panel"><h2 id="stalls-h">Stalls <span class="sub">state/stalls.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="stalls-h"><table><colgroup><col style="width:76px"><col style="width:120px"><col></colgroup>{}{rows}</table></div></article>"#,
+        unseen_head(&["Logged", "Kind", "Detail"])
     )
 }
 
@@ -2472,26 +2613,39 @@ fn supervisor_panel(snapshot: &Value) -> String {
             )
         })
         .collect();
+    // A table only with rows to hold: an empty one reads as a table of nothing.
+    let table = |head: &[&str], rows: String, none: &str| -> String {
+        if rows.is_empty() {
+            format!(r#"<div class="empty">{none}</div>"#)
+        } else {
+            format!("<table>{}{rows}</table>", unseen_head(head))
+        }
+    };
     let lines = |key: &str| -> String {
         list(&view[key])
             .iter()
             .map(|line| format!("<tr><td>{}</td></tr>", e(line)))
             .collect()
     };
+    let stops = if stops.is_empty() {
+        String::new()
+    } else {
+        table(&["Due", "Process", "Stop"], stops, "")
+    };
     format!(
         concat!(
             r#"<article class="panel"><h2 id="supervisor-h">Supervisor <span class="sub">{state}</span></h2>"#,
-            r#"<p>{pill} {detail}</p><div class="scroll" role="region" aria-labelledby="supervisor-h"><table>{stops}</table>"#,
-            r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3><table>{runs}</table>"#,
-            r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3><table>{log}</table></div></article>"#
+            r#"<p>{pill} {detail}</p><div class="scroll" role="region" aria-labelledby="supervisor-h">{stops}"#,
+            r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3>{runs}"#,
+            r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3>{log}</div></article>"#
         ),
         state = state,
         pill = pill(level, if status.is_empty() { "none" } else { status }),
         detail = detail,
         stops = stops,
         failures = t(&view["failures"]),
-        runs = lines("runs"),
-        log = lines("directive_log"),
+        runs = table(&["Run"], lines("runs"), "no run yet"),
+        log = table(&["Entry"], lines("directive_log"), "nothing logged yet"),
     )
 }
 
@@ -2512,12 +2666,12 @@ pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
     Some(match s(&account["state"]) {
         "ended" => pill("critical", &format!("ended {at}")),
         "ending" => format!(
-            r#"{} <span class="sub">{}</span>"#,
+            r#"{} <span class="sub nowrap">{}</span>"#,
             pill("warning", &format!("ends {}", days_text(days))),
             escape(&at)
         ),
         _ => format!(
-            r#"<span class="sub">ends {}, {}</span>"#,
+            r#"<span class="sub">ends {}, <span class="nowrap">{}</span></span>"#,
             days_text(days),
             escape(&at)
         ),
@@ -2587,10 +2741,6 @@ fn accounts_panel(snapshot: &Value) -> String {
                 Some(plan) => escape(&plan_label(plan)),
                 None => r#"<span class="sub">-</span>"#.to_owned(),
             };
-            let key = match account["account"].as_str() {
-                Some(name) => format!("{}@{name}", s(&account["agent"])),
-                None => s(&account["agent"]).to_owned(),
-            };
             let windows = list(&account["windows"]);
             let uses = if windows.is_empty() {
                 r#"<span class="sub">-</span>"#.to_owned()
@@ -2600,7 +2750,7 @@ fn accounts_panel(snapshot: &Value) -> String {
             format!(
                 r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td>{uses}</td><td class="num">{}</td><td>{}</td></tr>"#,
                 agent_mark(s(&account["agent"])),
-                escape(&key),
+                account_key(s(&account["agent"]), account["account"].as_str()),
                 account_state(account),
                 lines([signed, reason, ends]),
                 t(&account["cap"]),
@@ -2619,8 +2769,8 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:14%"><col style="width:128px"><col style="width:17%">"#,
-            r#"<col style="width:72px"><col><col style="width:48px"><col style="width:170px"></colgroup>"#,
+            r#"<div class="scroll hscroll" role="region" aria-labelledby="accounts-h"><table class="wide"><colgroup><col style="width:17%"><col style="width:120px"><col style="width:17%">"#,
+            r#"<col style="width:72px"><col><col style="width:44px"><col style="width:136px"></colgroup>"#,
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th>"#,
             r#"<th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table></div></article>"#
         ),
@@ -2692,7 +2842,8 @@ fn allocator_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">no allocator line</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="allocator-h">Allocator <span class="sub">state/logs/allocator.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="allocator-h"><table><colgroup><col style="width:76px"><col style="width:110px"><col></colgroup>{rows}</table></div></article>"#
+        r#"<article class="panel"><h2 id="allocator-h">Allocator <span class="sub">state/logs/allocator.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="allocator-h"><table><colgroup><col style="width:76px"><col style="width:110px"><col></colgroup>{}{rows}</table></div></article>"#,
+        unseen_head(&["Logged", "Kind", "Decision"])
     )
 }
 
@@ -2899,7 +3050,8 @@ fn flow_device(device: &Value) -> String {
             "device".to_owned()
         };
         usage = format!(
-            r#"<div class="sub">{name}</div><div class="use"><span class="sub">Device</span><span class="meter"><b style="width:{width:.0}%"></b></span><span class="num">{}</span></div>"#,
+            r#"<div class="sub">{name}</div><div class="use"><span class="sub">Device</span><span class="meter"{}><b style="width:{width:.0}%"></b></span><span class="num">{}</span></div>"#,
+            meter_role("Device", width, &percent(util)),
             percent(util)
         );
         if !device["gpu_mem_total_mb"].is_null() {
@@ -3061,14 +3213,20 @@ fn sources_footer(snapshot: &Value, token_query: &str) -> String {
         )
         .ok();
     }
+    let table = if rows.is_empty() {
+        r#"<div class="empty">no source read yet</div>"#.to_owned()
+    } else {
+        format!(
+            concat!(
+                r#"<div class="hscroll" role="region" aria-label="Sources"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
+                r#"<col style="width:90px"><col style="width:70px"><col></colgroup>"#,
+                "<tr><th scope=\"col\">Source</th><th scope=\"col\">Age</th><th scope=\"col\">Cadence</th><th scope=\"col\">Took</th><th scope=\"col\">Last error</th></tr>{}</table></div>"
+            ),
+            rows
+        )
+    };
     format!(
-        concat!(
-            r#"<footer class="panel"><div class="hscroll" role="region" aria-label="Sources"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
-            r#"<col style="width:90px"><col style="width:70px"><col></colgroup>"#,
-            "<tr><th>Source</th><th>Age</th><th>Cadence</th><th>Took</th><th>Last error</th></tr>{}</table></div>",
-            r#"<div class="json">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#
-        ),
-        rows,
+        r#"<footer class="panel">{table}<div class="json">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#,
         escape(token_query)
     )
 }
@@ -3098,7 +3256,7 @@ mod tests {
             {"agent": "codex", "account": "gone", "state": "signed-out", "days_left": null, "plan": null,
              "sign_in": {"state": "signed_out"}, "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "full", "state": "limited", "days_left": 20, "plan": "max_20x",
-             "detail": "5-hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
+             "detail": "5-hour at 92%", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "new", "state": "unknown", "days_left": null, "plan": null,
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60}]}})
@@ -3108,18 +3266,18 @@ mod tests {
     fn accounts_show_their_state_end_and_plan() {
         let panel = accounts_panel(&accounts_snapshot("max_20x"));
         for text in [
-            "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
+            "claude@<wbr>old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th><th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead>"#,
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
-            "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
+            "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub nowrap\">12-05 10:40Z</span>",
             "<td>Max 20x</td>",
             "<span class=\"pill info\"><i></i>busy</span></td>",
             "<td><span class=\"lines\"><span><span class=\"sub\">max_20x</span></span><span><span class=\"sub\">read 1m ago</span></span></span></td>",
             "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
             "<span class=\"pill critical\"><i></i>signed out</span>",
             "<span class=\"pill warning\"><i></i>limited</span></td>",
-            "<span class=\"sub\">5-hour at 92 %</span>",
-            "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
+            "<span class=\"sub\">5-hour at 92%</span>",
+            "<span class=\"sub\">ends in 20 days, <span class=\"nowrap\">03-19 10:40Z</span></span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
         ] {
@@ -3176,18 +3334,54 @@ mod tests {
     }
 
     #[test]
+    fn a_usage_meter_warns_from_its_first_step_and_is_critical_from_its_last_or_its_ceiling() {
+        let window = |used: f64, cap: u64| json!({"name": "five_hour", "used_pct": used, "steps": [60, 70, 80], "cap": cap});
+        assert_eq!(usage_level(&window(59.0, 4)), "");
+        assert_eq!(usage_level(&window(60.0, 2)), " warning");
+        assert_eq!(usage_level(&window(79.0, 1)), " warning");
+        assert_eq!(usage_level(&window(80.0, 0)), " critical");
+        assert_eq!(
+            usage_level(&window(75.0, 0)),
+            " critical",
+            "a ceiling under the last step"
+        );
+        assert_eq!(usage_level(&json!({"used_pct": 99.0})), "", "no steps");
+        let block = usage_block(&json!({"available": true, "agents": [
+            {"agent": "claude", "cap": 0, "reading": {"state": "fresh"}, "windows": [window(85.0, 0)]}]}))
+        .1;
+        assert!(
+            block.contains(r#"<span class="meter critical" title="steps 60%, 70%, 80%" role="meter" aria-label="5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="85" aria-valuetext="85%, cap 0">"#),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn a_window_of_a_seat_its_freshness_zeroes_shows_the_seats_cap_and_why() {
+        let window =
+            json!({"name": "five_hour", "used_pct": 20.0, "steps": [60, 70, 80], "cap": 4});
+        let block = |state: &str, cap: u64| {
+            usage_block(&json!({"available": true, "agents": [
+                {"agent": "codex", "cap": cap, "reading": {"state": state}, "windows": [window.clone()]}]}))
+            .1
+        };
+        assert!(block("stale", 0).contains("<span>cap 0 (stale)</span>"));
+        assert!(block("holding", 1).contains("<span>cap 1 (holding)</span>"));
+        assert!(block("fresh", 4).contains("<span>cap 4</span>"));
+    }
+
+    #[test]
     fn every_account_shows_its_windows_in_the_accounts_view() {
         let panel = accounts_panel(&every_agent_snapshot("other_five_hour"));
         for text in [
-            r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20 %</span>"#,
-            r#"<span class="w">Weekly</span><span class="meter"><b style="width:72%"></b></span><span class="v num">72 %</span><span class="note num"></span>"#,
-            r#"<span class="w">Limit reached</span><span class="meter"><b style="width:100%"></b></span>"#,
+            r#"<span class="w">5-hour</span><span class="meter" role="meter" aria-label="5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="20" aria-valuetext="20%"><b style="width:20%"></b></span><span class="v num">20%</span>"#,
+            r#"<span class="w">Weekly</span><span class="meter warning" role="meter" aria-label="Weekly" aria-valuemin="0" aria-valuemax="100" aria-valuenow="72" aria-valuetext="72%"><b style="width:72%"></b></span><span class="v num">72%</span><span class="note num"></span>"#,
+            r#"<span class="w">Limit reached</span><span class="meter critical" role="meter" aria-label="Limit reached" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="100%"><b style="width:100%"></b></span>"#,
             // Each of agy's groups together, shortest first.
-            r#"<span class="w">Gemini 5-hour</span><span class="meter"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
-            r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0 %</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
-            "</svg>agy@default</td>",
+            r#"<span class="w">Gemini 5-hour</span><span class="meter warning" role="meter" aria-label="Gemini 5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" aria-valuetext="60%"><b style="width:60%"></b></span><span class="v num">60%</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
+            r#"<span class="w">Other 5-hour</span><span class="meter" role="meter" aria-label="Other 5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0%"><b style="width:0%"></b></span><span class="v num">0%</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
+            "</svg>agy@<wbr>default</td>",
             r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,
-            "</svg>codex@work</td>",
+            "</svg>codex@<wbr>work</td>",
             r#"<span class="pill idle"><i></i>no reading yet</span>"#,
         ] {
             assert!(panel.contains(text), "{text}\n{panel}");
@@ -3210,11 +3404,132 @@ mod tests {
     }
 
     #[test]
+    fn the_masthead_names_the_page_and_its_repository_and_labels_the_state() {
+        let head = masthead(&json!({"title": "<b>web</b>", "repo": "example/web", "harness": {}}));
+        assert!(
+            head.contains(r#"<h1>&lt;b&gt;web&lt;/b&gt; <span class="repo"><a href="https://github.com/example/web" target="_blank" rel="noopener noreferrer">example/web</a></span></h1>"#),
+            "{head}"
+        );
+        assert!(head.contains(r#"<span class="pill good state"><i></i>Running</span>"#));
+        let held = masthead(&json!({"hold": "the build farm is down", "harness": {}}));
+        assert!(held.contains("<h1>Harness status "), "{held}");
+        assert!(held.contains(r#"<span class="pill warning state"><i></i>Held</span>"#));
+        assert!(!held.contains("build farm"), "why is the attention list's");
+        for paused in [
+            json!({"harness": {"paused": true}, "hold": "x"}),
+            json!({"harness": {}, "projects": {"paused": true}}),
+        ] {
+            assert!(
+                masthead(&paused)
+                    .contains(r#"<span class="pill warning state"><i></i>Paused</span>"#)
+            );
+        }
+    }
+
+    #[test]
+    fn attention_leads_the_overview_under_the_masthead() {
+        let page = render(&json!({"hold": "x", "harness": {}}), 30, "");
+        let at = |text: &str| page.find(text).expect(text);
+        assert!(at(r#"<div class="masthead">"#) < at(r#"<section class="view" id="overview""#));
+        assert!(at(r#"data-section="attention""#) < at(r#"data-section="header""#));
+    }
+
+    #[test]
+    fn ticks_live_lists_each_ticks_issue_and_model_linked_to_the_ticks_view() {
+        let head = header(&json!({"harness": {"live_ticks": 3}, "ticks": [
+            {"issue": 41, "agent": "claude", "model_label": "Opus 5.5", "kind": "work"},
+            {"issue": null, "choosing": true, "agent": "codex", "model_label": "<b>x</b>", "kind": "landing"},
+            {"issue": null, "agent": "other", "kind": "work"}]}));
+        for text in [
+            r##"<ul class="live" aria-label="Live ticks"><li><a href="#ticks">#41 <span class="sub"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>Opus 5.5</span></a></li>"##,
+            r##"<li><a href="#ticks">choosing an issue <span class="sub"><svg class="mark" aria-hidden="true"><use href="#mark-codex"/></svg>&lt;b&gt;x&lt;/b&gt; landing</span></a></li>"##,
+            r##"<li><a href="#ticks">issue unknown <span class="sub">?</span></a></li></ul>"##,
+        ] {
+            assert!(head.contains(text), "{text}\n{head}");
+        }
+        assert!(!header(&json!({"harness": {}})).contains("<ul"));
+    }
+
+    #[test]
+    fn an_account_name_may_break_only_after_its_at_sign_or_a_hyphen() {
+        assert_eq!(
+            account_key("claude", Some("kickthemoon0817-gmail")),
+            "claude@<wbr>kickthemoon0817-gmail"
+        );
+        assert_eq!(account_key("<b>", Some("<i>")), "&lt;b&gt;@<wbr>&lt;i&gt;");
+        assert_eq!(account_key("codex", None), "codex");
+    }
+
+    #[test]
+    fn a_sparkline_names_its_values_to_a_screen_reader() {
+        let row = spark_row(
+            "Memory",
+            "32 GB<br>6 h",
+            &[(3600.0, 40.0), (7200.0, 62.5)],
+            7200.0,
+            6.0,
+            Some(100.0),
+            None,
+            "%",
+            &[],
+            None,
+        );
+        assert!(
+            row.contains(r#"aria-label="Memory, last 6 h: now 62%, peak 62%, 2 samples""#),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn no_list_or_table_is_left_empty() {
+        let page = render(
+            &json!({"supervisor": {"directive": {"status": "none"}, "next_due": {}},
+                    "machines": [{"key": "local", "name": "box", "kind": "local", "status": "ok"}]}),
+            30,
+            "",
+        );
+        for empty in ["<ul></ul>", "<table></table>", "<ul class=\"list\"></ul>"] {
+            assert!(!page.contains(empty), "{empty}");
+        }
+        for table in page.split("<table").skip(1) {
+            let table = table.split("</table>").next().unwrap_or_default();
+            assert!(table.contains("<td"), "a table with no row: {table}");
+        }
+        assert!(page.contains(r#"<div class="empty">no run yet</div>"#));
+        assert!(page.contains(r#"<div class="empty">no source read yet</div>"#));
+    }
+
+    #[test]
+    fn claimable_shows_its_count_even_at_zero_and_none_before_a_read() {
+        let head = header(&json!({"harness": {"waiting_count": 0, "work_waiting": false}}));
+        assert!(
+            head.contains(r#"<span class="k">Claimable</span><span class="v num">0</span></div>"#),
+            "{head}"
+        );
+        let head = header(&json!({"harness": {"waiting_count": 2, "work_waiting": true}}));
+        assert!(
+            head.contains(r#"<span class="v num">2</span><span class="pill warning"><i></i>work waiting, slots idle</span>"#),
+            "{head}"
+        );
+        let head = header(&json!({"harness": {"waiting_count_from_failing_read": true}}));
+        assert!(
+            head.contains(r#"<span class="k">Claimable</span><span class="note">GitHub not read yet</span></div>"#),
+            "{head}"
+        );
+        assert!(!head.contains("at the last good read"), "{head}");
+    }
+
+    #[test]
     fn the_overview_shows_every_account_the_seats_leave_out_by_agent() {
         let snapshot = every_agent_snapshot("other_five_hour");
         let head = header(&snapshot);
         let others = &head[head.find(r#"<div class="figures others">"#).expect(&head)..];
-        let order = ["claude@home", "codex@work", "codex@home", "agy@default"];
+        let order = [
+            "claude@<wbr>home",
+            "codex@<wbr>work",
+            "codex@<wbr>home",
+            "agy@<wbr>default",
+        ];
         for key in order {
             assert!(
                 others.contains(&format!("</svg>{key}</span>")),
@@ -3228,10 +3543,13 @@ mod tests {
             3,
             "a row per agent"
         );
-        assert!(!others.contains("claude@work"), "a seat shows once, above");
+        assert!(
+            !others.contains("claude@<wbr>work"),
+            "a seat shows once, above"
+        );
         assert!(others.contains(r#"<span class="pill idle"><i></i>no reading yet</span>"#));
         // Each with its fullest window alone, and when its sign-in ends.
-        let agy = &others[at("agy@default")..];
+        let agy = &others[at("agy@<wbr>default")..];
         assert!(
             agy.contains(r#"<span class="w">Gemini 5-hour</span>"#),
             "{agy}"
@@ -3240,13 +3558,13 @@ mod tests {
             !agy.contains("Gemini weekly") && !agy.contains("Other"),
             "{agy}"
         );
-        let codex = &others[at("codex@home")..at("agy@default")];
+        let codex = &others[at("codex@<wbr>home")..at("agy@<wbr>default")];
         assert!(
             codex.contains("Limit reached") && !codex.contains(">Weekly<"),
             "{codex}"
         );
         assert!(
-            others[at("claude@home")..].contains("ends in 3 days"),
+            others[at("claude@<wbr>home")..].contains("ends in 3 days"),
             "{others}"
         );
         // The soonest end of every account, a seat's included.
@@ -3260,7 +3578,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"agent": "agy", "cap": 4, "windows": [], "reading": {"state": "fresh"}}));
-        assert!(!header(&seated).contains("</svg>agy@default</span>"));
+        assert!(!header(&seated).contains("</svg>agy@<wbr>default</span>"));
     }
 
     #[test]
@@ -3431,18 +3749,18 @@ mod tests {
         let snapshot = records_snapshot("dev-a", "gpu0", &json!(9720));
         let panel = records_section(&snapshot).expect("a records section");
         for text in [
-            r#"<span class="k"><span class="lines"><span>dev-a</span><span>gpu0</span></span></span><span class="v num">60 %</span>"#,
+            r#"<span class="k"><span class="lines"><span>dev-a</span><span>gpu0</span></span></span><span class="v num">60%</span>"#,
             r#"<b style="width:60%"></b>"#,
-            "<span>slot held of 6 h</span><span>card in use 45 %</span></span>",
+            "<span>slot held of 6 h</span><span>card in use 45%</span></span>",
             r#"<div class="kv">dev-a: not_supported: this fleetd keeps no records</div>"#,
             r#"<h3>Today <span class="sub">2026-11-29</span></h3>"#,
             "<span>busy by issue</span><span>repo#7 <b>50m</b></span><span>repo#42 <b>10m</b></span>",
             r#"<tr><td>arm</td><td class="num">2</td><td>30s</td><td>10m</td></tr>"#,
             "<span><b>2</b> asked</span><span>mean wait <b>5m</b></span><span><b>1</b> got none</span>",
             "<h3>Last 7 days ",
-            r#"<span class="k">11-29</span><span class="meter"><b style="width:100.0%"></b></span><em>1h00m</em>"#,
-            r#"<span class="k">11-28</span><span class="meter"><b style="width:50.0%"></b></span><em>30m</em>"#,
-            r#"<span class="k">11-23</span><span class="meter"><b style="width:0.0%"></b></span><em>0s</em>"#,
+            r#"<span class="k">11-29</span><span class="meter" role="meter" aria-label="11-29" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="1h00m"><b style="width:100.0%"></b></span><em>1h00m</em>"#,
+            r#"<span class="k">11-28</span><span class="meter" role="meter" aria-label="11-28" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-valuetext="30m"><b style="width:50.0%"></b></span><em>30m</em>"#,
+            r#"<span class="k">11-23</span><span class="meter" role="meter" aria-label="11-23" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0s"><b style="width:0.0%"></b></span><em>0s</em>"#,
         ] {
             assert!(panel.contains(text), "{text}\n{panel}");
         }
@@ -3469,7 +3787,7 @@ mod tests {
         let panel = records_section(&snapshot).expect("a records section");
         assert!(
             panel.contains(
-                "<span>slot held of 6 h</span><span>card in use 0 %</span><span>2h00m sampled</span>"
+                "<span>slot held of 6 h</span><span>card in use 0%</span><span>2h00m sampled</span>"
             ),
             "{panel}"
         );

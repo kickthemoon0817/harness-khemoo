@@ -603,7 +603,7 @@ impl FlowBuilder {
             let gpu_name = gpu.get("name").and_then(Value::as_str).unwrap_or_default();
             let idle_flag = match (idle_with_queue, holders.is_empty()) {
                 (false, _) => "",
-                (true, false) => "0 % while held, queue waiting",
+                (true, false) => "0% while held, queue waiting",
                 (true, true) => "device idle, queue waiting",
             };
             devices.push(json!({
@@ -986,7 +986,7 @@ mod tests {
         );
         assert_eq!(
             by_key(&held["devices"], "key")["ci@192.0.2.6"]["idle_flag"],
-            "0 % while held, queue waiting"
+            "0% while held, queue waiting"
         );
         assert_eq!(devices["ci@worker-a.local"]["idle_with_queue"], false);
         assert_eq!(

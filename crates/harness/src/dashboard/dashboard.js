@@ -128,6 +128,7 @@
     // rewrites those in the picked zone. Each text node keeps its UTC source, so the zone can change
     // again, and a node the refresh rewrote is converted from its new text.
     const picker = document.querySelector(".tz");
+    const zoneControl = picker?.closest(".zone");
     const zoneKey = "harness.dashboard.zone";
     const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     // Browsers that cannot list zones offer only Local and UTC.
@@ -183,6 +184,12 @@
         }
     }
 
+    // The zone as its clocks are labelled where it is, such as PST or GMT+9.
+    function shortName(timeZone) {
+        return new Intl.DateTimeFormat("en-US", {timeZone, timeZoneName: "short"}).formatToParts(new Date())
+            .find(part => part.type === "timeZoneName")?.value ?? timeZone;
+    }
+
     function fillPicker() {
         if (!picker) return;
         const option = (value, label) => new Option(label, value);
@@ -193,10 +200,13 @@
             others.append(...zones.map(name => option(name, name.replaceAll("_", " "))));
             picker.append(others);
         }
-        const name = () => { picker.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`; };
+        const name = () => {
+            zoneControl.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`;
+            zoneControl.querySelector(".zone-name").textContent = shortName(picker.value);
+        };
         picker.value = zone();
         name();
-        picker.hidden = false;
+        zoneControl.hidden = false;
         picker.addEventListener("change", () => {
             stored.set(zoneKey, picker.value === localZone ? "" : picker.value);
             name();
@@ -221,7 +231,7 @@
 
     function setAlertsOpen(group, open) {
         group.classList.toggle("open", open);
-        group.setAttribute("aria-expanded", String(open));
+        group.querySelector(":scope > button").setAttribute("aria-expanded", String(open));
         if (open) pinnedAlerts.add(group.dataset.key);
         else pinnedAlerts.delete(group.dataset.key);
     }
@@ -238,11 +248,10 @@
             const group = document.createElement("span");
             group.className = "fold";
             group.dataset.key = alertKey(parent);
-            group.tabIndex = 0;
-            group.setAttribute("role", "button");
-            group.setAttribute("aria-label", pills.length + " warnings and errors");
-            const count = document.createElement("span");
+            const count = document.createElement("button");
+            count.type = "button";
             count.className = "pill " + worst;
+            count.setAttribute("aria-label", pills.length + " warnings and errors");
             count.append(document.createElement("i"), String(pills.length));
             const list = document.createElement("span");
             list.className = "fold-list";
@@ -258,13 +267,15 @@
         for (const open of document.querySelectorAll(".fold.open")) {
             if (open !== group) setAlertsOpen(open, false);
         }
-        if (group && !event.target.closest(".fold-list")) setAlertsOpen(group, !group.classList.contains("open"));
+        if (event.target.closest(".fold > button")) setAlertsOpen(group, !group.classList.contains("open"));
     });
+    // Escape closes every open list, and focus inside one goes back to its count.
     document.addEventListener("keydown", event => {
-        const group = event.target.closest?.(".fold");
-        if (!group || (event.key !== "Enter" && event.key !== " ")) return;
-        event.preventDefault();
-        setAlertsOpen(group, !group.classList.contains("open"));
+        if (event.key !== "Escape") return;
+        for (const open of document.querySelectorAll(".fold.open")) {
+            setAlertsOpen(open, false);
+            if (open.contains(document.activeElement)) open.querySelector(":scope > button").focus();
+        }
     });
 
     // Over several projects, a row of their names narrows the Queue view to one. The choice is kept
@@ -311,22 +322,23 @@
         showProject(button.value);
     });
 
-    // A pinned sidebar stays open with the content laid out beside it; the choice is kept per browser.
+    // The sidebar stays open beside the content until its pin collapses it; the choice is kept per
+    // browser.
     const pin = document.querySelector(".pin");
     const pinKey = "harness.dashboard.sidebar";
 
     function setPinned(pinned) {
-        document.documentElement.classList.toggle("pinned", pinned);
+        document.documentElement.classList.toggle("collapsed", !pinned);
         pin.setAttribute("aria-pressed", String(pinned));
     }
 
     function fillPin() {
         if (!pin) return;
-        setPinned(stored.get(pinKey) === "pinned");
+        setPinned(stored.get(pinKey) !== "collapsed");
         pin.hidden = false;
         pin.addEventListener("click", () => {
-            const pinned = !document.documentElement.classList.contains("pinned");
-            stored.set(pinKey, pinned ? "pinned" : "");
+            const pinned = document.documentElement.classList.contains("collapsed");
+            stored.set(pinKey, pinned ? "" : "collapsed");
             setPinned(pinned);
         });
     }
@@ -339,6 +351,17 @@
             if (overflows) area.tabIndex = 0;
             else area.removeAttribute("tabindex");
         }
+    }
+
+    // On a narrow screen the views' links scroll sideways in a strip; a side with more links past it
+    // fades, so the strip reads as one that scrolls. Patching restores the markup's classes, so this
+    // reruns.
+    function markNavEnds() {
+        const strip = document.querySelector(".side ul");
+        if (!strip) return;
+        const past = strip.scrollWidth - strip.clientWidth;
+        strip.classList.toggle("more-start", strip.scrollLeft > 1);
+        strip.classList.toggle("more-end", strip.scrollLeft < past - 1);
     }
 
     // One view shows at a time; the markup stacks them all, so the page reads whole without this
@@ -426,7 +449,7 @@
         } finally {
             polling = false;
             if (!document.hidden) timer = setTimeout(poll, interval);
-            runEach(() => showView(false), markScrollers, convertClocks, foldAlerts, fillFilter);
+            runEach(() => showView(false), markScrollers, markNavEnds, convertClocks, foldAlerts, fillFilter);
             if (!document.hidden) runEach(updateAges);
         }
     }
@@ -435,10 +458,17 @@
         clearTimeout(timer);
         if (!document.hidden) poll();
     });
-    addEventListener("resize", markScrollers);
+    addEventListener("resize", () => runEach(markScrollers, markNavEnds));
+    // Scrolling does not bubble; the capture phase sees the strip's.
+    document.addEventListener("scroll", event => {
+        if (event.target.matches?.(".side ul")) markNavEnds();
+    }, {capture: true, passive: true});
     addEventListener("hashchange", () => showView(true));
     document.documentElement.classList.add("views");
     if (!document.hidden) timer = setTimeout(poll, interval);
-    runEach(() => showView(false), markScrollers, updateAges, fillPicker, fillPin, convertClocks, foldAlerts,
-        fillFilter);
+    runEach(() => showView(false), markScrollers, markNavEnds, updateAges, fillPicker, fillPin, convertClocks,
+        foldAlerts, fillFilter);
+    // Every view starts where the masthead ends, so one opened by its own link shows from the page's
+    // top, masthead and all, rather than where the browser scrolled its anchor to.
+    if (current && location.hash === "#" + current.id) scrollTo(0, 0);
 })();

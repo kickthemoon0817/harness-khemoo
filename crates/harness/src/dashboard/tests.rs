@@ -914,7 +914,7 @@ fn page_renders_every_panel_and_escapes() {
     let mut expected = vec![
         "Harness status",
         "<meta http-equiv=\"refresh\" content=\"30;url=/",
-        r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
+        r#"<button class="pin" type="button" aria-pressed="true" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
         "ci@worker-a.local",
         "moved last (3 bad probes)",
         "Resource slots and leases",
@@ -956,6 +956,21 @@ fn page_renders_every_panel_and_escapes() {
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert_eq!(page.matches("<script").count(), 1);
     assert!(page.contains("<script defer src=\"/dashboard.js"));
+    for table in page.split("<table").skip(1) {
+        let table = table.split("</table>").next().unwrap_or_default();
+        assert!(
+            table.contains(r#"<th scope="col">"#),
+            "a table names its columns: {table}"
+        );
+    }
+    assert!(!page.contains("<th>"));
+    for meter in page.split(r#"<span class="meter"#).skip(1) {
+        let tag = meter.split('>').next().unwrap_or_default();
+        assert!(
+            tag.contains(r#"role="meter""#) || tag.contains(r#"aria-hidden="true""#),
+            "a meter reads as one: {tag}"
+        );
+    }
 }
 
 #[test]
@@ -1074,6 +1089,25 @@ fn counts_taken_while_the_own_read_fails_are_unverified() {
         snapshot["queue"]["github_outages"],
         json!([{"from": "2026-11-26T01:30:00Z", "to": "2026-11-26T01:40:00Z"}])
     );
+}
+
+#[test]
+fn claimable_has_no_count_until_github_is_read() {
+    let harness = FixtureHarness::new();
+    let collector = harness.collector();
+    let unread = collector.snapshot();
+    assert!(unread["harness"]["waiting_count"].is_null());
+    std::fs::write(harness.home.join("gh-fail"), "").ok();
+    collector.refresh_github_in_place();
+    let failed = collector.snapshot();
+    assert!(failed["harness"]["waiting_count"].is_null());
+    let rendered = page(&failed);
+    assert!(rendered.contains("GitHub not read yet"));
+    assert!(!rendered.contains("at the last good read"));
+
+    std::fs::remove_file(harness.home.join("gh-fail")).ok();
+    collector.refresh_github_in_place();
+    assert!(collector.snapshot()["harness"]["waiting_count"].is_u64());
 }
 
 #[test]
@@ -1767,7 +1801,7 @@ fn the_collector_reads_no_optional_source_and_the_page_leaves_their_panels_out()
         "Stalls",
         "<span class=\"k\">Device</span>",
         "lease:",
-        "<th>Leases",
+        "<th scope=\"col\">Leases",
         "compile lane",
         "▾",
         "no slot held",
@@ -2276,7 +2310,7 @@ fn both_fleet_panels_render_from_the_command() {
         "dev-a.example.com",
         "claude 1/2",
         "aider watch only",
-        "Example GPU 50 %",
+        "Example GPU 50%",
         "16.0 / 64.0 GB",
         "unreachable: ssh exited 255",
         "<h2 id=\"sessions-h\">Agent sessions <span class=\"sub\">2 running",
@@ -2759,9 +2793,9 @@ fn serves_page_json_and_health_on_loopback_without_the_github_token() {
     );
     let page = page.body;
     assert!(page.contains("<title>Fixture &lt;b&gt;harness&lt;/b&gt;</title>"));
-    assert!(!page.contains("<h1>"));
+    assert!(page.contains(r#"<h1>Fixture &lt;b&gt;harness&lt;/b&gt; <span class="repo"><a href="https://github.com/example/repo""#));
     assert!(
-        page.contains(r#"<select class="tz" data-keep aria-label="Time zone" hidden></select>"#)
+        page.contains(r#"<label class="zone" data-keep hidden><span class="zone-name"></span><select class="tz" aria-label="Time zone"></select></label>"#)
     );
     assert!(page.contains("lane: Sonnet 5.2 for ai:lane"));
     assert!(page.contains(&format!("content=\"30;url=/?t={ACCESS_TOKEN}\"")));
@@ -3055,7 +3089,7 @@ fn sections_track_content_and_require_the_token() {
         .keys()
         .filter(|name| before[*name] != after[*name])
         .collect();
-    assert_eq!(differing, ["attention", "header", "nav"]);
+    assert_eq!(differing, ["attention", "masthead", "nav"]);
     let section = |name: &str| {
         request(
             port,
@@ -3068,9 +3102,9 @@ fn sections_track_content_and_require_the_token() {
         )
         .body
     };
-    let header = section("header");
-    assert!(header.contains(r#"data-label="Paused""#));
-    assert!(!header.contains("different reason"));
+    let masthead = section("masthead");
+    assert!(masthead.contains(r#"<span class="pill warning state"><i></i>Paused</span>"#));
+    assert!(!masthead.contains("different reason"));
     let attention = section("attention");
     assert!(attention.contains("different reason [redacted]"));
     assert!(!attention.contains(FAKE_TOKEN));
@@ -3319,13 +3353,13 @@ fn every_agents_windows_are_weighed_into_the_pool() {
     assert!(pool < row_of("claude") && row_of("claude") < row_of("codex"));
     for text in [
         "unmetered",
-        "pool at most 6 of 6, room for 6",
+        r#"<span class="k">Pool</span><span class="v num">6</span><span class="note">at most, of 6; room for 6</span>"#,
         "codex gpt-5.5",
     ] {
         assert!(rendered.contains(text), "{text}");
     }
     let figure = rendered
-        .split("<span class=\"v num\">82 %</span>")
+        .split("<span class=\"v num\">82%</span>")
         .nth(1)
         .and_then(|rest| rest.split("</div>").next())
         .unwrap_or_default();
@@ -3656,13 +3690,13 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
     );
     let rendered = page(&snapshot);
     for text in [
-        r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@work</span><div class="uses"><div><span class="w">5-hour</span>"##,
+        r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@<wbr>work</span><div class="uses"><div><span class="w">5-hour</span>"##,
         "Accounts",
         "signed in (claude.ai)",
         "ends in 2 days",
         "sign-in ending</span><span class=\"what\">claude@work in 2 days",
         "khemoo accounts login claude@home",
-        "</svg>agy@studio</td>",
+        "</svg>agy@<wbr>studio</td>",
         "signed out",
     ] {
         assert!(rendered.contains(text), "{text}");

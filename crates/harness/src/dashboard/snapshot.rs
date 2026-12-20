@@ -250,6 +250,9 @@ impl Collector {
             })
             .collect();
         let github_failing = github_meta.as_ref().is_none_or(|meta| meta.error.is_some());
+        let github_read = github_meta
+            .as_ref()
+            .is_some_and(|meta| meta.fetched_at.is_some());
 
         let lease_view = Self::lease_view(
             lease_status.as_ref(),
@@ -397,7 +400,8 @@ impl Collector {
                 "last_allowed": last_allowed,
                 "last_allowed_at": last_allocator.map(|line| line.time.clone()),
                 "work_waiting": work_waiting,
-                "waiting_count": waiting_count,
+                // With no GitHub read yet, there is no count to show, not a count of none.
+                "waiting_count": if github_read { json!(waiting_count) } else { Value::Null },
                 "waiting_count_from_failing_read": github_failing,
                 "queue_label": self.config.labels.queue,
                 "lane_model": self.setting_or_empty("LANE_MODEL"),
