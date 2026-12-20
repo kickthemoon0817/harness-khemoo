@@ -18,6 +18,8 @@ use crate::config::Config;
 use crate::supervisor::{epoch_of, iso_of, now_s};
 use crate::usage::{self, AgentUsage, Lookup};
 
+mod delegate;
+
 const ACCOUNTS_HELP: &str = "\
 An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
 CLAUDE_CONFIG_DIR, <root>/codex/codex-<name> as CODEX_HOME. The root is AGENT_ACCOUNTS_DIR, else
@@ -103,6 +105,14 @@ enum AccountsCommand {
         /// agent@name, such as claude@work.
         account: String,
     },
+    /// Start the agent's interactive CLI on an account in this terminal, in khemoo's place.
+    Open {
+        /// agent@name, such as claude@work, or agy's one account.
+        account: String,
+        /// Passed to the agent's CLI as they are, after --.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Sign an account out and move its folder to the Trash, never deleting it.
     Remove {
         /// agent@name, such as claude@work.
@@ -139,6 +149,9 @@ pub fn run() -> ExitCode {
         None => list(&env, args.json),
         Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
         Some(AccountsCommand::Login { account }) => login(&env, account),
+        Some(AccountsCommand::Open { account, args }) => {
+            return delegate::open(&env, account, args);
+        }
         Some(AccountsCommand::Remove {
             account,
             yes,
@@ -1238,8 +1251,28 @@ mod tests {
                 })
             )
         );
+        assert_eq!(
+            args(&[
+                "khemoo",
+                "accounts",
+                "open",
+                "claude@work",
+                "--",
+                "--resume",
+                "-x"
+            ])
+            .unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Open {
+                    account: "claude@work".to_owned(),
+                    args: vec!["--resume".to_owned(), "-x".to_owned()],
+                })
+            )
+        );
         for bad in [
             &["khemoo"][..],
+            &["khemoo", "accounts", "open", "claude@work", "--resume"],
             &["khemoo", "accounts", "remove"],
             &["khemoo", "accounts", "remove", "claude@work", "--force"],
             &["khemoo", "accounts", "--bogus"],

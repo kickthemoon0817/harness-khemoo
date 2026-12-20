@@ -39,6 +39,11 @@ case "$*" in
         log "$@"
         [ -e "$FAKE_REFUSE_LOGOUT" ] && exit 1
         rm -f "$CLAUDE_CONFIG_DIR/signed-in" ;;
+    "--open-probe "*)
+        # An interactive session: what it sees of its own marker, then its exit status.
+        log "$@"
+        { echo "pid=$$ claudecode=${CLAUDECODE:-unset} cwd=$(pwd)"; cat "$HARNESS_STATE"/sessions/*; } > "$FAKE_SEEN/open"
+        exit 7 ;;
     *)
         log "$@"
         [ -e "$FAKE_REFUSE" ] && exit 1
@@ -147,6 +152,23 @@ k -- login agy@default
 check "login agy@default starts agy, saying so" '[ "$rc" -eq 0 ] && grep -q "agy signs in inside its own session" <<<"$out"'
 check "it says its exit status is agy's, not a sign-in check" 'grep -q "khemoo exits 0 only if agy did, which says nothing of agy.s" <<<"$out"'
 check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = "args=0 keys=$(unset_keys 1 2 3 4)" ]'
+
+mv "$A/claude/claude-work/signed-in" "$T/signed-in"
+k -- open claude@work
+check "open refuses a signed-out account, naming login" \
+    '[ "$rc" -ne 0 ] && grep -qF "claude@work is signed out: sign it in first with khemoo accounts login claude@work" <<<"$out" && [ ! -e "$S/open" ]'
+mv "$T/signed-in" "$A/claude/claude-work/signed-in"
+k -- login claude@work
+mkdir -p "$T/state"
+k CLAUDECODE=1 -- open claude@work -- --open-probe a
+check "open passes on the CLI's exit status" '[ "$rc" -eq 7 ]'
+check "open runs the CLI on the folder with the arguments given, every credential unset" \
+    '[ "$(tail -1 "$S/claude")" = "--open-probe a dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
+check "the CLI takes khemoo's place, and its marker names it as a session" \
+    'pid=$(sed -n "1s/^pid=\([0-9]*\) .*/\1/p" "$S/open") && grep -q "^$pid [0-9]* [^ ]* claude@work session$" "$S/open"'
+check "Claude Code's own mark is not passed on" 'grep -q "claudecode=unset" "$S/open"'
+k HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --open-probe b
+check "open is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$out" && ! grep -q "open-probe b" "$S/claude"'
 
 k --
 check "the list exits 0" '[ "$rc" -eq 0 ]'
