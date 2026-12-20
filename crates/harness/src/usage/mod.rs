@@ -658,16 +658,20 @@ impl BareDir {
 
     fn in_first(bases: &[PathBuf]) -> Result<Self, String> {
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Checked as resolved, links and all, and made there, so the folder checked is the folder the
+        // CLI runs in; a relative one would move with the working folder.
         let Some(base) = bases
             .iter()
+            .filter(|base| base.is_absolute())
+            .filter_map(|base| std::fs::canonicalize(base).ok())
             .find(|base| !base.ancestors().any(|dir| dir.join(".git").exists()))
         else {
             return Err(
-                "both the temporary folder and the state folder lie inside a repository, so the agent's CLI would read its project's settings: set TMPDIR to a folder outside one"
+                "both the temporary folder and the state folder lie inside a repository, or neither resolves, so the agent's CLI would read a project's settings: set TMPDIR to a folder outside one"
                     .to_owned(),
             );
         };
-        sweep(base);
+        sweep(&base);
         let path = base.join(format!(
             "{BARE_PREFIX}{}-{}-{}",
             std::process::id(),
@@ -2376,8 +2380,23 @@ mod tests {
         std::fs::create_dir_all(&in_repo).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let chosen = BareDir::in_first(&[in_repo.clone(), outside.clone()]).unwrap();
-        assert!(chosen.path().starts_with(&outside), "{:?}", chosen.path());
+        assert!(
+            chosen
+                .path()
+                .starts_with(std::fs::canonicalize(&outside).unwrap()),
+            "{:?}",
+            chosen.path()
+        );
         drop(chosen);
+        // A relative folder, which the working folder decides, is refused.
+        assert!(BareDir::in_first(&[PathBuf::from("relative/tmp")]).is_err());
+        // So is a link into a repository: it is checked where it leads.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&in_repo, &link).unwrap();
+            assert!(BareDir::in_first(std::slice::from_ref(&link)).is_err());
+        }
         let refused = BareDir::in_first(&[in_repo.clone(), root.join("repo")]);
         assert!(
             refused
