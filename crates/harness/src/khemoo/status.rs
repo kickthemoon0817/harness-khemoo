@@ -129,9 +129,10 @@ pub struct WindowView {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Queue {
     pub project: Option<String>,
-    /// `<state>/paused`, or `HOST_PAUSED=1` in the projects folder's host.env. A commented-out
-    /// cron line pauses the harness too, which only crontab(1) could tell.
-    pub paused: bool,
+    /// `<state>/paused`, or `HOST_PAUSED=1` in the projects folder's host.env: the pauses a file
+    /// holds. False says nothing of the others: a commented-out cron line, which only crontab(1)
+    /// could tell, or a supervisor's quiet directive.
+    pub paused_by_file: bool,
     /// `<state>/held`, which the launcher keeps while the instance's hook holds it.
     pub held: bool,
     /// The count of claimable issues the launcher logged in allocator.log when it last started a
@@ -364,7 +365,7 @@ fn queue(project: Option<String>, state: &Path, host_paused: bool, now: u64) -> 
     let logged = last_logged(state);
     Queue {
         project,
-        paused: host_paused || state.join("paused").exists(),
+        paused_by_file: host_paused || state.join("paused").exists(),
         held: state.join("held").exists(),
         last_logged_claimable: logged.and_then(|(count, _)| count),
         logged_at: logged.map(|(_, at)| iso_of(at)),
@@ -637,8 +638,8 @@ pub fn text(status: &Status) -> String {
             }
             _ => text.push_str("no start logged"),
         }
-        if queue.paused {
-            text.push_str(", paused");
+        if queue.paused_by_file {
+            text.push_str(", paused by file");
         }
         if queue.held {
             text.push_str(", held");
@@ -995,7 +996,7 @@ mod tests {
             queue,
             Queue {
                 project: Some("api".to_owned()),
-                paused: false,
+                paused_by_file: false,
                 held: true,
                 last_logged_claimable: Some(5),
                 logged_at: Some("2026-12-01T00:05:00Z".to_owned()),
@@ -1027,12 +1028,12 @@ stderr 'HTTP 401'); counting 1 claimable issue\n\
         std::fs::remove_file(state.join("held")).unwrap();
         std::fs::remove_file(state.join("logs/allocator.log")).unwrap();
         let paused = super::queue(None, &state, false, now);
-        assert!(paused.paused && !paused.held);
+        assert!(paused.paused_by_file && !paused.held);
         assert_eq!(
             (paused.last_logged_claimable, paused.logged_at, paused.age_s),
             (None, None, None)
         );
-        assert!(super::queue(None, &dir.path().join("other"), true, now).paused);
+        assert!(super::queue(None, &dir.path().join("other"), true, now).paused_by_file);
     }
 
     #[test]
@@ -1173,6 +1174,7 @@ stderr 'HTTP 401'); counting 1 claimable issue\n\
         assert!(why.is_empty(), "{why:?}");
         assert_eq!(status.projects, 2);
         assert_eq!(status.queue.len(), 2);
+        assert!(status.queue.iter().all(|queue| !queue.paused_by_file));
         let work = &status.accounts[0];
         assert_eq!(
             (work.account.as_str(), work.state),
@@ -1180,8 +1182,13 @@ stderr 'HTTP 401'); counting 1 claimable issue\n\
         );
         assert_eq!(work.cap, 0);
         kept("api", "signed_in", 2_500);
+        std::fs::write(dir.path().join("projects/host.env"), "HOST_PAUSED=1\n").unwrap();
         let (status, _) = read(&env, true, 3_000);
         assert_eq!(status.accounts[0].state, "ready", "{status:?}");
+        assert!(
+            status.queue.iter().all(|queue| queue.paused_by_file),
+            "HOST_PAUSED in host.env pauses every project"
+        );
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains(&dir.path().display().to_string()), "{json}");
     }

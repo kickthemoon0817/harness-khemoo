@@ -30,7 +30,9 @@ const TOOLS: [(&str, &str); 3] = [
         "harness_status",
         "Everything, read-only: what the harness runs now, each account's state and usage, and \
 each project's queue. A queue's last_logged_claimable is the count the launcher logged when it last \
-started a tick, at logged_at, age_s ago: never 0, possibly old, and null where that count failed.",
+started a tick, at logged_at, age_s ago: never 0, possibly old, and null where that count failed. \
+paused_by_file is a pause a file holds (state/paused, HOST_PAUSED); a commented-out cron line or a \
+supervisor's quiet directive is not read.",
     ),
     (
         "harness_running",

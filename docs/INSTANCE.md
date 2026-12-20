@@ -931,8 +931,9 @@ exported, every project's state folder. They show:
   host's state folders keeps),
   `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
   `windows` (`name`, `used_pct`, `resets_at`) and `cap`.
-- **queue**: each state folder's `project`, `paused` (`state/paused`, or `HOST_PAUSED=1`; a
-  commented-out cron line is not read), `held` (`state/held`), and `last_logged_claimable` with
+- **queue**: each state folder's `project`, `paused_by_file` (`state/paused`, or `HOST_PAUSED=1`
+  in host.env; false says nothing of a commented-out cron line or a supervisor's quiet directive,
+  which are not read), `held` (`state/held`), and `last_logged_claimable` with
   `logged_at` and `age_s`: the count the launcher logged in `allocator.log` when it last started a
   tick. It logs one only then, so the count is never 0 and may be old. Where the count failed and
   the launcher logged `counting 1 claimable issue` and went on with 1, it is null; so is a real 1

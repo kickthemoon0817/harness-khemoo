@@ -196,14 +196,14 @@ fn check_status(status: &Value) {
         json!([
             {
                 "project": "api",
-                "paused": false,
+                "paused_by_file": false,
                 "held": true,
                 "last_logged_claimable": 4,
                 "logged_at": "2026-12-01T00:00:00Z",
             },
             {
                 "project": "web",
-                "paused": true,
+                "paused_by_file": true,
                 "held": false,
                 "last_logged_claimable": null,
                 "logged_at": null,
@@ -244,7 +244,10 @@ fn status_json_shows_the_projects_runs_accounts_and_queues_and_nothing_else() {
         text.contains("api: 4 claimable at the last start, 2026-12-01T00:00:00Z ("),
         "{text}"
     );
-    assert!(text.contains("web: no start logged, paused"), "{text}");
+    assert!(
+        text.contains("web: no start logged, paused by file"),
+        "{text}"
+    );
     assert_clean(&text, &host.0);
 }
 
