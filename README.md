@@ -82,10 +82,13 @@ not to get around one workload's rate limits. `khemoo accounts --help` gives the
 
 `use` moves a sign-in, never copies it: the account's goes into the default store your own
 `claude`, `codex` or `agy` reads, and the one that was there goes back into its own account's
-folder, so no refresh token is ever held twice. The first time, `--adopt <name>` names the sign-in
-already there. Claude sessions already running take the new one up within about 30 s; `use`
-refuses while a tick runs on either account, while a `codex` runs on a sign-in it moves, and while
-`agy` or Antigravity runs. An interrupted `use` is completed or undone by the next
+folder, so no refresh token is ever held twice. Claude Code's MCP and plugin sign-ins stay where
+they are, and the account `~/.claude.json` names follows the sign-in. Run it yourself, at a
+terminal: it asks for the account to be typed, and refuses under an agent. The first time,
+`--adopt <name>` names the sign-in already there. Claude sessions already running take the new one
+up when they next read the store (about 30 s on macOS, by claude-swap's account; not yet measured
+here); `use` refuses while a tick runs on either account, while a `codex` runs on a sign-in it
+moves, and while `agy` or Antigravity runs. An interrupted `use` is completed or undone by the next
 ([khemoo accounts use](docs/INSTANCE.md#khemoo-accounts-use)).
 
 ## Core and instance

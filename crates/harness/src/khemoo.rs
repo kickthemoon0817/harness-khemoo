@@ -39,7 +39,9 @@ holds; that account's ticks then run on the default store. The first time, the d
 holds a sign-in no account is named for, and use refuses: --adopt <name> first names it,
 making the empty folder of <agent>@<name>. use refuses while a tick runs on either account, while
 codex runs on a sign-in it moves, and while agy or Antigravity runs; claude sessions take the new
-sign-in up within about 30 s. An interrupted use is completed or undone by the next one. use,
+sign-in up when they next read the store (about 30 s on macOS, as claude-swap gives it; not yet
+measured here). Only the account's sign-in moves: Claude Code's MCP and plugin sign-ins stay with
+the store, and the account Claude Code names in ~/.claude.json follows the sign-in. An interrupted use is completed or undone by the next one. use,
 and add agy for a second account, are the owner's at a terminal: refused without one on stdin
 and stdout, or under an agent (CLAUDECODE, HARNESS_TICK, HARNESS_SUPERVISOR or FLEET_SESSION
 set), and they ask for the account to be typed.

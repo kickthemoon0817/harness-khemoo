@@ -36,7 +36,8 @@ const SIGN_IN_LIMIT: u64 = 1 << 20;
 /// Claude Code's own Keychain reads time out after about this long; a Keychain that takes longer is
 /// one this does not wait on while it holds Claude Code's locks.
 const SECURITY_TIMEOUT: Duration = Duration::from_secs(5);
-/// agy's Keychain item was made by agy, so security(1) may have to ask the owner to allow it.
+/// agy's store holds no lock while it is read or written, so it is given longer than Claude
+/// Code's: a keyring asked over D-Bus may be slow to answer.
 const ASKING_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the agents' locks are waited for, all of them together.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -1033,8 +1034,9 @@ moves: unset it and run this again"
         "agy" => {
             if host.os == Os::Windows {
                 return Err(
-                    "agy keeps its sign-in in the Windows Credential Manager, which khemoo \
-cannot write without passing it on a command line: switch agy accounts inside agy"
+                    "agy keeps its sign-in in the Windows Credential Manager, which khemoo does \
+not write: its API needs calls this crate forbids as unsafe, and cmdkey takes the secret on its \
+command line; switch agy accounts inside agy"
                         .to_owned(),
                 );
             }
@@ -2066,7 +2068,7 @@ nothing moves",
     }
     journal.phase = Phase::Saved;
     agent.keep(&journal)?;
-    // agy holds no lock, and its Keychain may wait on the owner to allow security(1).
+    // agy's store holds no lock to keep short.
     let holding = !locks.dirs.is_empty() || !locks.files.is_empty();
     if holding && locks.since.elapsed() > HOLD_LIMIT {
         return Err(undo_saved(
