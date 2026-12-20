@@ -969,29 +969,23 @@ fn usage_block(usage: &Value) -> (String, String) {
         )
         .ok();
     }
-    let pool = pill(
-        if usage["pool_cap"].as_u64().is_some_and(|cap| cap > 0) {
-            "info"
-        } else {
-            "warning"
-        },
-        // The launcher leaves out a lane-only agent while no lane tick is wanted, which this page
-        // cannot tell, so its cap is shown as the bound it is.
-        &format!(
-            "pool at most {} of {}, room for {}",
-            text_of(&usage["pool_cap"]),
-            text_of(&usage["width"]),
-            text_of(&usage["room"])
-        ),
+    // The launcher leaves out a lane-only agent while no lane tick is wanted, which this page
+    // cannot tell, so its cap is shown as the bound it is.
+    let bound = format!(
+        "at most, of {}; room for {}",
+        text_of(&usage["width"]),
+        text_of(&usage["room"])
     );
+    let bound = if usage["pool_cap"].as_u64().is_some_and(|cap| cap > 0) {
+        format!(r#"<span class="note">{}</span>"#, escape(&bound))
+    } else {
+        pill("warning", &bound)
+    };
     let rows = groups
         .iter()
         .map(|(_, figures)| format!(r#"<div class="figures">{figures}</div>"#))
         .collect();
-    (
-        format!(r#"<div class="figure"><span class="k">Pool</span>{pool}</div>"#),
-        rows,
-    )
+    (figure("Pool", &t(&usage["pool_cap"]), &bound), rows)
 }
 
 pub(super) fn meter_row(label: &str, value: &Value, total: &Value, text: &str) -> String {

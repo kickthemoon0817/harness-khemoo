@@ -3319,7 +3319,7 @@ fn every_agents_windows_are_weighed_into_the_pool() {
     assert!(pool < row_of("claude") && row_of("claude") < row_of("codex"));
     for text in [
         "unmetered",
-        "pool at most 6 of 6, room for 6",
+        r#"<span class="k">Pool</span><span class="v num">6</span><span class="note">at most, of 6; room for 6</span>"#,
         "codex gpt-5.5",
     ] {
         assert!(rendered.contains(text), "{text}");
