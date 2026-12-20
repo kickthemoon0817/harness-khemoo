@@ -114,16 +114,7 @@ impl Host {
             .filter(|user| !user.is_empty())
             .or_else(login_name)
             .ok_or("no USER to name Claude Code's Keychain items by")?;
-        // It goes on a line security(1) reads as commands: a newline would start another.
-        if !user
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._@-".contains(&byte))
-        {
-            return Err(format!(
-                "USER '{}' is not a user name of A-Z, a-z, 0-9 and ._@-",
-                user.escape_debug()
-            ));
-        }
+        user_name(&user)?;
         Ok(Self {
             os: Os::HOST,
             home: PathBuf::from(home),
@@ -151,6 +142,23 @@ impl Host {
             session_bus: var("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
                 || var("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists()),
         })
+    }
+}
+
+/// Refuses a `$USER` that is no user name: it goes on a line security(1) reads as commands, where
+/// a newline would start another.
+fn user_name(user: &str) -> Result<(), String> {
+    if !user.is_empty()
+        && user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._@-".contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "USER '{}' is not a user name of A-Z, a-z, 0-9 and ._@-",
+            user.escape_debug()
+        ))
     }
 }
 
@@ -2875,6 +2883,22 @@ mod logic_tests {
                 ("CLAUDE_CONFIG_DIR".to_owned(), "/d".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn a_user_that_could_end_a_line_for_security_is_refused() {
+        for good in ["dev-a", "first.last", "dev_a", "dev@corp"] {
+            assert_eq!(user_name(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "dev\ndelete-generic-password -s x",
+            "dev a",
+            "dev\"",
+            "dév",
+        ] {
+            assert!(user_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

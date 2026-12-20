@@ -1535,3 +1535,17 @@ fn a_large_owners_config_is_switched_and_written_as_claude_code_writes_it() {
     assert_eq!(written["oauthAccount"]["emailAddress"], "work@x");
     assert_eq!(written["projects"]["/work"]["history"], history.as_str());
 }
+
+#[test]
+fn a_swap_lock_that_is_no_regular_file_is_refused_on_opening() {
+    let scratch = Scratch::new("lock-kind");
+    scratch.folder("claude", "work");
+    let dir = scratch.agents().join("claude");
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join(SWAP_LOCK))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let error = swap_lock_file(&dir).unwrap_err();
+    assert!(error.ends_with("is not a regular file"), "{error}");
+}
