@@ -85,6 +85,9 @@ transform:translateX(calc(232px + 32px - var(--gut)));transition:transform 420ms
 html.collapsed :is(.side,.side:hover,.side:has(:focus-visible),main,.side:hover~main,.side:has(:focus-visible)~main){
 transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
+/* Past about 1160px lines and tables grow too long to read across; the flow diagram is drawn to its own
+   width and keeps it. */
+.masthead,.view:not(#flow){max-width:1160px}
 .view+.view{margin-top:72px}
 html.views .view:not(.current){display:none}
 html.views .view+.view{margin-top:0}
