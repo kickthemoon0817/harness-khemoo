@@ -215,9 +215,11 @@ fn open_command(env: Lookup, seat: &Seat, args: &[String]) -> Process {
     command
 }
 
-/// A session or conversation id, as `open` passes one on: 1 to 64 of letters, digits and `-`.
+/// A session or conversation id, as `open` passes one on: 1 to 64 of letters, digits and `-`, not
+/// starting with `-`, so no id reads as a flag in any form.
 fn session_id(text: &str) -> bool {
     (1..=64).contains(&text.len())
+        && !text.starts_with('-')
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
@@ -1112,6 +1114,16 @@ mod tests {
                 "--model",
             ),
             ("claude", "--resume ../x", "--resume"),
+            ("claude", "--resume=-p", "--resume=-p"),
+            ("claude", "-r --print", "--print"),
+            ("agy", "-r --yolo", "-r"),
+            (
+                "agy",
+                "--conversation --dangerously-skip-permissions",
+                "--conversation",
+            ),
+            ("agy", "--conversation=--x", "--conversation=--x"),
+            ("codex", "resume -x", "-x"),
             ("claude", "do this", "do"),
             ("codex", "exec -", "exec"),
             ("codex", "--model gpt-5.5 exec -", "exec"),
