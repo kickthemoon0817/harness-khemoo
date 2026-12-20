@@ -61,20 +61,31 @@ esac
 EOF
 cat > "$T/bin/agy" <<'EOF'
 #!/bin/sh
-echo "args=$# keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}" >> "$FAKE_SEEN/agy"
+keys="keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}"
+# A usage read runs with no variable but the system's, FAKE_SEEN among the dropped: it writes
+# where the suite put it.
+if [ "$*" = "usage --json" ]; then
+    echo "$keys" >> "@SEEN@/agy-usage"
+    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}'
+    exit
+fi
+echo "args=$# $keys" >> "$FAKE_SEEN/agy"
 EOF
 cat > "$T/security" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE_SEEN/security"
 [ "$1" = find-generic-password ] && [ "$2" = -s ] && [ -e "$FAKE_SEEN/keychain/$3" ]
 EOF
+sed -i.orig "s|@SEEN@|$S|" "$T/bin/agy" && rm "$T/bin/agy.orig"
 chmod +x "$T/bin"/* "$T/security"
 
 OUT=$T/out out="" rc=0
 : > "$OUT"
 # k [VAR=value...] -- ARGS...: khemoo with only the scratch home, the fakes and the system on PATH, the default
 # account's folder variables and every credential variable set, and stdin from /dev/null; its
-# output lands in $out and is kept for the sentinel check.
+# output lands in $out and is kept for the sentinel check. The accounts' usage is no window
+# (`none`), so their states are their sign-ins' and no Claude fetch reads a sign-in; agy's comes
+# from the fake's `agy usage`.
 k() {
     local creds=() vars=()
     while [ "$1" != -- ]; do vars+=("$1"); shift; done
@@ -82,7 +93,8 @@ k() {
     for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
     out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
         HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
-        CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
+        CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" \
+        USAGE_SOURCE_claude_home=none USAGE_SOURCE_claude_work=none USAGE_SOURCE_codex_work=none ${vars[@]+"${vars[@]}"} \
         "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
     rc=$?
     printf '%s\n' "$out" >> "$OUT"
@@ -93,6 +105,8 @@ k --
 check "a list with no folder exits 0" '[ "$rc" -eq 0 ]'
 check "it names the default root" 'grep -qF "no claude or codex account under $A" <<<"$out"'
 check "it lists agy@default, unknown" 'grep -q "^agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
+check "it shows agy's quota from agy usage" 'grep -q "^agy@default: .*; cap [0-9]* gemini_weekly=25% gemini_five_hour=0%$" <<<"$out"'
+check "agy usage ran with every credential unset" '[ "$(sort -u "$S/agy-usage")" = "keys=$(unset_keys 1 2 3 4)" ]'
 check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
 check "it names what settings it read" 'grep -qxF "khemoo: no harness.env read" <<<"$out"'
 

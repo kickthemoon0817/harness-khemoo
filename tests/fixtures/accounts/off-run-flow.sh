@@ -24,6 +24,12 @@ echo "Work the queue." > "$H/instance/prompts/tick.md"
 cat > "$H/fakebin/agent" <<'FAKE'
 #!/usr/bin/env bash
 name=${0##*/}
+# Codex's app server, which the usage fetch asks for the account's limits: the rollout's figure.
+if [ "${1:-}" = app-server ]; then
+    read -r _; read -r _; read -r _
+    echo '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":4102444800}}}}'
+    exit 0
+fi
 prompt=$(cat)
 home=${0%/fakebin/*}
 case $prompt in
