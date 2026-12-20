@@ -325,11 +325,12 @@ impl App {
                 .collect())
         };
         let state_setting = path_setting("HARNESS_STATE");
+        // Where its ticks keep theirs: in a projects folder, the project's own `state/`.
         let state_as_named = if state_setting.is_empty() {
-            args.harness_home
-                .clone()
-                .unwrap_or_else(|| harness_home.clone())
-                .join("state")
+            config::default_state(
+                args.harness_home.as_deref().unwrap_or(&harness_home),
+                lookup,
+            )
         } else {
             expand_user(&state_setting, lookup)
         };
@@ -385,6 +386,7 @@ impl App {
             .map_or_else(|| harness_state.join("dashboard"), |dir| resolve(&dir));
         let mut config = Config::new(harness_home, data_dir);
         config.harness_state = Some(harness_state);
+        config.instance_dir = resolve(&instance);
         if let Some((_, seconds)) = usage_settings
             .iter()
             .find(|(key, _)| key == "MODEL_COOLDOWN_S")

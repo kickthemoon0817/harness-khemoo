@@ -9,9 +9,10 @@
 # HARNESS_HOME names the harness it reads (default: this script's repo), DASHBOARD_PORT its port (8787,
 # or --port), DASHBOARD_DATA_DIR where its own history, cache, pid file, URL and log go (default:
 # <state>/dashboard, the state directory being HARNESS_STATE from the environment, else from harness.env,
-# else <home>/state). It writes nothing else, and nothing there is readable by other users. HARNESS_ENV
-# and HARNESS_INSTANCE_DIR reach the dashboard, which finds the config with them. HARNESS_BIN names the
-# harness binary (default: <home>/target/release/harness when it is executable, else harness on PATH).
+# else <instance>/state with HARNESS_PROJECTS_DIR set, else <home>/state). It writes nothing else, and
+# nothing there is readable by other users. HARNESS_ENV and HARNESS_INSTANCE_DIR reach the dashboard,
+# which finds the config with them. HARNESS_BIN names the harness binary (default:
+# <home>/target/release/harness when it is executable, else harness on PATH).
 set -u
 umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

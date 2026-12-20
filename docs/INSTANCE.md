@@ -156,6 +156,9 @@ project's: what one project's `harness.env` or `hooks/env.sh` sets reaches only 
 environment are dropped, since each project names its own. The other scripts (`pr-sweep.sh`,
 `worktree-gc.sh`, `dashboard.sh`) run per project, with both variables set:
 `HARNESS_PROJECTS_DIR=$HOME/projects HARNESS_INSTANCE_DIR=$HOME/projects/web bin/worktree-gc.sh`.
+So run, the dashboard keeps its state where the project's ticks keep theirs, and lists its own
+project once, as its own: the folder's project whose directory is `HARNESS_INSTANCE_DIR` or whose
+state is the dashboard's.
 
 `host.env` is read through the one loader, never sourced, and from nowhere else: no project's
 `harness.env` and no environment sets these, so no project can weigh itself up.
@@ -1784,9 +1787,9 @@ hold, its claimable count as its allocator last logged it, and its issue release
 keeps in `$HARNESS_STATE/release/last.json` at each firing. With `HARNESS_PROJECTS_DIR` set, the
 dashboard also reads every project's GitHub, each with the repository and labels its own
 `harness.env` names (`GH_REPO`, else derived from `TARGET_REPO`) through the dashboard's own `gh`
-and token, the same queries a single instance makes; its own project keeps the options it was
-started with. A project's queue is grouped by its labels against the claims and live ticks of its
-own state. A project whose read fails keeps its last read with its error, and the others' reads
+and token, the same queries a single instance makes; its own project is read once and keeps the
+options it was started with. A project's queue is grouped by its labels against the claims and
+live ticks of its own state. A project whose read fails keeps its last read with its error, and the others' reads
 are kept; only its own project's failure fails the GitHub source. Every issue of
 `queue.groups`, every landing, PR and flow card carries its `project` (null without a projects
 folder) and `repo`; `queue.groups`, `queue.counts`, `queue.claimable_count`, `landings` and

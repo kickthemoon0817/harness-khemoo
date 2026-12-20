@@ -4125,6 +4125,121 @@ fn without_a_projects_folder_every_item_carries_the_repository_and_the_page_is_a
 }
 
 #[test]
+fn the_own_project_in_its_projects_folder_is_listed_and_read_once() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    for (name, repo) in [("web", "example/repo"), ("api", "example/api")] {
+        std::fs::create_dir_all(folder.join(name).join("state/locks")).ok();
+        std::fs::write(
+            folder.join(name).join("harness.env"),
+            format!("GH_REPO={repo}\n"),
+        )
+        .ok();
+    }
+    std::fs::write(folder.join("host.env"), "").ok();
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let home = harness.home.display().to_string();
+    let data = harness.home.join("data").display().to_string();
+    let usage = harness.home.join("usage-cache.json").display().to_string();
+    let arguments = args(&[
+        "--harness-home",
+        &home,
+        "--data-dir",
+        &data,
+        "--usage-cache",
+        &usage,
+        "--remote-interval",
+        "0",
+    ]);
+    let started = [
+        ("HARNESS_PROJECTS_DIR", folder.display().to_string()),
+        (
+            "HARNESS_INSTANCE_DIR",
+            folder.join("web").display().to_string(),
+        ),
+    ];
+    // As documented, its state is the project's; with the environment's HARNESS_STATE elsewhere,
+    // the instance directory still names its own project.
+    let mut elsewhere = started.to_vec();
+    elsewhere.push(("HARNESS_STATE", harness.state.display().to_string()));
+    for (variables, state) in [
+        (started.to_vec(), folder.join("web/state")),
+        (elsewhere, harness.state.clone()),
+    ] {
+        std::fs::write(&harness.calls_log, "").ok();
+        let mut config = App::new(&arguments, &environment(&variables))
+            .expect("config reads")
+            .config;
+        assert_eq!(real(&config.state_dir()), real(&state));
+        config.crontab_command = vec![harness.home.join("bin/crontab").display().to_string()];
+        config.usage_settings.push((
+            "HARNESS_PROJECTS_DIR".to_owned(),
+            folder.display().to_string(),
+        ));
+        let collector = harness.collector_with(config, pinned());
+        collector.refresh_github_in_place();
+        let snapshot = collector.snapshot();
+
+        let summary: Vec<(String, String, bool)> = snapshot["queue"]["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|project| {
+                (
+                    project["project"].as_str().unwrap_or_default().to_owned(),
+                    project["repo"].as_str().unwrap_or_default().to_owned(),
+                    project["own"] == true,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("api".to_owned(), "example/api".to_owned(), false),
+                ("web".to_owned(), "example/repo".to_owned(), true),
+            ]
+        );
+        let panel: Vec<(Value, Value)> = snapshot["projects"]["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|project| (project["name"].clone(), project["own"].clone()))
+            .collect();
+        assert_eq!(
+            panel,
+            [(json!("api"), json!(false)), (json!("web"), json!(true))]
+        );
+        for key in ["pulls", "landings"] {
+            let mut items: Vec<(i64, String)> = snapshot[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    (
+                        item["number"].as_i64().unwrap_or_default(),
+                        item["project"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            assert!(items.iter().any(|(_, project)| project == "web"), "{key}");
+            assert!(items.iter().any(|(_, project)| project == "api"), "{key}");
+            let listed = items.len();
+            items.sort();
+            items.dedup();
+            assert_eq!(items.len(), listed, "{key} lists an item twice");
+        }
+        let own_pull_reads = harness
+            .calls()
+            .iter()
+            .filter(|call| call.contains("pullRequests(") && call.contains("\"name=repo\""))
+            .count();
+        assert_eq!(own_pull_reads, 1);
+        let rendered = page(&snapshot);
+        assert!(rendered.contains(r#"<span class="sub">2 projects</span>"#));
+    }
+}
+
+#[test]
 fn a_projects_folder_reads_every_projects_github_in_turn_and_one_failing_keeps_the_rest() {
     let harness = FixtureHarness::new();
     let folder = harness.home.join("projects");

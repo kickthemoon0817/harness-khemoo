@@ -179,8 +179,6 @@ impl Collector {
         let folder = crate::host::projects(&dir, &self.config.harness_home, &lookup);
         let (weights, errors) = crate::host::weights(&dir, &folder.projects);
         let (running, _) = crate::host::live(&folder);
-        let own = self.config.state_dir();
-        let own = own.canonicalize().unwrap_or(own);
         let projects: Vec<Value> = folder
             .projects
             .iter()
@@ -197,13 +195,9 @@ impl Collector {
                     .rev()
                     .find_map(|line| line.fields.get("claimable"))
                     .and_then(|count| count.parse::<u64>().ok());
-                let state = project
-                    .state
-                    .canonicalize()
-                    .unwrap_or_else(|_| project.state.clone());
                 json!({
                     "name": redact(&project.name),
-                    "own": state == own,
+                    "own": self.config.is_own(project),
                     "weight": weights.get(&project.name).map(ToString::to_string),
                     "running": running.get(&project.name).copied().unwrap_or(0),
                     "paused": project.state.join("paused").exists(),
