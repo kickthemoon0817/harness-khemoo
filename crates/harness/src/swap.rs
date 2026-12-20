@@ -1914,6 +1914,15 @@ fn forward(
                 if let Some(found) = &source
                     && found.own.is_some()
                 {
+                    // Its own store's copy goes only while the default store holds the same: after
+                    // a sign-out there, it is the only one left.
+                    if Found::digest(look(agent, default)?.as_ref()) != journal.moving {
+                        return Err(stuck(
+                            agent,
+                            journal,
+                            "the default store no longer holds the sign-in that moved",
+                        ));
+                    }
                     if Found::digest(Some(found)) != journal.moving {
                         return Err(stuck(
                             agent,

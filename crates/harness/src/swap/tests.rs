@@ -941,3 +941,22 @@ fn a_default_sign_in_that_could_not_come_back_does_not_leave() {
             .exists()
     );
 }
+
+#[test]
+fn a_moved_swap_whose_default_store_changed_since_keeps_the_folders_copy() {
+    let (scratch, default, work, home) = interrupted("moved-changed", Phase::Moved);
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    // Signed out of the default store after the interruption.
+    let error = run(&scratch, &scratch.host(Os::Linux), "claude", "work", None).unwrap_err();
+    assert!(
+        error.contains("no longer holds the sign-in that moved"),
+        "{error}"
+    );
+    assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
+    std::fs::write(&default, claude("someone-else")).unwrap();
+    let error = run(&scratch, &scratch.host(Os::Linux), "claude", "work", None).unwrap_err();
+    assert!(error.contains("cannot be completed"), "{error}");
+    assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
+    assert!(scratch.agents().join("claude").join(JOURNAL).exists());
+}
