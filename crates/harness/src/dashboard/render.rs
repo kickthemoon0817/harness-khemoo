@@ -589,20 +589,16 @@ fn header(snapshot: &Value) -> String {
     } else {
         ""
     };
-    let waiting = if truthy(&harness["work_waiting"]) {
-        figure(
-            "Claimable",
-            &t(&harness["waiting_count"]),
-            &format!(
-                "{count_note}{}",
-                pill("warning", "work waiting, slots idle")
-            ),
-        )
-    } else if truthy(&harness["waiting_count"]) {
-        figure("Claimable", &t(&harness["waiting_count"]), count_note)
+    let idle = if truthy(&harness["work_waiting"]) {
+        pill("warning", "work waiting, slots idle")
     } else {
         String::new()
     };
+    let waiting = figure(
+        "Claimable",
+        &t(or(&harness["waiting_count"], &Value::from(0))),
+        &format!("{count_note}{idle}"),
+    );
     let (mut pool, mut agents) = usage_block(&snapshot["usage"]);
     pool.push_str(&soonest_end(&snapshot["accounts"]));
     if truthy(&snapshot["usage"]["available"]) {
@@ -3270,6 +3266,20 @@ mod tests {
         }
         let at = json!({"name": "weekly", "used_pct": 3, "window_minutes": 10_080, "resets_at": "2025-12-05T10:40:00Z"});
         assert!(compact_uses(&[at]).contains("<span>resets 12-05 10:40Z</span>"));
+    }
+
+    #[test]
+    fn claimable_shows_its_count_even_at_zero() {
+        let head = header(&json!({"harness": {"waiting_count": 0, "work_waiting": false}}));
+        assert!(
+            head.contains(r#"<span class="k">Claimable</span><span class="v num">0</span></div>"#),
+            "{head}"
+        );
+        let head = header(&json!({"harness": {"waiting_count": 2, "work_waiting": true}}));
+        assert!(
+            head.contains(r#"<span class="v num">2</span><span class="pill warning"><i></i>work waiting, slots idle</span>"#),
+            "{head}"
+        );
     }
 
     #[test]
