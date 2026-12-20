@@ -69,7 +69,9 @@ pub fn record(state: &Path, key: &str, kind: Kind) -> Result<Marker, String> {
     let pid = std::process::id();
     let identity = process::identity(pid).ok_or("this process's start time cannot be read")?;
     let path = dir.join(format!("{key}.{pid}"));
-    files::write_private(
+    // Written beside it and renamed into place, so another process's sweep never reads it half
+    // written, takes it for dead and removes it.
+    files::write_replacing(
         &path,
         &format!(
             "{pid} {} {} {key} {}\n",
@@ -90,7 +92,13 @@ pub fn live(state: &Path) -> Vec<(String, Kind)> {
         .collect()
 }
 
-/// Every marker file of `dir` with what it records while it is live.
+/// The ending of a marker still being written.
+const WRITING: &str = ".new";
+/// How long a marker being written may take before a sweep takes it for one a crash left.
+const WRITING_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Every marker file of `dir` with what it records while it is live. One still being written is
+/// left out, unless it has been so for [`WRITING_FOR`], when it reads as dead.
 fn read(dir: &Path) -> Vec<(PathBuf, Option<(String, Kind)>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -99,6 +107,15 @@ fn read(dir: &Path) -> Vec<(PathBuf, Option<(String, Kind)>)> {
     entries
         .take(MARKERS_LIMIT)
         .flatten()
+        .filter(|entry| {
+            !entry.file_name().to_string_lossy().ends_with(WRITING)
+                || entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age >= WRITING_FOR)
+        })
         .map(|entry| {
             let path = entry.path();
             let marker = files::read_owned_text(&path, MARKER_LIMIT)
@@ -193,6 +210,23 @@ mod tests {
             "swept by the next one"
         );
         assert_eq!(live(&state), [("claude@work".to_owned(), Kind::Run)]);
+        drop(marker);
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_marker_being_written_is_neither_read_nor_swept() {
+        let state = scratch("writing");
+        let dir = dir(&state);
+        files::prepare_private_dir(&dir).unwrap();
+        let writing = dir.join("claude@work.12345.new");
+        files::write_private(&writing, "").unwrap();
+        let marker = record(&state, "codex@home", Kind::Run).unwrap();
+        assert!(
+            writing.exists(),
+            "a sweep leaves a marker another process is writing"
+        );
+        assert_eq!(live(&state), [("codex@home".to_owned(), Kind::Run)]);
         drop(marker);
         std::fs::remove_dir_all(&state).unwrap();
     }
