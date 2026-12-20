@@ -956,6 +956,14 @@ fn page_renders_every_panel_and_escapes() {
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert_eq!(page.matches("<script").count(), 1);
     assert!(page.contains("<script defer src=\"/dashboard.js"));
+    for table in page.split("<table").skip(1) {
+        let table = table.split("</table>").next().unwrap_or_default();
+        assert!(
+            table.contains(r#"<th scope="col">"#),
+            "a table names its columns: {table}"
+        );
+    }
+    assert!(!page.contains("<th>"));
 }
 
 #[test]
@@ -1767,7 +1775,7 @@ fn the_collector_reads_no_optional_source_and_the_page_leaves_their_panels_out()
         "Stalls",
         "<span class=\"k\">Device</span>",
         "lease:",
-        "<th>Leases",
+        "<th scope=\"col\">Leases",
         "compile lane",
         "▾",
         "no slot held",

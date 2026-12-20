@@ -1507,6 +1507,16 @@ fn sparkline(
     )
 }
 
+/// Column names a screen reader announces, for a table whose rows read plainly on screen without
+/// them.
+fn unseen_head(names: &[&str]) -> String {
+    let cells: String = names
+        .iter()
+        .map(|name| format!(r#"<th scope="col"><span class="vh">{name}</span></th>"#))
+        .collect();
+    format!(r#"<thead class="unseen"><tr>{cells}</tr></thead>"#)
+}
+
 /// The live ticks.
 fn ticks_panel(snapshot: &Value) -> String {
     let ticks = list(&snapshot["ticks"]);
@@ -1593,14 +1603,18 @@ fn ticks_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:34%"><col style="width:140px"><col style="width:40px">"#,
                 r#"<col style="width:56px">{}<col><col style="width:118px"></colgroup>"#,
-                "<tr><th>Issue</th><th>Model</th><th>Slot</th><th>Age</th>{}<th>Now</th><th>PID / from</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Issue</th><th scope=\"col\">Model</th><th scope=\"col\">Slot</th><th scope=\"col\">Age</th>{}<th scope=\"col\">Now</th><th scope=\"col\">PID / from</th></tr>{}</table>"
             ),
             if with_leases {
                 r#"<col style="width:64px">"#
             } else {
                 ""
             },
-            if with_leases { "<th>Leases</th>" } else { "" },
+            if with_leases {
+                "<th scope=\"col\">Leases</th>"
+            } else {
+                ""
+            },
             rows
         )
     };
@@ -1660,7 +1674,7 @@ fn leases_panel(snapshot: &Value) -> String {
         concat!(
             r#"<table><colgroup><col style="width:36px"><col style="width:27%"><col style="width:74px">"#,
             r#"<col style="width:58px"><col><col style="width:64px"></colgroup>"#,
-            "<tr><th>Slot</th><th>Host</th><th>State</th><th>Issue</th><th>Holder and tags</th><th>Held</th></tr>{}</table>"
+            "<tr><th scope=\"col\">Slot</th><th scope=\"col\">Host</th><th scope=\"col\">State</th><th scope=\"col\">Issue</th><th scope=\"col\">Holder and tags</th><th scope=\"col\">Held</th></tr>{}</table>"
         ),
         rows
     );
@@ -1873,7 +1887,7 @@ fn fleet_devices_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:18%"><col style="width:60px"><col style="width:110px">"#,
                 r#"<col style="width:150px"><col style="width:110px"><col><col style="width:22%"></colgroup>"#,
-                "<tr><th>Device</th><th>Via</th><th>State</th><th>CPU</th><th>Memory</th><th>GPUs</th><th>Adapters</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Via</th><th scope=\"col\">State</th><th scope=\"col\">CPU</th><th scope=\"col\">Memory</th><th scope=\"col\">GPUs</th><th scope=\"col\">Adapters</th></tr>{}</table>"
             ),
             rows
         )
@@ -1961,7 +1975,7 @@ fn fleet_sessions_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:14%"><col style="width:16%"><col style="width:16%">"#,
                 r#"<col style="width:100px"><col style="width:64px"><col><col style="width:110px"></colgroup>"#,
-                "<tr><th>Device</th><th>Adapter</th><th>Session</th><th>State</th><th>Age</th><th>Workdir</th><th>Issue</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Adapter</th><th scope=\"col\">Session</th><th scope=\"col\">State</th><th scope=\"col\">Age</th><th scope=\"col\">Workdir</th><th scope=\"col\">Issue</th></tr>{}</table>"
             ),
             rows
         )
@@ -2157,7 +2171,7 @@ fn records_today(day: &Value) -> String {
             body,
             concat!(
                 r#"<table><colgroup><col><col style="width:64px"><col style="width:96px"><col style="width:96px"></colgroup>"#,
-                "<tr><th>Runner</th><th>Jobs</th><th>Mean wait</th><th>Mean run</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Runner</th><th scope=\"col\">Jobs</th><th scope=\"col\">Mean wait</th><th scope=\"col\">Mean run</th></tr>{}</table>"
             ),
             runners
         )
@@ -2222,7 +2236,8 @@ fn queue_section(snapshot: &Value) -> String {
         panels.push((
             name,
             format!(
-                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{sub}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{rows}</table></div></article>"#
+                r#"<article class="panel"><h2 id="queue-{name}-h">{title} <span class="sub">{sub}</span></h2><div class="scroll" role="region" aria-labelledby="queue-{name}-h"><table><colgroup><col><col style="width:76px"></colgroup>{head}{rows}</table></div></article>"#,
+                head = unseen_head(&["Issue", "Last comment"]),
             ),
         ));
     }
@@ -2395,10 +2410,11 @@ fn landings_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">none in the last 24 h</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{}</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{rows}</table></div></article>"#,
+        r#"<article class="panel"><h2 id="landings-h"><span>{}Landings</span> <span class="sub">{}</span> <span class="sub">{} merged in 24 h</span></h2><div class="scroll" role="region" aria-labelledby="landings-h"><table><colgroup><col><col style="width:110px"><col style="width:76px"></colgroup>{}{rows}</table></div></article>"#,
         github_mark("gh-github"),
         repo_name(snapshot),
-        landings.len()
+        landings.len(),
+        unseen_head(&["Pull request", "Branch", "Merged"])
     )
 }
 
@@ -2448,11 +2464,12 @@ fn pulls_panel(snapshot: &Value) -> String {
         concat!(
             r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{}</span> <span class="sub">{} open</span></h2>"#,
             r#"<div class="scroll hscroll" role="region" aria-labelledby="pulls-h"><table>"#,
-            r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
+            r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{head}{rows}</table></div></article>"#
         ),
         github_mark("gh-github"),
         repo_name(snapshot),
         pulls.len(),
+        head = unseen_head(&["Pull request", "Review", "Checks", "Updated"]),
         rows = rows
     )
 }
@@ -2489,7 +2506,8 @@ fn stalls_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">no stall logged</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="stalls-h">Stalls <span class="sub">state/stalls.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="stalls-h"><table><colgroup><col style="width:76px"><col style="width:120px"><col></colgroup>{rows}</table></div></article>"#
+        r#"<article class="panel"><h2 id="stalls-h">Stalls <span class="sub">state/stalls.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="stalls-h"><table><colgroup><col style="width:76px"><col style="width:120px"><col></colgroup>{}{rows}</table></div></article>"#,
+        unseen_head(&["Logged", "Kind", "Detail"])
     )
 }
 
@@ -2561,16 +2579,19 @@ fn supervisor_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="supervisor-h">Supervisor <span class="sub">{state}</span></h2>"#,
-            r#"<p>{pill} {detail}</p><div class="scroll" role="region" aria-labelledby="supervisor-h"><table>{stops}</table>"#,
-            r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3><table>{runs}</table>"#,
-            r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3><table>{log}</table></div></article>"#
+            r#"<p>{pill} {detail}</p><div class="scroll" role="region" aria-labelledby="supervisor-h"><table>{stops_head}{stops}</table>"#,
+            r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3><table>{runs_head}{runs}</table>"#,
+            r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3><table>{log_head}{log}</table></div></article>"#
         ),
         state = state,
         pill = pill(level, if status.is_empty() { "none" } else { status }),
         detail = detail,
+        stops_head = unseen_head(&["Due", "Process", "Stop"]),
         stops = stops,
         failures = t(&view["failures"]),
+        runs_head = unseen_head(&["Run"]),
         runs = lines("runs"),
+        log_head = unseen_head(&["Entry"]),
         log = lines("directive_log"),
     )
 }
@@ -2768,7 +2789,8 @@ fn allocator_panel(snapshot: &Value) -> String {
         r#"<tr><td class="empty">no allocator line</td></tr>"#.clone_into(&mut rows);
     }
     format!(
-        r#"<article class="panel"><h2 id="allocator-h">Allocator <span class="sub">state/logs/allocator.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="allocator-h"><table><colgroup><col style="width:76px"><col style="width:110px"><col></colgroup>{rows}</table></div></article>"#
+        r#"<article class="panel"><h2 id="allocator-h">Allocator <span class="sub">state/logs/allocator.log, newest first</span></h2><div class="scroll" role="region" aria-labelledby="allocator-h"><table><colgroup><col style="width:76px"><col style="width:110px"><col></colgroup>{}{rows}</table></div></article>"#,
+        unseen_head(&["Logged", "Kind", "Decision"])
     )
 }
 
@@ -3141,7 +3163,7 @@ fn sources_footer(snapshot: &Value, token_query: &str) -> String {
         concat!(
             r#"<footer class="panel"><div class="hscroll" role="region" aria-label="Sources"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
             r#"<col style="width:90px"><col style="width:70px"><col></colgroup>"#,
-            "<tr><th>Source</th><th>Age</th><th>Cadence</th><th>Took</th><th>Last error</th></tr>{}</table></div>",
+            "<tr><th scope=\"col\">Source</th><th scope=\"col\">Age</th><th scope=\"col\">Cadence</th><th scope=\"col\">Took</th><th scope=\"col\">Last error</th></tr>{}</table></div>",
             r#"<div class="json">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#
         ),
         rows,

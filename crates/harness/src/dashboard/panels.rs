@@ -391,8 +391,8 @@ pub fn projects_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:26%"><col style="width:120px"><col style="width:90px">"#,
                 r#"<col style="width:80px"><col style="width:150px"><col></colgroup>"#,
-                "<tr><th>Project</th><th>Running / weight</th><th>Claimable</th><th>Queued</th>",
-                "<th>Implementing of cap</th><th>State</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Project</th><th scope=\"col\">Running / weight</th><th scope=\"col\">Claimable</th><th scope=\"col\">Queued</th>",
+                "<th scope=\"col\">Implementing of cap</th><th scope=\"col\">State</th></tr>{}</table>"
             ),
             rows
         )
@@ -520,8 +520,8 @@ pub fn seats_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table class="wide"><colgroup><col style="width:18%"><col style="width:96px"><col style="width:120px">"#,
                 r#"<col><col style="width:180px"><col style="width:120px"></colgroup>"#,
-                "<tr><th>Seat</th><th>Running</th><th>Host limits</th><th>Usage windows</th>",
-                "<th>Sign-in</th><th>Reading</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Seat</th><th scope=\"col\">Running</th><th scope=\"col\">Host limits</th><th scope=\"col\">Usage windows</th>",
+                "<th scope=\"col\">Sign-in</th><th scope=\"col\">Reading</th></tr>{}</table>"
             ),
             rows
         )
@@ -618,7 +618,7 @@ pub fn fleet_leases_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:20%"><col style="width:20%"><col style="width:90px">"#,
                 r#"<col style="width:90px"><col><col style="width:90px"></colgroup>"#,
-                "<tr><th>Device</th><th>Resource</th><th>Kind</th><th>Held</th><th>Waiting</th><th>Max hold</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Resource</th><th scope=\"col\">Kind</th><th scope=\"col\">Held</th><th scope=\"col\">Waiting</th><th scope=\"col\">Max hold</th></tr>{}</table>"
             ),
             resources
         )
@@ -630,7 +630,7 @@ pub fn fleet_leases_panel(snapshot: &Value) -> String {
             concat!(
                 r#"<table><colgroup><col style="width:20%"><col style="width:24%"><col style="width:130px">"#,
                 r#"<col><col style="width:150px"></colgroup>"#,
-                "<tr><th>Device</th><th>Resource</th><th>Holder</th><th>Project and issue</th><th>Expires</th></tr>{}</table>"
+                "<tr><th scope=\"col\">Device</th><th scope=\"col\">Resource</th><th scope=\"col\">Holder</th><th scope=\"col\">Project and issue</th><th scope=\"col\">Expires</th></tr>{}</table>"
             ),
             leases
         )
@@ -712,7 +712,7 @@ fn jobs_table(jobs: &[&Value]) -> String {
         concat!(
             r#"<table><colgroup><col style="width:20%"><col style="width:17%"><col style="width:12%"><col>"#,
             r#"<col style="width:120px"><col style="width:64px"><col style="width:64px"><col style="width:90px"></colgroup>"#,
-            "<tr><th>Job</th><th>Device</th><th>Runner</th><th>Issue</th><th>State</th><th>Wait</th><th>Run</th><th>Submitted</th></tr>{}</table>"
+            "<tr><th scope=\"col\">Job</th><th scope=\"col\">Device</th><th scope=\"col\">Runner</th><th scope=\"col\">Issue</th><th scope=\"col\">State</th><th scope=\"col\">Wait</th><th scope=\"col\">Run</th><th scope=\"col\">Submitted</th></tr>{}</table>"
         ),
         rows
     )
