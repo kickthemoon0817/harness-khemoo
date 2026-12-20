@@ -19,6 +19,7 @@ use crate::supervisor::{epoch_of, iso_of, now_s};
 use crate::usage::{self, AgentUsage, Lookup};
 
 mod delegate;
+mod skill;
 
 const ACCOUNTS_HELP: &str = "\
 An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
@@ -79,6 +80,12 @@ pub struct Cli {
 enum Command {
     /// List the Claude Code, Codex and agy accounts, or add, sign in or remove one.
     Accounts(AccountsArgs),
+    /// Link this checkout's khemoo-accounts skill into an agent's skills folder: claude's is
+    /// ~/.claude/skills.
+    InstallSkill {
+        /// claude; codex not yet.
+        agent: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -145,12 +152,14 @@ enum AccountsCommand {
 }
 
 pub fn run() -> ExitCode {
-    let cli = Cli::parse();
+    let args = match Cli::parse().command {
+        Command::Accounts(args) => args,
+        Command::InstallSkill { agent } => return skill::install(&agent),
+    };
     let settings = Settings::load();
     let env = |key: &str| settings.get(key);
     let origin = settings.origin();
     eprintln!("khemoo: {}", origin.describe());
-    let Command::Accounts(args) = cli.command;
     if settings.accounts_off() {
         if args.json && args.command.is_none() {
             println!(r#"{{"accounts_off": true, "accounts": []}}"#);
@@ -1229,9 +1238,9 @@ mod tests {
     #[test]
     fn the_commands_parse() {
         let args = |words: &[&str]| {
-            Cli::try_parse_from(words).map(|cli| {
-                let Command::Accounts(args) = cli.command;
-                (args.json, args.command)
+            Cli::try_parse_from(words).map(|cli| match cli.command {
+                Command::Accounts(args) => (args.json, args.command),
+                Command::InstallSkill { .. } => panic!("not accounts"),
             })
         };
         assert_eq!(args(&["khemoo", "accounts"]).unwrap(), (false, None));
