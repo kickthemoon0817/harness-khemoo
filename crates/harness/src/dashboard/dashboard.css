@@ -274,7 +274,7 @@ padding:12px 0;border-top:1px solid var(--hair);font-size:14px}
 @media (max-width:639px){.hscroll table{min-width:880px}}
 /* A table of many columns keeps each one readable and scrolls sideways once the page is narrower; its
    first column stays in place to name each row. */
-.hscroll table.wide{min-width:820px}
+.hscroll table.wide{min-width:880px}
 .wide th:first-child,.wide td:first-child{position:sticky;left:0;z-index:1;background:var(--bg)}
 .flow-legend{display:flex;gap:8px 20px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--ink2);margin:0 0 12px}
 .flow-legend svg{vertical-align:middle;margin-right:4px}
