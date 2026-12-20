@@ -109,6 +109,16 @@ impl Host {
             .filter(|user| !user.is_empty())
             .or_else(login_name)
             .ok_or("no USER to name Claude Code's Keychain items by")?;
+        // It goes on a line security(1) reads as commands: a newline would start another.
+        if !user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._@-".contains(&byte))
+        {
+            return Err(format!(
+                "USER '{}' is not a user name of A-Z, a-z, 0-9 and ._@-",
+                user.escape_debug()
+            ));
+        }
         Ok(Self {
             os: Os::HOST,
             home: PathBuf::from(home),
@@ -358,6 +368,13 @@ impl Place {
     fn fits(&self, secret: &Secret) -> Result<(), String> {
         match self {
             Self::Keychain { service, account } => {
+                // A control character would end the line, and what follows run as a command.
+                if ![service, account]
+                    .iter()
+                    .all(|word| word.bytes().all(|byte| (0x20..0x7f).contains(&byte)))
+                {
+                    return Err(format!("{self} is named with a control character"));
+                }
                 if !secret.0.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
                     return Err(format!(
                         "the sign-in holds characters {self} would give back as hex: khemoo moves \
@@ -2585,6 +2602,25 @@ mod logic_tests {
         assert!(signed_in("agy", &secret("0a1b2c")).is_err());
         let debug = format!("{:?}", secret("sk-ant-ort01-secret"));
         assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[test]
+    fn no_control_character_reaches_a_line_for_security() {
+        let place = |account: &str| Place::Keychain {
+            service: "Claude Code-credentials".to_owned(),
+            account: account.to_owned(),
+        };
+        let value = Secret("{}".to_owned());
+        assert!(place("dev-a").fits(&value).is_ok());
+        let error = place("dev-a\ndelete-generic-password -s x")
+            .fits(&value)
+            .unwrap_err();
+        assert!(error.contains("control character"), "{error}");
+        assert!(
+            place("dev-a")
+                .fits(&Secret("{\"a\":\"\n\"}".to_owned()))
+                .is_err()
+        );
     }
 
     #[test]
