@@ -794,7 +794,10 @@ writes only its own reading. `harness usage refresh` and an owner's `check --age
 run a fetch command, when the reading is missing, dated ahead of this host's clock or older than
 `USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
 `harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
-each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included.
+each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included. Their fetches
+use a Claude token only while it is valid and never renew one: the 30 s could stop Claude Code
+after it renewed the token but before it saved the renewal, which signs the account out. An
+expired token is left, with no failure kept, to the launcher's fetch or `harness usage fetch`.
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
 of the account is under way. It:
 
@@ -826,17 +829,32 @@ of the account is under way. It:
   group `session` (the five-hour meter) or of any other group, there is no reading;
 - never renews a token itself. A Claude Code refresh token works once: a renewal whose answer is
   not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
-  the account out. When the access token has expired or ends within 5 minutes, the fetch runs
-  `claude auth status --json` (`AGENT_BIN_claude`, at most 20 s) as the sign-in check does, in the
-  account's folder so no project's `.claude/settings.json` applies, and Claude Code renews the
-  token and saves the renewal to its own store under its own coordination; the fetch then reads
-  the store again. A token still expired after that is no reading, never 0 %.
+  the account out. A token still valid, however nearly ended, is used as it is: Claude Code's own
+  margin may be shorter, and a call before it would be paid for and renew nothing. Once the access
+  token has expired, the fetch has Claude Code renew it through a one-word call, `claude -p "Reply
+  with the single word ok." --model haiku --max-turns 1 --tools "" --restricted
+  --strict-mcp-config --disable-slash-commands --no-session-persistence` (`AGENT_BIN_claude`, at
+  most 40 s): with `CLAUDE_CONFIG_DIR` naming the
+  folder and the sign-in check's environment, so no credential variable outranks the folder's
+  sign-in, and in the account's folder, so no project's `.claude/settings.json` applies. It has no
+  tool, MCP server, settings file, hook or skill to act with, and nothing of it is saved. Claude
+  Code renews the token and saves the renewal to its own store under its own coordination; the
+  fetch then reads the store again. A token still expired after that is no reading, never 0 %.
+  `claude auth status` is not the renewal: on macOS it reports an expired sign-in as signed in and
+  leaves the token as it was (Claude Code 2.1.353). The call uses a tiny amount of the account's
+  usage, and only while the account sits idle: a token lasts about 8 hours and a tick on the
+  account renews it itself, so an idle account's call comes at most once every 8 hours or so.
+  It runs only when a reading is needed, and a failed one waits out `USAGE_REFRESH_AFTER` as any
+  failed fetch does. Inside a tick (`HARNESS_TICK` set) no fetch runs it, so an agent running
+  `harness accounts` or `harness usage fetch` cannot start one: the fetch leaves the reading as it
+  is, keeps no failure that would hold back the launcher's fetch, and `harness usage fetch` says
+  so and exits 1.
 
 Each program the fetch runs is stopped, with whatever it started, at the fetch's deadline, and its
 output is waited for only a moment after it ends. Each runs in a process group of its own, so a
 Ctrl-C at the terminal does not reach it: a `harness usage fetch` or `khemoo accounts` interrupted
-mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or `claude auth status`
-running until stopped by hand. One fetch of an account runs at a time, under
+mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or renewal call running
+until stopped by hand. One fetch of an account runs at a time, under
 `<reading>.lock`. A fetch that fails leaves the reading as it was, keeps when and why it failed in
 `<reading>.failed` (owner-only, the reason only, cleared by the next success) and is not tried again
 for `USAGE_REFRESH_AFTER`. While the reading is not fresh and is older than that failure, its reason

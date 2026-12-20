@@ -4,10 +4,12 @@
 # its marker, its slot record and its usage check, and end on their usage-limit message while
 # <account folder>/limit exists; claude's `auth status --json` and codex's `login status` answer as
 # the real CLIs do, signed out while <account folder>/signed-out exists (codex: while it has no
-# auth.json). A fake fetch records what it ran with. A fake curl, which a debug build takes from
-# HARNESS_TEST_CURL, stands for Anthropic's usage API, recording its arguments and stdin, and a fake
-# security(1), taken from KHEMOO_TEST_SECURITY, for an empty Keychain. With accounts off, a run must be what it was before
-# them (fixtures/accounts/off-state.txt and off-state-flow.txt).
+# auth.json). As Claude Code does on macOS, claude's `auth status` never renews an expired token and
+# a `-p` call does, unless <account folder>/no-renew exists. A fake fetch records what it ran with.
+# A fake curl, which a debug build takes from HARNESS_TEST_CURL, stands for Anthropic's usage API,
+# recording its arguments and stdin, and a fake security(1), taken from KHEMOO_TEST_SECURITY, for an
+# empty Keychain. With accounts off, a run must be what it was before them
+# (fixtures/accounts/off-state.txt and off-state-flow.txt).
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${HARNESS_BIN:?tests/run.sh sets it}"
@@ -33,6 +35,16 @@ if [ "${1:-}" = auth ]; then
     fi
     printf '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "%s", "email": "owner@example.com", "orgId": "org-7f3a", "orgName": "Example Org"}\n' \
         "$(cat "$CLAUDE_CONFIG_DIR/expires" 2>/dev/null || echo 2099-01-01T00:00:00.000Z)"
+    exit 0
+fi
+if [[ " $* " == *" --max-turns "* ]]; then
+    seen=${0%/fakebin/claude}/seen
+    echo "$CLAUDE_CONFIG_DIR" >> "$seen/claude.renew"
+    echo "key=${ANTHROPIC_API_KEY:-unset} token=${CLAUDE_CODE_OAUTH_TOKEN:-unset} harness=${HARNESS_STATE:-unset}" >> "$seen/claude.renew-keys"
+    [ -e "$CLAUDE_CONFIG_DIR/no-renew" ] && exit 1
+    printf '{"claudeAiOauth": {"accessToken": "sk-ant-oat01-renewed-sentinel", "expiresAt": %s000}}\n' \
+        "$(( $(date +%s) + 28800 ))" > "$CLAUDE_CONFIG_DIR/.credentials.json"
+    echo ok
     exit 0
 fi
 prompt=$(cat)
@@ -281,7 +293,7 @@ B="$A/claude/claude-bare"
 mkdir -p "$B"
 printf '{"mcpOAuth": {"s": {"accessToken": "mcp-sentinel"}}, "claudeAiOauth": {"accessToken": "sk-ant-oat01-bare-sentinel", "refreshToken": "sk-ant-ort01-bare-sentinel", "expiresAt": %s000}}\n' \
     "$(( $(date +%s) + 3600 ))" > "$B/.credentials.json"
-rm -f "$H/seen/fetch" "$H/seen/curl."*
+rm -f "$H/seen/fetch" "$H/seen/curl."* "$H/seen/claude.renew"
 write_env "USAGE_FETCH=$H/fakebin/fetch" "USAGE_REFRESH_AFTER=0" "TICK_MODELS='claude@bare:model-a codex@work:model-x'"
 launch
 check "a claude account without its own fetch runs the built-in one, never claude's, and runs" \
@@ -298,12 +310,30 @@ check "its reading, under the state directory, holds the windows, owner-only, an
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
 check "harness accounts shows its reading" \
     'grep -Eq "^claude@bare: signed in \(claude.ai\), ends .*; cap [0-9]+ five_hour=12.5% weekly=30%$" <<<"$out"' "$out"
+check "a token still valid is never renewed" '[ ! -e "$H/seen/claude.renew" ]' "$(cat "$H/seen/claude.renew" 2>/dev/null)"
 printf '{"claudeAiOauth": {"accessToken": "sk-ant-oat01-bare-sentinel", "expiresAt": 1000}}\n' > "$B/.credentials.json"
-rm -f "$R" "$H/seen/claude.auth"
+rm -f "$R" "$H/seen/curl.stdin"
+out=$(PATH=/usr/bin:/bin HARNESS_TICK=slot1 HARNESS_STATE="$S" "$HARNESS_BIN" usage fetch claude@bare 2>&1); rc=$?
+check "inside a tick, harness usage fetch never renews an expired token, and keeps no failure that would hold back the launcher's" \
+    '[ "$rc" = 1 ] && grep -qF "inside a tick (HARNESS_TICK set) no fetch renews it" <<<"$out" && [ ! -e "$H/seen/claude.renew" ] && [ ! -e "$R" ] && [ ! -e "$R.failed" ]' \
+    "rc=$rc $out $(cat "$H/seen/claude.renew" 2>/dev/null)"
+out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
+check "harness accounts never renews an expired token, under its short deadline, and keeps no failure" \
+    '[ ! -e "$H/seen/claude.renew" ] && [ ! -e "$R" ] && [ ! -e "$R.failed" ] && grep -q "^claude@bare: .*no reading" <<<"$out"' \
+    "$out $(cat "$H/seen/claude.renew" 2>/dev/null)"
+out=$(PATH=/usr/bin:/bin ANTHROPIC_API_KEY=sk-ant-caller CLAUDE_CODE_OAUTH_TOKEN=caller-token HARNESS_STATE="$S" \
+    "$HARNESS_BIN" usage check --agent claude@bare 2>&1)
+check "check --agent renews an expired token through a one-word call with harness.env's AGENT_BIN_claude, never one PATH names" \
+    '[ "$(cat "$H/seen/claude.renew")" = "$B" ] && grep -qxF "header = \"Authorization: Bearer sk-ant-oat01-renewed-sentinel\"" "$H/seen/curl.stdin" && jq -e ".windows | length == 2" "$R" >/dev/null' \
+    "$out $(cat "$H/seen/claude.renew" 2>/dev/null)"
+check "the renewal runs with no credential variable of the caller's" \
+    '[ "$(sort -u "$H/seen/claude.renew-keys")" = "key=unset token=unset harness=unset" ]' "$(sort -u "$H/seen/claude.renew-keys")"
+touch "$B/no-renew"
+printf '{"claudeAiOauth": {"accessToken": "sk-ant-oat01-bare-sentinel", "expiresAt": 1000}}\n' > "$B/.credentials.json"
+rm -f "$R"
 out=$(PATH=/usr/bin:/bin HARNESS_STATE="$S" "$HARNESS_BIN" usage check --agent claude@bare 2>&1)
-check "check --agent renews an expired token with harness.env's AGENT_BIN_claude, never one PATH names" \
-    'grep -qx "$B" "$H/seen/claude.auth" && grep -qF "the sign-in has expired and claude auth status did not renew it" <<<"$out"' \
-    "$out $(cat "$H/seen/claude.auth" 2>/dev/null)"
+check "a renewal that renews nothing is no reading, and says why" \
+    'grep -qF "the sign-in has expired and Claude Code did not renew it" <<<"$out"' "$out"
 check "the failure is kept beside the reading, with its reason and no token" \
     'jq -e ".reason | startswith(\"the sign-in has expired\")" "$R.failed" >/dev/null && ! grep -q sentinel "$R.failed"' "$(cat "$R.failed" 2>/dev/null)"
 rm -f "$B/.credentials.json" "$R" "$R.failed"
