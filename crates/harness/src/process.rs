@@ -239,18 +239,26 @@ pub(crate) mod tests {
 
     #[test]
     fn a_process_that_ended_is_not_alive() {
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-            .args(if cfg!(windows) {
-                &["/C", "exit"][..]
-            } else {
-                &[][..]
-            })
-            .spawn()
-            .unwrap();
+        let mut child = sleeper();
         let pid = child.id();
+        let running = identity(pid).expect("a running child reads");
+        // Windows hands a freed pid to the next process at once, so only the pid with its start
+        // time names this one. A start time counts in seconds there, so the clock must leave the
+        // child's second before dropping the child frees the pid, or its next holder could match.
+        while age_s(running.start).is_none_or(|age| age < 1) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
         child.wait().unwrap();
-        assert!(!alive(pid));
-        assert_eq!(identity(pid), None);
+        drop(child);
+        // Windows can still list a process for a moment after its wait returns.
+        for _ in 0..100 {
+            if identity(pid).as_ref() != Some(&running) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_ne!(identity(pid), Some(running));
     }
 
     #[cfg(target_os = "linux")]

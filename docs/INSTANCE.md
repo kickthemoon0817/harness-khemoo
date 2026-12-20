@@ -31,7 +31,8 @@ skipped.
 `PUBLIC_RECORD_PR_SECTIONS` and `PUBLIC_RECORD_ISSUE_SECTIONS`, and the label keys (`ISSUE_LABEL`,
 `WIP_LABEL`, `READY_LABEL`, `SIGNOFF_LABEL`, `OPERATOR_LABEL`, `LONG_LABEL`, `FIRST_LABEL`, `LOW_LABEL`,
 `LANE_LABEL`), and the agent and fleet keys (`TICK_AGENT`, `FLEET_DISPATCH`, `FLEET_DEVICE`, `FLEET_BIN`,
-`FLEET_CONFIG`), and `BRANCH_PREFIX`, which `harness pause-edits` reads. None of them is secret. No other config key reaches a tick's environment unless
+`FLEET_CONFIG`), `BRANCH_PREFIX`, which `harness pause-edits` reads, and `OPERATOR_LOGINS`, whose
+withdraw lines a tick honours as the queue count does, from harness.env alone. None of them is secret. No other config key reaches a tick's environment unless
 `TICK_EXPORTS` lists it. `GH_TOKEN` and `GITHUB_TOKEN` never do: `tick.sh` unexports both, whether
 the environment, `TICK_EXPORTS` or `hooks/env.sh` exported them, and passes `GH_TOKEN` only to the
 queue count. `pr-sweep.sh` and
@@ -1136,9 +1137,12 @@ and the dashboard behave as if none of it existed, and a `state/directive.json` 
 | `SUPERVISOR_MIN_INTERVAL_S` | 600 | and never sooner after its last start; a failed run doubles the wait each time |
 | `SUPERVISOR_MAX_DIRECTIVE_S` | 21600 | the latest a directive's `expires_at` may be; a later one is clamped |
 | `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `harness usage check`, at least every 15 minutes |
-| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators |
+| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators. `harness claimable` and ticks also read the claim and withdraw lines of the logins it names; empty, only the tick account's count ([Queue count](#queue-count)). A tick gets it from harness.env alone |
 
-Ticks post as the account `GH_TOKEN` belongs to. When that is an operator's own account, a tick's
+Ticks post as gh's stored login (`gh auth login` on the host): no GitHub token reaches a tick. The
+queue count, the dashboard and the cron scripts read as `GH_TOKEN`'s account when the config sets
+it, and the queue count honours that account's claims, so the two must be one account;
+`bin/tick.sh check` compares them and fails when they differ. When that is an operator's own account, a tick's
 comment that opens with `Operator` would read as that operator's ruling to a later tick. The lint
 blocks such a body (`operator-voice`), but a tick that skips the lint is not stopped: only ticks
 posting as an account of their own, left out of `OPERATOR_LOGINS`, rule it out.
@@ -1347,7 +1351,8 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   wait to the next.
 - **Waiting is bounded** by `--wait`, else `LEASE_WAIT_S`, else 300 seconds. When it runs out the
   tick should not wait on: `harness lease run` adds the line `waiting on <kind>` to the Harness trace
-  block of the tick's claim comment (best effort, through `gh`), and exits 75 with a line on stderr,
+  block of the tick's claim comment (best effort, through `gh`; only a comment the token's own
+  account wrote, never a stranger's copy of its claim line), and exits 75 with a line on stderr,
   `harness lease: pause: …`, that tells the tick to post the pause with the resume recipe and end,
   which frees its seat and its budget.
 - **After the grant** it runs `$HARNESS_HOME/libexec/usage-ok.sh`, and with `--expect S` it checks
@@ -1500,6 +1505,18 @@ write how many open `ISSUE_LABEL` issues it listed, claimed ones included, as on
 supervisor's queue event compares that number, which a claim never moves. `$HARNESS_BIN claimable`
 and the `gh issue list` fallback write it; a count that does not leaves the event off.
 
+`$HARNESS_BIN claimable` holds a `WIP_LABEL` issue while a claim comment names a live pid that no
+later withdraw line names. Anyone can comment on a public repository, so it reads those lines only
+in comments by the account its `gh` reads as (`GH_TOKEN`'s when the config sets it; GitHub marks them
+`viewerDidAuthor`), or by a login `OPERATOR_LOGINS` names, and only as a line of its own, starting
+`harness tick`, inside the comment's `<details><summary>Harness trace</summary>` block. A stranger's
+claim line holds nothing and their withdraw line frees nothing. The supervisor posts as the tick
+account too, so a comment under its heading is left out, and its bodies may hold neither
+`harness tick` nor a `pid N`. A claim holds only while its pid is a live process of the user the
+count runs as: ticks run as the harness's own user, so another user's process, and pid 1 or less,
+is no tick's. Ticks post as gh's stored login, so the count is only right when that is the same
+account; `bin/tick.sh check` says when it is not.
+
 A count that fails or prints anything but an integer is an error, logged to `allocator.log` as
 `ERROR queue count failed (label <l>: exit <n>, output '...', stderr '...')`. The launcher then counts
 one claimable issue, so a GitHub outage does not stop every slot: the tick that starts ends early when
@@ -1521,6 +1538,13 @@ refuses a worktree outside `WORKTREE_ROOT` (it must be set), a branch that is no
 revert, rebase or `git am` in progress, and commits nothing on a clean tree. A submodule keeps only
 its recorded commit: edits inside it are not committed. The rule never to `git stash` lives in the
 tick prompt; no tool stops a tick from running `git stash`.
+
+`pr-sweep.sh` closes each open pull request on a `<BRANCH_PREFIX><issue>-<slug>` branch whose issue
+is closed, with a comment that names the issue and the branch, posted as the account `GH_TOKEN`
+belongs to. It sweeps only pull requests whose branch lives in `GH_REPO` itself: one from a fork is
+left alone. A branch name with any character outside `A-Za-z0-9._/-` is skipped too, and logged
+to `pr-sweep.log` without the name, since git allows a backtick or `@` in one that would turn the
+comment into a mention or a link.
 
 ## Hooks
 

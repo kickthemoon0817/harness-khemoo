@@ -269,10 +269,13 @@ async fn pid_of<T: AsyncRead + AsyncWrite + Unpin>(conn: &mut Connection<T>, ses
         .expect("the session runs")
 }
 
-/// A process `gate` started, two generations down: the agent's own child, with its creation
-/// time.
+/// The ping a [`spawner`] agent under `gate` started, two generations down, with its creation
+/// time. Windows records a parent as a bare pid, which a process started after that parent
+/// ended may hold, so an unrelated process that outlived its parent can look like the gate's
+/// grandchild, and no job ends it. Only a ping counts, and only through parents that started no
+/// later than their children.
 async fn grandchild_of(gate: u32) -> (u32, u64) {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let mut found = None;
     eventually("the agent's child", || {
         let mut sys = System::new();
@@ -281,13 +284,18 @@ async fn grandchild_of(gate: u32) -> (u32, u64) {
             true,
             ProcessRefreshKind::nothing(),
         );
-        let parent_of = |pid: &sysinfo::Pid| sys.process(*pid).and_then(sysinfo::Process::parent);
+        let parent_of = |pid: Pid| {
+            let child = sys.process(pid)?;
+            let parent = child.parent()?;
+            (sys.process(parent)?.start_time() <= child.start_time()).then_some(parent)
+        };
         found = sys
             .processes()
             .iter()
+            .filter(|(_, p)| p.name().eq_ignore_ascii_case("ping.exe"))
             .find(|(pid, _)| {
-                parent_of(pid)
-                    .and_then(|agent| parent_of(&agent))
+                parent_of(**pid)
+                    .and_then(parent_of)
                     .is_some_and(|g| g.as_u32() == gate)
             })
             .map(|(pid, p)| (pid.as_u32(), p.start_time()));

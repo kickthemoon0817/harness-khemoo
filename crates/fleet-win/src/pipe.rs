@@ -185,16 +185,24 @@ mod tests {
         let listener = listen(&name).unwrap();
         // It connects to the one instance, and leaves before any accept waits on it.
         drop(connect(&name).await.unwrap());
+        // The server knows the next client by the byte it sends. The one that left may still
+        // take a write: tokio closes its handle only once its cancelled read completes, later
+        // in the runtime. Served in its place, it would end the loop and drop the listener,
+        // and the next client would find no pipe at all.
         let accepting = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                if stream.write_all(b"x").await.is_ok() && stream.flush().await.is_ok() {
+                let mut byte = [0u8; 1];
+                if stream.read_exact(&mut byte).await.is_ok() {
+                    stream.write_all(&byte).await.unwrap();
+                    stream.flush().await.unwrap();
                     return;
                 }
             }
         });
         let next = async {
             let mut client = connect(&name).await.unwrap();
+            client.write_all(b"x").await.unwrap();
             let mut byte = [0u8; 1];
             client.read_exact(&mut byte).await.unwrap();
         };

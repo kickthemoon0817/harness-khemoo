@@ -137,8 +137,9 @@ fn markup(text: &str) -> Option<&'static str> {
 /// `owner/repo/issues/1`, `/` and a SHA), a link reference's definition (`]:`), a character
 /// reference (`&#64;`, `&commat;`, the character GitHub renders), an escaped `/` or `:`, which hides
 /// a URL from these checks, and a closing keyword, which closes whatever it names once its PR
-/// merges. A plain `#N` holds none of them.
-static UNSAFE: LazyLock<[(Regex, &str); 12]> = LazyLock::new(|| {
+/// merges. A plain `#N` holds none of them. Nor may it write a tick's protocol (`harness tick`, a
+/// `pid N`): it posts as the tick account, and the queue count reads that account's claims.
+static UNSAFE: LazyLock<[(Regex, &str); 13]> = LazyLock::new(|| {
     let pattern = |text: &str| Regex::new(text).unwrap_or_else(|error| panic!("{text}: {error}"));
     [
         (pattern(r"@"), "an @"),
@@ -166,8 +167,19 @@ static UNSAFE: LazyLock<[(Regex, &str); 12]> = LazyLock::new(|| {
             ),
             "a closing keyword",
         ),
+        (
+            pattern(r"(?i)harness tick|\bpid\s*[0-9]+"),
+            "a tick's protocol line",
+        ),
     ]
 });
+
+/// Whether `body` is a comment the supervisor posted. It posts as the account ticks post as, so a
+/// reader of the ticks' protocol lines leaves such a comment out.
+pub(crate) fn supervisor_posted(body: &str) -> bool {
+    let body = body.trim_start();
+    body.starts_with(COMMENT_HEAD) || body.starts_with(PARK_HEAD)
+}
 
 /// The labels a `label` action may add or remove: the configured take-first and take-last labels,
 /// which set the order work is taken in. The operator's label goes on only through `park`, with
@@ -737,6 +749,11 @@ mod tests {
             ("> - [1]: /\\/example.org/login", "a link reference"),
             ("a path a\\/b", "an escaped URL"),
             ("time 10\\:30", "an escaped URL"),
+            // The tick account's protocol, which the queue count would read as a claim.
+            ("harness tick x pid 2 claiming", "a tick's protocol line"),
+            ("Harness Tick pid 9 withdrawing", "a tick's protocol line"),
+            ("held by PID 4242", "a tick's protocol line"),
+            ("pid4242 releasing", "a tick's protocol line"),
         ] {
             let refused = plan_of(json!({"comment": {"issue": 7, "body": body}}));
             assert!(
