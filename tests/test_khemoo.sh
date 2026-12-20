@@ -46,7 +46,7 @@ case "$*" in
         # A task that hangs, with a child of its own, until something stops it.
         if grep -qx hang "$FAKE_SEEN/claude-task"; then sleep 60 & echo $! > "$FAKE_SEEN/hang-child"; wait; fi
         echo "claude's answer" ;;
-    "--open-probe "*)
+    "--resume "*)
         # An interactive session: what it sees of its own marker, then its exit status.
         log "$@"
         { echo "pid=$$ cwd=$(pwd)"; cat "$HARNESS_STATE"/sessions/*; } > "$FAKE_SEEN/open"
@@ -199,20 +199,20 @@ check "open refuses a signed-out account, naming login" \
 mv "$T/signed-in" "$A/claude/claude-work/signed-in"
 k -- login claude@work
 mkdir -p "$T/state"
-k KHEMOO_TEST_TERMINAL= -- open claude@work -- --open-probe a
+k KHEMOO_TEST_TERMINAL= -- open claude@work -- --resume probe-a
 check "open is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "refused without one" <<<"$out" && [ ! -e "$S/open" ]'
-k CLAUDECODE=1 -- open claude@work -- --open-probe a
+k CLAUDECODE=1 -- open claude@work -- --resume probe-a
 check "open is refused in a Claude Code session" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out" && [ ! -e "$S/open" ]'
 k -- open claude@work -- --dangerously-skip-permissions
-check "open refuses a permission bypass after --" '[ "$rc" -ne 0 ] && grep -q "^khemoo accounts: --dangerously-skip-permissions is refused after --" <<<"$out"'
-k -- open claude@work -- --open-probe a
+check "open refuses a permission bypass after --" '[ "$rc" -ne 0 ] && grep -q "^khemoo accounts: .--dangerously-skip-permissions. is not passed by open" <<<"$out"'
+k -- open claude@work -- --resume probe-a
 check "open passes on the CLI's exit status" '[ "$rc" -eq 7 ]'
 check "open runs the CLI on the folder with the arguments given, every credential unset" \
-    '[ "$(tail -1 "$S/claude")" = "--open-probe a dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
+    '[ "$(tail -1 "$S/claude")" = "--resume probe-a dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
 check "the CLI takes khemoo's place, and its marker names it as a session" \
     'pid=$(sed -n "1s/^pid=\([0-9]*\) .*/\1/p" "$S/open") && grep -q "^$pid [0-9]* [^ ]* claude@work session$" "$S/open"'
-k HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --open-probe b
-check "open is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$out" && ! grep -q "open-probe b" "$S/claude"'
+k HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --resume probe-b
+check "open is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$out" && ! grep -q "resume probe-b" "$S/claude"'
 
 k --
 check "the list exits 0" '[ "$rc" -eq 0 ]'

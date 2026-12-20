@@ -57,8 +57,9 @@ a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or t
 go unseen. It prints the state directories it looked in.
 
 open starts the agent's interactive CLI on the account in this terminal, as a sign-in runs it,
-in khemoo's place (Windows: waited for, its exit code passed on); what follows -- is passed to it,
-but for a flag that would skip its permission checks or run it headless. It needs a terminal on
+in khemoo's place (Windows: waited for, its exit code passed on). After -- it passes only claude's
+--model, --resume/-r and --continue/-c, codex's --model/-m and resume [--last] [<id>], or agy's
+--model, --continue/-c and --conversation/-r. It needs a terminal on
 stdin and stdout and is refused in a Claude Code session (CLAUDECODE set).
 run hands it one task, its words after -- or, with - alone, stdin, and prints the answer on stdout
 and one trailer line on stderr: khemoo run: <account> exit=<n> duration=<s>s. It runs claude -p,

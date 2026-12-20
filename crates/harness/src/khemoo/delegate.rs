@@ -133,53 +133,85 @@ fn open_command(env: Lookup, seat: &Seat, args: &[String]) -> Process {
     command
 }
 
-/// The first argument after `--` that would let the CLI skip its permission checks or run headless,
-/// where `open` is for the owner to work in it: `-p` and its kin, a `--dangerously-*` flag,
-/// `--yolo`, a bypassing permission mode or a `--settings` that could set one, codex's `exec`, its
-/// full-access sandbox and its `-c` overrides.
-fn refused_flag(agent: &str, args: &[String]) -> Option<String> {
+/// A session or conversation id, as `open` passes one on: 1 to 64 of letters, digits and `-`.
+fn session_id(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// What `open` passes after `--` for each agent, every other word refused: a list of what may
+/// pass, since the CLIs take many flags that load permissions, settings, hooks or servers, or run
+/// headless, and spell them in many ways (`--flag=value`, combined short flags).
+///
+/// - claude: `--model <id>`, `--resume`/`-r` with an optional session id, `--continue`/`-c`;
+/// - codex: `--model`/`-m <id>`, then the `resume` subcommand with `--last` and a session id;
+/// - agy: `--model <id>`, `--continue`/`-c`, `--conversation`/`-r <id>`.
+fn allowed_args(agent: &str, args: &[String]) -> Result<(), String> {
+    let refuse = |word: &str| {
+        Err(format!(
+            "'{word}' is not passed by open: for {agent} it passes only {}",
+            match agent {
+                "claude" => "--model <id>, --resume/-r [<id>] and --continue/-c",
+                "codex" => "--model/-m <id> and resume [--last] [<id>]",
+                _ => "--model <id>, --continue/-c and --conversation/-r <id>",
+            }
+        ))
+    };
     let mut words = args.iter().map(String::as_str).peekable();
-    let mut first = true;
+    let mut resumed = false;
     while let Some(word) = words.next() {
-        let (flag, value) = match word.split_once('=') {
-            Some((flag, value)) if flag.starts_with('-') => (flag, Some(value)),
+        let (flag, inline) = match word.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => (word, None),
         };
-        let next = |words: &mut std::iter::Peekable<_>| value.or_else(|| words.peek().copied());
-        let refused = match (agent, flag) {
-            (_, "-p" | "--print" | "--prompt" | "--yolo" | "--settings") => true,
-            (_, flag)
-                if flag.starts_with("--dangerously") || flag.starts_with("--allow-dangerously") =>
-            {
+        let ok = match (agent, flag) {
+            (_, "--model") | ("codex", "-m") if !resumed => {
+                let value = match inline {
+                    Some(value) => Some(value),
+                    None => words.next(),
+                };
+                value.is_some_and(|model| model_ok(agent, model))
+            }
+            ("claude" | "agy", "--continue" | "-c") => inline.is_none(),
+            ("claude", "--resume" | "-r") => match inline {
+                Some(id) => session_id(id),
+                None => {
+                    if words.peek().is_some_and(|next| !next.starts_with('-')) {
+                        words.next().is_some_and(session_id)
+                    } else {
+                        true
+                    }
+                }
+            },
+            ("agy", "--conversation" | "-r") => match inline {
+                Some(id) => session_id(id),
+                None => words.next().is_some_and(session_id),
+            },
+            ("codex", "resume") if !resumed => {
+                resumed = true;
                 true
             }
-            (_, "--permission-mode") => next(&mut words) == Some("bypassPermissions"),
-            ("codex", "exec" | "e") => first,
-            ("codex", "-c" | "--config") => true,
-            ("codex", "-s" | "--sandbox") => next(&mut words) == Some("danger-full-access"),
-            ("codex", flag) if flag.starts_with("-c") || flag.starts_with("-p") => true,
-            ("codex", flag) if flag.starts_with("-s") => flag == "-sdanger-full-access",
+            ("codex", "--last") if resumed => inline.is_none(),
+            ("codex", id) if resumed && !id.starts_with('-') && session_id(id) => {
+                // One id at most, after which only --last.
+                words.peek().is_none_or(|next| *next == "--last")
+            }
             _ => false,
         };
-        if refused {
-            return Some(word.to_owned());
+        if !ok {
+            return refuse(word);
         }
-        first = false;
     }
-    None
+    Ok(())
 }
 
 pub(super) fn open(env: Lookup, text: &str, args: &[String]) -> ExitCode {
     let prepared = outside_tick("khemoo accounts open", tick())
         .and_then(|()| super::owners_terminal("khemoo accounts open", true))
         .and_then(|()| seat(env, text))
-        .and_then(|seat| match refused_flag(&seat.agent, args) {
-            Some(flag) => Err(format!(
-                "{flag} is refused after --: open is the agent's interactive session, with its \
-permission checks"
-            )),
-            None => Ok(seat),
-        })
+        .and_then(|seat| allowed_args(&seat.agent, args).map(|()| seat))
         .and_then(|seat| signed_in(env, &seat).map(|()| seat));
     let seat = match prepared {
         Ok(seat) => seat,
@@ -798,71 +830,97 @@ mod tests {
     }
 
     #[test]
-    fn open_passes_on_no_bypass_or_headless_flag() {
-        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    fn open_passes_on_only_what_each_agents_list_allows() {
+        let words = |text: &str| {
+            text.split(' ')
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
         for (agent, args) in [
-            ("claude", "--resume abc"),
-            ("claude", "--model opus --permission-mode plan"),
-            ("codex", "--model gpt-5.5 fix the build"),
-            ("codex", "--sandbox workspace-write explain exec"),
+            ("claude", ""),
+            ("claude", "--model opus"),
+            ("claude", "--model=claude-opus-5-5 --continue"),
+            ("claude", "-r"),
+            ("claude", "--resume 0f9c-4d2a"),
+            ("claude", "-r abc --model sonnet[1m]"),
+            ("claude", "--resume=abc"),
+            ("claude", "-c"),
+            ("codex", "--model gpt-5.5"),
+            ("codex", "-m gpt-5.5 resume --last"),
+            ("codex", "resume 7f3e-11aa"),
+            ("codex", "resume 7f3e-11aa --last"),
             ("agy", "--model gemini-3-pro -c"),
+            ("agy", "--conversation abc-123"),
+            ("agy", "-r abc"),
         ] {
-            assert_eq!(refused_flag(agent, &words(args)), None, "{agent} {args}");
+            assert_eq!(allowed_args(agent, &words(args)), Ok(()), "{agent} {args}");
         }
-        for (agent, args, flag) in [
+        for (agent, args, word) in [
             ("claude", "-p hi", "-p"),
             ("claude", "--print", "--print"),
+            ("claude", "-cp", "-cp"),
+            ("claude", "-pc", "-pc"),
             (
                 "claude",
                 "--dangerously-skip-permissions",
                 "--dangerously-skip-permissions",
-            ),
-            (
-                "claude",
-                "--allow-dangerously-skip-permissions",
-                "--allow-dangerously-skip-permissions",
             ),
             (
                 "claude",
                 "--permission-mode bypassPermissions",
                 "--permission-mode",
             ),
+            ("claude", "--allowedTools Bash", "--allowedTools"),
+            ("claude", "--allowed-tools=Bash", "--allowed-tools=Bash"),
+            ("claude", "--setting-sources project", "--setting-sources"),
+            ("claude", "--plugin-dir x", "--plugin-dir"),
+            ("claude", "--mcp-config x.json", "--mcp-config"),
             (
                 "claude",
-                "--permission-mode=bypassPermissions",
-                "--permission-mode=bypassPermissions",
+                "--permission-prompt-tool x",
+                "--permission-prompt-tool",
             ),
             ("claude", "--settings {}", "--settings"),
-            ("codex", "exec -", "exec"),
-            ("codex", "e -", "e"),
-            ("codex", "--yolo", "--yolo"),
             (
-                "codex",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--dangerously-bypass-approvals-and-sandbox",
+                "claude",
+                "--model --dangerously-skip-permissions",
+                "--model",
             ),
+            ("claude", "--resume ../x", "--resume"),
+            ("claude", "do this", "do"),
+            ("codex", "exec -", "exec"),
+            ("codex", "--model gpt-5.5 exec -", "exec"),
+            ("codex", "--profile x", "--profile"),
+            ("codex", "--profile=x", "--profile=x"),
+            ("codex", "-p x", "-p"),
+            ("codex", "--yolo", "--yolo"),
+            ("codex", "-c sandbox_mode=danger-full-access", "-c"),
             ("codex", "-s danger-full-access", "-s"),
             (
                 "codex",
                 "--sandbox=danger-full-access",
                 "--sandbox=danger-full-access",
             ),
-            ("codex", "-sdanger-full-access", "-sdanger-full-access"),
-            ("codex", "-c sandbox_mode=danger-full-access", "-c"),
-            ("codex", "--config=x", "--config=x"),
-            ("codex", "-p profile", "-p"),
+            ("codex", "resume --model gpt-5.5", "--model"),
+            ("codex", "resume a b", "a"),
+            ("codex", "resume -c x", "-c"),
+            ("codex", "--model claude-opus-5-5", "--model"),
             (
                 "agy",
                 "--dangerously-skip-permissions",
                 "--dangerously-skip-permissions",
             ),
-            ("agy", "--prompt hi", "--prompt"),
             ("agy", "-p hi", "-p"),
+            ("agy", "-cp", "-cp"),
+            ("agy", "--prompt hi", "--prompt"),
+            ("agy", "--settings {}", "--settings"),
+            ("agy", "-r", "-r"),
         ] {
-            assert_eq!(
-                refused_flag(agent, &words(args)).as_deref(),
-                Some(flag),
-                "{agent} {args}"
+            let error = allowed_args(agent, &words(args)).unwrap_err();
+            assert!(
+                error.starts_with(&format!("'{word}' is not passed by open")),
+                "{agent} {args}: {error}"
             );
         }
     }
