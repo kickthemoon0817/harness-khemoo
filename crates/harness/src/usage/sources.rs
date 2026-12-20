@@ -83,12 +83,21 @@ impl Source {
                 })
                 .map(Self::CodexSessions)
                 .ok_or_else(|| "codex-sessions needs a directory, or HOME set".to_owned()),
-            "codex-app" => Ok(Self::CodexApp {
-                home: path
-                    .or_else(|| defaults.codex_home.clone())
-                    .ok_or("codex-app needs a Codex home, or HOME set")?,
-                reading: reading()?,
-            }),
+            // A home it names has a reading of its own: the seat's would be another home's, and the
+            // host's `codex.json` the default home's.
+            "codex-app" => match path {
+                Some(home) => Ok(Self::CodexApp {
+                    reading: home_reading(&reading()?, &home),
+                    home,
+                }),
+                None => Ok(Self::CodexApp {
+                    home: defaults
+                        .codex_home
+                        .clone()
+                        .ok_or("codex-app needs a Codex home, or HOME set")?,
+                    reading: reading()?,
+                }),
+            },
             "agy-usage" if path.is_none() => Ok(Self::AgyUsage(reading()?)),
             "none" if path.is_none() => Ok(Self::None),
             _ => Err(format!(
@@ -136,6 +145,15 @@ pub struct Reading {
     /// The figures stay true past their age until each window resets: nothing but the agent
     /// itself changes them, and it records every change where they were read.
     pub holds_until_reset: bool,
+}
+
+/// `reading` keyed by `home`: `<name>-<12 hex digits of the SHA-256 of the home's path>.json`.
+fn home_reading(reading: &Path, home: &Path) -> PathBuf {
+    let hash = crate::dashboard::text::sha256_hex(home.as_os_str().as_encoded_bytes());
+    let stem = reading
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    reading.with_file_name(format!("{stem}-{}.json", &hash[..12]))
 }
 
 /// What a built-in fetch's source says before its first reading, in place of a missing file's path.
@@ -652,13 +670,25 @@ mod tests {
                 reading: "/st/usage/codex.json".into()
             })
         );
-        assert_eq!(
-            Source::parse("codex-app:/other", &seat),
-            Ok(Source::CodexApp {
-                home: "/other".into(),
-                reading: "/st/usage/codex.json".into()
-            })
+        // A home it names keeps a reading of its own, never the seat's default one.
+        let Ok(Source::CodexApp { home, reading }) = Source::parse("codex-app:/other", &seat)
+        else {
+            panic!("codex-app:/other");
+        };
+        assert_eq!(home, PathBuf::from("/other"));
+        let name = reading.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("codex-") && name.len() == "codex-".len() + 12 + ".json".len(),
+            "{name}"
         );
+        assert_eq!(reading.parent(), Some(Path::new("/st/usage")));
+        let Ok(Source::CodexApp {
+            reading: elsewhere, ..
+        }) = Source::parse("codex-app:/else", &seat)
+        else {
+            panic!("codex-app:/else");
+        };
+        assert_ne!(reading, elsewhere);
         assert_eq!(
             Source::parse("agy-usage", &seat),
             Ok(Source::AgyUsage("/st/usage/codex.json".into()))
