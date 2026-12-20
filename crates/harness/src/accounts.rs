@@ -6,7 +6,9 @@
 //! `CLAUDE_CONFIG_DIR` and `<root>/codex/codex-<name>` as `CODEX_HOME`. agy has none: it keeps its
 //! one sign-in in the OS keyring and its config under `~/.gemini/antigravity-cli`, which no
 //! variable moves. The ticks' side never creates one or signs in: it names the folder a tick runs
-//! with, and asks the agent's CLI whether that folder is signed in. Of the CLI's answer only the
+//! with, and asks the agent's CLI whether that folder is signed in. The account whose sign-in
+//! `khemoo accounts use` moved into the agent's default store runs on that store instead
+//! ([`Account::sign_in_env`]). Of the CLI's answer only the
 //! fields [`SignIn`] holds are kept, so no email, organization or token reaches a file, a log, the
 //! dashboard or the supervisor. The one credential read is a Claude account's access token, by its
 //! built-in usage fetch ([`crate::usage::claude`]), which keeps nothing of it.
@@ -105,8 +107,11 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Sub {
     /// Print, one a line, the env(1) arguments a tick on each agent@account runs with: an `--unset`
-    /// of each credential variable of its agent, then `VARIABLE=folder`; exit 1, naming each, when
-    /// any folder is missing or refused.
+    /// of each credential variable of its agent, then `VARIABLE=folder`, and for the account the
+    /// default store holds `CLAUDE_SECURESTORAGE_CONFIG_DIR=` too, or `CODEX_HOME` naming the
+    /// default folder; exit 1, naming each, when any folder is missing or refused, or while
+    /// `khemoo accounts use` moves its agent's sign-ins. A bare codex or agy prints nothing, and
+    /// is refused only while its default store is being moved.
     Env {
         #[arg(required = true)]
         accounts: Vec<String>,
@@ -138,6 +143,60 @@ pub fn variable(agent: &str) -> Option<&'static str> {
 /// The variables a tick, fetch or sign-in check on any account runs without.
 pub fn credentials() -> &'static [&'static str] {
     &CREDENTIALS
+}
+
+/// `<root>/<agent>/.default`: the name of the account whose sign-in the agent's default store holds,
+/// which `khemoo accounts use` ([`crate::swap`]) writes. That account's folder then holds no
+/// sign-in of its own, so its CLI is pointed at the default store.
+pub const DEFAULT_MARKER: &str = ".default";
+
+/// The name `<agent_dir>/.default` gives, a regular file in the private agent folder, its newline
+/// optional. A marker that cannot be read names none: the account then runs on its own folder, which holds no sign-in, and reads
+/// signed out rather than run on another's.
+pub fn default_name(agent_dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    crate::regular::open(&agent_dir.join(DEFAULT_MARKER))
+        .ok()?
+        .take(64)
+        .read_to_string(&mut text)
+        .ok()?;
+    let name = text.strip_suffix('\n').unwrap_or(&text);
+    if !valid_name(name) {
+        return None;
+    }
+    // A marker naming an account whose folder holds its own sign-in is not one a swap wrote: the
+    // folder of the account the default store holds holds none.
+    let agent = agent_dir.file_name()?.to_str()?;
+    let folder = agent_dir.join(format!("{agent}-{name}"));
+    let own = match agent {
+        "claude" => crate::regular::open(&folder.join(".credentials.json"))
+            .ok()
+            .and_then(|file| {
+                let mut text = String::new();
+                file.take(1 << 20).read_to_string(&mut text).ok()?;
+                serde_json::from_str::<Value>(&text).ok()
+            })
+            .is_some_and(|value| value.get("claudeAiOauth").is_some()),
+        "codex" => std::fs::symlink_metadata(folder.join("auth.json")).is_ok(),
+        _ => std::fs::symlink_metadata(folder.join("oauth-token")).is_ok(),
+    };
+    (!own).then(|| name.to_owned())
+}
+
+/// The folder an agent's CLI keeps its default sign-in under, as the owner's own CLI finds it with
+/// neither `CLAUDE_CONFIG_DIR` nor `CODEX_HOME` set: `~/.claude` or `~/.codex`, the home being
+/// `USERPROFILE` on Windows.
+pub fn default_dir(agent: &str) -> Option<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())?;
+    match agent {
+        "claude" => Some(home.join(".claude")),
+        "codex" => Some(home.join(".codex")),
+        _ => None,
+    }
 }
 
 /// An account name: 1 to 32 of a-z, 0-9 and `-`, starting with a letter or a digit.
@@ -247,6 +306,70 @@ changes",
     pub fn variable(&self) -> &'static str {
         variable(&self.agent).unwrap_or_default()
     }
+
+    /// Whether the agent's default store holds this account's sign-in ([`DEFAULT_MARKER`]).
+    pub fn is_default(&self) -> bool {
+        self.dir
+            .parent()
+            .and_then(default_name)
+            .is_some_and(|name| name == self.name)
+    }
+
+    /// The variables the account's CLI runs with: its folder variable naming the folder, unless the
+    /// default store holds its sign-in. A claude account then keeps its folder for its settings,
+    /// with `CLAUDE_SECURESTORAGE_CONFIG_DIR` empty, which pins the default credential store and
+    /// its locks (Claude Code 2.1.144 on; seen with 2.1.353). A codex account keeps its sign-in in
+    /// `CODEX_HOME` itself, so it runs on the default folder.
+    pub fn sign_in_env(&self) -> Vec<(String, String)> {
+        let own = (self.variable().to_owned(), self.dir.display().to_string());
+        if !self.is_default() {
+            return vec![own];
+        }
+        match self.agent.as_str() {
+            "claude" => vec![
+                own,
+                ("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), String::new()),
+            ],
+            // No home to find the default folder by: the account's own, which holds no sign-in,
+            // reads signed out.
+            _ => match default_dir(&self.agent) {
+                Some(dir) => vec![(self.variable().to_owned(), dir.display().to_string())],
+                None => vec![own],
+            },
+        }
+    }
+
+    /// When the default store took the account's sign-in: the marker's time, while it names it.
+    pub fn default_since_ms(&self) -> Option<u64> {
+        self.is_default().then_some(())?;
+        marker_since_ms(self.dir.parent()?)
+    }
+
+    /// The folder the account's CLI keeps its sign-in under, and Codex its sessions: the default
+    /// one while it holds the account's sign-in, else the account's own.
+    pub fn store_dir(&self) -> Option<PathBuf> {
+        if self.is_default() {
+            default_dir(&self.agent)
+        } else {
+            Some(self.dir.clone())
+        }
+    }
+}
+
+/// When agy's store took the sign-in of the account `<root>/agy/.default` names: its reading from
+/// before is another account's.
+pub(crate) fn agy_since_ms(env: Lookup) -> Option<u64> {
+    marker_since_ms(&root(env).ok()?.join("agy"))
+}
+
+/// When the agent folder `parent`'s [`DEFAULT_MARKER`] was last written: when the default store
+/// took the sign-in it names.
+fn marker_since_ms(parent: &Path) -> Option<u64> {
+    let at = std::fs::symlink_metadata(parent.join(DEFAULT_MARKER))
+        .ok()?
+        .modified()
+        .ok()?;
+    u64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 pub(crate) fn root(env: Lookup) -> Result<PathBuf, String> {
@@ -341,13 +464,12 @@ pub fn agy_marker(env: Lookup, name: &str) -> Result<PathBuf, String> {
     Ok(parent.join(format!("agy-{name}")))
 }
 
-/// The name agy's one account carries: that of the one `<root>/agy/agy-<name>` folder, checked as
-/// an account folder is; none while no folder names it. Two such folders are refused: agy holds one
-/// sign-in.
-pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
+/// The names the `<root>/agy/agy-<name>` folders give agy's accounts, sorted, each folder checked
+/// as an account folder is.
+pub fn agy_names(env: Lookup) -> Result<Vec<String>, String> {
     let parent = root(env)?.join("agy");
     let Ok(entries) = std::fs::read_dir(&parent) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let mut names: Vec<String> = entries
         .take(DIR_LIMIT)
@@ -358,19 +480,31 @@ pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
         })
         .collect();
     names.sort();
-    match names.as_slice() {
-        [] => Ok(None),
-        [name] => {
-            own_dir(&agy_marker(env, name)?)?;
-            Ok(Some(name.clone()))
-        }
+    for name in &names {
+        own_dir(&agy_marker(env, name)?)?;
+    }
+    Ok(names)
+}
+
+/// The agy account whose sign-in agy's own store holds: the one `<root>/agy/.default` names, else
+/// the one folder there is; none while no folder names one. Several folders and no marker naming
+/// one of them are refused: which holds agy's sign-in is unknown.
+pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
+    let names = agy_names(env)?;
+    let marked = default_name(&root(env)?.join("agy"));
+    match (marked, names.as_slice()) {
+        (Some(name), _) if names.contains(&name) => Ok(Some(name)),
+        (_, []) => Ok(None),
+        (None, [name]) => Ok(Some(name.clone())),
         _ => Err(format!(
-            "{} each name agy's account, but agy holds one sign-in: remove all but one",
+            "{} each name an agy account, but {} names none of them as the one agy's own store \
+holds: write that name to it",
             names
                 .iter()
                 .map(|name| format!("agy-{name}"))
                 .collect::<Vec<_>>()
-                .join(" and ")
+                .join(" and "),
+            root(env)?.join("agy").join(DEFAULT_MARKER).display()
         )),
     }
 }
@@ -378,12 +512,18 @@ pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
 /// agy's one account's name while no folder names it.
 pub const AGY_DEFAULT: &str = "default";
 
-/// agy's one account, `agy@<name>` once a folder names it, else `agy@default`, with its usage.
+/// agy's account `agy@<name>`, else `agy@default` while no folder names one, with its usage.
 /// Its sign-in reads unknown: agy keeps it in the OS keychain, where nothing here asks for it.
 pub fn agy_usage(env: Lookup, name: &str, now: u64) -> Result<AgentUsage, String> {
     let settings = usage::Settings::from_env(env)?;
     let mut agy = usage::agent_usage(env, &settings, "agy", None, false)?;
     agy.account = Some(name.to_owned());
+    if let Some(why) = not_agys_reading(env, name, agy.taken_ms) {
+        agy.reading = usage::Freshness::Unreadable(why);
+        agy.windows.clear();
+        agy.taken_ms = None;
+        agy.cap = 0;
+    }
     agy.sign_in = Some(SignIn {
         state: SignState::Unknown,
         method: None,
@@ -393,6 +533,24 @@ pub fn agy_usage(env: Lookup, name: &str, now: u64) -> Result<AgentUsage, String
         reason: Some("agy keeps it in the OS keychain".to_owned()),
     });
     Ok(agy)
+}
+
+/// Why agy's one reading, `agy usage` of whichever account agy's own store holds, is not `name`'s:
+/// that store holds another's sign-in ([`agy_name`]), or held another's when it was taken.
+fn not_agys_reading(env: Lookup, name: &str, taken_ms: Option<u64>) -> Option<String> {
+    match agy_name(env) {
+        Ok(None) => None,
+        Ok(Some(holder)) if holder != name => Some(format!(
+            "agy's usage is agy@{holder}'s, whose sign-in agy's own store holds"
+        )),
+        Ok(Some(_)) => {
+            let since = agy_since_ms(env)?;
+            taken_ms
+                .is_some_and(|taken| taken < since)
+                .then(|| usage::sources::NO_READING_YET.to_owned())
+        }
+        Err(why) => Some(why),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,6 +630,8 @@ fn end_time(at: &str) -> Option<String> {
 }
 
 const UNREADABLE: &str = "unreadable answer";
+/// Why a check did not ask: `khemoo accounts use` is moving the agent's sign-ins.
+pub(crate) const MOVING: &str = "its sign-in is being moved";
 
 /// `codex login status`, which answers on stderr: `Logged in using ChatGPT`, `Logged in using an
 /// API key - <the key, masked>` or `Not logged in`. Only the method is kept, never the rest of the
@@ -501,8 +661,11 @@ pub(crate) fn bin(env: Lookup, agent: &str) -> String {
 }
 
 /// Asks the account's CLI for its sign-in status, with its variable set to the folder and every
-/// agent's credential variables unset.
-fn ask(env: Lookup, account: &Account) -> Option<command::Output> {
+/// agent's credential variables unset: none when it gives no answer, and an error while
+/// `khemoo accounts use` moves the agent's sign-ins, which the swap lock, held shared meanwhile,
+/// tells: a check then would read a store half moved, or renew a sign-in being moved.
+fn ask(env: Lookup, account: &Account) -> Result<Option<command::Output>, String> {
+    let _held = crate::swap::hold(&account.agent, account.dir.parent().unwrap_or(&account.dir))?;
     let words: &[&str] = if account.agent == "claude" {
         &["auth", "status", "--json"]
     } else {
@@ -512,7 +675,7 @@ fn ask(env: Lookup, account: &Account) -> Option<command::Output> {
         .chain(words.iter().map(|word| (*word).to_owned()))
         .collect();
     let environment = Environment::Exactly(check_env(std::env::vars(), account));
-    command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT).ok()
+    Ok(command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT).ok())
 }
 
 /// The variables a sign-in check passes on: what a CLI needs to run, reach the network and the
@@ -560,7 +723,7 @@ const CHECK_PASSES: [&str; 38] = [
     "LANGUAGE",
 ];
 
-/// `inherited` held to [`CHECK_PASSES`] and `LC_*`, its folder variable naming the account's. A
+/// `inherited` held to [`CHECK_PASSES`] and `LC_*`, with the account's [`Account::sign_in_env`]. A
 /// sign-in in the terminal keeps the owner's environment instead ([`probe_env`]), a browser's
 /// display among it.
 pub(crate) fn check_env(
@@ -568,10 +731,7 @@ pub(crate) fn check_env(
     account: &Account,
 ) -> Vec<(String, String)> {
     let mut env = passed_env(inherited);
-    env.push((
-        account.variable().to_owned(),
-        account.dir.display().to_string(),
-    ));
+    env.extend(account.sign_in_env());
     env
 }
 
@@ -600,8 +760,13 @@ pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
         checked_at: now,
         reason: Some(UNREADABLE.to_owned()),
     };
-    let Some(output) = ask(env, account) else {
-        return sign_in;
+    let output = match ask(env, account) {
+        Ok(Some(output)) => output,
+        Ok(None) => return sign_in,
+        Err(_) => {
+            sign_in.reason = Some(MOVING.to_owned());
+            return sign_in;
+        }
     };
     if account.agent == "claude" {
         (
@@ -627,7 +792,7 @@ pub fn email(env: Lookup, account: &Account) -> Option<String> {
     if account.agent != "claude" {
         return None;
     }
-    let output = ask(env, account)?;
+    let output = ask(env, account).ok()??;
     email_of(&output.stdout)
 }
 
@@ -647,7 +812,8 @@ fn email_of(stdout: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `inherited` without any agent's credential variables, its folder variable naming the account's.
+/// `inherited` without any agent's credential variables, with the account's
+/// [`Account::sign_in_env`].
 pub(crate) fn probe_env(
     inherited: impl Iterator<Item = (String, String)>,
     account: &Account,
@@ -655,10 +821,7 @@ pub(crate) fn probe_env(
     let unset = credentials();
     inherited
         .filter(|(name, _)| !unset.contains(&name.as_str()) && name != account.variable())
-        .chain(std::iter::once((
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        )))
+        .chain(account.sign_in_env())
         .collect()
 }
 
@@ -857,15 +1020,35 @@ fn env_command(env: Lookup, keys: &[String]) -> ExitCode {
     for key in keys {
         let resolved = match usage::split_key(key) {
             Ok((agent, Some(name))) => Account::resolve(env, &agent, &name),
+            // A bare agent runs on its default store, with no variable of its own, unless
+            // `khemoo accounts use` is moving it.
+            Ok((agent, None)) if matches!(agent.as_str(), "codex" | "agy") => {
+                if let Some(why) = root(env)
+                    .ok()
+                    .and_then(|root| crate::swap::in_progress(&agent, Some(&root.join(&agent))))
+                {
+                    eprintln!("{key}: {why}");
+                    failed = true;
+                }
+                continue;
+            }
             Ok((_, None)) => Err("names no account".to_owned()),
             Err(message) => Err(message),
         };
+        let resolved = resolved.and_then(|account| {
+            match crate::swap::in_progress(&account.agent, account.dir.parent()) {
+                Some(why) => Err(why),
+                None => Ok(account),
+            }
+        });
         match resolved {
             Ok(account) => {
                 for name in credentials() {
                     println!("--unset={name}");
                 }
-                println!("{}={}", account.variable(), account.dir.display());
+                for (name, value) in account.sign_in_env() {
+                    println!("{name}={value}");
+                }
             }
             Err(message) => {
                 eprintln!("{key}: {message}");
@@ -1682,6 +1865,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_account_the_default_store_holds_runs_its_cli_on_the_default_store() {
+        let root = scratch("default");
+        for agent in ["claude", "codex"] {
+            std::fs::create_dir_all(root.join(agent).join(format!("{agent}-work"))).unwrap();
+        }
+        let env = env_of(&[("AGENT_ACCOUNTS_DIR", root.to_str().unwrap())]);
+        let claude = Account::resolve(&env, "claude", "work").unwrap();
+        let dir = claude.dir.display().to_string();
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert!(!claude.is_default());
+        assert_eq!(claude.sign_in_env(), [pair("CLAUDE_CONFIG_DIR", &dir)]);
+        for unmarked in ["Work\n", "home\n", "work\n\n"] {
+            std::fs::write(root.join("claude/.default"), unmarked).unwrap();
+            assert!(!claude.is_default(), "{unmarked:?}");
+        }
+        std::fs::write(root.join("claude/.default"), "work").unwrap();
+        assert!(claude.is_default(), "with no newline too");
+        std::fs::write(root.join("claude/.default"), "work\n").unwrap();
+        assert!(claude.is_default());
+        let own = claude.dir.join(".credentials.json");
+        std::fs::write(&own, r#"{"claudeAiOauth": {"refreshToken": "r"}}"#).unwrap();
+        assert!(
+            !claude.is_default(),
+            "a folder holding its own sign-in is no default's"
+        );
+        std::fs::write(&own, r#"{"mcpOAuth": {}}"#).unwrap();
+        assert!(
+            claude.is_default(),
+            "what stays with the folder's store is no sign-in"
+        );
+        std::fs::remove_file(&own).unwrap();
+        let pinned = [
+            pair("CLAUDE_CONFIG_DIR", &dir),
+            pair("CLAUDE_SECURESTORAGE_CONFIG_DIR", ""),
+        ];
+        assert_eq!(claude.sign_in_env(), pinned);
+        let inherited = || {
+            [
+                ("PATH", "/usr/bin"),
+                ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/elsewhere"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into_iter()
+        };
+        let mut checked = vec![pair("PATH", "/usr/bin")];
+        checked.extend(pinned.clone());
+        assert_eq!(check_env(inherited(), &claude), checked);
+        assert_eq!(probe_env(inherited(), &claude), checked);
+        assert_eq!(
+            claude.store_dir(),
+            default_dir("claude"),
+            "its fetch reads the default store"
+        );
+        let codex = Account::resolve(&env, "codex", "work").unwrap();
+        std::fs::write(root.join("codex/.default"), "work\n").unwrap();
+        assert_eq!(
+            codex.sign_in_env(),
+            [pair(
+                "CODEX_HOME",
+                &default_dir("codex").unwrap().display().to_string()
+            )]
+        );
+        std::fs::remove_file(root.join("claude/.default")).unwrap();
+        std::os::unix::fs::symlink(root.join("codex/.default"), root.join("claude/.default"))
+            .unwrap();
+        assert!(!claude.is_default(), "a symlinked marker names none");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_sign_in_check_passes_on_only_what_a_cli_needs() {
         let account = Account {
             agent: "codex".to_owned(),
@@ -1771,13 +2024,22 @@ pub(crate) mod tests {
                 .lines()
                 .count()
         };
-        // Waited for before each round: a child another test forked may hold a copy of the lock.
-        drop(held(&state));
-        refresh_found(&env, &state, 1_000, 2).unwrap();
-        assert_eq!(asked(), 2);
-        drop(held(&state));
-        refresh_found(&env, &state, 1_060, 2).unwrap();
-        assert_eq!(asked(), 3, "the next round asks the one left");
+        // A child another test thread forks holds a copy of the lock until it execs, and a round
+        // passes over an account whose lock it finds held: rounds run until each is asked, and
+        // each asks at most two.
+        let mut rounds = 0;
+        while asked() < 3 {
+            assert!(rounds < 50, "the accounts were never all asked");
+            let before = asked();
+            drop(held(&state));
+            refresh_found(&env, &state, 1_000, 2).unwrap();
+            assert!(asked() - before <= 2, "a round asks at most two");
+            rounds += 1;
+        }
+        assert!(
+            rounds >= 2,
+            "the first round asked two at most, the next the one left"
+        );
         drop(held(&state));
         refresh_found(&env, &state, 1_120, 2).unwrap();
         assert_eq!(asked(), 3, "none is due");
@@ -1929,7 +2191,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agys_one_account_takes_the_name_of_its_one_folder() {
+    fn agys_account_is_its_one_folder_or_the_one_its_marker_names() {
         let root = scratch("agy-name");
         let env = env_of(&[("AGENT_ACCOUNTS_DIR", root.to_str().unwrap())]);
         assert_eq!(agy_name(&env), Ok(None));
@@ -1937,11 +2199,16 @@ pub(crate) mod tests {
         std::fs::create_dir_all(root.join("agy/not-agy")).unwrap();
         assert_eq!(agy_name(&env).unwrap().as_deref(), Some("studio"));
         std::fs::create_dir_all(root.join("agy/agy-second")).unwrap();
-        assert!(
-            agy_name(&env)
-                .unwrap_err()
-                .contains("agy holds one sign-in")
+        let error = agy_name(&env).unwrap_err();
+        assert!(error.contains("names none of them"), "{error}");
+        assert_eq!(agy_names(&env).unwrap(), ["second", "studio"]);
+        std::fs::write(root.join("agy/.default"), "second\n").unwrap();
+        assert_eq!(
+            agy_name(&env).unwrap().as_deref(),
+            Some("second"),
+            "the marker names the one agy's store holds"
         );
+        std::fs::remove_file(root.join("agy/.default")).unwrap();
         std::fs::remove_dir(root.join("agy/agy-second")).unwrap();
         std::fs::set_permissions(
             root.join("agy/agy-studio"),

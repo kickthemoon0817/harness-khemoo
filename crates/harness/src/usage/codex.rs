@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::claude::{self, Fetched};
 use super::sources::{self, Window};
+use crate::accounts::Account;
 use crate::dashboard::files;
 use crate::usage::Lookup;
 
@@ -43,9 +44,11 @@ const REQUESTS: &str = concat!(
 pub struct Fetcher {
     program: String,
     env: Vec<(String, String)>,
+    home: PathBuf,
     reading: PathBuf,
-    /// What one fetch of the home at a time holds ([`home_lock`]).
-    lock: PathBuf,
+    /// The account whose reading this is, if it is one's: `khemoo accounts use` may move its
+    /// sign-in between its own home and the default one.
+    account: Option<Account>,
 }
 
 /// The lock of the Codex home `home`, beside `reading`: one per home's `auth.json`, not per
@@ -59,16 +62,15 @@ pub fn home_lock(reading: &Path, home: &Path) -> PathBuf {
 }
 
 impl Fetcher {
-    /// The fetch of the home `home`, writing `reading`: `program` run with only the variables a
-    /// sign-in check passes on, and `CODEX_HOME` naming the home.
-    pub fn new(env: Lookup, home: &Path, reading: &Path) -> Self {
-        let mut vars = crate::accounts::passed_env(std::env::vars());
-        vars.push(("CODEX_HOME".to_owned(), home.display().to_string()));
+    /// The fetch of the home `home`, writing `reading`, `account`'s if it is one's: `program` run
+    /// with only the variables a sign-in check passes on, and `CODEX_HOME` naming the home.
+    pub fn new(env: Lookup, home: &Path, reading: &Path, account: Option<&Account>) -> Self {
         Self {
             program: super::fetch_bin(env, "codex"),
-            env: vars,
+            env: crate::accounts::passed_env(std::env::vars()),
+            home: home.to_owned(),
             reading: reading.to_owned(),
-            lock: home_lock(reading, home),
+            account: account.cloned(),
         }
     }
 
@@ -78,13 +80,25 @@ impl Fetcher {
     }
 
     fn fetch(&self, deadline: Instant) -> Result<Fetched, String> {
-        let Some(_lock) = claude::single_flight(&self.lock)? else {
+        // Not while `khemoo accounts use` moves the sign-in: the server would read, and may renew,
+        // a sign-in half moved.
+        let _held = match &self.account {
+            Some(account) => Some(crate::swap::hold(
+                &account.agent,
+                account.dir.parent().unwrap_or(&account.dir),
+            )?),
+            None => None,
+        };
+        let home = self.home_now();
+        let Some(_lock) = claude::single_flight(&home_lock(&self.reading, &home))? else {
             return Ok(Fetched::Busy);
         };
+        let mut env = self.env.clone();
+        env.push(("CODEX_HOME".to_owned(), home.display().to_string()));
         let dir = super::BareDir::new(self.reading.parent().unwrap_or(Path::new(".")))?;
         let answer = ask(
             &self.program,
-            &self.env,
+            &env,
             dir.path(),
             claude::within(deadline, ANSWER_TIMEOUT)?,
         )?;
@@ -93,6 +107,20 @@ impl Fetcher {
         files::write_replacing(&self.reading, &document)
             .map_err(|error| format!("{}: {error}", self.reading.display()))?;
         Ok(Fetched::Written)
+    }
+
+    /// The home, chosen again under the swap lock: a use may have moved the account's sign-in
+    /// since the fetch was made. A home its source names elsewhere stays that one.
+    fn home_now(&self) -> PathBuf {
+        match &self.account {
+            Some(account)
+                if self.home == account.dir
+                    || crate::accounts::default_dir("codex").as_ref() == Some(&self.home) =>
+            {
+                account.store_dir().unwrap_or_else(|| self.home.clone())
+            }
+            _ => self.home.clone(),
+        }
     }
 }
 
@@ -461,15 +489,10 @@ mod server_tests {
         fn fetcher(&self, program: String) -> Fetcher {
             Fetcher {
                 program,
-                env: vec![
-                    ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-                    (
-                        "CODEX_HOME".to_owned(),
-                        self.0.join("home").display().to_string(),
-                    ),
-                ],
+                env: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+                home: self.0.join("home"),
                 reading: self.reading(),
-                lock: home_lock(&self.reading(), &self.0.join("home")),
+                account: None,
             }
         }
 

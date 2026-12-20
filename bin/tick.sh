@@ -318,6 +318,14 @@ accounts_export() {
 account_env() {
     ( accounts_export; exec "$HARNESS_BIN" accounts env "$@" )
 }
+# Fails, saying why, while `khemoo accounts use` moves the default store a bare codex or agy run
+# uses: either keeps the sign-in it read in memory. The root is khemoo's: AGENT_ACCOUNTS_DIR, else
+# $HOME/.khemoo/agents unless it is assigned empty.
+bare_env() {
+    local root=${AGENT_ACCOUNTS_DIR-$HOME/.khemoo/agents}
+    if [ "$1" = claude ] || [ -z "$root" ] || [ ! -d "$root/$1" ]; then return 0; fi
+    ( AGENT_ACCOUNTS_DIR=$root; accounts_export; exec "$HARNESS_BIN" accounts env "$1" )
+}
 
 # Runs `harness usage`, or with `accounts` first `harness accounts`, with what it reads: harness.env
 # is sourced here, not exported. The lane's entry counts toward the pool only while pool_lane names
@@ -1360,18 +1368,22 @@ if [ "${1:-}" = "runner" ]; then
             [ -n "$seat_fd" ] && record_tick "$$" "$seat" "$model" "$kind"
             seat_unlock
             # A tick on an account runs with the agent's variable naming its folder; an entry whose
-            # folder is refused is passed over, as one on its usage limit is.
-            account_args=()
+            # folder is refused is passed over, as one on its usage limit is. A bare codex or agy
+            # tick runs on the default store, which `khemoo accounts use` may be moving: it is
+            # passed over meanwhile too (bare_env).
+            account_args=() why=""
             if [ "$seat" != "$agent" ]; then
                 if [ -n "$fleet" ]; then why="a FLEET_DISPATCH=1 tick runs on the device's own account"
-                elif out=$(account_env "$seat" 2>&1); then why=""; mapfile -t account_args <<<"$out"
+                elif out=$(account_env "$seat" 2>&1); then mapfile -t account_args <<<"$out"
                 else why=$out; fi
-                if [ -n "$why" ]; then
-                    log_changed "$entry not run: $why"
-                    [ -n "$host" ] && [ -z "$net_claims" ] && rm -f "$slot_file"
-                    tried="$tried $entry"
-                    continue
-                fi
+            elif [ -z "$fleet" ]; then
+                out=$(bare_env "$agent" 2>&1) || why=$out
+            fi
+            if [ -n "$why" ]; then
+                log_changed "$entry not run: $why"
+                [ -n "$host" ] && [ -z "$net_claims" ] && rm -f "$slot_file"
+                tried="$tried $entry"
+                continue
             fi
             # The tick's own description, for its tool shells (`harness usage check` reads its agent).
             marker="state=$HARNESS_STATE slot=$slot agent=$seat model=$model kind=$kind"
@@ -1543,6 +1555,9 @@ if [ "${1:-}" = supervisor ]; then
     if [ "$seat" != "$agent" ] && ! sup_account=$(account_env "$seat" 2>&1); then
         log_changed "supervisor not run: $sup_account"
         exit 0
+    elif [ "$seat" = "$agent" ] && ! sup_account=$(bare_env "$agent" 2>&1); then
+        log_changed "supervisor not run: $sup_account"
+        exit 0
     fi
     log="$LOGS/supervisor-$(date -u +%Y%m%dT%H%M%SZ).log"
     work=$(mktemp -d) && answer=$(mktemp) || exit 0
@@ -1558,7 +1573,8 @@ if [ "${1:-}" = supervisor ]; then
         [ -n "$sup_account" ] && grep -qxE -- "(--unset=)?$k(=.*)?" <<<"$sup_account" && continue
         [ -n "${!k:-}" ] && sup_env+=("$k=${!k}")
     done
-    [ -n "$sup_account" ] && sup_env+=("$(grep -v '^--unset=' <<<"$sup_account")")
+    # One word each: an account the default store holds sets a second variable.
+    [ -n "$sup_account" ] && mapfile -t -O "${#sup_env[@]}" sup_env < <(grep -v '^--unset=' <<<"$sup_account")
     # In a session and process group of its own, as a tick runs; the lock stays this shell's alone.
     budget=("$HARNESS_TIMEOUT"); [ -n "$HARNESS_TIMEOUT" ] || budget=("$HARNESS_BIN" timeout)
     ( exec {sfd}>&-; cd "$work" && exec "$HARNESS_BIN" session --default-signals env -i "${sup_env[@]}" \

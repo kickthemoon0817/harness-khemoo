@@ -34,9 +34,22 @@ pub enum Source {
     ClaudeCacheWeekly(PathBuf),
     /// Codex's session rollouts, which record the account's limits as codex last saw them.
     CodexSessions(PathBuf),
+    /// The default folder's rollouts of a codex account whose sign-in the default store has held
+    /// since `since_ms` (`khemoo accounts use`): only those written since are its own, and until
+    /// there is one, its own folder's last are read.
+    CodexSince {
+        dir: PathBuf,
+        since_ms: u64,
+        own: PathBuf,
+    },
     /// The Codex home's own figures: the newer of its rollouts' and of the app server's answer,
-    /// which the built-in fetch keeps at `reading` (`crate::usage::codex`).
-    CodexApp { home: PathBuf, reading: PathBuf },
+    /// which the built-in fetch keeps at `reading` (`crate::usage::codex`). Rollouts before
+    /// `since_ms` are left out ([`Defaults::codex_since_ms`]).
+    CodexApp {
+        home: PathBuf,
+        reading: PathBuf,
+        since_ms: u64,
+    },
     /// agy's quota as `agy usage --json` gives it, kept here by the built-in fetch
     /// (`crate::usage::agy`).
     AgyUsage(PathBuf),
@@ -53,6 +66,9 @@ pub struct Defaults {
     pub codex_home: Option<PathBuf>,
     /// Where the seat's built-in fetch keeps its reading: none without a state directory.
     pub reading: Option<PathBuf>,
+    /// Since when `codex_home`'s rollouts are the seat's own: for an account `khemoo accounts use`
+    /// made the default, the default home's older ones are another account's.
+    pub codex_since_ms: u64,
 }
 
 impl Source {
@@ -89,6 +105,7 @@ impl Source {
                 Some(home) => Ok(Self::CodexApp {
                     reading: home_reading(&reading()?, &home),
                     home,
+                    since_ms: 0,
                 }),
                 None => Ok(Self::CodexApp {
                     home: defaults
@@ -96,6 +113,7 @@ impl Source {
                         .clone()
                         .ok_or("codex-app needs a Codex home, or HOME set")?,
                     reading: reading()?,
+                    since_ms: defaults.codex_since_ms,
                 }),
             },
             "agy-usage" if path.is_none() => Ok(Self::AgyUsage(reading()?)),
@@ -111,7 +129,9 @@ impl Source {
             Self::Json(path) => format!("json:{}", path.display()),
             Self::ClaudeCache(path) => format!("claude-cache:{}", path.display()),
             Self::ClaudeCacheWeekly(path) => format!("claude-cache-weekly:{}", path.display()),
-            Self::CodexSessions(dir) => format!("codex-sessions:{}", dir.display()),
+            Self::CodexSessions(dir) | Self::CodexSince { dir, .. } => {
+                format!("codex-sessions:{}", dir.display())
+            }
             Self::CodexApp { home, .. } => format!("codex-app:{}", home.display()),
             Self::AgyUsage(_) => "agy-usage".to_owned(),
             Self::None => "none".to_owned(),
@@ -165,8 +185,15 @@ pub fn read(source: &Source) -> Result<Reading, String> {
         Source::Json(path) => parse_normalized(&read_file(path)?),
         Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?, true),
         Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
-        Source::CodexSessions(dir) => read_codex_sessions(dir).map(|(reading, _)| reading),
-        Source::CodexApp { home, reading } => read_codex_app(home, reading),
+        Source::CodexSessions(dir) => read_codex_sessions(dir, 0).map(|(reading, _)| reading),
+        Source::CodexSince { dir, since_ms, own } => read_codex_sessions(dir, *since_ms)
+            .or_else(|_| read_codex_sessions(own, 0))
+            .map(|(reading, _)| reading),
+        Source::CodexApp {
+            home,
+            reading,
+            since_ms,
+        } => read_codex_app(home, reading, *since_ms),
         Source::AgyUsage(path) => read_kept(path),
         Source::None | Source::Unset => Err("no source".to_owned()),
     }
@@ -187,19 +214,20 @@ fn read_kept(path: &Path) -> Result<Reading, String> {
 /// fetch either writes one or keeps why it failed, and that reason is shown instead. A limit the
 /// rollout flags reads as the app server's does ([`with_limit`]), so a newer rollout cannot wipe
 /// a block the answer showed.
-fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
-    let sessions = read_codex_sessions(&home.join("sessions")).and_then(|(mut reading, flags)| {
-        reading.windows = named_by_length(reading.windows)?;
-        let flag = codex_flagged(
-            flags.spend.as_ref(),
-            flags.reached.as_ref(),
-            "the rollout's",
-        )?;
-        if flag != Flag::None {
-            reading.windows = with_limit(reading.windows, flag == Flag::Named)?;
-        }
-        Ok(reading)
-    });
+fn read_codex_app(home: &Path, reading: &Path, since_ms: u64) -> Result<Reading, String> {
+    let sessions =
+        read_codex_sessions(&home.join("sessions"), since_ms).and_then(|(mut reading, flags)| {
+            reading.windows = named_by_length(reading.windows)?;
+            let flag = codex_flagged(
+                flags.spend.as_ref(),
+                flags.reached.as_ref(),
+                "the rollout's",
+            )?;
+            if flag != Flag::None {
+                reading.windows = with_limit(reading.windows, flag == Flag::Named)?;
+            }
+            Ok(reading)
+        });
     // Anything at the path is a reading to weigh, a planted link or folder included: one that does
     // not read loses to the rollouts, and says so without its path.
     let app = std::fs::symlink_metadata(reading).is_ok().then(|| {
@@ -514,8 +542,8 @@ pub fn window(
 /// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when its
 /// line says, or when the file was last written if that is earlier. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
 /// goes newest first by name and stops at the first that reads, after [`ROLLOUTS_TRIED`] at most.
-/// The limit flags of that `rate_limits` come beside it.
-fn read_codex_sessions(dir: &Path) -> Result<(Reading, LimitFlags), String> {
+/// The limit flags of that `rate_limits` come beside it. Rollouts before `since_ms` are left out.
+fn read_codex_sessions(dir: &Path, since_ms: u64) -> Result<(Reading, LimitFlags), String> {
     let mut tried = 0;
     let mut last_error = format!("{}: no rollout-*.jsonl", dir.display());
     for year in newest_first(dir, is_number)? {
@@ -541,6 +569,12 @@ fn read_codex_sessions(dir: &Path) -> Result<(Reading, LimitFlags), String> {
                             // The line's own time, unless the file says it is older: a later
                             // write to the file says nothing of when Codex read these figures.
                             let taken_ms = at_ms.map_or(modified_ms, |at| at.min(modified_ms));
+                            if taken_ms < since_ms {
+                                return Err(format!(
+                                    "{}: no rollout since its account's sign-in moved there",
+                                    dir.display()
+                                ));
+                            }
                             let reading = Reading {
                                 taken_ms,
                                 windows,
@@ -716,6 +750,7 @@ mod tests {
         let seat = Defaults {
             codex_home: Some("/h/.codex".into()),
             reading: Some("/st/usage/codex.json".into()),
+            codex_since_ms: 5,
         };
         assert_eq!(
             Source::parse("codex-sessions", &seat),
@@ -729,15 +764,21 @@ mod tests {
             Source::parse("codex-app", &seat),
             Ok(Source::CodexApp {
                 home: "/h/.codex".into(),
-                reading: "/st/usage/codex.json".into()
+                reading: "/st/usage/codex.json".into(),
+                since_ms: 5,
             })
         );
-        // A home it names keeps a reading of its own, never the seat's default one.
-        let Ok(Source::CodexApp { home, reading }) = Source::parse("codex-app:/other", &seat)
+        // A home it names keeps a reading of its own, never the seat's default one, and all its
+        // rollouts.
+        let Ok(Source::CodexApp {
+            home,
+            reading,
+            since_ms,
+        }) = Source::parse("codex-app:/other", &seat)
         else {
             panic!("codex-app:/other");
         };
-        assert_eq!(home, PathBuf::from("/other"));
+        assert_eq!((home, since_ms), (PathBuf::from("/other"), 0));
         let name = reading.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
             name.starts_with("codex-") && name.len() == "codex-".len() + 12 + ".json".len(),
@@ -1045,6 +1086,7 @@ mod tests {
         let source = Source::CodexApp {
             home: home.clone(),
             reading: kept.clone(),
+            since_ms: 0,
         };
         // Before any run or fetch: no path, no OS error.
         assert_eq!(read(&source), Err(NO_READING_YET.to_owned()));
@@ -1128,6 +1170,7 @@ mod tests {
         let app = Source::CodexApp {
             home: home.clone(),
             reading: kept.clone(),
+            since_ms: 0,
         };
         std::fs::create_dir_all(&kept).unwrap();
         let why = read(&app).unwrap_err();
@@ -1170,6 +1213,7 @@ mod tests {
         let app = Source::CodexApp {
             home: home.clone(),
             reading: kept,
+            since_ms: 0,
         };
         assert_eq!(used(&read(&app).unwrap()), [("five_hour", 5.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1185,6 +1229,7 @@ mod tests {
         let app = Source::CodexApp {
             home: home.clone(),
             reading: dir.join("codex.json"),
+            since_ms: 0,
         };
         let rollout = day.join("rollout-2026-12-20T10-00-00-a.jsonl");
         let flagged = |flags: &str| {

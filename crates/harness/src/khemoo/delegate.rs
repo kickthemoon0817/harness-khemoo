@@ -196,10 +196,8 @@ code in it"
         .filter(|(name, _)| Some(name.as_str()) != folder)
         .collect();
     if let Some(account) = &seat.account {
-        kept.push((
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        ));
+        // The default store's account runs on the default store (`khemoo accounts use`).
+        kept.extend(account.sign_in_env());
     }
     Ok(kept)
 }
@@ -210,13 +208,39 @@ pub(super) fn signed_in(env: Lookup, seat: &Seat) -> Result<(), String> {
     let Some(account) = &seat.account else {
         return Ok(());
     };
-    if super::check_now(env, account).state == SignState::SignedOut {
+    let found = super::check_now(env, account);
+    if found.state == SignState::SignedOut {
         return Err(format!(
             "{0} is signed out: sign it in first with khemoo accounts login {0}",
             seat.key
         ));
     }
+    if found.reason.as_deref() == Some(accounts::MOVING) {
+        return Err(format!(
+            "{}: khemoo accounts use is moving its sign-in: retry once it ends",
+            seat.key
+        ));
+    }
     Ok(())
+}
+
+/// The agent's swap lock held shared, waited for a moment: an agent is started only while no
+/// `khemoo accounts use` moves its sign-ins, on the store the account's sign-in is in then. A use
+/// meanwhile waits on it, and refuses while the marker of what it started lasts.
+pub(super) fn hold(env: Lookup, seat: &Seat) -> Result<Option<std::fs::File>, String> {
+    let dir = accounts::root(env)?.join(&seat.agent);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut last = String::new();
+    for _ in 0..30 {
+        match crate::swap::hold(&seat.agent, &dir) {
+            Ok(file) => return Ok(Some(file)),
+            Err(why) => last = why,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("{}: {last}", seat.key))
 }
 
 /// Records this process as `kind` on the seat, saying so when it cannot.
@@ -323,9 +347,11 @@ pub(super) fn open(env: Lookup, text: &str, args: &[String]) -> ExitCode {
         .and_then(|()| super::owners_terminal("khemoo accounts open", true))
         .and_then(|()| seat(env, text))
         .and_then(|seat| allowed_args(&seat.agent, args).map(|()| seat))
-        .and_then(|seat| signed_in(env, &seat).map(|()| seat));
-    let seat = match prepared {
-        Ok(seat) => seat,
+        .and_then(|seat| hold(env, &seat).map(|held| (seat, held)))
+        .and_then(|(seat, held)| signed_in(env, &seat).map(|()| (seat, held)));
+    // Held until the CLI starts: an exec closes it, the marker standing for the session then.
+    let (seat, _held) = match prepared {
+        Ok(prepared) => prepared,
         Err(why) => {
             eprintln!("khemoo accounts: {why}");
             return ExitCode::FAILURE;
@@ -528,6 +554,26 @@ const CLAUDE_OWN_SETTINGS: [&str; 4] = [
 
 /// The agent's command line for one task read from stdin, and what it is sent there. No flag that
 /// skips its permission checks is ever among them.
+/// What a delegated `codex exec` may do, whatever a config says (Codex 0.177.3). The folder's
+/// `config.toml` is not loaded (`--ignore-user-config`; the sign-in is still read from
+/// `CODEX_HOME`): it could widen the sandbox, add MCP servers, or, for the account `use` made the
+/// default, be the owner's own `~/.codex` one. Codex keeps which projects are trusted there too,
+/// so no project's `.codex/config.toml` or hooks apply either. An empty `mcp_servers` would not
+/// help: Codex merges a table key by key. The sandbox is the workspace's, writing nowhere else
+/// and reaching no network, and `approval_policy = "never"` only beside it: exec has no one to
+/// ask, so a command the sandbox stops fails rather than escape it.
+const CODEX_LIMITS: [&str; 9] = [
+    "--ignore-user-config",
+    "--sandbox",
+    "workspace-write",
+    "-c",
+    "sandbox_workspace_write.writable_roots=[]",
+    "-c",
+    "sandbox_workspace_write.network_access=false",
+    "-c",
+    "approval_policy=\"never\"",
+];
+
 fn run_command(
     env: Lookup,
     seat: &Seat,
@@ -549,6 +595,9 @@ fn run_command(
     argv.extend(words.iter().map(|word| (*word).to_owned()));
     if seat.agent == "claude" {
         argv.extend(CLAUDE_OWN_SETTINGS.iter().map(|word| (*word).to_owned()));
+    }
+    if seat.agent == "codex" {
+        argv.extend(CODEX_LIMITS.iter().map(|word| (*word).to_owned()));
     }
     if let Some(model) = model {
         argv.extend(["--model".to_owned(), model.to_owned()]);
@@ -791,6 +840,10 @@ struct Ready {
     argv: Vec<String>,
     input: Vec<u8>,
     cwd: PathBuf,
+    /// The run's busy marker, written once the gate passed.
+    _marker: Option<Marker>,
+    /// The agent's swap lock, held shared until the agent ends.
+    _held: Option<std::fs::File>,
 }
 
 /// `owner` is whether the owner runs this at a terminal, as [`super::owners_terminal`] decides.
@@ -823,9 +876,15 @@ fn ready(
             "{why}: a delegated agent runs there only when the owner starts it at a terminal"
         ));
     }
-    let passed = run_env(std::env::vars(), &seat, task.pass_env)?;
+    // Refused before the task is read, though its variables are taken only below.
+    run_env(std::env::vars(), &seat, task.pass_env)?;
     let text = task_text(task.words, stdin)?;
+    // From here no `use` moves the account's sign-in: the gate, the marker and the variables
+    // naming its store are all of one store.
+    let held = hold(env, &seat)?;
     gate(env, &seat, task.model)?;
+    let marker = mark(env, &seat, Kind::Run);
+    let passed = run_env(std::env::vars(), &seat, task.pass_env)?;
     let (argv, input) = run_command(env, &seat, task.model, &text);
     Ok(Ready {
         seat,
@@ -833,6 +892,8 @@ fn ready(
         argv,
         input,
         cwd,
+        _marker: marker,
+        _held: held,
     })
 }
 
@@ -847,7 +908,7 @@ pub(super) fn run(env: Lookup, task: &Task) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (answer, exit) = execute(env, &ready, task.timeout);
+    let (answer, exit) = execute(ready, task.timeout);
     print!("{answer}");
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
 }
@@ -931,7 +992,7 @@ fn interrupted_exit(signal: i32) -> i32 {
 /// Runs the agent through the runner, in a group of its own (a process group on Unix, a Job Object
 /// on Windows) stopped whole at the timeout or an interrupt, and gives its answer and exit status,
 /// having said on stderr what went wrong and the trailer.
-fn execute(env: Lookup, ready: &Ready, timeout: Duration) -> (String, i32) {
+fn execute(ready: Ready, timeout: Duration) -> (String, i32) {
     let interrupt = Arc::new(Interrupt::default());
     if let Err(error) = listen(Arc::clone(&interrupt)) {
         eprintln!(
@@ -939,7 +1000,6 @@ fn execute(env: Lookup, ready: &Ready, timeout: Duration) -> (String, i32) {
 leave the agent running"
         );
     }
-    let marker = mark(env, &ready.seat, Kind::Run);
     let started = Instant::now();
     let result = command::run_in(
         &ready.argv,
@@ -954,12 +1014,14 @@ leave the agent running"
         command::MAX_OUTPUT_BYTES,
     );
     let took = started.elapsed().as_secs();
-    drop(marker);
+    let key = ready.seat.key.clone();
+    let agy = ready.seat.agent == "agy";
+    drop(ready);
     let (answer, exit) = match result {
         Ok(output) => {
             let mut exit = exit_of(output.status);
             let mut answer = output.stdout;
-            if ready.seat.agent == "agy" {
+            if agy {
                 match agy_answer(&answer) {
                     Some((response, None)) => answer = response,
                     Some((response, Some(error))) => {
@@ -1005,10 +1067,7 @@ were stopped"
             (String::new(), 1)
         }
     };
-    eprintln!(
-        "khemoo run: {} exit={exit} duration={took}s",
-        ready.seat.key
-    );
+    eprintln!("khemoo run: {key} exit={exit} duration={took}s");
     (answer, exit)
 }
 
@@ -1208,6 +1267,60 @@ mod tests {
                 "{agent} {args}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_run_on_the_default_stores_account_pins_the_default_store() {
+        let root = scratch("run-default");
+        let dir = root.join("claude/claude-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("claude/.default"), "work\n").unwrap();
+        let seat = Seat {
+            key: "claude@work".to_owned(),
+            agent: "claude".to_owned(),
+            account: Some(Account {
+                agent: "claude".to_owned(),
+                name: "work".to_owned(),
+                dir: dir.clone(),
+            }),
+        };
+        let passed = run_env(std::iter::empty(), &seat, &[]).unwrap();
+        assert_eq!(
+            passed,
+            [
+                ("CLAUDE_CONFIG_DIR".to_owned(), dir.display().to_string()),
+                ("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), String::new()),
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_codex_run_on_any_account_loads_no_config_and_keeps_to_its_sandbox() {
+        let root = scratch("codex-limits");
+        let dir = root.join("codex/codex-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat = || Seat {
+            key: "codex@work".to_owned(),
+            agent: "codex".to_owned(),
+            account: Some(Account {
+                agent: "codex".to_owned(),
+                name: "work".to_owned(),
+                dir: dir.clone(),
+            }),
+        };
+        let env = env_of(&[]);
+        for marked in [false, true] {
+            if marked {
+                std::fs::write(root.join("codex/.default"), "work\n").unwrap();
+            }
+            let (argv, _) = run_command(&env, &seat(), Some("gpt-5.5"), "x");
+            for limit in CODEX_LIMITS {
+                assert!(argv.iter().any(|word| word == limit), "{limit}: {argv:?}");
+            }
+            assert_eq!(argv.last().map(String::as_str), Some("-"));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1465,7 +1578,23 @@ mod tests {
         );
         assert_eq!(input, b"the task");
         let (codex, input) = run_command(&env, &seat_of("codex"), None, "the task");
-        assert_eq!(codex, ["codex", "exec", "-"]);
+        assert_eq!(
+            codex,
+            [
+                "codex",
+                "exec",
+                "--ignore-user-config",
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write.writable_roots=[]",
+                "-c",
+                "sandbox_workspace_write.network_access=false",
+                "-c",
+                "approval_policy=\"never\"",
+                "-"
+            ]
+        );
         assert_eq!(input, b"the task");
         let (agy, input) = run_command(&env, &seat_of("agy"), Some("gemini-3-pro"), "say \"hi\"");
         assert_eq!(
@@ -1488,9 +1617,13 @@ mod tests {
             assert!(
                 !argv.iter().any(|word| word.contains("dangerous")
                     || word.contains("yolo")
-                    || word.contains("full-access")
-                    || word == "--sandbox"),
+                    || word.contains("full-access")),
                 "{argv:?}"
+            );
+            assert!(
+                argv.windows(2)
+                    .all(|pair| pair[0] != "--sandbox" || pair[1] == "workspace-write"),
+                "only the workspace's sandbox: {argv:?}"
             );
             assert!(
                 !argv.iter().any(|word| word.contains("the task")),
@@ -1673,7 +1806,7 @@ echo "the answer"
             &Ok(()),
         )
         .unwrap();
-        let (answer, exit) = execute(&env, &ready, Duration::from_secs(20));
+        let (answer, exit) = execute(ready, Duration::from_secs(20));
         assert_eq!((answer.as_str(), exit), ("the answer\n", 0));
         let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
         assert_eq!(
@@ -1701,6 +1834,54 @@ echo "the answer"
         assert!(
             crate::sessions::live(&state).is_empty(),
             "the marker goes once the run ends"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_run_waits_out_no_use_and_marks_nothing_the_gate_refuses() {
+        let root = scratch("run-swap");
+        let agents = root_with_work(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = fake_claude(&root, &state);
+        let calm = format!("json:{}", reading(&root, 10).display());
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+            ("USAGE_SOURCE_claude_work", &calm),
+        ]);
+        let words = ["x".to_owned()];
+        // A use interrupted mid-swap: neither the account's store nor its sign-in can be told.
+        std::fs::write(agents.join("claude/.use-journal"), "{}").unwrap();
+        let error = ready(&env, &task(&words, &root, None), &mut &b""[..], &Ok(()))
+            .err()
+            .unwrap_or_default();
+        assert!(error.contains("interrupted khemoo accounts use"), "{error}");
+        std::fs::remove_file(agents.join("claude/.use-journal")).unwrap();
+        let started = ready(&env, &task(&words, &root, None), &mut &b""[..], &Ok(())).unwrap();
+        assert!(
+            crate::swap::hold("claude", &agents.join("claude")).is_ok(),
+            "another reader runs beside it"
+        );
+        assert_eq!(
+            crate::sessions::live(&state).len(),
+            1,
+            "marked once the gate passed"
+        );
+        drop(started);
+        let full = format!("json:{}", reading(&root, 95).display());
+        let limited = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+            ("USAGE_SOURCE_claude_work", &full),
+        ]);
+        assert!(ready(&limited, &task(&words, &root, None), &mut &b""[..], &Ok(())).is_err());
+        assert!(
+            !state.join("sessions").exists() || crate::sessions::live(&state).is_empty(),
+            "a refused run marks nothing"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1857,7 +2038,7 @@ echo "the answer"
         };
         let ready = ready(&env, &task, &mut &b""[..], &Ok(())).unwrap();
         let started = Instant::now();
-        let (answer, exit) = execute(&env, &ready, task.timeout);
+        let (answer, exit) = execute(ready, task.timeout);
         assert_eq!((answer.as_str(), exit), ("", 124));
         assert!(started.elapsed() < Duration::from_secs(10));
         let pid: u32 = std::fs::read_to_string(&child)

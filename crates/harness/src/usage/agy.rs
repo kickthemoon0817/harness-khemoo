@@ -35,6 +35,8 @@ pub struct Fetcher {
     program: String,
     env: Vec<(String, String)>,
     reading: PathBuf,
+    /// `<root>/agy`, while it is there: `khemoo accounts use` moves agy's sign-ins under its lock.
+    accounts: Option<PathBuf>,
 }
 
 impl Fetcher {
@@ -44,6 +46,10 @@ impl Fetcher {
             program: super::fetch_bin(env, "agy"),
             env: crate::accounts::passed_env(std::env::vars()),
             reading: reading.to_owned(),
+            accounts: crate::accounts::root(env)
+                .ok()
+                .map(|root| root.join("agy"))
+                .filter(|dir| dir.is_dir()),
         }
     }
 
@@ -53,6 +59,12 @@ impl Fetcher {
     }
 
     fn fetch(&self, deadline: Instant) -> Result<Fetched, String> {
+        // Not while `khemoo accounts use` moves agy's sign-in: the reading would be of whichever
+        // account agy's store held when agy asked.
+        let _held = match &self.accounts {
+            Some(dir) => Some(crate::swap::hold("agy", dir)?),
+            None => None,
+        };
         let Some(_lock) = claude::single_flight(&self.reading)? else {
             return Ok(Fetched::Busy);
         };
@@ -330,6 +342,7 @@ mod command_tests {
             program: agy.display().to_string(),
             env: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
             reading: reading.clone(),
+            accounts: None,
         };
         let later = Instant::now() + Duration::from_secs(20);
         assert_eq!(fetcher.run(later), Ok(Fetched::Written));

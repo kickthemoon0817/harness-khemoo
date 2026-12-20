@@ -51,12 +51,12 @@ prompt=$(cat)
 case $prompt in
     "You are the supervisor"*)
         # Its environment holds nothing of the harness's: the path comes from where this fake is.
-        env | grep -E '^(CLAUDE_CONFIG_DIR|CODEX_HOME|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)=' > "${0%/fakebin/claude}/seen/sup-env"
+        env | grep -E '^(CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)=' > "${0%/fakebin/claude}/seen/sup-env"
         echo '{"directive": null, "github": []}'
         exit 0 ;;
 esac
 dir=${CLAUDE_CONFIG_DIR:-default}
-{ echo "dir=$dir"; echo "marker=$HARNESS_TICK"; echo "slot=$(cut -d' ' -f4- "$HARNESS_STATE/locks/slot1.tick")"
+{ echo "dir=$dir"; echo "secure=${CLAUDE_SECURESTORAGE_CONFIG_DIR-unset}"; echo "marker=$HARNESS_TICK"; echo "slot=$(cut -d' ' -f4- "$HARNESS_STATE/locks/slot1.tick")"
   echo "keys=${ANTHROPIC_API_KEY:-unset} ${CLAUDE_CODE_OAUTH_TOKEN:-unset} ${OPENAI_API_KEY:-unset} ${AWS_BEARER_TOKEN_BEDROCK:-unset} ${USAGE_CREDENTIALS_FILE:-unset} ${GOOGLE_API_KEY:-unset} ${GEMINI_API_KEY:-unset}"
   echo "usage=$("$HARNESS_HOME/libexec/usage-ok.sh")"; } >> "$FAKE_SEEN/claude.ticks"
 if [ -e "$dir/limit" ]; then rm -f "$dir/limit"; echo "You've hit your session limit · resets 5pm"; exit 1; fi
@@ -233,9 +233,14 @@ rm -rf "$A/agy"
 
 # --- ticks ---------------------------------------------------------------------------------------------
 write_env
+# The first tick runs on the account `khemoo accounts use` made the default sign-in.
+printf 'work\n' > "$A/claude/.default"
 launch
+rm "$A/claude/.default"
 check "the first entry runs on its account's folder, and only that tick carries it" \
     '[ "$(sed -n 1p "$H/seen/claude.ticks")" = "dir=$A/claude/claude-work" ] && [ ! -e "$H/seen/codex.ticks" ]' "$(cat "$H/seen/claude.ticks" 2>/dev/null)"
+check "on the account the default store holds, it keeps its folder and pins the default store" \
+    'grep -qx "secure=" "$H/seen/claude.ticks"' "$(cat "$H/seen/claude.ticks" 2>/dev/null)"
 check "the marker and the slot record name the account" \
     'grep -qx "marker=state=$S slot=1 agent=claude@work model=model-a kind=work" "$H/seen/claude.ticks" && grep -qx "slot=claude@work model-a work" "$H/seen/claude.ticks"' \
     "$(cat "$H/seen/claude.ticks")"
@@ -381,6 +386,12 @@ CLAUDE_CONFIG_DIR="$H/home/.claude" "$H/bin/tick.sh" supervisor manual
 check "the supervisor runs on its account's folder, with none of the default account's credentials" \
     '[ "$(cat "$H/seen/sup-env" 2>/dev/null)" = "CLAUDE_CONFIG_DIR=$A/claude/claude-work" ]' "$(cat "$H/seen/sup-env" 2>/dev/null)"
 check "its run is logged under its account" 'grep -q "^\[tick.sh\] exit=0 .*agent=claude@work model=model-s$" "$S"/logs/supervisor-*.log' "$(cat "$S"/logs/supervisor-*.log)"
+printf 'work\n' > "$A/claude/.default"
+CLAUDE_CONFIG_DIR="$H/home/.claude" "$H/bin/tick.sh" supervisor manual
+rm "$A/claude/.default"
+check "on the account the default store holds, it keeps its folder and pins the default store, a word each" \
+    '[ "$(sort "$H/seen/sup-env")" = "CLAUDE_CONFIG_DIR=$A/claude/claude-work
+CLAUDE_SECURESTORAGE_CONFIG_DIR=" ]' "$(cat "$H/seen/sup-env" 2>/dev/null)"
 
 # --- harness accounts ----------------------------------------------------------------------------------
 out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts --json)

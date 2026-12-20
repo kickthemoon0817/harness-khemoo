@@ -429,6 +429,7 @@ impl AgentSource {
         let defaults = Defaults {
             codex_home,
             reading: state.map(|state| state.join("usage").join(format!("{agent}.json"))),
+            codex_since_ms: 0,
         };
         let mut fetch = agent_fetch(env, agent);
         let need_codex_home = || {
@@ -452,6 +453,7 @@ impl AgentSource {
                 (None, Some(reading)) => Source::CodexApp {
                     home: need_codex_home()?,
                     reading: reading.clone(),
+                    since_ms: 0,
                 },
                 _ => Source::CodexSessions(need_codex_home()?.join("sessions")),
             },
@@ -494,17 +496,22 @@ impl AgentSource {
     pub fn for_account(env: Lookup, account: Account) -> Result<Self, String> {
         let agent = account.agent.clone();
         let own = format!("{agent}_{}", crate::accounts::key_name(&account.name));
-        let sessions = account.dir.join("sessions");
+        // A codex account the default store holds runs on the default folder, and its sessions
+        // land there.
+        let home = account.store_dir().unwrap_or_else(|| account.dir.clone());
+        let sessions = home.join("sessions");
+        let since_ms = account.default_since_ms();
         let own_key = format!("USAGE_SOURCE_{own}");
         let fetch_key = format!("USAGE_FETCH_{own}");
         let mut refusal = None;
         let mut fetch = env(&fetch_key).map(|path| Fetch::Command(PathBuf::from(path)));
         let state = fetch_state(env)?;
         let defaults = Defaults {
-            codex_home: Some(account.dir.clone()),
+            codex_home: Some(home.clone()),
             reading: state
                 .as_ref()
                 .map(|state| claude::reading_path(state, &account)),
+            codex_since_ms: since_ms.unwrap_or_default(),
         };
         let source = match env(&own_key) {
             Some(text) => Source::parse(&text, &defaults)
@@ -530,12 +537,18 @@ impl AgentSource {
                     Source::Unset
                 }
             },
-            None => match (&fetch, defaults.reading) {
-                (None, Some(reading)) => Source::CodexApp {
-                    home: account.dir.clone(),
+            None => match (&fetch, defaults.reading, since_ms) {
+                (None, Some(reading), _) => Source::CodexApp {
+                    home,
                     reading,
+                    since_ms: defaults.codex_since_ms,
                 },
-                _ => Source::CodexSessions(sessions),
+                (_, _, Some(since_ms)) => Source::CodexSince {
+                    dir: sessions,
+                    since_ms,
+                    own: account.dir.join("sessions"),
+                },
+                (_, _, None) => Source::CodexSessions(sessions),
             },
         };
         built_in(&agent, &source, &mut fetch, &fetch_key)?;
@@ -557,19 +570,17 @@ impl AgentSource {
         })
     }
 
-    /// What the fetch command runs with for an account: the agent's variable set to its folder,
-    /// `USAGE_CACHE` naming the account's own source file (unset when its source is no file) and
-    /// `USAGE_CREDENTIALS_FILE` the folder's `.credentials.json` when there is one. Nothing of the
+    /// What the fetch command runs with for an account: its [`Account::sign_in_env`], which sets
+    /// the agent's variable to its folder, `USAGE_CACHE` naming the account's own source file
+    /// (unset when its source is no file) and `USAGE_CREDENTIALS_FILE` the `.credentials.json` of
+    /// the folder its sign-in is kept under, when there is one. Nothing of the
     /// default account's reaches it: not its cache, its credentials file or its agent's credential
     /// variables.
     pub fn fetch_env(&self) -> (Vec<(String, String)>, Vec<&'static str>) {
         let Some(account) = &self.account else {
             return (Vec::new(), Vec::new());
         };
-        let mut set = vec![(
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        )];
+        let mut set = account.sign_in_env();
         let mut remove = crate::accounts::credentials().to_vec();
         match &self.source {
             Source::ClaudeCache(path) | Source::ClaudeCacheWeekly(path) | Source::Json(path) => {
@@ -577,8 +588,12 @@ impl AgentSource {
             }
             _ => remove.push("USAGE_CACHE"),
         }
-        // Set after the removals, so the folder's own file stands in for the default account's.
-        let credentials = account.dir.join(".credentials.json");
+        // Set after the removals, so the folder's own file stands in for the default account's,
+        // unless the default store holds the account's sign-in.
+        let credentials = account
+            .store_dir()
+            .unwrap_or_else(|| account.dir.clone())
+            .join(".credentials.json");
         if credentials.is_file() {
             set.push((
                 "USAGE_CREDENTIALS_FILE".to_owned(),
@@ -1016,9 +1031,9 @@ impl Job {
             (Some(Fetch::Claude), _, _) => {
                 Err("the built-in fetch writes only a Claude account's own reading".to_owned())
             }
-            (Some(Fetch::CodexApp), _, Source::CodexApp { home, reading }) => {
-                Ok(Some(Self::Codex(codex::Fetcher::new(env, home, reading))))
-            }
+            (Some(Fetch::CodexApp), account, Source::CodexApp { home, reading, .. }) => Ok(Some(
+                Self::Codex(codex::Fetcher::new(env, home, reading, account.as_ref())),
+            )),
             (Some(Fetch::Agy), _, Source::AgyUsage(reading)) => {
                 Ok(Some(Self::Agy(agy::Fetcher::new(env, reading))))
             }
@@ -1075,8 +1090,16 @@ fn refresh_unread_by(
                 }
                 None => AgentSource::from_env(env, agent).ok()?,
             };
+            // agy's one reading taken before `khemoo accounts use` moved another sign-in into its
+            // store is the previous account's.
+            let moved_ms = match (agent.as_str(), name) {
+                ("agy", None) => crate::accounts::agy_since_ms(env),
+                _ => None,
+            };
             let unread = sources::read(&source.source).map_or(true, |reading| {
-                reading.taken_ms > now || (now - reading.taken_ms) / 1000 > settings.max_age_s
+                reading.taken_ms > now
+                    || (now - reading.taken_ms) / 1000 > settings.max_age_s
+                    || moved_ms.is_some_and(|moved| reading.taken_ms < moved)
             });
             if !unread || source.refusal.is_some() || backing_off(&settings, &source, now) {
                 return None;
@@ -1463,6 +1486,7 @@ fn shared_sources<'a>(
             | Source::ClaudeCache(path)
             | Source::ClaudeCacheWeekly(path)
             | Source::CodexSessions(path)
+            | Source::CodexSince { dir: path, .. }
             | Source::AgyUsage(path) => path.clone(),
             Source::CodexApp { home, .. } => home.join("sessions"),
             Source::None | Source::Unset => continue,
@@ -2242,7 +2266,8 @@ mod tests {
             (
                 Source::CodexApp {
                     home: "/home/dev-a/.codex".into(),
-                    reading: "/st/usage/codex.json".into()
+                    reading: "/st/usage/codex.json".into(),
+                    since_ms: 0,
                 },
                 Some(Fetch::CodexApp)
             )
@@ -3210,7 +3235,8 @@ mod tests {
             (
                 Source::CodexApp {
                     home: codex.dir.clone(),
-                    reading: "/state/usage/codex@client-2.json".into()
+                    reading: "/state/usage/codex@client-2.json".into(),
+                    since_ms: 0,
                 },
                 Some(Fetch::CodexApp),
                 None
@@ -3278,7 +3304,8 @@ mod tests {
             (
                 Source::CodexApp {
                     home: codex.dir.clone(),
-                    reading: "/state/usage/codex@client-2.json".into()
+                    reading: "/state/usage/codex@client-2.json".into(),
+                    since_ms: 0,
                 },
                 Some(Fetch::CodexApp)
             ),

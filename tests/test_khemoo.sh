@@ -3,9 +3,11 @@
 # arguments, the folder variable and the credential variables each ran with; claude's
 # `auth status --json` and codex's `login status` answer as the real CLIs do, signed in once their
 # sign-in has left `signed-in` in the folder, and the sign-in fails while $FAKE_REFUSE exists. Their
-# sign-out removes it, and fails while $FAKE_REFUSE_LOGOUT exists. On macOS a fake security(1),
-# which a debug build of khemoo takes from KHEMOO_TEST_SECURITY, stands for the Keychain: it holds
-# an entry while $FAKE_SEEN/keychain/<service> exists. tests/run.sh builds debug.
+# sign-out removes it, and fails while $FAKE_REFUSE_LOGOUT exists. A fake security(1), which a debug
+# build of khemoo takes from KHEMOO_TEST_SECURITY, stands for the Keychain, each item the file
+# $FAKE_SEEN/keychain/<service>, and a fake secret-tool(1), from KHEMOO_TEST_SECRET_TOOL, for Linux's
+# Secret Service, agy's item the file $FAKE_SEEN/keychain/agy, which a fake gdbus(1), from
+# KHEMOO_TEST_GDBUS, lists; security and secret-tool record their arguments, never their stdin. tests/run.sh builds debug.
 # Every credential variable holds a sentinel no sign-in may see and no output may hold. The Trash is
 # the scratch home's: ~/.Trash on macOS, $XDG_DATA_HOME/Trash elsewhere.
 # The checks are strings check() evals, so their variables expand there.
@@ -78,6 +80,8 @@ case "$*" in
         touch "$CODEX_HOME/signed-in" ;;
 esac
 EOF
+# agy signs in by leaving $FAKE_AGY_SIGNS_IN where it keeps its sign-in, where it is set: the
+# Keychain on macOS, and elsewhere its file, since khemoo runs here with no session bus.
 cat > "$T/bin/agy" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = --input-format ]; then
@@ -95,17 +99,39 @@ if [ "$*" = "usage --json" ]; then
     exit
 fi
 echo "args=$# $keys" >> "$FAKE_SEEN/agy"
+if [ -n "${FAKE_AGY_SIGNS_IN:-}" ]; then
+    item=$HOME/.gemini/antigravity-cli/antigravity-oauth-token
+    [ "$(uname -s)" = Darwin ] && item=$FAKE_SEEN/keychain/gemini
+    mkdir -p "$(dirname "$item")"
+    printf %s "$FAKE_AGY_SIGNS_IN" > "$item"
+fi
 EOF
+# A keyring tool runs with none of khemoo's environment: where each keeps its items is written in.
+mkdir -p "$S/keychain"
 cat > "$T/security" <<'EOF'
-#!/bin/sh
-echo "$*" >> "$FAKE_SEEN/security"
-[ "$1" = find-generic-password ] && [ "$2" = -s ] && [ -e "$FAKE_SEEN/keychain/$3" ]
+#!/usr/bin/env bash
+k=$(dirname "$0")/seen/keychain
+echo "$*" >> "$(dirname "$0")/seen/security"
+if [ "$1" = -i ]; then read -r line; eval "set -- $line"; fi
+cmd=$1; shift; w=""
+while [ $# -gt 0 ]; do
+    case $1 in -s) service=$2; shift ;; -a) shift ;; -w) w=1; [ "$cmd" = add-generic-password ] && { data=$2; shift; } ;; esac
+    shift
+done
+case $cmd in
+    find-generic-password) [ -e "$k/$service" ] || exit 44; [ -z "$w" ] || { cat "$k/$service"; echo; } ;;
+    add-generic-password) printf %s "$data" > "$k/$service" ;;
+    delete-generic-password) [ -e "$k/$service" ] || exit 44; rm "$k/$service" ;;
+esac
 EOF
 sed -i.orig "s|@SEEN@|$S|" "$T/bin/agy" && rm "$T/bin/agy.orig"
-chmod +x "$T/bin"/* "$T/security"
+chmod +x "$T/bin"/* "$T/security" "$T/secret-tool" "$T/gdbus"
 
 OUT=$T/out out="" rc=0
 : > "$OUT"
+# The processes khemoo sees running, `pid name` a line, which a debug build takes from
+# KHEMOO_TEST_PROCESSES: none, so no check depends on what runs on this host.
+: > "$T/processes"
 # k [VAR=value...] -- ARGS...: khemoo with only the scratch home, the fakes and the system on PATH, the default
 # account's folder variables and every credential variable set, and stdin from /dev/null; its
 # output lands in $out and is kept for the sentinel check. The accounts' usage is no window
@@ -118,11 +144,18 @@ k() {
     for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
     out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
         HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
+        KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_GDBUS="$T/gdbus" KHEMOO_TEST_PROCESSES="$T/processes" \
         KHEMOO_TEST_TERMINAL=1 CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" \
         USAGE_SOURCE_claude_home=none USAGE_SOURCE_claude_work=none USAGE_SOURCE_codex_work=none ${vars[@]+"${vars[@]}"} \
-        "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
+        "$KHEMOO_BIN" accounts "$@" <"${KHEMOO_STDIN:-/dev/null}" 2>&1)
     rc=$?
     printf '%s\n' "$out" >> "$OUT"
+}
+# ki KEY [VAR=value...] -- ARGS...: k with KEY typed to confirm.
+ki() {
+    local key=$1; shift
+    printf '%s\n' "$key" > "$T/typed"
+    KHEMOO_STDIN="$T/typed" k "$@"
 }
 # kr INPUT [VAR=value...] -- ARGS...: as k, with stdin from INPUT, stdout alone in $out and stderr in
 # $err.
@@ -262,10 +295,8 @@ check "remove agy@default is refused" '[ "$rc" -ne 0 ] && grep -q "OS keychain" 
 k -- add agy studio
 check "add agy names agy's one account with an empty owner-only folder, signing nothing in" \
     '[ "$rc" -eq 0 ] && [ "$(mode_of "$A/agy/agy-studio")" = 700 ] && [ -z "$(ls -A "$A/agy/agy-studio")" ] && [ "$(wc -l < "$S/agy")" -eq 1 ]'
-k -- add agy other
-check "a second agy name is refused" '[ "$rc" -ne 0 ] && grep -q "agy holds one sign-in" <<<"$out" && [ ! -e "$A/agy/agy-other" ]'
 k --
-check "the list shows agy@studio in place of agy@default" 'grep -q "^agy@studio: unknown; " <<<"$out" && ! grep -q "agy@default" <<<"$out"'
+check "the list shows agy@studio, agy's own, in place of agy@default" 'grep -q "^agy@studio (default): unknown; " <<<"$out" && ! grep -q "agy@default" <<<"$out"'
 k -- --json
 check "and so does --json" '[ "$(grep -v "^khemoo: " <<<"$out" | jq -r ".accounts[-1] | \"\(.agent)@\(.account)\"")" = agy@studio ]'
 k -- remove agy@studio --yes
@@ -322,7 +353,7 @@ check "a removal that leaves no login file says nothing of one" '! grep -q "stil
 
 if [ "$(uname -s)" = Darwin ]; then
     svc="Claude Code-credentials-$(printf %s "$A/claude/claude-work" | shasum -a 256 | cut -c1-8)"
-    mkdir -p "$S/keychain"; : > "$S/keychain/$svc"; : > "$S/security"
+    : > "$S/keychain/$svc"; : > "$S/security"
     k -- add claude work
     check "add warns of a Keychain entry an earlier account at the path left" \
         'grep -qF "delete it first with: security delete-generic-password -s '"'"'$svc'"'"'" <<<"$out"'
@@ -365,6 +396,7 @@ check "the task came on stdin, in the folder given" '[ "$(cat "$S/claude-task")"
 the task" ]'
 echo hang > "$T/hang"
 env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" HARNESS_HOME="$T/harness-home" HARNESS_STATE="$T/state" FAKE_SEEN="$S" KHEMOO_TEST_TERMINAL=1 \
+    KHEMOO_TEST_SECURITY="$T/security" KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_GDBUS="$T/gdbus" \
     USAGE_SOURCE_claude_home="json:$T/reading.json" "$KHEMOO_BIN" accounts run claude@home --pass-env FAKE_SEEN -- - <"$T/hang" >"$T/hang.out" 2>"$T/hang.err" &
 khemoo_pid=$!
 for _ in $(seq 100); do [ -s "$S/hang-child" ] && break; sleep 0.1; done
@@ -377,6 +409,7 @@ check "it stops the agent and what it started" '! kill -0 "$hang_child" 2>/dev/n
 check "and leaves no marker" '[ -z "$(ls -A "$T/state/sessions")" ]'
 rm -f "$S/hang-child"
 env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" HARNESS_HOME="$T/harness-home" HARNESS_STATE="$T/state" FAKE_SEEN="$S" KHEMOO_TEST_TERMINAL=1 \
+    KHEMOO_TEST_SECURITY="$T/security" KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_GDBUS="$T/gdbus" \
     USAGE_SOURCE_claude_home="json:$T/reading.json" "$KHEMOO_BIN" accounts run claude@home --pass-env FAKE_SEEN -- - <"$T/hang" >/dev/null 2>&1 &
 khemoo_pid=$!
 for _ in $(seq 100); do [ -s "$S/hang-child" ] && break; sleep 0.1; done
@@ -402,7 +435,7 @@ kr /dev/null USAGE_SOURCE_codex_run=none -- run codex@run --pass-env FAKE_SEEN -
 check "codex exec reads the task on stdin, and its exit status is passed on" \
     '[ "$rc" -eq 3 ] && [ "$out" = "codex'"'"'s answer" ] && [ "$(cat "$S/codex-task")" = "review the diff" ]'
 check "codex exec ran on the folder with the model, every credential unset" \
-    '[ "$(tail -1 "$S/codex")" = "exec --model gpt-5.5 - dir=$A/codex/codex-run keys=$(unset_keys 1 2 3 4)" ]'
+    '[ "$(tail -1 "$S/codex")" = "exec --ignore-user-config --sandbox workspace-write -c sandbox_workspace_write.writable_roots=[] -c sandbox_workspace_write.network_access=false -c approval_policy=\"never\" --model gpt-5.5 - dir=$A/codex/codex-run keys=$(unset_keys 1 2 3 4)" ]'
 check "a failed run shows the agent's stderr before the trailer" \
     'grep -qx "progress" <<<"$err" && grep -q "^khemoo run: codex@run exit=3 duration=[0-9]*s$" <<<"$err"'
 kr /dev/null -- run agy@default --pass-env FAKE_SEEN -- "a task"
@@ -412,7 +445,7 @@ check "no run passed a permission bypass" '! grep -rqE "dangerous|yolo|full-acce
 
 # install-skill writes the skill built into khemoo into the scratch home's Claude Code skills folder.
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
+skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin KHEMOO_TEST_SECURITY="$T/security" "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
 skill claude
 check "install-skill claude writes the skill it was built with, marked with its version" \
     '[ "$rc" -eq 0 ] && cmp -s "$H/.claude/skills/khemoo-accounts/SKILL.md" "$repo/skills/khemoo-accounts/SKILL.md" && [ "$(mode_of "$H/.claude/skills/khemoo-accounts/SKILL.md")" = 600 ] && grep -q "^khemoo .* skill [0-9a-f]*$" "$H/.claude/skills/khemoo-accounts/.khemoo-skill" && grep -q "^installed " <<<"$out"'
@@ -425,7 +458,129 @@ skill claude
 check "install-skill refuses a folder it did not write" \
     '[ "$rc" -ne 0 ] && grep -q "khemoo did not write it" <<<"$out" && [ -z "$(ls -A "$H/.claude/skills/khemoo-accounts")" ]'
 
+# use: a sign-in moves between its account's store and the default store, and is never copied.
+SECRET=sentinel-signin-0123456789
+# Compact, keys in order, as khemoo writes a sign-in back.
+signin() { printf '{"claudeAiOauth":{"accessToken":"a","refreshToken":"%s-%s"}}' "$SECRET" "$1"; }
+mkdir -p "$A/claude/claude-alpha" "$H/.claude"; chmod 700 "$A/claude/claude-alpha"
+if [ "$(uname -s)" = Darwin ]; then
+    default_store="$S/keychain/Claude Code-credentials"
+    alpha_store="$S/keychain/Claude Code-credentials-$(printf %s "$A/claude/claude-alpha" | shasum -a 256 | cut -c1-8)"
+else
+    default_store=$H/.claude/.credentials.json
+    alpha_store=$A/claude/claude-alpha/.credentials.json
+fi
+signin default > "$default_store"; signin alpha > "$alpha_store"
+: > "$S/security"
+k KHEMOO_TEST_TERMINAL= CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "use is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "khemoo accounts use is the owner.s, at a terminal: it is refused without one" <<<"$out"'
+ki claude@alpha HARNESS_TICK=1 CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "and under a tick" '[ "$rc" -ne 0 ] && grep -q "HARNESS_TICK is set" <<<"$out"'
+ki claude@alpha CLAUDECODE=1 CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "and under an agent" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out"'
+ki claude@other CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "a key not typed in full moves nothing" \
+    '[ "$rc" -ne 0 ] && grep -q "claude@alpha was not typed; nothing was moved" <<<"$out" && [ "$(cat "$default_store")" = "$(signin default)" ]'
+ki claude@alpha CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "use refuses a default sign-in no account is named for, naming --adopt" \
+    '[ "$rc" -ne 0 ] && grep -qF "khemoo accounts use --adopt <name> claude@alpha" <<<"$out" && [ "$(cat "$default_store")" = "$(signin default)" ]'
+ki claude@alpha CLAUDE_CONFIG_DIR= -- use --adopt beta claude@alpha
+check "use --adopt names the default sign-in and swaps" \
+    '[ "$rc" -eq 0 ] && grep -qF "claude@alpha is now claude'"'"'s default sign-in; claude@beta is back in its own folder" <<<"$out"'
+check "the default store holds alpha's sign-in, alpha's own store none" \
+    '[ "$(cat "$default_store")" = "$(signin alpha)" ] && [ ! -e "$alpha_store" ]'
+check "beta's folder, owner-only, holds the default's, owner-only" \
+    '[ "$(mode_of "$A/claude/claude-beta")" = 700 ] && [ "$(cat "$A/claude/claude-beta/.credentials.json")" = "$(signin default)" ] && [ "$(mode_of "$A/claude/claude-beta/.credentials.json")" = 600 ]'
+check "the marker names alpha, owner-only" '[ "$(cat "$A/claude/.default")" = alpha ] && [ "$(mode_of "$A/claude/.default")" = 600 ]'
+check "no lock or journal is left behind" \
+    '[ ! -e "$H/.claude/.oauth_refresh.lock" ] && [ ! -e "$H/.claude.lock" ] && [ ! -e "$H/.claude/.storage-write.lock" ] && [ ! -e "$A/claude/.use-journal" ]'
+ki claude@alpha CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "use on the default again changes nothing" '[ "$rc" -eq 0 ] && grep -qF "claude@alpha is claude'"'"'s default sign-in" <<<"$out"'
+env_out=$(env -i HOME="$H" PATH=/usr/bin:/bin AGENT_ACCOUNTS_DIR="$A" "$HARNESS_BIN" accounts env claude@alpha claude@beta 2>&1)
+check "alpha's ticks keep its folder and pin the default store; beta's run on its folder" \
+    '[ "$(grep -v "^--unset=" <<<"$env_out")" = "CLAUDE_CONFIG_DIR=$A/claude/claude-alpha
+CLAUDE_SECURESTORAGE_CONFIG_DIR=
+CLAUDE_CONFIG_DIR=$A/claude/claude-beta" ]'
+k CLAUDE_CONFIG_DIR= --
+check "the list marks the default" 'grep -q "^claude@alpha (default): " <<<"$out" && grep -q "^claude@beta: " <<<"$out"'
+k CLAUDE_CONFIG_DIR= -- --json
+check "--json marks the default" \
+    '[ "$(grep -v "^khemoo: " <<<"$out" | jq -c "[.accounts[] | select(.agent == \"claude\") | [.account, .default]] | sort")" = "[[\"alpha\",true],[\"beta\",false],[\"home\",false]]" ]'
+k CLAUDE_CONFIG_DIR= -- remove claude@alpha --yes
+check "remove refuses the default sign-in's account" '[ "$rc" -ne 0 ] && grep -q "default sign-in" <<<"$out" && [ -d "$A/claude/claude-alpha" ]'
+ki claude@beta CLAUDE_CONFIG_DIR=/elsewhere -- use claude@beta
+check "use refuses while CLAUDE_CONFIG_DIR moves the owner's default" '[ "$rc" -ne 0 ] && grep -q "CLAUDE_CONFIG_DIR is set" <<<"$out"'
+# An open session on alpha, which the default store holds: this process's sleep, marked as open
+# marks one.
+mkdir -p "$T/state/sessions"
+sleep 300 & session=$!
+printf '%s %s claude@alpha session\n' "$session" "$("$HARNESS_BIN" identity "$session")" > "$T/state/sessions/claude@alpha.$session"
+ki claude@beta CLAUDE_CONFIG_DIR= -- use claude@beta
+check "use refuses while an open session runs on the default store's account" \
+    '[ "$rc" -ne 0 ] && grep -q "a khemoo accounts open on claude@alpha is running" <<<"$out" && [ "$(cat "$A/claude/.default")" = alpha ]'
+kill "$session"; wait "$session" 2>/dev/null
+ki claude@beta CLAUDE_CONFIG_DIR= -- use claude@beta
+check "use swaps back" \
+    '[ "$rc" -eq 0 ] && [ "$(cat "$default_store")" = "$(signin default)" ] && [ ! -e "$A/claude/claude-beta/.credentials.json" ] && [ "$(cat "$A/claude/.default")" = beta ]'
+check "alpha's sign-in went back to its folder's file" '[ "$(cat "$A/claude/claude-alpha/.credentials.json")" = "$(signin alpha)" ]'
+check "no sign-in reached a keyring tool's command line" '! grep -q "$SECRET" "$S/security"'
+bare() { env_out=$(env -i HOME="$H" PATH=/usr/bin:/bin AGENT_ACCOUNTS_DIR="$A" "$HARNESS_BIN" accounts env codex 2>&1); rc=$?; }
+echo '{}' > "$A/codex/.use-journal"
+bare
+check "a bare codex tick is refused while a swap of codex's sign-ins waits to be completed" \
+    '[ "$rc" -eq 1 ] && grep -q "interrupted khemoo accounts use" <<<"$env_out"'
+rm "$A/codex/.use-journal"
+bare
+check "and otherwise starts, with no variable of its own" '[ "$rc" -eq 0 ] && [ -z "$env_out" ]'
+
+# tick.sh's guard of a bare codex or agy run, taken out of it: the root is khemoo's when
+# AGENT_ACCOUNTS_DIR is not assigned.
+sed -n '/^accounts_export() {/,/^}/p; /^account_env() {/,/^}/p; /^bare_env() {/,/^}/p' \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/bin/tick.sh" > "$T/guard.sh"
+guard() {
+    env -i HOME="$H" PATH=/usr/bin:/bin HARNESS_BIN="$HARNESS_BIN" "$@" \
+        bash -c '. "$1" && bare_env codex' bash "$T/guard.sh" 2>&1
+}
+echo '{}' > "$A/codex/.use-journal"
+out=$(guard); rc=$?
+check "a bare codex run is held off with the root khemoo uses by default" \
+    '[ "$rc" -ne 0 ] && grep -q "interrupted khemoo accounts use" <<<"$out"'
+out=$(guard AGENT_ACCOUNTS_DIR=); rc=$?
+check "and runs with accounts off" '[ "$rc" -eq 0 ] && [ -z "$out" ]'
+rm "$A/codex/.use-journal"
+out=$(guard); rc=$?
+check "and runs once nothing moves" '[ "$rc" -eq 0 ] && [ -z "$out" ]'
+
+# agy: a second name signs agy in to a new account, saving the first in its folder.
+if [ "$(uname -s)" = Darwin ]; then agy_item=$S/keychain/gemini; else agy_item=$H/.gemini/antigravity-cli/antigravity-oauth-token; fi
+mkdir -p "$(dirname "$agy_item")"
+k -- add agy one
+printf %s "go-keyring-base64:$SECRET-agy-one" > "$agy_item"
+ki agy@two FAKE_AGY_SIGNS_IN="go-keyring-base64:$SECRET-agy-two" -- add agy two
+check "add agy for a second name signs agy in to it" \
+    '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-two" ] && [ "$(cat "$A/agy/.default")" = two ]'
+check "the first one's sign-in waits in its folder, owner-only" \
+    '[ "$(cat "$A/agy/agy-one/oauth-token")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(mode_of "$A/agy/agy-one/oauth-token")" = 600 ]'
+k -- login agy@one
+check "login refuses an agy account whose sign-in waits in its folder" '[ "$rc" -ne 0 ] && grep -q "use agy@one first" <<<"$out"'
+echo "4242 antigravity" > "$T/processes"
+ki agy@one -- use agy@one
+check "use refuses while Antigravity runs" '[ "$rc" -ne 0 ] && grep -q "antigravity (pid 4242) runs" <<<"$out" && [ "$(cat "$A/agy/.default")" = two ]'
+: > "$T/processes"
+ki agy@one -- use agy@one
+check "use agy@one makes it agy's again" \
+    '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(cat "$A/agy/agy-two/oauth-token")" = "go-keyring-base64:$SECRET-agy-two" ]'
+k --
+check "the list shows both agy accounts, one the default" \
+    'grep -q "^agy@two: no-reading (agy'"'"'s usage is agy@one'"'"'s, whose sign-in agy'"'"'s own store holds); sign-in unknown (kept in its folder" <<<"$out" \
+    && grep -q "^agy@one (default): unknown; .*gemini_weekly=25%" <<<"$out"'
+ki agy@three -- add agy three
+check "an agy sign-in that makes none puts the saved one back" \
+    '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(cat "$A/agy/.default")" = one ] && [ ! -e "$A/agy/agy-one/oauth-token" ]'
+check "no agy sign-in reached a keyring tool's command line" '! grep -q "$SECRET" "$S/security"'
+
 check "no output holds a credential or an organization" '! grep -qE "$SENTINEL|Example Org" "$OUT"'
+check "no output holds a sign-in that moved" '! grep -q "$SECRET" "$OUT"'
 check "output that is no terminal shows no email, the warning of a shared one included" \
     '! grep -q "owner@example.com" "$OUT"'
 check "no kept check holds an email" '! grep -rq "example.com" "$T/state"'

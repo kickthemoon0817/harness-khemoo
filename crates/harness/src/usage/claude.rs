@@ -90,14 +90,19 @@ impl fmt::Display for Store {
 /// `<folder>/.credentials.json`; elsewhere the file. `CLAUDE_SECURESTORAGE_CONFIG_DIR`, which would
 /// name one store in place of every folder's, is not read: a tick, the sign-in check and the
 /// renewal all run without it (`crate::accounts::credentials`), so the folder's own store is the
-/// one Claude Code uses for the account. On Windows `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` moves the
-/// sign-in to the Credential Manager, which this does not read.
+/// one Claude Code uses for the account, except while the default store holds the account's
+/// sign-in: they then run with it empty, and the default's stores are read
+/// ([`crate::swap::claude_default_stores`]). On Windows `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` moves
+/// the sign-in to the Credential Manager, which this does not read.
 pub fn stores(env: Lookup, dir: &Path) -> Result<Vec<Store>, String> {
     if cfg!(windows) && env("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN").is_some() {
         return Err(
             "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN keeps the sign-in in the Credential Manager, which the built-in fetch does not read"
                 .to_owned(),
         );
+    }
+    if let Some(stores) = crate::swap::claude_default_stores(dir) {
+        return Ok(stores);
     }
     let file = Store::File(dir.join(".credentials.json"));
     if cfg!(target_os = "macos") {
@@ -255,14 +260,22 @@ impl Fetcher {
                 Ok(Renewal::Refused)
             }
         };
-        let fetched = fetch_with(
-            &self.tools,
-            &self.stores,
-            &self.reading,
-            &renew,
-            super::now_ms(),
-            deadline,
-        );
+        // Not while `khemoo accounts use` moves the sign-in: a store read half moved, or a renewal
+        // of a sign-in being moved, would spend it.
+        let account_dir = self.account.dir.parent().unwrap_or(&self.account.dir);
+        let fetched = crate::swap::hold(&self.account.agent, account_dir).and_then(|_held| {
+            // Chosen again under the lock: a use may have moved the sign-in since the fetch was
+            // made.
+            let stores = crate::swap::stores_now(&self.account.dir, &self.stores)?;
+            fetch_with(
+                &self.tools,
+                &stores,
+                &self.reading,
+                &renew,
+                super::now_ms(),
+                deadline,
+            )
+        });
         keep_outcome(&self.reading, fetched)
     }
 }

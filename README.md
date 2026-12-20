@@ -71,17 +71,28 @@ khemoo accounts                      # each account, agent@name: signed in or ou
 khemoo accounts add claude work      # make the folder, owner-only, and run claude auth login in it
 khemoo accounts login codex@work     # sign an account in again; agy@default starts agy to sign in
 khemoo accounts remove claude@work   # sign it out, then move its folder to the Trash; nothing is deleted
+khemoo accounts use claude@work      # make it the sign-in your own claude uses, running sessions too
 khemoo accounts open codex@work      # that account's interactive CLI, in this terminal
 khemoo accounts run codex@work -- "review the diff"   # one task; its answer on stdout
 khemoo install-skill claude          # teach Claude Code when and how to use run and open
 ```
 
 An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`, else
-`$HOME/.khemoo/agents`. agy keeps its one sign-in in the OS keychain, so it has one account,
-`agy@default`. A sign-in runs the agent's own CLI in the terminal with every credential variable
-unset: nothing is copied into `~/.claude`, `~/.codex` or `~/.gemini`, and no credential is read or
-printed. Read the providers' terms first: several accounts for separate purposes, not to get around
-one workload's rate limits. `khemoo accounts --help` gives the rest.
+`$HOME/.khemoo/agents`. agy keeps its sign-in in the OS keychain, `agy@default` until named. A
+sign-in runs the agent's own CLI in the terminal with every credential variable unset, and no
+credential is printed. Read the providers' terms first: several accounts for separate purposes,
+not to get around one workload's rate limits. `khemoo accounts --help` gives the rest.
+
+`use` moves a sign-in, never copies it: the account's goes into the default store your own
+`claude`, `codex` or `agy` reads, and the one that was there goes back into its own account's
+folder, so no refresh token is ever held twice. Claude Code's MCP and plugin sign-ins stay where
+they are, and the account `~/.claude.json` names follows the sign-in. Run it yourself, at a
+terminal: it asks for the account to be typed, and refuses under an agent. The first time,
+`--adopt <name>` names the sign-in already there. Claude sessions already running take the new one
+up when they next read the store (about 30 s on macOS, by claude-swap's account; not yet measured
+here); `use` refuses while a tick runs on either account, while a `codex` runs on a sign-in it
+moves, and while `agy` or Antigravity runs. An interrupted `use` is completed or undone by the next
+([khemoo accounts use](docs/INSTANCE.md#khemoo-accounts-use)).
 
 `khemoo status` shows what the harness runs now (each live tick and supervisor run: project, slot,
 `agent@account`, model, how long, the issue it claimed), each account's state, sign-in days left,
