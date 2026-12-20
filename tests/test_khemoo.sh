@@ -531,6 +531,24 @@ rm "$A/codex/.use-journal"
 bare
 check "and otherwise starts, with no variable of its own" '[ "$rc" -eq 0 ] && [ -z "$env_out" ]'
 
+# tick.sh's guard of a bare codex or agy run, taken out of it: the root is khemoo's when
+# AGENT_ACCOUNTS_DIR is not assigned.
+sed -n '/^accounts_export() {/,/^}/p; /^account_env() {/,/^}/p; /^bare_env() {/,/^}/p' \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/bin/tick.sh" > "$T/guard.sh"
+guard() {
+    env -i HOME="$H" PATH=/usr/bin:/bin HARNESS_BIN="$HARNESS_BIN" "$@" \
+        bash -c '. "$1" && bare_env codex' bash "$T/guard.sh" 2>&1
+}
+echo '{}' > "$A/codex/.use-journal"
+out=$(guard); rc=$?
+check "a bare codex run is held off with the root khemoo uses by default" \
+    '[ "$rc" -ne 0 ] && grep -q "interrupted khemoo accounts use" <<<"$out"'
+out=$(guard AGENT_ACCOUNTS_DIR=); rc=$?
+check "and runs with accounts off" '[ "$rc" -eq 0 ] && [ -z "$out" ]'
+rm "$A/codex/.use-journal"
+out=$(guard); rc=$?
+check "and runs once nothing moves" '[ "$rc" -eq 0 ] && [ -z "$out" ]'
+
 # agy: a second name signs agy in to a new account, saving the first in its folder.
 if [ "$(uname -s)" = Darwin ]; then agy_item=$S/keychain/gemini; else agy_item=$H/.gemini/antigravity-cli/antigravity-oauth-token; fi
 mkdir -p "$(dirname "$agy_item")"
