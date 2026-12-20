@@ -1415,6 +1415,13 @@ revert, rebase or `git am` in progress, and commits nothing on a clean tree. A s
 its recorded commit: edits inside it are not committed. The rule never to `git stash` lives in the
 tick prompt; no tool stops a tick from running `git stash`.
 
+`pr-sweep.sh` closes each open pull request on a `<BRANCH_PREFIX><issue>-<slug>` branch whose issue
+is closed, with a comment that names the issue and the branch, posted as the account `GH_TOKEN`
+belongs to. It sweeps only pull requests whose branch lives in `GH_REPO` itself: one from a fork is
+left alone. A branch name with any character outside `A-Za-z0-9._/-` is skipped too, and logged
+to `pr-sweep.log` without the name, since git allows a backtick or `@` in one that would turn the
+comment into a mention or a link.
+
 ## Hooks
 
 `harness_hook <name> [args]` returns 3 when the hook is absent. A hook whose name ends in `.sh` is
