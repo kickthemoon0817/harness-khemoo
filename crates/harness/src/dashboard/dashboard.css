@@ -161,7 +161,10 @@ header>.figures+.figures{margin-top:16px}
 .side a[aria-current]{background:var(--raised);color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 main{padding:24px var(--gut) 56px}}
 @media (max-width:639px){:root{--gut:16px}header{gap:16px}main{padding-top:16px}.view{gap:48px}
-.figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px;--rule:-8px}.figure .v{font-size:26px}}
+.figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px;--rule:-8px}.figure .v{font-size:26px}
+/* An account's windows take the whole width, their meters what their words leave. */
+.figures>.figure.usage{grid-column:1/-1}
+.figure .uses,.uses.compact{grid-template-columns:auto minmax(48px,1fr) auto auto;gap:8px 10px}}
 .panel{min-width:0;border-top:1px solid var(--hair);padding-top:16px}
 html.views .view>[data-section]:first-child>.panel{border-top:0;padding-top:0}
 /* A calm attention line follows the figures on screen. It holds no link, so its place in the page's
