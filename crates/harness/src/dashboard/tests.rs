@@ -1092,6 +1092,31 @@ fn counts_taken_while_the_own_read_fails_are_unverified() {
 }
 
 #[test]
+fn the_queue_count_reads_the_claims_of_the_dashboards_state() {
+    let harness = FixtureHarness::new();
+    let state = harness.home.join("projects/web/state");
+    let seen = harness.home.join("count-state");
+    let count = harness.home.join("bin/count");
+    write_script(
+        &count,
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s' \"$HARNESS_STATE\" > '{}'\necho 2\n",
+            seen.display()
+        ),
+    );
+    let mut config = harness.config();
+    config.harness_state = Some(state.clone());
+    config.queue_depth_command = vec![count.display().to_string()];
+    harness
+        .collector_with(config, pinned())
+        .refresh_claimable_in_place();
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap_or_default(),
+        state.display().to_string()
+    );
+}
+
+#[test]
 fn claimable_has_no_count_until_github_is_read() {
     let harness = FixtureHarness::new();
     let collector = harness.collector();

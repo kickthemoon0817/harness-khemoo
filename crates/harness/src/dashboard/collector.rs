@@ -1456,9 +1456,12 @@ impl Collector {
         };
         let labels = &self.config.labels;
         let home = self.config.harness_home.display().to_string();
+        // `harness claimable` finds the claims under it, else under the home's state.
+        let state = self.config.state_dir().display().to_string();
         let environment = github.child_environment(&[
             ("GH_REPO", &github.repo),
             ("HARNESS_HOME", &home),
+            ("HARNESS_STATE", &state),
             ("ISSUE_LABEL", &labels.queue),
             ("WIP_LABEL", &labels.wip),
             ("SIGNOFF_LABEL", &labels.signoff),
