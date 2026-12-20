@@ -37,6 +37,9 @@ pub enum Source {
     /// The Codex home's own figures: the newer of its rollouts' and of the app server's answer,
     /// which the built-in fetch keeps at `reading` (`crate::usage::codex`).
     CodexApp { home: PathBuf, reading: PathBuf },
+    /// agy's quota as `agy usage --json` gives it, kept here by the built-in fetch
+    /// (`crate::usage::agy`).
+    AgyUsage(PathBuf),
     /// No window: only the usage-limit cooldown gates the agent.
     None,
     /// No source named, for an agent that has no default one.
@@ -86,9 +89,10 @@ impl Source {
                     .ok_or("codex-app needs a Codex home, or HOME set")?,
                 reading: reading()?,
             }),
+            "agy-usage" if path.is_none() => Ok(Self::AgyUsage(reading()?)),
             "none" if path.is_none() => Ok(Self::None),
             _ => Err(format!(
-                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>], codex-app[:<dir>] or none"
+                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>], codex-app[:<dir>], agy-usage or none"
             )),
         }
     }
@@ -100,6 +104,7 @@ impl Source {
             Self::ClaudeCacheWeekly(path) => format!("claude-cache-weekly:{}", path.display()),
             Self::CodexSessions(dir) => format!("codex-sessions:{}", dir.display()),
             Self::CodexApp { home, .. } => format!("codex-app:{}", home.display()),
+            Self::AgyUsage(_) => "agy-usage".to_owned(),
             Self::None => "none".to_owned(),
             Self::Unset => "unset".to_owned(),
         }
@@ -144,8 +149,17 @@ pub fn read(source: &Source) -> Result<Reading, String> {
         Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
         Source::CodexSessions(dir) => read_codex_sessions(dir),
         Source::CodexApp { home, reading } => read_codex_app(home, reading),
+        Source::AgyUsage(path) => read_kept(path),
         Source::None | Source::Unset => Err("no source".to_owned()),
     }
+}
+
+/// A built-in fetch's reading, [`NO_READING_YET`] while it has written none.
+fn read_kept(path: &Path) -> Result<Reading, String> {
+    if !path.exists() {
+        return Err(NO_READING_YET.to_owned());
+    }
+    parse_normalized(&read_file(path)?)
 }
 
 /// The newer of the rollouts' reading and the app server's, each window named by its length, so
@@ -546,6 +560,10 @@ mod tests {
                 reading: "/st/usage/codex.json".into()
             })
         );
+        assert_eq!(
+            Source::parse("agy-usage", &seat),
+            Ok(Source::AgyUsage("/st/usage/codex.json".into()))
+        );
         assert_eq!(Source::parse("none", &none), Ok(Source::None));
         for bad in [
             "json",
@@ -558,9 +576,11 @@ mod tests {
             "",
             "codex-sessions",
             "codex-app",
+            "agy-usage",
         ] {
             assert!(Source::parse(bad, &none).is_err(), "{bad}");
         }
+        assert!(Source::parse("agy-usage:/x", &seat).is_err());
         // Without a state directory there is nowhere to keep the fetch's reading.
         let stateless = Defaults {
             reading: None,
@@ -890,6 +910,15 @@ mod tests {
         assert_eq!(length_name(300), "five_hour");
         assert_eq!(length_name(10_080), "weekly");
         assert_eq!(length_name(1440), "1440_minutes");
+    }
+
+    #[test]
+    fn agys_reading_before_its_first_fetch_names_no_path() {
+        let path = std::env::temp_dir().join(format!("usage-agy-none-{}.json", std::process::id()));
+        assert_eq!(
+            read(&Source::AgyUsage(path)),
+            Err(NO_READING_YET.to_owned())
+        );
     }
 
     #[test]

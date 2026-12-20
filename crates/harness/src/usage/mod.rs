@@ -17,6 +17,7 @@
 //! call needs. `check` reads harness.env itself (`crate::config`), as the sourcing scripts read it, as a
 //! tick's own shell has none of it.
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod sources;
@@ -390,6 +391,8 @@ pub enum Fetch {
     Claude,
     /// The built-in fetch of a Codex home, through its app server ([`codex`]).
     CodexApp,
+    /// The built-in fetch of agy's quota, through `agy usage` ([`agy`]).
+    Agy,
 }
 
 /// Where one agent's or account's reading comes from, and what refreshes it.
@@ -406,9 +409,10 @@ pub struct AgentSource {
 impl AgentSource {
     /// `USAGE_SOURCE_<agent>` and `USAGE_FETCH_<agent>`. Claude reads its cache, `USAGE_CACHE`, and
     /// refreshes it with `USAGE_FETCH`; codex reads the newer of its session rollouts and its app
-    /// server's answer (`codex-app`), refreshed by its built-in fetch into the state directory, or
-    /// with a fetch command of its own, or no state directory, its rollouts alone. Any other agent
-    /// must name its source, `none` included, and without one it allows nothing.
+    /// server's answer (`codex-app`), and agy its `agy usage` (`agy-usage`), each refreshed by its
+    /// built-in fetch into the state directory. With a fetch command of its own, or no state
+    /// directory, codex reads its rollouts alone and agy has no windows. Any other agent must name
+    /// its source, `none` included, and without one it allows nothing.
     pub fn from_env(env: Lookup, agent: &str) -> Result<Self, String> {
         let key = format!("USAGE_SOURCE_{agent}");
         let codex_home = env("CODEX_HOME")
@@ -449,8 +453,10 @@ impl AgentSource {
                 },
                 _ => Source::CodexSessions(need_codex_home()?.join("sessions")),
             },
-            // agy shows its quota only in an interactive panel: its usage-limit cooldown gates it.
-            (None, "agy") => Source::None,
+            (None, "agy") => match (&fetch, &defaults.reading) {
+                (None, Some(reading)) => Source::AgyUsage(reading.clone()),
+                _ => Source::None,
+            },
             (None, _) => Source::Unset,
         };
         built_in(agent, &source, &mut fetch, &format!("USAGE_FETCH_{agent}"))?;
@@ -467,7 +473,8 @@ impl AgentSource {
     fn kept(&self) -> Option<&Path> {
         match (&self.fetch, &self.source) {
             (Some(Fetch::Claude), Source::Json(path))
-            | (Some(Fetch::CodexApp), Source::CodexApp { reading: path, .. }) => Some(path),
+            | (Some(Fetch::CodexApp), Source::CodexApp { reading: path, .. })
+            | (Some(Fetch::Agy), Source::AgyUsage(path)) => Some(path),
             _ => None,
         }
     }
@@ -578,7 +585,7 @@ impl AgentSource {
     }
 }
 
-/// Sets the built-in fetch of a `codex-app` source, which no fetch command writes,
+/// Sets the built-in fetch of a `codex-app` or `agy-usage` source, which no fetch command writes,
 /// refusing one named beside it and such a source on another agent.
 fn built_in(
     agent: &str,
@@ -588,6 +595,7 @@ fn built_in(
 ) -> Result<(), String> {
     let (owner, built_in) = match source {
         Source::CodexApp { .. } => ("codex", Fetch::CodexApp),
+        Source::AgyUsage(_) => ("agy", Fetch::Agy),
         _ => return Ok(()),
     };
     let named = source.describe();
@@ -860,6 +868,7 @@ enum Job {
     Command(PathBuf, AgentSource),
     Claude(claude::Fetcher),
     Codex(codex::Fetcher),
+    Agy(agy::Fetcher),
 }
 
 impl Job {
@@ -879,6 +888,9 @@ impl Job {
             (Some(Fetch::CodexApp), _, Source::CodexApp { home, reading }) => {
                 Ok(Some(Self::Codex(codex::Fetcher::new(env, home, reading))))
             }
+            (Some(Fetch::Agy), _, Source::AgyUsage(reading)) => {
+                Ok(Some(Self::Agy(agy::Fetcher::new(env, reading))))
+            }
             _ => Ok(None),
         }
     }
@@ -893,6 +905,7 @@ impl Job {
             }
             Self::Claude(fetcher) => fetcher.run(deadline),
             Self::Codex(fetcher) => fetcher.run(deadline),
+            Self::Agy(fetcher) => fetcher.run(deadline),
         }
     }
 }
@@ -1287,7 +1300,8 @@ fn shared_sources<'a>(
             Source::Json(path)
             | Source::ClaudeCache(path)
             | Source::ClaudeCacheWeekly(path)
-            | Source::CodexSessions(path) => path.clone(),
+            | Source::CodexSessions(path)
+            | Source::AgyUsage(path) => path.clone(),
             Source::CodexApp { home, .. } => home.join("sessions"),
             Source::None | Source::Unset => continue,
         };
@@ -2107,6 +2121,112 @@ mod tests {
             Freshness::Unreadable(
                 "the usage fetch failed: codex app-server ended without answering".to_owned()
             )
+        );
+        let ran = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(ran.lines().count(), 2, "backed off: {ran}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agy_reads_its_built_in_fetch_where_a_state_directory_keeps_it() {
+        let stated = env_of(&[("HOME", "/home/dev-a"), ("HARNESS_STATE", "/st")]);
+        let agy = AgentSource::from_env(&stated, "agy").unwrap();
+        assert_eq!(agy.source.describe(), "agy-usage");
+        assert_eq!(
+            (agy.source, agy.fetch),
+            (
+                Source::AgyUsage("/st/usage/agy.json".into()),
+                Some(Fetch::Agy)
+            )
+        );
+        let own = env_of(&[("HARNESS_STATE", "/st"), ("USAGE_FETCH_agy", "/g.sh")]);
+        assert_eq!(
+            AgentSource::from_env(&own, "agy").unwrap().source,
+            Source::None,
+            "a fetch command of the agent's own keeps the source it was written for"
+        );
+        let both = env_of(&[
+            ("HARNESS_STATE", "/st"),
+            ("USAGE_SOURCE_agy", "agy-usage"),
+            ("USAGE_FETCH_agy", "/g.sh"),
+        ]);
+        assert!(
+            AgentSource::from_env(&both, "agy")
+                .unwrap_err()
+                .starts_with("USAGE_FETCH_agy: agy-usage is refreshed by the built-in fetch")
+        );
+        let explicit = env_of(&[("HARNESS_STATE", "/st"), ("USAGE_SOURCE_agy", "none")]);
+        assert_eq!(
+            AgentSource::from_env(&explicit, "agy").unwrap().source,
+            Source::None,
+            "USAGE_SOURCE_agy=none keeps agy gated by its cooldown alone"
+        );
+        let foreign = env_of(&[
+            ("HARNESS_STATE", "/st"),
+            ("USAGE_SOURCE_codex", "agy-usage"),
+        ]);
+        assert!(
+            AgentSource::from_env(&foreign, "codex")
+                .unwrap_err()
+                .contains("reads agy's usage, not codex's")
+        );
+    }
+
+    // A fetch runs a stand-in CLI.
+    #[cfg(unix)]
+    #[test]
+    fn agy_is_fetched_when_unread_and_weighed_by_its_fullest_group() {
+        let dir = std::env::temp_dir().join(format!("usage-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let agy = dir.join("agy");
+        let log = dir.join("ran");
+        let answer = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.4}]},{"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.25}]}]}}}"#;
+        crate::accounts::tests::write_executable(
+            &agy,
+            &format!(
+                "#!/bin/sh\necho agy >> '{}'\necho '{answer}'\n",
+                log.display()
+            ),
+        );
+        let (state_text, agy_text) = (
+            dir.join("state").display().to_string(),
+            agy.display().to_string(),
+        );
+        let base = [
+            ("HARNESS_STATE", state_text.as_str()),
+            ("AGENT_BIN_agy", agy_text.as_str()),
+        ];
+        let in_tick = env_of(&[base.as_slice(), &[("HARNESS_TICK", "1")]].concat());
+        let s = Settings::from_env(&in_tick).unwrap();
+        let usage = agent_usage(&in_tick, &s, "agy", None, true).unwrap();
+        assert_eq!(
+            usage.reading,
+            Freshness::Unreadable(sources::NO_READING_YET.to_owned()),
+            "a tick only reads"
+        );
+        assert!(!log.exists(), "a tick started no CLI");
+        let env = env_of(&base);
+        refresh_unread(&env, &[("agy".to_owned(), None)]).unwrap();
+        let usage = agent_usage(&env, &s, "agy", None, false).unwrap();
+        assert_eq!(usage.reading, Freshness::Fresh);
+        let names: Vec<_> = usage.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["gemini_five_hour", "other_five_hour"]);
+        // 60 % and 75 % used: no group tells which an entry's model spends, so the fuller one caps it.
+        assert_eq!(usage.cap, 1);
+
+        // A failing fetch shows its reason, and is not run again until USAGE_REFRESH_AFTER.
+        std::fs::remove_file(dir.join("state/usage/agy.json")).unwrap();
+        crate::accounts::tests::write_executable(
+            &agy,
+            &format!("#!/bin/sh\necho agy >> '{}'\nexit 4\n", log.display()),
+        );
+        let source = AgentSource::from_env(&env, "agy").unwrap();
+        assert!(read_refreshed(&env, &s, &source).is_err());
+        let usage = agent_usage(&env, &s, "agy", None, true).unwrap();
+        assert_eq!(
+            usage.reading,
+            Freshness::Unreadable("the usage fetch failed: agy usage exited 4".to_owned())
         );
         let ran = std::fs::read_to_string(&log).unwrap();
         assert_eq!(ran.lines().count(), 2, "backed off: {ran}");
