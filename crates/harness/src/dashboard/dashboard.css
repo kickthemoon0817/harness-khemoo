@@ -26,7 +26,9 @@ summary{cursor:pointer}
 .nowrap{white-space:nowrap}
 /* Read by a screen reader, not shown: the column names of a table whose rows read plainly without them. */
 .vh{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-thead.unseen th{padding:0;border:0}
+/* Each name is placed within its cell, so a table that scrolls sideways clips it rather than the page
+   widening to hold it. */
+thead.unseen th{position:relative;padding:0;border:0}
 .lines{display:inline-grid;gap:2px}
 .filter{display:flex;flex-wrap:wrap;gap:4px 20px;font-size:14px}
 .filter[hidden]{display:none}
