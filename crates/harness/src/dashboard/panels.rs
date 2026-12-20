@@ -59,10 +59,18 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
     }
     let harness = &snapshot["harness"];
     if truthy(&harness["paused"]) {
+        // How to resume each pause the collector reports; the page itself changes nothing.
+        let resume = match s(&harness["paused_reason"]) {
+            "state/paused present" => r#": resume with <span class="mono">rm state/paused</span>"#,
+            "no active bin/tick.sh cron line" => {
+                r#": resume by uncommenting its line in <span class="mono">crontab -e</span>"#
+            }
+            _ => "",
+        };
         alerts.push(Alert {
             level: "warning",
             label: "paused".to_owned(),
-            text: e(&harness["paused_reason"]),
+            text: format!("{}{resume}", e(&harness["paused_reason"])),
             view: ("ticks", "Ticks"),
         });
     }
@@ -79,7 +87,9 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
         alerts.push(Alert {
             level: "warning",
             label: "host paused".to_owned(),
-            text: "HOST_PAUSED=1 in host.env: no project starts a tick".to_owned(),
+            text:
+                "HOST_PAUSED=1 in host.env: no project starts a tick; resume by removing that line"
+                    .to_owned(),
             view: ("projects", "Projects"),
         });
     }
@@ -91,7 +101,10 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
             alerts.push(Alert {
                 level: "warning",
                 label: "paused".to_owned(),
-                text: format!("project {}", e(&project["name"])),
+                text: format!(
+                    r#"project {}: resume by removing its <span class="mono">state/paused</span>"#,
+                    e(&project["name"])
+                ),
                 view: ("projects", "Projects"),
             });
         }
@@ -807,7 +820,7 @@ mod tests {
         let panel = attention_panel(&troubled());
         for text in [
             "tick failed</span><span class=\"what\">slot 2 exited 1 after 42s on claude opus",
-            "paused</span><span class=\"what\">state/paused present",
+            "paused</span><span class=\"what\">state/paused present: resume with <span class=\"mono\">rm state/paused</span>",
             "held</span><span class=\"what\">the build farm is down",
             "signed out</span><span class=\"what\">claude@work allows no tick until it signs in again: <span class=\"mono\">khemoo accounts login claude@work</span>",
             "sign-in ending</span><span class=\"what\">codex@home in 1 day, at 11-30 12:00Z: <span class=\"mono\">khemoo accounts login codex@home</span>",
@@ -837,6 +850,26 @@ mod tests {
             "the worst come first"
         );
         assert_eq!(attention_count(&troubled()), 10);
+    }
+
+    #[test]
+    fn each_pause_says_how_to_resume_it() {
+        let mut snapshot = json!({
+            "harness": {"paused": true, "paused_reason": "no active bin/tick.sh cron line"},
+            "projects": {"paused": true, "projects": [{"name": "api", "own": false, "paused": true}]},
+        });
+        let panel = attention_panel(&snapshot);
+        for text in [
+            r#"no active bin/tick.sh cron line: resume by uncommenting its line in <span class="mono">crontab -e</span>"#,
+            "no project starts a tick; resume by removing that line",
+            r#"project api: resume by removing its <span class="mono">state/paused</span>"#,
+        ] {
+            assert!(panel.contains(text), "{text}\n{panel}");
+        }
+        snapshot["harness"]["paused_reason"] = json!("crontab unreadable");
+        assert!(
+            attention_panel(&snapshot).contains(r#"<span class="what">crontab unreadable</span>"#)
+        );
     }
 
     #[test]
