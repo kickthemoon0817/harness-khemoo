@@ -1943,13 +1943,22 @@ pub(crate) mod tests {
                 .lines()
                 .count()
         };
-        // Waited for before each round: a child another test forked may hold a copy of the lock.
-        drop(held(&state));
-        refresh_found(&env, &state, 1_000, 2).unwrap();
-        assert_eq!(asked(), 2);
-        drop(held(&state));
-        refresh_found(&env, &state, 1_060, 2).unwrap();
-        assert_eq!(asked(), 3, "the next round asks the one left");
+        // A child another test thread forks holds a copy of the lock until it execs, and a round
+        // passes over an account whose lock it finds held: rounds run until each is asked, and
+        // each asks at most two.
+        let mut rounds = 0;
+        while asked() < 3 {
+            assert!(rounds < 50, "the accounts were never all asked");
+            let before = asked();
+            drop(held(&state));
+            refresh_found(&env, &state, 1_000, 2).unwrap();
+            assert!(asked() - before <= 2, "a round asks at most two");
+            rounds += 1;
+        }
+        assert!(
+            rounds >= 2,
+            "the first round asked two at most, the next the one left"
+        );
         drop(held(&state));
         refresh_found(&env, &state, 1_120, 2).unwrap();
         assert_eq!(asked(), 3, "none is due");
