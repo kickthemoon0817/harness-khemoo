@@ -128,6 +128,7 @@
     // rewrites those in the picked zone. Each text node keeps its UTC source, so the zone can change
     // again, and a node the refresh rewrote is converted from its new text.
     const picker = document.querySelector(".tz");
+    const zoneControl = picker?.closest(".zone");
     const zoneKey = "harness.dashboard.zone";
     const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     // Browsers that cannot list zones offer only Local and UTC.
@@ -183,6 +184,12 @@
         }
     }
 
+    // The zone as its clocks are labelled where it is, such as PST or GMT+9.
+    function shortName(timeZone) {
+        return new Intl.DateTimeFormat("en-US", {timeZone, timeZoneName: "short"}).formatToParts(new Date())
+            .find(part => part.type === "timeZoneName")?.value ?? timeZone;
+    }
+
     function fillPicker() {
         if (!picker) return;
         const option = (value, label) => new Option(label, value);
@@ -193,10 +200,13 @@
             others.append(...zones.map(name => option(name, name.replaceAll("_", " "))));
             picker.append(others);
         }
-        const name = () => { picker.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`; };
+        const name = () => {
+            zoneControl.title = `Time zone: ${picker.selectedOptions[0]?.label ?? picker.value}`;
+            zoneControl.querySelector(".zone-name").textContent = shortName(picker.value);
+        };
         picker.value = zone();
         name();
-        picker.hidden = false;
+        zoneControl.hidden = false;
         picker.addEventListener("change", () => {
             stored.set(zoneKey, picker.value === localZone ? "" : picker.value);
             name();

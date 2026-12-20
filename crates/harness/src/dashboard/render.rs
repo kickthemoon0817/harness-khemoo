@@ -578,8 +578,9 @@ fn masthead(snapshot: &Value) -> String {
             r#"<span class="pill {level} state"><i></i>{label}</span>"#,
             r#"<span class="sub num updated">updated {updated}</span>"#,
             // Filled and shown by the page script, which converts every UTC clock on the page into
-            // the zone picked here; without the script the page stays in UTC.
-            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#
+            // the zone picked here and names it; without the script the page stays in UTC.
+            r#"<label class="zone" data-keep hidden><span class="zone-name"></span>"#,
+            r#"<select class="tz" aria-label="Time zone"></select></label></div>"#
         ),
         title = escape(if title.is_empty() {
             "Harness status"

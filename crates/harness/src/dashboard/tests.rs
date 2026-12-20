@@ -2761,7 +2761,7 @@ fn serves_page_json_and_health_on_loopback_without_the_github_token() {
     assert!(page.contains("<title>Fixture &lt;b&gt;harness&lt;/b&gt;</title>"));
     assert!(page.contains(r#"<h1>Fixture &lt;b&gt;harness&lt;/b&gt; <span class="repo"><a href="https://github.com/example/repo""#));
     assert!(
-        page.contains(r#"<select class="tz" data-keep aria-label="Time zone" hidden></select>"#)
+        page.contains(r#"<label class="zone" data-keep hidden><span class="zone-name"></span><select class="tz" aria-label="Time zone"></select></label>"#)
     );
     assert!(page.contains("lane: Sonnet 5.2 for ai:lane"));
     assert!(page.contains(&format!("content=\"30;url=/?t={ACCESS_TOKEN}\"")));
