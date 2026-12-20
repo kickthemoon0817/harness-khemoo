@@ -293,13 +293,20 @@ impl Config {
             .unwrap_or_else(|| self.harness_home.join("state"))
     }
 
-    /// True for the project of a projects folder that is the dashboard's own instance: its
-    /// directory is the instance's, or its state is the dashboard's. The state alone misses it
-    /// when the environment's `HARNESS_STATE` moves the dashboard's away from the project's.
-    pub fn is_own(&self, project: &crate::host::Project) -> bool {
+    /// Which of a projects folder's projects is the dashboard's own instance: the one whose
+    /// directory is the instance's, else the first whose state is the dashboard's. The directory
+    /// comes first, as two projects may name one state.
+    pub fn own_project(&self, projects: &[crate::host::Project]) -> Option<usize> {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        real(&project.dir) == real(&self.instance_dir)
-            || real(&project.state) == real(&self.state_dir())
+        let (instance, state) = (real(&self.instance_dir), real(&self.state_dir()));
+        projects
+            .iter()
+            .position(|project| real(&project.dir) == instance)
+            .or_else(|| {
+                projects
+                    .iter()
+                    .position(|project| real(&project.state) == state)
+            })
     }
 
     /// True when the instance names a local or a remote build lock.
@@ -1302,8 +1309,8 @@ impl Collector {
 
     /// The projects whose GitHub the dashboard reads: its own instance, and with a projects
     /// folder every project of it, each with the repository and labels its harness.env names.
-    /// Its own is listed once, as the folder's project that [`Config::is_own`] names, and keeps the
-    /// options it was started with.
+    /// Its own is listed once, as the folder's project that [`Config::own_project`] names, and
+    /// keeps the options it was started with.
     fn github_projects(&self) -> Vec<ProjectRead> {
         let state = self.config.state_dir();
         let mut own = Some(ProjectRead {
@@ -1321,8 +1328,10 @@ impl Collector {
         };
         let home = &self.config.harness_home;
         let mut reads = Vec::new();
-        for project in crate::host::projects(&dir, home, &lookup).projects {
-            if self.config.is_own(&project)
+        let projects = crate::host::projects(&dir, home, &lookup).projects;
+        let own_at = self.config.own_project(&projects);
+        for (at, project) in projects.into_iter().enumerate() {
+            if own_at == Some(at)
                 && let Some(mut read) = own.take()
             {
                 read.project = Some(project.name);

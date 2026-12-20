@@ -179,10 +179,12 @@ impl Collector {
         let folder = crate::host::projects(&dir, &self.config.harness_home, &lookup);
         let (weights, errors) = crate::host::weights(&dir, &folder.projects);
         let (running, _) = crate::host::live(&folder);
+        let own_at = self.config.own_project(&folder.projects);
         let projects: Vec<Value> = folder
             .projects
             .iter()
-            .map(|project| {
+            .enumerate()
+            .map(|(at, project)| {
                 let lines = parsers::parse_allocator(
                     &read_tail(
                         &project.state.join("logs").join("allocator.log"),
@@ -197,7 +199,7 @@ impl Collector {
                     .and_then(|count| count.parse::<u64>().ok());
                 json!({
                     "name": redact(&project.name),
-                    "own": self.config.is_own(project),
+                    "own": own_at == Some(at),
                     "weight": weights.get(&project.name).map(ToString::to_string),
                     "running": running.get(&project.name).copied().unwrap_or(0),
                     "paused": project.state.join("paused").exists(),
