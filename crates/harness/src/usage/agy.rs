@@ -56,15 +56,14 @@ impl Fetcher {
         let Some(_lock) = claude::single_flight(&self.reading)? else {
             return Ok(Fetched::Busy);
         };
-        // The reading's own folder, the harness's, so no project's configuration applies.
-        let dir = self.reading.parent().unwrap_or(Path::new("."));
+        let dir = super::BareDir::new()?;
         let (status, stdout) = claude::run(
             &self.program,
             &["usage", "--json"],
             b"",
             claude::within(deadline, USAGE_TIMEOUT)?,
             &self.env,
-            Some(dir),
+            Some(dir.path()),
             true,
         )
         // Why names the program's path, which is no part of the reason kept and shown.

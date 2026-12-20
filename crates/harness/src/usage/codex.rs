@@ -65,12 +65,11 @@ impl Fetcher {
         let Some(_lock) = claude::single_flight(&self.reading)? else {
             return Ok(Fetched::Busy);
         };
-        // The reading's own folder, the harness's, so no project's configuration applies.
-        let dir = self.reading.parent().unwrap_or(Path::new("."));
+        let dir = super::BareDir::new()?;
         let answer = ask(
             &self.program,
             &self.env,
-            dir,
+            dir.path(),
             claude::within(deadline, ANSWER_TIMEOUT)?,
         )?;
         let windows = windows_of(&answer)?;
@@ -406,7 +405,7 @@ mod server_tests {
             std::fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" = app-server ] || exit 64\nprintf '%s\\n' \"$CODEX_HOME\" > {dir}/home-seen\nenv > {dir}/env-seen\n{body}\n",
+                    "#!/bin/sh\n[ \"$1\" = app-server ] || exit 64\nprintf '%s\\n' \"$CODEX_HOME\" > {dir}/home-seen\nenv > {dir}/env-seen\n{{ pwd; ls -A; }} > {dir}/cwd-seen\n{body}\n",
                     dir = self.0.display()
                 ),
             )
@@ -485,6 +484,11 @@ printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"prim
         );
         let seen = std::fs::read_to_string(scratch.0.join("env-seen")).unwrap();
         assert!(!seen.contains("OPENAI_API_KEY"), "{seen}");
+        // An empty folder of its own, gone once the fetch is done.
+        let cwd = std::fs::read_to_string(scratch.0.join("cwd-seen")).unwrap();
+        let ran_in = Path::new(cwd.trim_end());
+        assert_eq!(cwd.lines().count(), 1, "it was empty: {cwd}");
+        assert!(!ran_in.starts_with(&scratch.0) && !ran_in.exists(), "{cwd}");
     }
 
     #[test]

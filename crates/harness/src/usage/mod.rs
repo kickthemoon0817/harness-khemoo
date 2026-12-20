@@ -643,6 +643,53 @@ fn fetch_bin(env: Lookup, agent: &str) -> String {
     crate::accounts::bin(env, agent)
 }
 
+/// A private, empty folder for an agent's CLI to run in, removed when dropped. Codex and agy read
+/// the configuration, instructions and skills of the project around their working folder, found
+/// up to its repository's root: a folder no repository holds gives them none, where the state
+/// folder, often inside the harness's own checkout, would give its.
+pub(super) struct BareDir(PathBuf);
+
+impl BareDir {
+    pub(super) fn new() -> Result<Self, String> {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        if base.ancestors().any(|dir| dir.join(".git").exists()) {
+            return Err(
+                "the temporary folder lies inside a repository, so the agent's CLI would read its project's settings"
+                    .to_owned(),
+            );
+        }
+        let path = base.join(format!(
+            "harness-usage-{}-{}-{}",
+            std::process::id(),
+            now_ms(),
+            MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        #[cfg(unix)]
+        let builder = {
+            let mut builder = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        builder
+            .create(&path)
+            .map_err(|error| format!("no folder to run the agent's CLI in: {error}"))?;
+        Ok(Self(path))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for BareDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// `USAGE_FETCH_<agent>`; for claude, else `USAGE_FETCH`, else the usual fetch script.
 fn agent_fetch(env: Lookup, agent: &str) -> Option<Fetch> {
     let path = match (env(&format!("USAGE_FETCH_{agent}")), agent) {
@@ -2107,6 +2154,25 @@ mod tests {
                 .unwrap_err()
                 .starts_with("USAGE_FETCH_codex: codex-app:/home/dev-a/.codex is refreshed by the built-in fetch")
         );
+    }
+
+    #[test]
+    fn an_agents_cli_runs_in_a_private_empty_folder_of_its_own() {
+        let (one, two) = (BareDir::new().unwrap(), BareDir::new().unwrap());
+        assert_ne!(one.path(), two.path());
+        assert_eq!(std::fs::read_dir(one.path()).unwrap().count(), 0);
+        assert!(!one.path().ancestors().any(|dir| dir.join(".git").exists()));
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(one.path()).unwrap().permissions()
+            ) & 0o777,
+            0o700
+        );
+        std::fs::write(one.path().join("left"), "").unwrap();
+        let path = one.path().to_owned();
+        drop(one);
+        assert!(!path.exists());
     }
 
     #[test]

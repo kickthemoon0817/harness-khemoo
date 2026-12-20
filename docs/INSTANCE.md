@@ -641,7 +641,8 @@ under `<reading>.lock`, keeping why one failed in `<reading>.failed` and waiting
 `USAGE_REFRESH_AFTER` before trying again. A codex fetch's failure is the seat's reason only while the reading
 read is the app server's own: a rollout's keeps its one tick past `USAGE_MAX_AGE`. Each runs its agent's CLI (`AGENT_BIN_<agent>`) with only
 the variables a sign-in check passes on (**Sign-in**, below), so no credential variable of the
-caller's reaches it, in the reading's own folder, and stops it, with whatever it started, at the
+caller's reaches it, in a private empty folder of its own under the OS's temporary folder (one
+inside a repository is refused), so no project's `.codex/`, instructions or skills apply, and stops it, with whatever it started, at the
 fetch's deadline. The CLI reads its own sign-in: the harness never opens Codex's `auth.json` or asks
 the keyring for agy's. The reading keeps the windows' percentages, lengths and reset times alone,
 at `<state>/usage/<seat>.json`, the host's state under a projects folder (`codex.json`, else the
