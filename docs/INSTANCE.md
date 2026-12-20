@@ -1106,7 +1106,9 @@ the same: the Secret Service's `SearchItems` is then asked through `gdbus`, whic
 locked and unlocked without handing out a secret, and an item there is refused until the keyring
 is unlocked. `<root>/<agent>/.default` (mode 600, its newline optional) names the account the
 default store holds; its folder then holds no sign-in, and a marker naming a folder that holds one
-names none. The list shows it as `agent@name (default)`, and `--json` gives each account `default`.
+names none. That check reads the folder's file (`.credentials.json`, `auth.json` or
+`oauth-token`) alone: on macOS, a claude folder whose sign-in is in its Keychain item passes it,
+since asking `security` on every read of the marker would be too slow. The list shows it as `agent@name (default)`, and `--json` gives each account `default`.
 
 **The first time.** The default store holds a sign-in no account is named for, and `use` refuses
 rather than discard it: `khemoo accounts use --adopt <name> <agent>@<target>` first makes
@@ -1128,8 +1130,11 @@ read `harness accounts env` just before. From then on it catches SIGINT and SIGT
 a swap runs to its end. Then, under the CLIs' own locks:
 
 1. it reads the default store, the account's store and the store of the account the default
-   holds, which must hold no sign-in, and refuses a value the place it goes to cannot take, and
-   the outgoing default sign-in when the default store could not take it back later;
+   holds, which must hold no sign-in, and refuses a value the place it goes to cannot take, the
+   outgoing default sign-in when the default store could not take it back later, and a target
+   whose MCP and plugin sign-ins, which stay in its own place, could not be written back there
+   alone (Claude Code writes a Keychain item longer than `security`'s line through its command
+   line, so the MCP sign-ins of an account's ticks can be more than a line holds);
 2. it writes `<root>/<agent>/.use-journal` (mode 600): the accounts, the step, and a SHA-256 of
    the account's part of each value it moves, never a value;
 3. it writes the default store's sign-in into its account's store, then the account's sign-in into
@@ -1171,9 +1176,11 @@ global config apart from the sign-in, and sends its organization with each reque
 sign-ins have moved, `use` takes it from the target's folder config (`<folder>/.claude.json`, or
 `.config.json` where Claude Code reads that) into the owner's (`~/.claude.json`), and puts the one
 that was there into the folder of the account whose sign-in went back there, as claude-swap does.
-Only that key changes, each file replaced whole under Claude Code's own `<config>.lock`. A config
-that cannot be read, or a target whose config names no account, is left as it is with a note: the
-sign-ins have moved by then.
+Only that key changes, each file replaced whole under Claude Code's own `<config>.lock`, read up
+to 64 MiB, since it keeps every project's history, and written indented by two spaces as Claude
+Code writes it. Its keys come out sorted, which Claude Code puts back in its own order on its next
+write. A config that cannot be read, or a target whose config names no account, is left as it is
+with a note: the sign-ins have moved by then.
 
 **An interrupted `use`.** A `use` stopped mid-swap leaves the journal. Until it is gone,
 `harness accounts env` refuses the agent's accounts, the sign-in check and the fetch wait, and the
@@ -1185,7 +1192,10 @@ target's own copy is removed only while the default store holds the sign-in that
 sign-out there, it is the only one left. When a store changed since in a way the journal cannot
 account for (a session renewed the sign-in the interrupted swap was moving, or a `/login`), it
 moves nothing more and says so: each sign-in is then still in its account's store or the default
-store, and once they are as they should be, removing the journal by hand ends it. An `add agy`
+store, and once they are as they should be, removing the journal by hand ends it. Stopped after
+the default store took the sign-in, the target's own place still holds a copy beside its MCP
+sign-ins: removing its `claudeAiOauth` key there (for codex and agy, the whole value), keeping
+the rest, then removing the journal, repairs it. An `add agy`
 interrupted at any stage ends as one whose `agy` exited does (below), its new folder made again
 when agy's store holds a new sign-in, and removed while empty otherwise.
 
