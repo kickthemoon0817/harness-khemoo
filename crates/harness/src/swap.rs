@@ -1949,11 +1949,94 @@ fn forward(
                 agent.keep(journal)?;
             }
             Phase::Cleared => {
+                if agent.name == "claude" {
+                    switch_account_config(agent, journal);
+                }
                 agent.mark(Some(&journal.to))?;
                 return agent.forget();
             }
             Phase::Begun | Phase::Emptied => return Ok(()),
         }
+    }
+}
+
+/// The global config Claude Code reads with `home` as its config folder, as Claude Code 2.1.299
+/// picks it (claude-swap's `_pick_global_config`): `<home>/.config.json` while that is a regular
+/// file that holds something, else `.claude.json` in `base`.
+fn claude_config(home: &Path, base: &Path) -> PathBuf {
+    let legacy = home.join(".config.json");
+    if std::fs::symlink_metadata(&legacy).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        legacy
+    } else {
+        base.join(".claude.json")
+    }
+}
+
+/// A global config as a JSON object: none when there is no file.
+fn read_config(path: &Path) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    let Some(text) = read_file(path)? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<Value>(&text.0) {
+        Ok(Value::Object(object)) => Ok(Some(object)),
+        _ => Err(format!("{} is not a JSON object", path.display())),
+    }
+}
+
+/// Puts the account the default store now holds in the owner's own config: Claude Code sends
+/// `oauthAccount`'s organization with each request and names its email, apart from the sign-in.
+/// Only that key changes, under Claude Code's own lock of the file, the one it had going back to
+/// the folder of the account whose sign-in went back there, as claude-swap does. The sign-ins
+/// have moved by then: a config this cannot read or write is left as it is, and said so.
+fn switch_account_config(agent: &Agent, journal: &Journal) {
+    let done = (|| -> Result<Option<String>, String> {
+        let home = &agent.host.home;
+        let default = claude_config(&home.join(".claude"), home);
+        let folder = |name: &str| agent.folder(name).map(|dir| claude_config(&dir, &dir));
+        let target = folder(&journal.to)?;
+        let back = journal.from.as_deref().map(folder).transpose()?;
+        let lock = |path: &Path| {
+            let mut lock = path.as_os_str().to_owned();
+            lock.push(".lock");
+            LockSpec::Dir(PathBuf::from(lock))
+        };
+        let mut specs = vec![lock(&default)];
+        specs.extend(back.as_deref().map(lock));
+        let _held = take_locks(&specs)?;
+        let Some(account) =
+            read_config(&target)?.and_then(|config| config.get("oauthAccount").cloned())
+        else {
+            return Ok(Some(format!(
+                "{} names no account, so {} still names the one before",
+                target.display(),
+                default.display()
+            )));
+        };
+        let Some(mut config) = read_config(&default)? else {
+            return Ok(Some(format!(
+                "there is no {} to name the account in",
+                default.display()
+            )));
+        };
+        if config.get("oauthAccount") == Some(&account) {
+            return Ok(None);
+        }
+        if let (Some(back), Some(old)) = (&back, config.get("oauthAccount")) {
+            let mut kept = read_config(back)?.unwrap_or_default();
+            kept.insert("oauthAccount".to_owned(), old.clone());
+            write_file(back, &Value::Object(kept).to_string())?;
+        }
+        config.insert("oauthAccount".to_owned(), account);
+        write_file(&default, &Value::Object(config).to_string())?;
+        Ok(None)
+    })();
+    match done {
+        Ok(None) => {}
+        Ok(Some(note)) => println!("note: {note}"),
+        Err(why) => println!(
+            "note: the account Claude Code names was left as it was ({why}); a new claude session \
+names it from the sign-in"
+        ),
     }
 }
 

@@ -981,3 +981,35 @@ fn a_fifo_planted_at_the_swap_lock_hangs_no_one() {
     assert!(error.contains(".use.lock"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2), "nothing waited");
 }
+
+#[test]
+fn the_owners_config_names_the_account_whose_sign_in_it_now_holds() {
+    let scratch = Scratch::new("config");
+    let host = scratch.host(Os::Linux);
+    let home = scratch.root.join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".claude/.credentials.json"), claude("default")).unwrap();
+    let account = |email: &str| serde_json::json!({"emailAddress": email, "organizationUuid": "o"});
+    let config = serde_json::json!({"oauthAccount": account("me@x"), "numStartups": 7});
+    std::fs::write(home.join(".claude.json"), config.to_string()).unwrap();
+    let work = scratch.folder("claude", "work");
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    std::fs::write(
+        work.join(".claude.json"),
+        serde_json::json!({"oauthAccount": account("work@x")}).to_string(),
+    )
+    .unwrap();
+    let named = |path: &Path| -> Value {
+        serde_json::from_str::<Value>(&read(path).unwrap()).unwrap()["oauthAccount"].clone()
+    };
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("me")));
+    assert_eq!(named(&home.join(".claude.json")), account("work@x"));
+    let kept: Value = serde_json::from_str(&read(&home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(kept["numStartups"], 7, "every other key is kept");
+    let me = scratch.agents().join("claude/claude-me");
+    assert_eq!(named(&me.join(".claude.json")), account("me@x"));
+    assert!(!home.join(".claude.json.lock").exists());
+    assert_swapped(run(&scratch, &host, "claude", "me", None));
+    assert_eq!(named(&home.join(".claude.json")), account("me@x"));
+    assert_eq!(named(&work.join(".claude.json")), account("work@x"));
+}
