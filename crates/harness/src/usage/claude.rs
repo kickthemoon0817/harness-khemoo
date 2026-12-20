@@ -838,8 +838,8 @@ mod tests {
         Api { url, seen }
     }
 
-    const USAGE: &str = r#"{"five_hour": {"utilization": 41.5, "resets_at": "2026-12-20T09:00:00.576859+00:00"},
-        "seven_day": {"utilization": 12.0, "resets_at": "2026-12-24T00:00:00+00:00"}, "seven_day_opus": null}"#;
+    const USAGE: &str = r#"{"five_hour": {"utilization": 41.5, "resets_at": "2099-12-20T09:00:00.576859+00:00"},
+        "seven_day": {"utilization": 12.0, "resets_at": "2099-12-24T00:00:00+00:00"}, "seven_day_opus": null}"#;
 
     struct Scratch {
         dir: PathBuf,
@@ -959,9 +959,9 @@ mod tests {
             cache["windows"],
             json!([
                 {"name": "five_hour", "used_pct": 41.5, "window_minutes": 300,
-                    "resets_at": "2026-12-20T09:00:00Z"},
+                    "resets_at": "2099-12-20T09:00:00Z"},
                 {"name": "weekly", "used_pct": 12.0, "window_minutes": 10_080,
-                    "resets_at": "2026-12-24T00:00:00Z"},
+                    "resets_at": "2099-12-24T00:00:00Z"},
             ])
         );
         assert!(cache["timestamp"].as_u64().unwrap() > 1_700_000_000_000);
@@ -1753,7 +1753,7 @@ mod tests {
     fn weekly_plan(limits: &Value) -> Value {
         json!({
             "five_hour": null,
-            "seven_day": {"utilization": 10.0, "resets_at": "2026-12-24T00:00:00.5+00:00"},
+            "seven_day": {"utilization": 10.0, "resets_at": "2099-12-24T00:00:00.5+00:00"},
             "limits": limits,
         })
     }
@@ -1762,7 +1762,7 @@ mod tests {
     fn a_plan_without_a_five_hour_limit_reads_its_weekly_window_alone() {
         let answer = weekly_plan(&json!([
             {"kind": "weekly_all", "group": "weekly", "percent": 10,
-                "resets_at": "2026-12-24T00:00:00+00:00", "is_active": true},
+                "resets_at": "2099-12-24T00:00:00+00:00", "is_active": true},
             {"kind": "weekly_scoped", "group": "weekly", "percent": 0,
                 "scope": {"model": {"display_name": "Fable"}}, "is_active": false},
         ]));
@@ -1771,7 +1771,7 @@ mod tests {
             doc,
             json!({"timestamp": 5, "windows": [
                 {"name": "weekly", "used_pct": 10.0, "window_minutes": 10_080,
-                    "resets_at": "2026-12-24T00:00:00Z"},
+                    "resets_at": "2099-12-24T00:00:00Z"},
             ]})
         );
         let reading = crate::usage::sources::parse_normalized(doc.to_string().as_bytes()).unwrap();

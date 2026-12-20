@@ -275,7 +275,7 @@ mod tests {
     use crate::usage::sources::LIMIT_WINDOW;
 
     /// The owner's real answer, trimmed of its account id and banner.
-    const ANSWER: &str = r#"{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1797760395},"secondary":{"usedPercent":40.5,"windowDurationMins":10080,"resetsAt":1798347195},"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"spendControlReached":false,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":{},"accountId":"acct-SECRET"}"#;
+    const ANSWER: &str = r#"{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":4101443595},"secondary":{"usedPercent":40.5,"windowDurationMins":10080,"resetsAt":4102030395},"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"spendControlReached":false,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":{},"accountId":"acct-SECRET"}"#;
 
     fn answer(edit: impl FnOnce(&mut Value)) -> Value {
         let mut value: Value = serde_json::from_str(ANSWER).unwrap();
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(names(&windows), ["five_hour", "weekly"]);
         assert!((windows[0].used_pct - 12.0).abs() < f64::EPSILON);
         assert_eq!(windows[0].window_minutes, 300);
-        assert_eq!(windows[0].resets_at_s(), Some(1_797_760_395));
+        assert_eq!(windows[0].resets_at_s(), Some(4_101_443_595));
         assert!((windows[1].used_pct - 40.5).abs() < f64::EPSILON);
         assert_eq!(windows[1].window_minutes, 10_080);
     }
@@ -342,7 +342,7 @@ mod tests {
             assert!((windows[2].used_pct - 100.0).abs() < f64::EPSILON);
             assert_eq!(windows[2].window_minutes, 300);
             // No window is at its limit, so it lifts when the last of them resets.
-            assert_eq!(windows[2].resets_at_s(), Some(1_798_347_195));
+            assert_eq!(windows[2].resets_at_s(), Some(4_102_030_395));
         }
         // A rate limit reached lifts when the window at its limit resets.
         let five_full = windows_of(&answer(|value| {
@@ -350,7 +350,7 @@ mod tests {
             value["rateLimits"]["primary"]["usedPercent"] = 100.into();
         }))
         .unwrap();
-        assert_eq!(five_full[2].resets_at_s(), Some(1_797_760_395));
+        assert_eq!(five_full[2].resets_at_s(), Some(4_101_443_595));
         // With no window left to read, the flag alone is one.
         let only = windows_of(&answer(|value| {
             value["ordinaryUsageAllowed"] = false.into();
@@ -496,7 +496,7 @@ case "$init$initialized$request" in
 esac
 printf '%s\n' 'not json' '{"method":"remoteControl/status/changed","params":{"status":"disabled"}}'
 printf '%s\n' '{"id":2,"method":"account/chatgptAuthTokens/refresh","params":{}}'
-printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":300,"resetsAt":1797760395},"secondary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":1798347195},"planType":"plus","spendControlReached":false,"rateLimitReachedType":null},"accountId":"acct-SECRET"}}'
+printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":300,"resetsAt":4101443595},"secondary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":4102030395},"planType":"plus","spendControlReached":false,"rateLimitReachedType":null},"accountId":"acct-SECRET"}}'
 "#;
 
     fn later() -> Instant {
