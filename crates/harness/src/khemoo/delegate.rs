@@ -1062,9 +1062,22 @@ mod tests {
         assert_eq!(command.get_program(), "/opt/claude");
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["--resume"]);
         let set: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        // Compared as the file system resolves them: Windows may name a folder by its short
+        // name, and joins with \ where a test's literal path holds /.
+        let folder = set
+            .get(OsStr::new("CLAUDE_CONFIG_DIR"))
+            .copied()
+            .flatten()
+            .map(|dir| Path::new(dir).canonicalize().unwrap());
         assert_eq!(
-            set.get(OsStr::new("CLAUDE_CONFIG_DIR")).copied().flatten(),
-            Some(agents.join("claude/claude-work").as_os_str())
+            folder,
+            Some(
+                agents
+                    .join("claude")
+                    .join("claude-work")
+                    .canonicalize()
+                    .unwrap()
+            )
         );
         for name in accounts::credentials() {
             assert!(
