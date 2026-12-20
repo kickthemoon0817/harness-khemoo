@@ -128,6 +128,9 @@ mod tests {
     /// placeholder that could build such a thing.
     #[test]
     fn the_skill_built_in_has_only_a_name_a_description_and_no_command() {
+        // Checked out with CRLF, the skill would be written so on Windows alone: .gitattributes
+        // keeps it LF.
+        assert!(!SKILL_MD.contains('\r'), "a CR in the skill");
         let rest = SKILL_MD.strip_prefix("---\n").expect("frontmatter first");
         let (front, body) = rest.split_once("\n---\n").expect("frontmatter closed");
         let keys: Vec<&str> = front
