@@ -9,6 +9,7 @@
 //! or text a process planted in a state file to instruct the session that reads this cannot reach
 //! it.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -22,9 +23,15 @@ use crate::supervisor::{epoch_of, iso_of};
 use crate::ticks::Tick;
 use crate::usage::{self, AgentUsage, Freshness, Lookup};
 
-/// The most claim files of a state folder looked at, and the most read of each.
+/// The most entries of a state folder's locks looked at, the most claim files of them read, and the
+/// most read of each.
+const LOCKS_ENTRIES: usize = 16_384;
 const CLAIMS_LIMIT: usize = 4096;
 const CLAIM_FILE: u64 = 4096;
+/// The most runs shown of one state folder and of all: a host runs a handful, and a slot file is
+/// any same-user process's to write.
+const RUNS_PER_STATE: usize = 64;
+const RUNS: usize = 256;
 /// How much of allocator.log's end is read for the launcher's last count.
 const ALLOCATOR_TAIL: u64 = 64 * 1024;
 /// How long before its tick's start a claim may be dated: the two clocks are read apart.
@@ -155,9 +162,11 @@ pub fn read(env: Lookup, accounts_on: bool, now: u64) -> (Status, Vec<String>) {
         Ok((states, folder)) => {
             let host_paused = folder.as_deref().is_some_and(crate::host::paused);
             status.projects = states.iter().filter(|(name, _)| name.is_some()).count();
+            let mut seen = HashSet::new();
             for (project, state) in states {
                 match crate::ticks::scan(&state.to_string_lossy()) {
                     Ok(ticks) => {
+                        let ticks = admitted(ticks, &mut seen, status.running.len());
                         let claims = claims(state);
                         let models = match project.as_deref() {
                             Some(name) => project_models(env, name),
@@ -226,6 +235,17 @@ HARNESS_PROJECTS_DIR on a projects host",
     Ok((crate::host::named_states(env, &own)?, folder))
 }
 
+/// The ticks of one state folder to show: each pid once across the host, so two slot files naming
+/// one process show one run, and at most [`RUNS_PER_STATE`] of the folder and [`RUNS`] in all,
+/// `shown` being shown already.
+fn admitted(ticks: Vec<Tick>, seen: &mut HashSet<u32>, shown: usize) -> Vec<Tick> {
+    ticks
+        .into_iter()
+        .filter(|tick| seen.insert(tick.pid))
+        .take(RUNS_PER_STATE.min(RUNS.saturating_sub(shown)))
+        .collect()
+}
+
 /// The models a project's lists name, `TICK_MODELS`, `LANE_MODEL` and `SUPERVISOR_MODEL`, as its
 /// launcher reads them. `state/tick-model` counts only where `TICK_MODELS` names the model too, so
 /// it adds none.
@@ -278,6 +298,7 @@ fn claims(state: &Path) -> Vec<Claim> {
         return Vec::new();
     };
     entries
+        .take(LOCKS_ENTRIES)
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
@@ -909,6 +930,31 @@ mod tests {
         assert_eq!(supervisor.agent.as_deref(), Some("claude"));
         assert_eq!(supervisor.model, None);
         assert_eq!(supervisor.issue, None);
+    }
+
+    #[test]
+    fn each_pid_shows_once_and_the_runs_are_bounded() {
+        let mut seen = HashSet::new();
+        let first = admitted(
+            vec![
+                tick(7, 1, "claude", None, "m"),
+                tick(7, 2, "claude", None, "m"),
+                tick(8, 3, "claude", None, "m"),
+            ],
+            &mut seen,
+            0,
+        );
+        let slots: Vec<u32> = first.iter().map(|tick| tick.slot).collect();
+        assert_eq!(slots, [1, 3], "a pid two slot files name shows once");
+        assert!(admitted(vec![tick(8, 1, "claude", None, "m")], &mut seen, 2).is_empty());
+        let many = |from: u32| -> Vec<Tick> {
+            (from..from + 100)
+                .map(|pid| tick(pid, 1, "claude", None, "m"))
+                .collect()
+        };
+        assert_eq!(admitted(many(100), &mut seen, 2).len(), RUNS_PER_STATE);
+        assert_eq!(admitted(many(1_000), &mut seen, RUNS - 10).len(), 10);
+        assert!(admitted(many(2_000), &mut seen, RUNS).is_empty());
     }
 
     #[test]
