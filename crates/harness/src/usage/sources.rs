@@ -207,11 +207,13 @@ fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
         }
         Ok(reading)
     });
-    let app = if reading.exists() {
-        Some(parse_normalized(&read_file(reading)?))
-    } else {
-        None
-    };
+    // Anything at the path is a reading to weigh, a planted link or folder included: one that does
+    // not read loses to the rollouts, and says so without its path.
+    let app = std::fs::symlink_metadata(reading).is_ok().then(|| {
+        read_file(reading)
+            .map_err(|_| "the app server's kept reading cannot be read".to_owned())
+            .and_then(|bytes| parse_normalized(&bytes))
+    });
     let mut newest = match (sessions, app) {
         (Ok(sessions), Some(Ok(app))) if app.taken_ms > sessions.taken_ms => app,
         (Ok(sessions), _) => sessions,
@@ -1049,6 +1051,30 @@ mod tests {
         ] {
             assert_eq!(window_label(name, minutes), label, "{name}");
         }
+    }
+
+    #[test]
+    fn something_planted_at_the_app_reading_loses_to_the_rollouts() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let kept = dir.join("codex.json");
+        let app = Source::CodexApp {
+            home: home.clone(),
+            reading: kept.clone(),
+        };
+        std::fs::create_dir_all(&kept).unwrap();
+        let why = read(&app).unwrap_err();
+        assert_eq!(why, "the app server's kept reading cannot be read");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-12-20T10-00-00-a.jsonl"),
+            CODEX_LINE.to_owned() + "\n",
+        )
+        .unwrap();
+        assert_eq!(used(&read(&app).unwrap()), [("weekly", 48.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
