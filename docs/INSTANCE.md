@@ -746,7 +746,7 @@ one task to another account or agent and get its answer back:
 | Agent | Command line | The task |
 |---|---|---|
 | `claude` | `$AGENT_BIN_claude -p --output-format text --setting-sources user --strict-mcp-config --disable-slash-commands [--model <id>]` | on stdin |
-| `codex` | `$AGENT_BIN_codex exec [--model <id>] -` | on stdin |
+| `codex` | `$AGENT_BIN_codex exec [--model <id>] -` | on stdin; codex exits with an error outside a git repository, and `run` does not pass `--skip-git-repo-check`, which would let it work on a folder no version control can undo |
 | `agy` | `$AGENT_BIN_agy --input-format stream-json --output-format stream-json [--model <id>]` | on stdin as one stream-json user line, as a tick sends it, since `-p` would take it in argv; the answer is the last `result` event's `response`, and an `ERROR` result exits 1 or more |
 
 The task is the words after `--`, or with `-` alone stdin (at most 1 MiB). It runs in `--cwd`

@@ -47,6 +47,8 @@ khemoo accounts run <agent>@<name> --timeout 9m -- "<task>"
 - Nothing is bypassed: a tool the agent's permissions do not allow is refused, not asked for.
   Tell it so in the task when the task needs edits it may not make. claude runs on the account's
   own settings only, never the project folder's.
+- codex refuses to run outside a git repository: run it from inside one; khemoo never passes it
+  `--skip-git-repo-check`.
 - A refusal (no trailer line) says why on stderr: limited, no fresh usage reading, cooling,
   signed out, a `--cwd` outside the project, or inside a tick. Report it; do not retry on another
   account unless the owner says so.
