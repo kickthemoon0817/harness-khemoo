@@ -66,7 +66,7 @@ keys="keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATIO
 # where the suite put it.
 if [ "$*" = "usage --json" ]; then
     echo "$keys" >> "@SEEN@/agy-usage"
-    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}'
+    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},{"id":"gemini-5h","window":"5h","remaining_fraction":1}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}'
     exit
 fi
 echo "args=$# $keys" >> "$FAKE_SEEN/agy"
@@ -105,7 +105,7 @@ k --
 check "a list with no folder exits 0" '[ "$rc" -eq 0 ]'
 check "it names the default root" 'grep -qF "no claude or codex account under $A" <<<"$out"'
 check "it lists agy@default, unknown" 'grep -q "^agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap " <<<"$out"'
-check "it shows agy's quota from agy usage" 'grep -q "^agy@default: .*; cap [0-9]* gemini_weekly=25% gemini_five_hour=0%$" <<<"$out"'
+check "it shows agy's quota from agy usage" 'grep -q "^agy@default: .*; cap [0-9]* gemini_weekly=25% gemini_five_hour=0% other_weekly=0% other_five_hour=0%$" <<<"$out"'
 check "agy usage ran with every credential unset" '[ "$(sort -u "$S/agy-usage")" = "keys=$(unset_keys 1 2 3 4)" ]'
 check "a list makes no folder" '[ ! -e "$H/.khemoo" ]'
 check "it names what settings it read" 'grep -qxF "khemoo: no harness.env read" <<<"$out"'

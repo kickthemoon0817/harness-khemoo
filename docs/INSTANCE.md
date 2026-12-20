@@ -659,8 +659,9 @@ instance's own when `CODEX_HOME` is set; `codex@<name>.json`; `agy.json`).
 - agy: `agy usage --json`, at most 30 s. It reads `command.data.groups[].buckets[]`, never the
   text table: a bucket's group is its `id` before the last `-` (`gemini`, and `3p` as `other`), its
   length its `window` (`weekly` or `5h`), its use 100 less `remaining_fraction` in percent and its
-  reset `reset_time`, as Unix seconds. A status other than `SUCCESS`, no group, or an id, length or
-  fraction it does not know is no reading. No entry's model names the group it spends, so agy's cap
+  reset `reset_time`, as Unix seconds. A missing status or one other than `SUCCESS`, no group, an id, length or fraction it
+  does not know, or an answer missing any of the four windows (a group left out would read as
+  unused) is no reading, and its reason quotes none of agy's text. No entry's model names the group it spends, so agy's cap
   is its fullest window's, whichever group that is.
 
 `USAGE_FETCH_<agent>` is an executable that `harness usage refresh` runs when the reading is missing

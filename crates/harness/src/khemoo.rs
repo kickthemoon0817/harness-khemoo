@@ -1610,7 +1610,7 @@ esac
             &agy_bin,
             &format!(
                 "#!/bin/sh\necho '{}'\n",
-                r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}"#
+                r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},{"id":"gemini-5h","window":"5h","remaining_fraction":1}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#
             ),
         );
         let env = env_of(&[
@@ -1636,7 +1636,9 @@ esac
         let (agy, status) = &agy_rated[0];
         let text = line(agy, status, 1_000);
         assert!(
-            text.ends_with("gemini_weekly=25% gemini_five_hour=0%"),
+            text.ends_with(
+                "gemini_weekly=25% gemini_five_hour=0% other_weekly=0% other_five_hour=0%"
+            ),
             "{text}"
         );
         std::fs::remove_dir_all(&root).unwrap();

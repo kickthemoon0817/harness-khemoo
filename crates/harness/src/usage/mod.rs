@@ -2336,7 +2336,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let agy = dir.join("agy");
         let log = dir.join("ran");
-        let answer = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.4}]},{"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.25}]}]}}}"#;
+        let answer = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.4},{"id":"gemini-weekly","window":"weekly","remaining_fraction":1}]},{"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.25},{"id":"3p-weekly","window":"weekly","remaining_fraction":1}]}]}}}"#;
         crate::accounts::tests::write_executable(
             &agy,
             &format!(
@@ -2366,7 +2366,15 @@ mod tests {
         let usage = agent_usage(&env, &s, "agy", None, false).unwrap();
         assert_eq!(usage.reading, Freshness::Fresh);
         let names: Vec<_> = usage.windows.iter().map(|w| w.name.as_str()).collect();
-        assert_eq!(names, ["gemini_five_hour", "other_five_hour"]);
+        assert_eq!(
+            names,
+            [
+                "gemini_five_hour",
+                "gemini_weekly",
+                "other_five_hour",
+                "other_weekly"
+            ]
+        );
         // 60 % and 75 % used: no group tells which an entry's model spends, so the fuller one caps it.
         assert_eq!(usage.cap, 1);
 

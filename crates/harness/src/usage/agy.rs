@@ -20,6 +20,13 @@ use crate::supervisor::epoch_of;
 use crate::usage::Lookup;
 
 const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The windows every answer gives: each group's weekly and five-hour limits.
+const EXPECTED: [&str; 4] = [
+    "gemini_weekly",
+    "gemini_five_hour",
+    "other_weekly",
+    "other_five_hour",
+];
 /// More groups or buckets than this is not the answer this reads.
 const MAX_BUCKETS: usize = 32;
 
@@ -84,10 +91,8 @@ impl Fetcher {
 /// is no reading, and its reason names only a group and length it has checked: agy's text is no
 /// part of it.
 pub fn windows_of(answer: &Value) -> Result<Vec<Window>, String> {
-    if let Some(status) = answer.get("status")
-        && status != "SUCCESS"
-    {
-        return Err("agy usage did not succeed".to_owned());
+    if answer.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        return Err("agy usage did not say it succeeded".to_owned());
     }
     let groups = answer
         .get("command")
@@ -155,6 +160,13 @@ pub fn windows_of(answer: &Value) -> Result<Vec<Window>, String> {
             )?);
         }
     }
+    // A group agy left out would read as unused, so the answer is refused whole.
+    if let Some(missing) = EXPECTED
+        .iter()
+        .find(|name| !windows.iter().any(|window| window.name == **name))
+    {
+        return Err(format!("agy usage gave no {missing}"));
+    }
     Ok(windows)
 }
 
@@ -220,9 +232,25 @@ mod tests {
             });
             assert!(windows_of(&edited).is_err(), "{field} {to}");
         }
-        let edits: [fn(&mut Value); 5] = [
+        let edits: [fn(&mut Value); 8] = [
             |value| {
                 value["status"] = "ERROR".into();
+            },
+            |value| {
+                value.as_object_mut().unwrap().remove("status");
+            },
+            // The Claude and GPT group left out: its limits would read as unused.
+            |value| {
+                value["command"]["data"]["groups"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            },
+            |value| {
+                value["command"]["data"]["groups"][1]["buckets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
             },
             |value| {
                 value["command"]["data"]["groups"] = serde_json::json!([]);
@@ -265,10 +293,15 @@ mod tests {
     #[test]
     fn a_new_group_keeps_its_own_name() {
         let windows = windows_of(&answer(|value| {
-            value["command"]["data"]["groups"][0]["buckets"][0]["id"] = "flash2-weekly".into();
+            value["command"]["data"]["groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"buckets": [
+                    {"id": "flash2-weekly", "window": "weekly", "remaining_fraction": 0.5}
+                ]}));
         }))
         .unwrap();
-        assert_eq!(windows[0].name, "flash2_weekly");
+        assert_eq!(windows[4].name, "flash2_weekly");
     }
 }
 
