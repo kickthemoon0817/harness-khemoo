@@ -196,10 +196,8 @@ code in it"
         .filter(|(name, _)| Some(name.as_str()) != folder)
         .collect();
     if let Some(account) = &seat.account {
-        kept.push((
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        ));
+        // The default store's account runs on the default store (`khemoo accounts use`).
+        kept.extend(account.sign_in_env());
     }
     Ok(kept)
 }
@@ -1208,6 +1206,32 @@ mod tests {
                 "{agent} {args}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_run_on_the_default_stores_account_pins_the_default_store() {
+        let root = scratch("run-default");
+        let dir = root.join("claude/claude-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("claude/.default"), "work\n").unwrap();
+        let seat = Seat {
+            key: "claude@work".to_owned(),
+            agent: "claude".to_owned(),
+            account: Some(Account {
+                agent: "claude".to_owned(),
+                name: "work".to_owned(),
+                dir: dir.clone(),
+            }),
+        };
+        let passed = run_env(std::iter::empty(), &seat, &[]).unwrap();
+        assert_eq!(
+            passed,
+            [
+                ("CLAUDE_CONFIG_DIR".to_owned(), dir.display().to_string()),
+                ("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), String::new()),
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
