@@ -2263,11 +2263,13 @@ mod tests {
             ("USAGE_SOURCE_codex", "codex-app"),
             ("USAGE_FETCH_codex", "/c.sh"),
         ]);
-        assert!(
-            AgentSource::from_env(&both, "codex")
-                .unwrap_err()
-                .starts_with("USAGE_FETCH_codex: codex-app:/home/dev-a/.codex is refreshed by the built-in fetch")
+        // The home as the source names it, in this OS's separators.
+        let named = format!(
+            "USAGE_FETCH_codex: codex-app:{} is refreshed by the built-in fetch",
+            Path::new("/home/dev-a").join(".codex").display()
         );
+        let refused = AgentSource::from_env(&both, "codex").unwrap_err();
+        assert!(refused.starts_with(&named), "{refused}");
     }
 
     // A fetch command is a stand-in script.
