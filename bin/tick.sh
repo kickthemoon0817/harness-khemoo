@@ -1544,7 +1544,8 @@ if [ "${1:-}" = supervisor ]; then
         [ -n "$sup_account" ] && grep -qxE -- "(--unset=)?$k(=.*)?" <<<"$sup_account" && continue
         [ -n "${!k:-}" ] && sup_env+=("$k=${!k}")
     done
-    [ -n "$sup_account" ] && sup_env+=("$(grep -v '^--unset=' <<<"$sup_account")")
+    # One word each: an account the default store holds sets a second variable.
+    [ -n "$sup_account" ] && mapfile -t -O "${#sup_env[@]}" sup_env < <(grep -v '^--unset=' <<<"$sup_account")
     # In a session and process group of its own, as a tick runs; the lock stays this shell's alone.
     budget=("$HARNESS_TIMEOUT"); [ -n "$HARNESS_TIMEOUT" ] || budget=("$HARNESS_BIN" timeout)
     ( exec {sfd}>&-; cd "$work" && exec "$HARNESS_BIN" session --default-signals env -i "${sup_env[@]}" \
