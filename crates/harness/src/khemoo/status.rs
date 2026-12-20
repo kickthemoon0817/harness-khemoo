@@ -167,7 +167,7 @@ pub fn read(env: Lookup, accounts_on: bool, now: u64) -> (Status, Vec<String>) {
                 match crate::ticks::scan(&state.to_string_lossy()) {
                     Ok(ticks) => {
                         let ticks = admitted(ticks, &mut seen, status.running.len());
-                        let claims = claims(state);
+                        let claims = claims(state, &ticks);
                         let models = match project.as_deref() {
                             Some(name) => project_models(env, name),
                             None => listed_models(env),
@@ -293,7 +293,12 @@ struct Claim {
     since: u64,
 }
 
-fn claims(state: &Path) -> Vec<Claim> {
+/// The claims of `state` that a live tick of `ticks` holds. With none live, no claim is read: a
+/// state folder where nothing runs may hold any number of old claims.
+fn claims(state: &Path, ticks: &[Tick]) -> Vec<Claim> {
+    if ticks.is_empty() {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(state.join("locks")) else {
         return Vec::new();
     };
@@ -311,9 +316,11 @@ fn claims(state: &Path) -> Vec<Claim> {
             let text = files::read_text_limited(&path, CLAIM_FILE).ok()?;
             let mut fields = text.split_whitespace();
             (digits(fields.next()?)? == issue).then_some(())?;
+            let pid = fields.next()?.parse().ok()?;
+            ticks.iter().any(|tick| tick.pid == pid).then_some(())?;
             Some(Claim {
                 issue,
-                pid: fields.next()?.parse().ok()?,
+                pid,
                 since: epoch_of(fields.next()?)?,
             })
         })
@@ -890,7 +897,15 @@ mod tests {
         ] {
             std::fs::write(state.join("locks").join(name), text).unwrap();
         }
-        let claims = claims(&state);
+        let live = [
+            tick(4242, 1, "claude", None, "m"),
+            tick(5555, 2, "claude", None, "m"),
+        ];
+        assert!(claims(&state, &[]).is_empty(), "no tick, no claim read");
+        let claims = claims(&state, &live);
+        let mut held: Vec<u64> = claims.iter().map(|claim| claim.issue).collect();
+        held.sort_unstable();
+        assert_eq!(held, [7, 8, 42], "only the live ticks' claims");
         let models = ["claude-opus-5-5".to_owned()];
         let work = run(
             Some("api"),
