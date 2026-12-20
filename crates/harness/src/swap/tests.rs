@@ -1123,3 +1123,63 @@ fn no_sign_in_check_or_usage_fetch_reads_a_store_while_a_swap_waits() {
     assert!(seen.exists());
     let _ = work;
 }
+
+#[test]
+fn a_default_codex_accounts_usage_is_its_own_rollouts_only() {
+    use crate::usage::sources::{Source, read as read_source};
+    let scratch = Scratch::new("rollouts");
+    let rollout = |sessions: &Path, used: u32, at: std::time::SystemTime| {
+        let day = sessions.join("2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        // Codex names a rollout for when it began, so the newest sorts last.
+        let stamp = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let path = day.join(format!("rollout-{stamp}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"timestamp":"2026-12-20T00:00:00Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":{used},"window_minutes":10080,"resets_at":4102444800}},"secondary":null}}}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let used = |source: &Source| read_source(source).unwrap().windows[0].used_pct;
+    let now = std::time::SystemTime::now();
+    let hour = Duration::from_secs(3600);
+    let default = scratch.root.join("home/.codex/sessions");
+    let own = scratch.folder("codex", "work").join("sessions");
+    rollout(&default, 70, now - 2 * hour);
+    rollout(&own, 20, now - 3 * hour);
+    let since_ms = u64::try_from(
+        (now - hour)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let source = Source::CodexSince {
+        dir: default.clone(),
+        since_ms,
+        own,
+    };
+    assert!(
+        (used(&source) - 20.0).abs() < f64::EPSILON,
+        "the default folder's older rollout is the previous account's"
+    );
+    rollout(&default, 40, now);
+    assert!((used(&source) - 40.0).abs() < f64::EPSILON);
+    let env = scratch.env();
+    let account = accounts::Account::resolve(&env, "codex", "work").unwrap();
+    std::fs::write(scratch.agents().join("codex/.default"), "work\n").unwrap();
+    let picked = crate::usage::AgentSource::for_account(&env, account).unwrap();
+    assert!(
+        matches!(picked.source, Source::CodexSince { .. }),
+        "{:?}",
+        picked.source
+    );
+}

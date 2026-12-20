@@ -486,7 +486,15 @@ impl AgentSource {
                     }
                 }
             }
-            None => Source::CodexSessions(sessions.clone()),
+            None => match account.default_since_ms() {
+                // The default folder's older rollouts are another account's.
+                Some(since_ms) => Source::CodexSince {
+                    dir: sessions.clone(),
+                    since_ms,
+                    own: account.dir.join("sessions"),
+                },
+                None => Source::CodexSessions(sessions.clone()),
+            },
         };
         if matches!(
             source,
@@ -1208,7 +1216,8 @@ fn shared_sources<'a>(
         let (Source::Json(path)
         | Source::ClaudeCache(path)
         | Source::ClaudeCacheWeekly(path)
-        | Source::CodexSessions(path)) = &source.source
+        | Source::CodexSessions(path)
+        | Source::CodexSince { dir: path, .. }) = &source.source
         else {
             continue;
         };

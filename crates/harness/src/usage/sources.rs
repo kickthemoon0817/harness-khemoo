@@ -34,6 +34,14 @@ pub enum Source {
     ClaudeCacheWeekly(PathBuf),
     /// Codex's session rollouts, which record the account's limits as codex last saw them.
     CodexSessions(PathBuf),
+    /// The default folder's rollouts of a codex account whose sign-in the default store has held
+    /// since `since_ms` (`khemoo accounts use`): only those written since are its own, and until
+    /// there is one, its own folder's last are read.
+    CodexSince {
+        dir: PathBuf,
+        since_ms: u64,
+        own: PathBuf,
+    },
     /// No window: only the usage-limit cooldown gates the agent.
     None,
     /// No source named, for an agent that has no default one.
@@ -74,7 +82,9 @@ impl Source {
             Self::Json(path) => format!("json:{}", path.display()),
             Self::ClaudeCache(path) => format!("claude-cache:{}", path.display()),
             Self::ClaudeCacheWeekly(path) => format!("claude-cache-weekly:{}", path.display()),
-            Self::CodexSessions(dir) => format!("codex-sessions:{}", dir.display()),
+            Self::CodexSessions(dir) | Self::CodexSince { dir, .. } => {
+                format!("codex-sessions:{}", dir.display())
+            }
             Self::None => "none".to_owned(),
             Self::Unset => "unset".to_owned(),
         }
@@ -114,7 +124,10 @@ pub fn read(source: &Source) -> Result<Reading, String> {
         Source::Json(path) => parse_normalized(&read_file(path)?),
         Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?, true),
         Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
-        Source::CodexSessions(dir) => read_codex_sessions(dir),
+        Source::CodexSessions(dir) => read_codex_sessions(dir, 0),
+        Source::CodexSince { dir, since_ms, own } => {
+            read_codex_sessions(dir, *since_ms).or_else(|_| read_codex_sessions(own, 0))
+        }
         Source::None | Source::Unset => Err("no source".to_owned()),
     }
 }
@@ -266,7 +279,8 @@ fn window(
 /// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when that
 /// file was last written. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
 /// goes newest first by name and stops at the first that reads, after [`ROLLOUTS_TRIED`] at most.
-fn read_codex_sessions(dir: &Path) -> Result<Reading, String> {
+/// The newest readable rollout of `dir` modified at `since_ms` or later.
+fn read_codex_sessions(dir: &Path, since_ms: u64) -> Result<Reading, String> {
     let mut tried = 0;
     let mut last_error = format!("{}: no rollout-*.jsonl", dir.display());
     for year in newest_first(dir, is_number)? {
@@ -284,6 +298,12 @@ fn read_codex_sessions(dir: &Path) -> Result<Reading, String> {
                             let taken_ms = modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
                                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
                             });
+                            if taken_ms < since_ms {
+                                return Err(format!(
+                                    "{}: no rollout since its account's sign-in moved there",
+                                    dir.display()
+                                ));
+                            }
                             return Ok(Reading {
                                 taken_ms,
                                 windows,

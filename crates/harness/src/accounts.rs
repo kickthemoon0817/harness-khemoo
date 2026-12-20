@@ -320,6 +320,16 @@ changes",
         }
     }
 
+    /// When the default store took the account's sign-in: the marker's time, while it names it.
+    pub fn default_since_ms(&self) -> Option<u64> {
+        self.is_default().then_some(())?;
+        let at = std::fs::symlink_metadata(self.dir.parent()?.join(DEFAULT_MARKER))
+            .ok()?
+            .modified()
+            .ok()?;
+        u64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
+    }
+
     /// The folder the account's CLI keeps its sign-in under, and Codex its sessions: the default
     /// one while it holds the account's sign-in, else the account's own.
     pub fn store_dir(&self) -> Option<PathBuf> {
