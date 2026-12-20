@@ -113,6 +113,24 @@ enum AccountsCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Hand one task to an agent on an account and print its answer, once the usage gate the ticks
+    /// use lets the account start work. No flag that skips the agent's permission checks is passed.
+    Run {
+        /// agent@name, such as codex@work, or agy's one account.
+        account: String,
+        /// How long the agent may run, stopped with all it started at the end: 90s, 30m or 2h.
+        #[arg(long, default_value = "30m", value_parser = delegate::duration)]
+        timeout: std::time::Duration,
+        /// The folder the agent runs in; the current one unless given.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// The model, as the agent names it: claude-opus-5-5 or opus, gpt-5.5, gemini-3-pro.
+        #[arg(long)]
+        model: Option<String>,
+        /// The task, after --; - alone reads it from stdin.
+        #[arg(last = true, required = true)]
+        task: Vec<String>,
+    },
     /// Sign an account out and move its folder to the Trash, never deleting it.
     Remove {
         /// agent@name, such as claude@work.
@@ -151,6 +169,24 @@ pub fn run() -> ExitCode {
         Some(AccountsCommand::Login { account }) => login(&env, account),
         Some(AccountsCommand::Open { account, args }) => {
             return delegate::open(&env, account, args);
+        }
+        Some(AccountsCommand::Run {
+            account,
+            timeout,
+            cwd,
+            model,
+            task,
+        }) => {
+            return delegate::run(
+                &env,
+                &delegate::Task {
+                    account,
+                    timeout: *timeout,
+                    cwd: cwd.as_deref(),
+                    model: model.as_deref(),
+                    words: task,
+                },
+            );
         }
         Some(AccountsCommand::Remove {
             account,
@@ -1270,8 +1306,53 @@ mod tests {
                 })
             )
         );
+        assert_eq!(
+            args(&[
+                "khemoo",
+                "accounts",
+                "run",
+                "codex@work",
+                "--model",
+                "gpt-5.5",
+                "--",
+                "fix",
+                "-it"
+            ])
+            .unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Run {
+                    account: "codex@work".to_owned(),
+                    timeout: std::time::Duration::from_secs(1800),
+                    cwd: None,
+                    model: Some("gpt-5.5".to_owned()),
+                    task: vec!["fix".to_owned(), "-it".to_owned()],
+                })
+            )
+        );
         for bad in [
             &["khemoo"][..],
+            &["khemoo", "accounts", "run", "claude@work"],
+            &["khemoo", "accounts", "run", "claude@work", "do", "it"],
+            &[
+                "khemoo",
+                "accounts",
+                "run",
+                "claude@work",
+                "--yolo",
+                "--",
+                "x",
+            ],
+            &[
+                "khemoo",
+                "accounts",
+                "run",
+                "claude@work",
+                "--timeout",
+                "0",
+                "--",
+                "x",
+            ],
             &["khemoo", "accounts", "open", "claude@work", "--resume"],
             &["khemoo", "accounts", "remove"],
             &["khemoo", "accounts", "remove", "claude@work", "--force"],

@@ -39,6 +39,11 @@ case "$*" in
         log "$@"
         [ -e "$FAKE_REFUSE_LOGOUT" ] && exit 1
         rm -f "$CLAUDE_CONFIG_DIR/signed-in" ;;
+    "-p --output-format text"*)
+        # A task handed over: its arguments, folder, credentials and stdin, then an answer.
+        log "$@"
+        { pwd; cat; } > "$FAKE_SEEN/claude-task"
+        echo "claude's answer" ;;
     "--open-probe "*)
         # An interactive session: what it sees of its own marker, then its exit status.
         log "$@"
@@ -55,6 +60,12 @@ cat > "$T/bin/codex" <<'EOF'
 case "$*" in
     "login status")
         if [ -e "$CODEX_HOME/signed-in" ]; then echo "Logged in using ChatGPT" >&2; else echo "Not logged in" >&2; fi ;;
+    "exec "*)
+        echo "$* dir=$CODEX_HOME keys=${ANTHROPIC_API_KEY:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/codex"
+        cat > "$FAKE_SEEN/codex-task"
+        echo "progress" >&2
+        echo "codex's answer"
+        exit 3 ;;
     logout)
         echo "$* dir=$CODEX_HOME keys=${ANTHROPIC_API_KEY:-unset},${OPENAI_API_KEY:-unset},${CODEX_API_KEY:-unset},${USAGE_CREDENTIALS_FILE:-unset}" >> "$FAKE_SEEN/codex"
         rm -f "$CODEX_HOME/signed-in" ;;
@@ -66,6 +77,12 @@ esac
 EOF
 cat > "$T/bin/agy" <<'EOF'
 #!/bin/sh
+if [ "${1:-}" = --input-format ]; then
+    echo "$*" > "$FAKE_SEEN/agy-argv"; cat > "$FAKE_SEEN/agy-task"
+    echo '{"event":"init"}'
+    echo '{"event":"result","result":{"status":"SUCCESS","response":"agy'"'"'s answer"}}'
+    exit 0
+fi
 echo "args=$# keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}" >> "$FAKE_SEEN/agy"
 EOF
 cat > "$T/security" <<'EOF'
@@ -91,6 +108,22 @@ k() {
         "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
     rc=$?
     printf '%s\n' "$out" >> "$OUT"
+}
+# kr INPUT [VAR=value...] -- ARGS...: as k, with stdin from INPUT, stdout alone in $out and stderr in
+# $err.
+kr() {
+    local input=$1 creds=() vars=()
+    shift
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
+    out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
+        HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
+        CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
+        "$KHEMOO_BIN" accounts "$@" <"$input" 2>"$T/err")
+    rc=$?
+    err=$(cat "$T/err")
+    printf '%s\n%s\n' "$out" "$err" >> "$OUT"
 }
 unset_keys() { printf 'unset%.0s,' "$@" | sed 's/,$//'; }
 
@@ -270,6 +303,45 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 k --
 check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'
+
+# A reading of claude@home's five-hour window taken now, at $1 %.
+reading() { printf '{"timestamp": %s000, "windows": [{"name": "five_hour", "used_pct": %s, "window_minutes": 300}]}' "$(date +%s)" "$1" > "$T/reading.json"; }
+reading 10
+echo "the task" > "$T/task"
+mkdir -p "$T/work"
+kr "$T/task" USAGE_SOURCE_claude_home="json:$T/reading.json" -- run claude@home --cwd "$T/work" -- -
+check "run prints the agent's answer alone on stdout" '[ "$rc" -eq 0 ] && [ "$out" = "claude'"'"'s answer" ]'
+check "run ends stderr with its trailer" \
+    '[ "$(tail -1 <<<"$err" | sed "s/duration=[0-9]*s/duration=Ns/")" = "khemoo run: claude@home exit=0 duration=Ns" ]'
+check "claude -p ran on the folder, every credential unset, no permission bypass" \
+    '[ "$(tail -1 "$S/claude")" = "-p --output-format text dir=$A/claude/claude-home keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
+check "the task came on stdin, in the folder given" '[ "$(cat "$S/claude-task")" = "$(cd "$T/work" && pwd -P)
+the task" ]'
+reading 95
+kr /dev/null USAGE_SOURCE_claude_home="json:$T/reading.json" -- run claude@home -- "a task"
+check "the usage gate refuses a limited account, saying why" \
+    '[ "$rc" -ne 0 ] && grep -q "claude@home may not start work: limited, five_hour=95% at or past its stand-down point" <<<"$err" && [ -z "$out" ] && ! grep -q "khemoo run:" <<<"$err"'
+kr /dev/null HARNESS_TICK="state=$T/state slot=1 agent=claude@home model=m" USAGE_SOURCE_claude_home="json:$T/reading.json" -- run claude@home -- "a task"
+check "run is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$err"'
+kr /dev/null -- run claude@home --model=--dangerously-skip-permissions -- "a task"
+check "a --model that is no model id is refused" '[ "$rc" -ne 0 ] && grep -q "is no claude model id" <<<"$err"'
+check "and no refused run started claude" '[ "$(grep -c "^-p " "$S/claude")" -eq 1 ]'
+
+k -- add codex run
+kr /dev/null -- run codex@run -- "a task"
+check "the usage gate refuses an account with no reading" \
+    '[ "$rc" -ne 0 ] && grep -q "codex@run may not start work: no fresh usage reading" <<<"$err"'
+kr /dev/null USAGE_SOURCE_codex_run=none -- run codex@run --model gpt-5.5 -- review the diff
+check "codex exec reads the task on stdin, and its exit status is passed on" \
+    '[ "$rc" -eq 3 ] && [ "$out" = "codex'"'"'s answer" ] && [ "$(cat "$S/codex-task")" = "review the diff" ]'
+check "codex exec ran on the folder with the model, every credential unset" \
+    '[ "$(tail -1 "$S/codex")" = "exec --model gpt-5.5 - dir=$A/codex/codex-run keys=$(unset_keys 1 2 3 4)" ]'
+check "a failed run shows the agent's stderr before the trailer" \
+    'grep -qx "progress" <<<"$err" && grep -q "^khemoo run: codex@run exit=3 duration=[0-9]*s$" <<<"$err"'
+kr /dev/null -- run agy@default -- "a task"
+check "agy reads the task as one stream-json line and its result's response is the answer" \
+    '[ "$rc" -eq 0 ] && [ "$out" = "agy'"'"'s answer" ] && [ "$(cat "$S/agy-argv")" = "--input-format stream-json --output-format stream-json" ] && [ "$(jq -r .message.content "$S/agy-task")" = "a task" ]'
+check "no run passed a permission bypass" '! grep -rqE "dangerous|yolo|full-access" "$S"/claude "$S"/codex "$S"/agy-argv'
 
 check "no output holds a credential or an organization" '! grep -qE "$SENTINEL|Example Org" "$OUT"'
 check "output that is no terminal shows no email, the warning of a shared one included" \

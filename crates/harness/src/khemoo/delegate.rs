@@ -1,13 +1,21 @@
-//! `khemoo accounts open`: the agent's interactive CLI on one account, in the owner's terminal, run
-//! as a sign-in is, with the account's folder variable set and every credential variable unset.
-//! It is recorded as a session on the account ([`crate::sessions`]), so the account reads busy
-//! while it lasts. A tick may not start one: ticks run on the accounts the harness counts.
+//! `khemoo accounts open` and `khemoo accounts run`: an agent on one account, started from the
+//! owner's shell as a sign-in is, with the account's folder variable set and every credential
+//! variable unset. `open` is its interactive CLI in the owner's terminal; `run` hands it one task
+//! and prints its answer. Each is recorded on the account ([`crate::sessions`]), so the account
+//! reads busy while it lasts. A tick may start neither: ticks run on the accounts the harness
+//! counts. `run` first asks the usage gate the ticks' `harness usage check` asks, and passes no
+//! flag that skips the agent's own permission checks: its own settings govern its tools.
 
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
+use std::time::{Duration, Instant};
 
-use crate::accounts::{self, Account, SignState};
+use crate::accounts::{self, Account, SignState, State};
+use crate::dashboard::command::{self, Environment, RunError};
 use crate::sessions::{self, Kind, Marker};
-use crate::usage::{self, Lookup};
+use crate::supervisor::{iso_of, now_s};
+use crate::usage::{self, Lookup, Verdict};
 
 use super::Target;
 
@@ -201,6 +209,327 @@ fn ignore_ctrl_c() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What `khemoo accounts run` was asked.
+pub(super) struct Task<'a> {
+    pub account: &'a str,
+    pub timeout: Duration,
+    pub cwd: Option<&'a Path>,
+    pub model: Option<&'a str>,
+    /// The task's words, or `-` alone to read it from stdin.
+    pub words: &'a [String],
+}
+
+/// The most of a task read from stdin.
+const TASK_LIMIT: usize = 1 << 20;
+/// The longest `--timeout`.
+const MOST_TIME: Duration = Duration::from_secs(24 * 3600);
+
+/// A `--timeout`: whole seconds, or with a suffix s, m or h; above 0 and at most a day.
+pub(super) fn duration(text: &str) -> Result<Duration, String> {
+    let (number, scale) = match text.as_bytes().last() {
+        Some(b's') => (&text[..text.len() - 1], 1),
+        Some(b'm') => (&text[..text.len() - 1], 60),
+        Some(b'h') => (&text[..text.len() - 1], 3600),
+        _ => (text, 1),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(scale))
+        .map(Duration::from_secs)
+        .filter(|time| !time.is_zero() && *time <= MOST_TIME)
+        .ok_or_else(|| format!("'{text}' is not a duration of 1 s to 24 h, such as 90s, 30m or 2h"))
+}
+
+/// Whether `model` reads as one of `agent`'s model ids. It is passed as the value of `--model`, so
+/// it starts with a letter and holds nothing a flag or a shell could read otherwise.
+fn model_ok(agent: &str, model: &str) -> bool {
+    let id = |text: &str| {
+        (1..=64).contains(&text.len())
+            && text.as_bytes()[0].is_ascii_lowercase()
+            && text.as_bytes()[text.len() - 1].is_ascii_alphanumeric()
+            && text.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-._".contains(&byte)
+            })
+    };
+    match agent {
+        // An alias, or a full id; either may ask for the 1M context window.
+        "claude" => {
+            let base = model.strip_suffix("[1m]").unwrap_or(model);
+            matches!(base, "opus" | "sonnet" | "haiku" | "opusplan")
+                || (base.starts_with("claude-") && id(base))
+        }
+        "codex" => {
+            id(model)
+                && (model.starts_with("gpt-")
+                    || model.starts_with("codex-")
+                    || model
+                        .strip_prefix('o')
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
+        }
+        "agy" => id(model),
+        _ => false,
+    }
+}
+
+/// The task: its words joined, or with `-` alone what stdin holds.
+fn task_text(words: &[String], stdin: &mut dyn Read) -> Result<String, String> {
+    let text = if words == ["-"] {
+        let mut bytes = Vec::new();
+        stdin
+            .take(u64::try_from(TASK_LIMIT).unwrap_or(u64::MAX) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("reading the task from stdin: {error}"))?;
+        if bytes.len() > TASK_LIMIT {
+            return Err(format!("the task on stdin is over {TASK_LIMIT} bytes"));
+        }
+        String::from_utf8(bytes).map_err(|_| "the task on stdin is not UTF-8".to_owned())?
+    } else {
+        words.join(" ")
+    };
+    if text.trim().is_empty() {
+        return Err("the task is empty: give it after --, or - to read it from stdin".to_owned());
+    }
+    Ok(text)
+}
+
+/// The agent's command line for one task read from stdin, and what it is sent there. No flag that
+/// skips its permission checks is ever among them.
+fn run_command(
+    env: Lookup,
+    seat: &Seat,
+    model: Option<&str>,
+    text: &str,
+) -> (Vec<String>, Vec<u8>) {
+    let mut argv = vec![accounts::bin(env, &seat.agent)];
+    let words: &[&str] = match seat.agent.as_str() {
+        "claude" => &["-p", "--output-format", "text"],
+        "codex" => &["exec"],
+        // agy reads a prompt from stdin only as stream-json, and -p would take it in argv.
+        _ => &[
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ],
+    };
+    argv.extend(words.iter().map(|word| (*word).to_owned()));
+    if let Some(model) = model {
+        argv.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    let input = match seat.agent.as_str() {
+        "codex" => {
+            argv.push("-".to_owned());
+            text.as_bytes().to_vec()
+        }
+        "agy" => {
+            let line = serde_json::json!({"event": "user", "message": {"content": text}});
+            format!("{line}\n").into_bytes()
+        }
+        _ => text.as_bytes().to_vec(),
+    };
+    (argv, input)
+}
+
+/// What agy's last `result` event says: its response, and its error when it did not succeed. None
+/// when it wrote no result.
+fn agy_answer(stdout: &str) -> Option<(String, Option<String>)> {
+    let result = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rfind(|event| event["event"] == "result" && event["result"].is_object())?;
+    let result = &result["result"];
+    let text = |field: &str| match &result[field] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let failed = (result["status"] != "SUCCESS").then(|| text("error"));
+    Some((text("response"), failed))
+}
+
+/// The usage gate: what `harness usage check --agent <account>` decides, the account's sign-in
+/// asked now, and its state as the list reads it. Refused, with the reason, while the account is
+/// signed out or its sign-in has ended, a window is at its stand-down point or the ceiling, it has
+/// no fresh reading, every model the lists give it cools down after a usage limit, or the model
+/// asked for does.
+fn gate(env: Lookup, seat: &Seat, model: Option<&str>) -> Result<(), String> {
+    signed_in(env, seat)?;
+    let key = &seat.key;
+    let settings = usage::Settings::from_env(env)?;
+    let account = seat.account.as_ref().map(|account| account.name.as_str());
+    let seen = usage::agent_usage(env, &settings, &seat.agent, account, true)?;
+    match usage::verdict(&settings, &seen) {
+        Verdict::Go => {}
+        Verdict::Stop => {
+            let windows: Vec<String> = seen
+                .windows
+                .iter()
+                .map(|window| format!("{}={}%", window.name, window.used_pct))
+                .collect();
+            return Err(format!(
+                "{key} may not start work: limited, {} at or past its stand-down point \
+(stop={}% long_stop={}% ceiling={}%)",
+                windows.join(" "),
+                settings.stop_short,
+                settings.stop_long,
+                settings.ceiling
+            ));
+        }
+        Verdict::Unknown => {
+            let why = match &seen.reading {
+                usage::Freshness::Unreadable(why) => why.clone(),
+                _ => "the reading is stale".to_owned(),
+            };
+            return Err(format!(
+                "{key} may not start work: no fresh usage reading from {} ({why})",
+                seen.source
+            ));
+        }
+    }
+    let activity = accounts::Activity::read(env)?;
+    let status = accounts::status(&seen, &activity, now_s());
+    let detail = status.detail.unwrap_or_default();
+    match status.state {
+        State::SignedOut | State::Ended => {
+            return Err(format!(
+                "{key} may not start work: its sign-in has ended: sign it in again with khemoo \
+accounts login {key}"
+            ));
+        }
+        State::Limited => return Err(format!("{key} may not start work: limited ({detail})")),
+        _ => {}
+    }
+    if let Some(model) = model
+        && let Some(until) = activity
+            .cooling
+            .get(&seat.busy_key())
+            .and_then(|cooling| cooling.get(model))
+    {
+        return Err(format!(
+            "{key} may not start work: {model} is cooling after a usage limit until {}",
+            iso_of(*until)
+        ));
+    }
+    Ok(())
+}
+
+/// Everything `run` checks and reads before the agent starts.
+struct Ready {
+    seat: Seat,
+    argv: Vec<String>,
+    input: Vec<u8>,
+    cwd: PathBuf,
+}
+
+fn ready(env: Lookup, task: &Task, stdin: &mut dyn Read) -> Result<Ready, String> {
+    outside_tick("khemoo accounts run", tick())?;
+    let seat = seat(env, task.account)?;
+    if let Some(model) = task.model
+        && !model_ok(&seat.agent, model)
+    {
+        return Err(format!("--model '{model}' is no {} model id", seat.agent));
+    }
+    let cwd = match task.cwd {
+        Some(dir) if dir.is_dir() => dir.to_path_buf(),
+        Some(dir) => return Err(format!("--cwd {} is no folder", dir.display())),
+        None => std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?,
+    };
+    let text = task_text(task.words, stdin)?;
+    gate(env, &seat, task.model)?;
+    let (argv, input) = run_command(env, &seat, task.model, &text);
+    Ok(Ready {
+        seat,
+        argv,
+        input,
+        cwd,
+    })
+}
+
+/// The agent's answer on stdout and its exit status, which khemoo exits with; on stderr why it
+/// failed where it did, then one trailer line, `khemoo run: <account> exit=<n> duration=<s>s`.
+pub(super) fn run(env: Lookup, task: &Task) -> ExitCode {
+    let ready = match ready(env, task, &mut std::io::stdin().lock()) {
+        Ok(ready) => ready,
+        Err(why) => {
+            eprintln!("khemoo accounts: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (answer, exit) = execute(env, &ready, task.timeout);
+    print!("{answer}");
+    ExitCode::from(u8::try_from(exit).unwrap_or(1))
+}
+
+/// Runs the agent through the runner, in a process group of its own stopped whole at the timeout,
+/// and gives its answer and exit status, having said on stderr what went wrong and the trailer.
+fn execute(env: Lookup, ready: &Ready, timeout: Duration) -> (String, i32) {
+    let marker = mark(env, &ready.seat, Kind::Run);
+    let started = Instant::now();
+    let result = command::run_in(
+        &ready.argv,
+        Environment::Exactly(child_env(&ready.seat)),
+        Some(&ready.cwd),
+        Some(ready.input.clone()),
+        timeout,
+        command::MAX_OUTPUT_BYTES,
+    );
+    let took = started.elapsed().as_secs();
+    drop(marker);
+    let (answer, exit) = match result {
+        Ok(output) => {
+            // A signal reads as its negative number; a shell reports it as 128 more.
+            let mut exit = if output.status < 0 {
+                128 - output.status
+            } else {
+                output.status
+            };
+            let mut answer = output.stdout;
+            if ready.seat.agent == "agy" {
+                match agy_answer(&answer) {
+                    Some((response, None)) => answer = response,
+                    Some((response, Some(error))) => {
+                        eprintln!("khemoo accounts: agy's turn ended in an error: {error}");
+                        answer = response;
+                        exit = exit.max(1);
+                    }
+                    None => {
+                        eprintln!("khemoo accounts: agy wrote no result");
+                        answer = String::new();
+                        exit = exit.max(1);
+                    }
+                }
+            }
+            if exit != 0 && !output.stderr.trim().is_empty() {
+                eprintln!("{}", output.stderr.trim_end());
+            }
+            (answer, exit)
+        }
+        Err(error @ RunError::Timeout { .. }) => {
+            eprintln!("khemoo accounts: {error}; it and what it started were stopped");
+            (String::new(), 124)
+        }
+        Err(RunError::Spawn { program, error }) => {
+            eprintln!("khemoo accounts: {program}: {error}");
+            let exit = if error.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            (String::new(), exit)
+        }
+        Err(error @ RunError::TooLarge(_)) => {
+            eprintln!("khemoo accounts: {error}; it was stopped");
+            (String::new(), 1)
+        }
+    };
+    eprintln!(
+        "khemoo run: {} exit={exit} duration={took}s",
+        ready.seat.key
+    );
+    (answer, exit)
+}
+
 // The command each seat gets and the refusals, with no CLI started: they run on every OS.
 #[cfg(test)]
 mod tests {
@@ -293,12 +622,341 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_is_a_bounded_duration() {
+        assert_eq!(duration("90"), Ok(Duration::from_secs(90)));
+        assert_eq!(duration("90s"), Ok(Duration::from_secs(90)));
+        assert_eq!(duration("30m"), Ok(Duration::from_secs(1800)));
+        assert_eq!(duration("24h"), Ok(Duration::from_secs(86_400)));
+        for bad in ["", "0", "0s", "25h", "1.5m", "-1", "m", "10d", "1e3"] {
+            assert!(duration(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_model_must_read_as_the_agents_own() {
+        for (agent, model) in [
+            ("claude", "opus"),
+            ("claude", "sonnet[1m]"),
+            ("claude", "claude-opus-5-5"),
+            ("claude", "claude-sonnet-4-5-20250929"),
+            ("codex", "gpt-5.5"),
+            ("codex", "gpt-5.1-codex-max"),
+            ("codex", "o4-mini"),
+            ("agy", "gemini-3-pro"),
+            ("agy", "claude-sonnet-4.5"),
+        ] {
+            assert!(model_ok(agent, model), "{agent} {model}");
+        }
+        for (agent, model) in [
+            ("claude", "--dangerously-skip-permissions"),
+            ("claude", "gpt-5.5"),
+            ("claude", "claude-"),
+            ("claude", "claude-opus 5"),
+            ("claude", "Opus"),
+            ("codex", "claude-opus-5-5"),
+            ("codex", "-c"),
+            ("codex", "gpt-5;rm"),
+            ("codex", "omni"),
+            ("agy", "-p"),
+            ("agy", "gemini/3"),
+            ("agy", ""),
+            ("aider", "gpt-5.5"),
+        ] {
+            assert!(!model_ok(agent, model), "{agent} {model}");
+        }
+    }
+
+    #[test]
+    fn the_task_is_its_words_or_stdin_and_never_empty() {
+        let words = ["fix".to_owned(), "the  build".to_owned()];
+        assert_eq!(task_text(&words, &mut &b""[..]).unwrap(), "fix the  build");
+        let dash = ["-".to_owned()];
+        assert_eq!(
+            task_text(&dash, &mut &b"line one\nline two\n"[..]).unwrap(),
+            "line one\nline two\n"
+        );
+        assert!(task_text(&dash, &mut &b" \n"[..]).is_err());
+        assert!(task_text(&[" ".to_owned()], &mut &b""[..]).is_err());
+        assert!(task_text(&dash, &mut &[0xff, 0xfe][..]).is_err());
+        let big = vec![b'a'; TASK_LIMIT + 1];
+        assert!(
+            task_text(&dash, &mut &big[..])
+                .unwrap_err()
+                .contains("over")
+        );
+    }
+
+    #[test]
+    fn each_agent_reads_the_task_on_stdin_with_no_permission_bypass() {
+        let env = env_of(&[]);
+        let seat_of = |agent: &str| Seat {
+            key: format!("{agent}@work"),
+            agent: agent.to_owned(),
+            account: None,
+        };
+        let (claude, input) = run_command(&env, &seat_of("claude"), Some("opus"), "the task");
+        assert_eq!(
+            claude,
+            ["claude", "-p", "--output-format", "text", "--model", "opus"]
+        );
+        assert_eq!(input, b"the task");
+        let (codex, input) = run_command(&env, &seat_of("codex"), None, "the task");
+        assert_eq!(codex, ["codex", "exec", "-"]);
+        assert_eq!(input, b"the task");
+        let (agy, input) = run_command(&env, &seat_of("agy"), Some("gemini-3-pro"), "say \"hi\"");
+        assert_eq!(
+            agy,
+            [
+                "agy",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-3-pro"
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(input).unwrap(),
+            "{\"event\":\"user\",\"message\":{\"content\":\"say \\\"hi\\\"\"}}\n"
+        );
+        for argv in [claude, codex, agy] {
+            assert!(
+                !argv.iter().any(|word| word.contains("dangerous")
+                    || word.contains("yolo")
+                    || word.contains("full-access")
+                    || word == "--sandbox"),
+                "{argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|word| word.contains("the task")),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agys_answer_is_its_last_results_response() {
+        let ok = "{\"event\":\"init\"}\nnot json\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\\n\"}}\n";
+        assert_eq!(agy_answer(ok), Some(("done\n".to_owned(), None)));
+        let failed = "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"RESOURCE_EXHAUSTED\"}}";
+        assert_eq!(
+            agy_answer(failed),
+            Some((String::new(), Some("RESOURCE_EXHAUSTED".to_owned())))
+        );
+        assert_eq!(agy_answer("{\"event\":\"step_update\"}\n"), None);
+    }
+
+    #[test]
     fn a_missing_account_is_refused() {
         let root = scratch("missing");
         let agents = root_with_work(&root);
         let env = env_of(&[("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap())]);
         let error = seat(&env, "claude@home").err().unwrap();
         assert!(error.contains("claude-home"), "{error}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+// The gate and the run against fake CLIs that record what they were given.
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::tests::{env_of, root_with_work, scratch};
+    use super::*;
+
+    /// A fake claude: signed in unless `signed-out` lies beside it, it records its arguments, the
+    /// folder variable, any credential, its folder and stdin, and the session markers it sees.
+    fn fake_claude(root: &Path, state: &Path) -> PathBuf {
+        let path = root.join("claude");
+        accounts::tests::write_executable(
+            &path,
+            &format!(
+                r#"#!/bin/sh
+if [ "$*" = "auth status --json" ]; then
+    [ -e '{root}/signed-out' ] && echo '{{"loggedIn": false}}' || echo '{{"loggedIn": true, "authMethod": "claude.ai"}}'
+    exit 0
+fi
+printf '%s\n' "$@" > '{root}/argv'
+echo "dir=$CLAUDE_CONFIG_DIR key=${{ANTHROPIC_API_KEY:-unset}} code=${{CLAUDECODE:-unset}}" > '{root}/env'
+pwd > '{root}/cwd'
+cat > '{root}/stdin'
+cat '{state}'/sessions/* > '{root}/busy'
+echo "the answer"
+"#,
+                root = root.display(),
+                state = state.display(),
+            ),
+        );
+        path
+    }
+
+    /// A reading of claude@work's five-hour window at `used` %, taken now.
+    fn reading(root: &Path, used: u32) -> PathBuf {
+        let path = root.join("reading.json");
+        let now_ms = now_s() * 1000;
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"timestamp": {now_ms}, "windows": [{{"name": "five_hour", "used_pct": {used}, "window_minutes": 300}}]}}"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn task<'a>(words: &'a [String], cwd: &'a Path, model: Option<&'a str>) -> Task<'a> {
+        Task {
+            account: "claude@work",
+            timeout: Duration::from_secs(20),
+            cwd: Some(cwd),
+            model,
+            words,
+        }
+    }
+
+    #[test]
+    fn run_passes_the_task_on_stdin_in_the_folder_and_marks_the_account_busy() {
+        let root = scratch("run");
+        let agents = root_with_work(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = fake_claude(&root, &state);
+        let source = format!("json:{}", reading(&root, 10).display());
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_claude", claude.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+            ("USAGE_SOURCE_claude_work", &source),
+        ]);
+        let words = ["fix".to_owned(), "it".to_owned()];
+        let ready = ready(&env, &task(&words, &root, Some("opus")), &mut &b""[..]).unwrap();
+        let (answer, exit) = execute(&env, &ready, Duration::from_secs(20));
+        assert_eq!((answer.as_str(), exit), ("the answer\n", 0));
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(read("argv"), "-p\n--output-format\ntext\n--model\nopus\n");
+        assert_eq!(read("stdin"), "fix it");
+        assert_eq!(
+            read("cwd").trim(),
+            root.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            read("env"),
+            format!(
+                "dir={} key=unset code=unset\n",
+                agents.join("claude/claude-work").display()
+            )
+        );
+        assert!(
+            read("busy").ends_with(" claude@work run\n"),
+            "{}",
+            read("busy")
+        );
+        assert!(
+            crate::sessions::live(&state).is_empty(),
+            "the marker goes once the run ends"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_gate_refuses_a_limited_unread_signed_out_or_cooling_account() {
+        let root = scratch("gate");
+        let agents = root_with_work(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let claude = fake_claude(&root, &state);
+        let refused = |source: &str, model: Option<&str>| {
+            let env = env_of(&[
+                ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+                ("AGENT_BIN_claude", claude.to_str().unwrap()),
+                ("HARNESS_STATE", state.to_str().unwrap()),
+                ("USAGE_SOURCE_claude_work", source),
+            ]);
+            let words = ["x".to_owned()];
+            ready(&env, &task(&words, &root, model), &mut &b""[..])
+                .err()
+                .unwrap_or_default()
+        };
+        let full = format!("json:{}", reading(&root, 95).display());
+        let error = refused(&full, None);
+        assert!(
+            error.contains("limited, five_hour=95% at or past"),
+            "{error}"
+        );
+        let missing = format!("json:{}", root.join("absent.json").display());
+        let error = refused(&missing, None);
+        assert!(error.contains("no fresh usage reading"), "{error}");
+        let calm = format!("json:{}", reading(&root, 10).display());
+        assert_eq!(refused(&calm, None), "");
+        std::fs::create_dir_all(state.join("model-cooldown")).unwrap();
+        std::fs::write(state.join("model-cooldown/claude@work:opus"), "").unwrap();
+        let error = refused(&calm, Some("opus"));
+        assert!(
+            error.contains("opus is cooling after a usage limit"),
+            "{error}"
+        );
+        assert_eq!(refused(&calm, Some("sonnet")), "");
+        std::fs::write(root.join("signed-out"), "").unwrap();
+        let error = refused(&calm, None);
+        assert!(
+            error.contains("khemoo accounts login claude@work"),
+            "{error}"
+        );
+        let error = refused(&calm, Some("--dangerously-skip-permissions"));
+        assert!(error.contains("is no claude model id"), "{error}");
+        assert!(!root.join("argv").exists(), "nothing ran");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_timeout_stops_the_agent_and_what_it_started() {
+        let root = scratch("timeout");
+        let agents = root.join("agents");
+        for dir in [
+            agents.clone(),
+            agents.join("codex"),
+            agents.join("codex/codex-work"),
+        ] {
+            super::super::make_private_dir(&dir, true).unwrap();
+        }
+        let codex = root.join("codex");
+        let child = root.join("child");
+        accounts::tests::write_executable(
+            &codex,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = \"login status\" ] && {{ echo 'Logged in using ChatGPT' >&2; exit 0; }}\nsleep 60 &\necho $! > '{}'\nwait\n",
+                child.display()
+            ),
+        );
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_codex", codex.to_str().unwrap()),
+            ("HARNESS_STATE", root.to_str().unwrap()),
+            ("USAGE_SOURCE_codex_work", "none"),
+        ]);
+        let words = ["x".to_owned()];
+        let task = Task {
+            account: "codex@work",
+            timeout: Duration::from_secs(1),
+            cwd: Some(&root),
+            model: None,
+            words: &words,
+        };
+        let ready = ready(&env, &task, &mut &b""[..]).unwrap();
+        let started = Instant::now();
+        let (answer, exit) = execute(&env, &ready, task.timeout);
+        assert_eq!((answer.as_str(), exit), ("", 124));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid: u32 = std::fs::read_to_string(&child)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !crate::process::alive(pid)
+        });
+        assert!(gone, "the agent's own child {pid} was stopped with it");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
