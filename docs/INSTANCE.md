@@ -940,8 +940,13 @@ shows as last kept; `khemoo accounts` checks it again.
 **Allowlisted.** The output is built field by field from the structs above, never by passing
 through a document read elsewhere, so a field added to a kept check, a reading or the dashboard's
 snapshot cannot reach it. Each value is held to its form: a project, agent or account name as the
-harness names one, a model id (no email reads as one), a plan or window name of letters, digits,
-`.`, `_` and `-`, a number, or a time. No email, organization, token, credential or other path,
+harness names one; a model only where the project's own `TICK_MODELS`, `LANE_MODEL` or
+`SUPERVISOR_MODEL` names it, else null, since any process of the user may write a slot file and its
+text would otherwise reach the session as if the harness said it (a `state/tick-model` model counts
+only where `TICK_MODELS` names it too); a plan of a fixed set (`free`, `pro`, `plus`, `max`,
+`max_5x`, `max_20x`, `team`, `business`, `enterprise`, `edu`), else `other`; a window of a fixed
+set (`five_hour`, `session`, `weekly`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `opus`,
+`sonnet`, `primary`, `secondary`), else left out; a number; or a time. No email, organization, token, credential or other path,
 environment value, log or hold text, issue or PR title or body, prompt or model output is shown,
 and why a reading is unreadable is left out, since it may name the account's folder.
 
