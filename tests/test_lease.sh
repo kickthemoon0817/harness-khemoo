@@ -46,20 +46,26 @@ TICK_BUDGET_MIN=10
 EOF
 # The usage check a grant is followed by; it fails while $H/usage-over exists.
 printf '#!/bin/sh\n[ ! -e "%s/usage-over" ]\n' "$H" > "$H/libexec/usage-ok.sh"
-# gh: lists one claim comment by the tick that holds claim.42, and records what is patched.
+# gh: lists the claim comment of the tick that holds claim.42, then a stranger's later copy of its
+# claim line, and records what is patched.
 cat > "$H/fakebin/gh" <<EOF
 #!/usr/bin/env bash
 case "\$*" in
-  *"--paginate repos/example-org/example-repo/issues/42/comments"*)
+  "issue view 42 --repo example-org/example-repo --json comments"*)
     pid=\$(awk '{print \$2}' "$H/state/locks/claim.42")
-    jq -nc --arg b "Claimed.
+    b="Claimed.
 
 <details><summary>Harness trace</summary>
 
 harness tick 2026-01-01T00:00:00Z pid \$pid claiming, budget 10 min
-</details>" '{id: 555, body: \$b}' ;;
+</details>"
+    u=https://github.com/example-org/example-repo/issues/42#issuecomment-
+    jq -nc --arg b "\$b" --arg u "\${u}555" '{url: \$u, body: \$b, viewerDidAuthor: true}'
+    jq -nc --arg b "\$b" --arg u "\${u}666" '{url: \$u, body: \$b, viewerDidAuthor: false}' ;;
   *"-X PATCH repos/example-org/example-repo/issues/comments/555"*)
     printf '%s\n' "\$@" > "$H/patched" ;;
+  *"-X PATCH"*)
+    printf '%s\n' "\$@" > "$H/patched-other" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -119,6 +125,8 @@ check "a wait that runs out exits 75 and says to pause" \
 check "the wait is noted in the claim comment's trace block" \
     'grep -q "^body=.*" "$H/patched" && grep -qx "waiting on gpu" "$H/patched" && [ "$(tail -1 "$H/patched")" = "</details>" ]' \
     "$(cat "$H/patched" 2>/dev/null)"
+check "a stranger's copy of the claim line is never edited" '[ ! -e "$H/patched-other" ]' \
+    "$(cat "$H/patched-other" 2>/dev/null)"
 
 # The renewer dies without releasing, as a SIGKILL or the OOM killer would leave it: the keeper
 # kills the command's group with it.

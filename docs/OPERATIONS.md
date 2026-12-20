@@ -273,6 +273,23 @@ delete. Clean up whatever the dead tick left running first.
 a later tick continues from the recorded state. Remove the label by hand only if you want the
 work abandoned rather than resumed.
 
+**Releasing a claim by hand.** A claim whose PID was reused by another process of the harness's
+user reads as live for good. Release it with a comment on the issue whose trace block holds the
+withdraw line on a line of its own:
+
+```
+Releasing this claim by hand: its tick is gone.
+
+<details><summary>Harness trace</summary>
+
+harness tick pid <PID> releasing
+</details>
+```
+
+The queue count and the ticks honour it only from the tick account (the login ticks post as) or a
+login `OPERATOR_LOGINS` names in harness.env. With `OPERATOR_LOGINS` unset, only the tick
+account's withdraw counts: post it as that account, or name your own login there first.
+
 **Container or service died.** The harness does not restart infrastructure. Bring it back,
 and give the instance a `hooks/hold` that holds the harness while it is down, so no tick spends
 its claim finding that out.

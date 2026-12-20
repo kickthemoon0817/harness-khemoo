@@ -320,7 +320,9 @@ impl GitHubClient {
         Ok(issues)
     }
 
-    /// The issue whose claim comment names a tick pid (`... pid <N> claiming` or `resuming`).
+    /// The issue whose claim comment names a tick pid (`... pid <N> claiming` or `resuming`). The
+    /// search finds anyone's comment, so each issue it names is read for a claim the token's own
+    /// account wrote, as the queue count reads claims.
     pub fn find_issue_for_pid(&self, pid: i64) -> Result<Option<i64>, GitHubError> {
         let query = format!("q=repo:{} \"pid {pid}\" in:comments", self.repo);
         let output = self.run(
@@ -339,11 +341,30 @@ impl GitHubClient {
         let document: Value = serde_json::from_str(&output)
             .map_err(|error| GitHubError(format!("gh returned non-JSON output ({error})")))?;
         for item in document["items"].as_array().into_iter().flatten() {
-            if item.get("pull_request").is_none() {
-                return item["number"]
-                    .as_i64()
-                    .map(Some)
-                    .ok_or_else(|| shape("items.number"));
+            if item.get("pull_request").is_some() {
+                continue;
+            }
+            let number = item["number"]
+                .as_i64()
+                .ok_or_else(|| shape("items.number"))?;
+            let comments = self.run(
+                &[
+                    "issue",
+                    "view",
+                    &number.to_string(),
+                    "--repo",
+                    &self.repo,
+                    "--json",
+                    "comments",
+                    "--jq",
+                    ".comments",
+                ],
+                false,
+            )?;
+            if crate::claimable::own_comment_claims(&comments, &pid.to_string())
+                .map_err(GitHubError)?
+            {
+                return Ok(Some(number));
             }
         }
         Ok(None)

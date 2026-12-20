@@ -3077,6 +3077,36 @@ fn sections_track_content_and_require_the_token() {
 }
 
 #[test]
+fn a_pid_maps_only_to_an_issue_the_tick_account_claimed_it_on() {
+    let harness = FixtureHarness::new();
+    let gh = harness.home.join("bin/gh-claims");
+    // Issue 5 holds a stranger's copy of the claim line, issue 6 the tick account's own.
+    write_script(
+        &gh,
+        r#"#!/usr/bin/env bash
+case "$*" in
+  *search/issues*) echo '{"items": [{"number": 4, "pull_request": {}}, {"number": 5}, {"number": 6}]}' ;;
+  "issue view 5 "*|"issue view 6 "*)
+    own=false; [ "$3" = 6 ] && [ ! -e "${0%/*}/no-own" ] && own=true
+    jq -nc --argjson own "$own" '[{author: {login: "someone"}, viewerDidAuthor: $own,
+      body: "Claimed.
+
+<details><summary>Harness trace</summary>
+
+harness tick 2026-12-01T00:00:00Z pid 4321 claiming
+</details>"}]' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let github = GitHubClient::new("example/repo", Some(FAKE_TOKEN), &gh.display().to_string())
+        .expect("a client");
+    assert_eq!(github.find_issue_for_pid(4321).expect("a lookup"), Some(6));
+    std::fs::write(harness.home.join("bin/no-own"), "").expect("a marker");
+    assert_eq!(github.find_issue_for_pid(4321).expect("a lookup"), None);
+}
+
+#[test]
 fn a_token_cut_by_an_error_message_leaves_no_part_behind() {
     let harness = FixtureHarness::new();
     let gh = harness.home.join("bin/gh-straddle");
