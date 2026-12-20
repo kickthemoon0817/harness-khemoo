@@ -595,6 +595,11 @@ fn gate(env: Lookup, seat: &Seat, model: Option<&str>) -> Result<(), String> {
         }
     }
     let activity = accounts::Activity::read(env)?;
+    // Before the state: an account whose sign-in ends soon reads `ending`, which outranks
+    // `limited`, while every model it has may still be cooling.
+    if let Some(why) = cooling_refusal(&seat.busy_key(), &seat.agent, model, &activity) {
+        return Err(format!("{key} may not start work: {why}"));
+    }
     let status = accounts::status(&seen, &activity, now_s());
     let detail = status.detail.unwrap_or_default();
     match status.state {
@@ -607,18 +612,56 @@ accounts login {key}"
         State::Limited => return Err(format!("{key} may not start work: limited ({detail})")),
         _ => {}
     }
-    if let Some(model) = model
-        && let Some(until) = activity
-            .cooling
-            .get(&seat.busy_key())
-            .and_then(|cooling| cooling.get(model))
-    {
-        return Err(format!(
-            "{key} may not start work: {model} is cooling after a usage limit until {}",
-            iso_of(*until)
+    Ok(())
+}
+
+/// Whether a model `model` names is the listed id `id`: itself, less claude's `[1m]`, or for a
+/// claude alias (`opus`, `sonnet`, `haiku`, `opusplan`) any id of that family.
+fn stands_for(agent: &str, model: &str, id: &str) -> bool {
+    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    if base == id {
+        return true;
+    }
+    let family = match (agent, base) {
+        ("claude", "opusplan") => "opus",
+        ("claude", alias @ ("opus" | "sonnet" | "haiku")) => alias,
+        _ => return false,
+    };
+    id.strip_prefix("claude-")
+        .and_then(|rest| rest.strip_prefix(family))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// Why the account `key` may not start work on `model` for its cooldowns: every model the lists
+/// give it cooling, or the model asked for, else, with none asked for, the first the lists give
+/// it, the one its ticks would run first.
+fn cooling_refusal(
+    key: &str,
+    agent: &str,
+    model: Option<&str>,
+    activity: &accounts::Activity,
+) -> Option<String> {
+    let cooling = activity.cooling.get(key)?;
+    let listed = activity.models.get(key);
+    if listed.is_some_and(|listed| {
+        !listed.is_empty() && listed.iter().all(|id| cooling.contains_key(id))
+    }) {
+        let until = cooling.values().max().copied().unwrap_or_default();
+        return Some(format!(
+            "limited: every model the lists give it is cooling after a usage limit, until {}",
+            iso_of(until)
         ));
     }
-    Ok(())
+    let wanted = model.or_else(|| listed.and_then(|listed| listed.first()).map(String::as_str))?;
+    cooling
+        .iter()
+        .find(|(id, _)| stands_for(agent, wanted, id))
+        .map(|(id, until)| {
+            format!(
+                "{id} is cooling after a usage limit until {}",
+                iso_of(*until)
+            )
+        })
 }
 
 /// The folder the agent runs in: the current one, or `--cwd` within the git work tree of the
@@ -1098,6 +1141,60 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn a_model_or_its_alias_cooling_refuses_the_run() {
+        use std::collections::BTreeMap;
+        let key = "claude@work";
+        let activity = |cooling: &[&str]| accounts::Activity {
+            ceiling: 90.0,
+            models: BTreeMap::from([(
+                key.to_owned(),
+                vec!["claude-opus-5-5".to_owned(), "claude-sonnet-5".to_owned()],
+            )]),
+            cooling: BTreeMap::from([(
+                key.to_owned(),
+                cooling
+                    .iter()
+                    .map(|id| ((*id).to_owned(), 4_000_000_000))
+                    .collect(),
+            )]),
+            ..accounts::Activity::default()
+        };
+        let opus = activity(&["claude-opus-5-5"]);
+        for model in [
+            Some("opus"),
+            Some("opus[1m]"),
+            Some("opusplan"),
+            Some("claude-opus-5-5[1m]"),
+            None,
+        ] {
+            let why = cooling_refusal(key, "claude", model, &opus).unwrap_or_default();
+            assert!(
+                why.starts_with("claude-opus-5-5 is cooling"),
+                "{model:?}: {why}"
+            );
+        }
+        for model in ["sonnet", "haiku", "claude-sonnet-5"] {
+            assert_eq!(
+                cooling_refusal(key, "claude", Some(model), &opus),
+                None,
+                "{model}"
+            );
+        }
+        let sonnet = activity(&["claude-sonnet-5"]);
+        assert_eq!(
+            cooling_refusal(key, "claude", None, &sonnet),
+            None,
+            "the first listed model is not cooling"
+        );
+        let both = activity(&["claude-opus-5-5", "claude-sonnet-5"]);
+        let why = cooling_refusal(key, "claude", Some("haiku"), &both).unwrap();
+        assert!(why.starts_with("limited: every model"), "{why}");
+        assert!(stands_for("claude", "opus", "claude-opus-4-1-20250805"));
+        assert!(!stands_for("claude", "opus", "claude-opusx"));
+        assert!(!stands_for("codex", "opus", "claude-opus-5-5"));
     }
 
     #[test]
