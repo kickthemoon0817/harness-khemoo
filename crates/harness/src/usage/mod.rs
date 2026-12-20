@@ -932,16 +932,12 @@ fn backing_off(settings: &Settings, source: &AgentSource, now: u64) -> bool {
 
 /// The built-in fetch's last failure as the reason an account has no fresh reading, when it
 /// failed after the reading it has was taken: the reason says more than a missing or stale file.
-/// A `codex-app` reading from a rollout is none of that fetch's: it keeps its own allowance past
-/// `USAGE_MAX_AGE`, which a failed app server would otherwise take, locking the seat out.
+/// A reading that holds until its windows reset keeps its one tick past `USAGE_MAX_AGE` whatever
+/// failed since: that tick's own run writes the rollout a fetch could not, where taking it would
+/// leave the seat no tick, so no rollout, for as long as the app server fails.
 fn fetch_failure(source: &AgentSource, usage: &AgentUsage) -> Option<String> {
     let reading = source.kept()?;
-    if usage.reading == Freshness::Fresh {
-        return None;
-    }
-    if let (Source::CodexApp { .. }, Some(taken)) = (&source.source, usage.taken_ms)
-        && sources::kept_taken_ms(reading) != Some(taken)
-    {
+    if matches!(usage.reading, Freshness::Fresh | Freshness::Holding) {
         return None;
     }
     let failure = claude::last_failure(reading)?;
@@ -2328,7 +2324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_app_fetch_leaves_an_old_rollout_its_one_tick() {
+    fn a_failing_app_server_leaves_an_old_reading_its_one_tick() {
         let dir = std::env::temp_dir().join(format!("usage-app-failed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("codex-home");
@@ -2379,20 +2375,33 @@ mod tests {
             (&Freshness::Holding, 1),
             "the rollout's allowance stands"
         );
-        // Once the app server's own reading is the one read, its fetch's failure is its reason.
-        std::fs::write(
-            &kept,
-            sources::normalized_document(
-                now_ms() - 2_400_000,
-                &[Window {
-                    name: "five_hour".to_owned(),
-                    used_pct: 20.0,
-                    window_minutes: 300,
-                    resets_at: Some(Value::from(now_s + 3600)),
-                }],
-            ),
-        )
-        .unwrap();
+        // The app server answered 40 minutes ago, after the rollout, and has failed since: its
+        // reading, the newest, holds as the rollout's did.
+        let app = |resets_at: Option<Value>| {
+            std::fs::write(
+                &kept,
+                sources::normalized_document(
+                    now_ms() - 2_400_000,
+                    &[Window {
+                        name: "five_hour".to_owned(),
+                        used_pct: 20.0,
+                        window_minutes: 300,
+                        resets_at,
+                    }],
+                ),
+            )
+            .unwrap();
+        };
+        app(Some(Value::from(now_s + 3600)));
+        fail();
+        let usage = agent_usage(&env, &s, "codex", None, false).unwrap();
+        assert_eq!(
+            (&usage.reading, usage.cap),
+            (&Freshness::Holding, 1),
+            "a failing app server leaves the seat its tick"
+        );
+        // A reading that cannot hold, with no reset to hold until, gives the failure as its reason.
+        app(None);
         fail();
         let usage = agent_usage(&env, &s, "codex", None, false).unwrap();
         assert_eq!(

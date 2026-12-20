@@ -639,8 +639,9 @@ without one its cap is 0 and `check` names the key.
 `harness usage refresh`, an owner's `check --agent`, `harness accounts`, `khemoo accounts` or the
 dashboard's collector find the reading old, never from a tick (`HARNESS_TICK` set), one at a time
 under `<reading>.lock`, keeping why one failed in `<reading>.failed` and waiting
-`USAGE_REFRESH_AFTER` before trying again. A codex fetch's failure is the seat's reason only while the reading
-read is the app server's own: a rollout's keeps its one tick past `USAGE_MAX_AGE`. Each runs its agent's CLI (`AGENT_BIN_<agent>`) with only
+`USAGE_REFRESH_AFTER` before trying again. A reading that holds until its windows reset, the app server's or a
+rollout's, keeps its one tick past `USAGE_MAX_AGE` however the fetch has failed since: that tick's
+run writes the rollout the fetch could not, so a failing app server never locks codex out. Each runs its agent's CLI (`AGENT_BIN_<agent>`) with only
 the variables a sign-in check passes on (**Sign-in**, below), so no credential variable of the
 caller's reaches it, in a private empty folder of its own under the OS's temporary folder (one
 inside a repository is refused), so no project's `.codex/`, instructions or skills apply, and stops it, with whatever it started, at the
