@@ -508,6 +508,15 @@ k CLAUDE_CONFIG_DIR= -- remove claude@alpha --yes
 check "remove refuses the default sign-in's account" '[ "$rc" -ne 0 ] && grep -q "default sign-in" <<<"$out" && [ -d "$A/claude/claude-alpha" ]'
 ki claude@beta CLAUDE_CONFIG_DIR=/elsewhere -- use claude@beta
 check "use refuses while CLAUDE_CONFIG_DIR moves the owner's default" '[ "$rc" -ne 0 ] && grep -q "CLAUDE_CONFIG_DIR is set" <<<"$out"'
+# An open session on alpha, which the default store holds: this process's sleep, marked as open
+# marks one.
+mkdir -p "$T/state/sessions"
+sleep 300 & session=$!
+printf '%s %s claude@alpha session\n' "$session" "$("$HARNESS_BIN" identity "$session")" > "$T/state/sessions/claude@alpha.$session"
+ki claude@beta CLAUDE_CONFIG_DIR= -- use claude@beta
+check "use refuses while an open session runs on the default store's account" \
+    '[ "$rc" -ne 0 ] && grep -q "a khemoo accounts open on claude@alpha is running" <<<"$out" && [ "$(cat "$A/claude/.default")" = alpha ]'
+kill "$session"; wait "$session" 2>/dev/null
 ki claude@beta CLAUDE_CONFIG_DIR= -- use claude@beta
 check "use swaps back" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$default_store")" = "$(signin default)" ] && [ ! -e "$A/claude/claude-beta/.credentials.json" ] && [ "$(cat "$A/claude/.default")" = beta ]'

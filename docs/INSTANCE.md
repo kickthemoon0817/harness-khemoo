@@ -1195,6 +1195,9 @@ in to the default store.
 - `use` refuses while a live tick or the supervisor of this host runs on either account, or for
   codex a bare `codex` tick (with `HARNESS_PROJECTS_DIR`, every project's), as `remove` does, and
   like it needs `HARNESS_STATE`, `HARNESS_PROJECTS_DIR` or a harness.env to know where they are.
+  So it does while a `khemoo accounts open` or `run` of the owner's runs on either account, naming
+  it: one on the account the default store holds runs on the default store, and keeps the sign-in
+  it read in memory.
 - `claude` processes of this user are named (pid) but not refused: one on the default store takes
   the new sign-in up when it next reads the store. claude-swap gives that as at once on Linux and
   Windows and within about 30 s on macOS, where Claude Code keeps its Keychain read that long; the

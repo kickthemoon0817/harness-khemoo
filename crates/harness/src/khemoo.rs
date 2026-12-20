@@ -1250,6 +1250,23 @@ fn idle(env: Lookup, keys: &[String]) -> Result<(), String> {
             ));
         }
     }
+    // An `open` or `run` of the owner's runs on the account's store, the default one for the
+    // account it holds, and keeps the sign-in it read in memory.
+    for state in states(env)? {
+        if let Some((key, kind)) = crate::sessions::live(&state)
+            .into_iter()
+            .find(|(key, _)| keys.contains(key))
+        {
+            return Err(format!(
+                "a khemoo accounts {} on {key} is running, and keeps the sign-in it read: end it \
+first",
+                match kind {
+                    crate::sessions::Kind::Session => "open",
+                    crate::sessions::Kind::Run => "run",
+                }
+            ));
+        }
+    }
     Ok(())
 }
 
