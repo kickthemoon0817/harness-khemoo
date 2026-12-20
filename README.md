@@ -71,6 +71,9 @@ khemoo accounts                      # each account, agent@name: signed in or ou
 khemoo accounts add claude work      # make the folder, owner-only, and run claude auth login in it
 khemoo accounts login codex@work     # sign an account in again; agy@default starts agy to sign in
 khemoo accounts remove claude@work   # sign it out, then move its folder to the Trash; nothing is deleted
+khemoo accounts open codex@work      # that account's interactive CLI, in this terminal
+khemoo accounts run codex@work -- "review the diff"   # one task; its answer on stdout
+khemoo install-skill claude          # teach Claude Code when and how to use run and open
 ```
 
 An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`, else
@@ -103,6 +106,20 @@ env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]
 Both read only the state the harness keeps: they run no agent CLI, fetch nothing and change nothing,
 and show names, numbers and times alone, never an email, a token, a path, log text or an issue's
 title ([Status for agent sessions](docs/INSTANCE.md#status-for-agent-sessions)).
+
+`run` hands one task to an agent on an account and prints the answer, so Claude Code can delegate to
+Codex, agy or another Claude account through the `khemoo-accounts` skill in `skills/`, which
+`install-skill` writes into `~/.claude/skills` from the copy compiled into khemoo. It asks the usage gate ticks use first and refuses a
+limited, unread, signed-out or cooling account; it passes no permission-bypass flag; it keeps claude
+to the account's own settings, so the project folder's hooks, `env`, MCP servers and skills do not
+apply, and runs only inside the current project unless the owner, at a terminal, passes `--allow-any-cwd`;
+it stops the agent with all it started at its timeout or when
+interrupted; and it refuses an honest tick (`HARNESS_TICK` set), since ticks run only on the
+accounts the harness counts, though a tick running as the same user could still run an agent CLI
+itself. `add`, `login`, `remove` and `open` are the owner's: they are refused without a
+terminal and inside a Claude Code session, a guard against mistakes rather than a boundary. Allow a session only `Bash(khemoo accounts run *)` and
+`Bash(khemoo status *)`: a session's `run` gets neither `--allow-any-cwd` nor `--pass-env`, and runs
+in no home or private folder ([Accounts](docs/INSTANCE.md#accounts)).
 
 ## Core and instance
 
