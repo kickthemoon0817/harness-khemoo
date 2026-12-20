@@ -113,8 +113,9 @@ Codex, agy or another Claude account through the `khemoo-accounts` skill in `ski
 limited, unread, signed-out or cooling account; it passes no permission-bypass flag; it keeps claude
 to the account's own settings, so the project folder's hooks, `env`, MCP servers and skills do not
 apply, and runs only inside the current project unless `--allow-any-cwd` says otherwise; it stops the agent with all it started at its timeout or when
-interrupted; and a tick may not use `run` or `open`, since ticks run only on the accounts the
-harness counts. `add`, `login`, `remove` and `open` are the owner's: they are refused without a
+interrupted; and it refuses an honest tick (`HARNESS_TICK` set), since ticks run only on the
+accounts the harness counts, though a tick running as the same user could still run an agent CLI
+itself. `add`, `login`, `remove` and `open` are the owner's: they are refused without a
 terminal and inside a Claude Code session. Allow a session only `Bash(khemoo accounts run *)` and
 `Bash(khemoo status *)` ([Accounts](docs/INSTANCE.md#accounts)).
 

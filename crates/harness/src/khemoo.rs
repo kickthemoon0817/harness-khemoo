@@ -69,7 +69,8 @@ gate the ticks ask and refuses an account that is limited, unread, signed out, e
 passes no permission-bypass flag and no flag but a checked --model, and claude only the account's
 own settings (--setting-sources user --strict-mcp-config --disable-slash-commands), none of the
 folder's. Both mark the account busy while they last,
-refuse a signed-out account, and are refused inside a tick (HARNESS_TICK set).
+refuse a signed-out account, and refuse an honest tick (HARNESS_TICK set): no boundary, since a
+tick runs as the same user and could run an agent CLI itself.
 
 With no subcommand, lists every account, agent@name (a claude account with the email its CLI
 names, asked live and never kept, shown only while the output is a terminal; a warning names two
