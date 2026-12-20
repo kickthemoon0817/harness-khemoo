@@ -626,7 +626,10 @@ reads needs neither: that fetch tells a plan without a five-hour limit from the 
 Claude, codex and agy have a reading by default. `codex-app` and `agy-usage` are defaults only where
 a state directory keeps their readings and the agent has no `USAGE_FETCH_<agent>` of its own, and
 `agy-usage` only where agy's CLI resolves (`AGENT_BIN_agy` as a path, else `agy` on `PATH`): a host
-without agy runs no agy tick, so agy reads `none` there and the dashboard lists no `agy@default`.
+without agy has no `agy usage` to read, so agy reads `none` there and the dashboard lists no
+`agy@default`. A launcher without agy that dispatches agy ticks to fleet devices
+(`FLEET_DISPATCH=1`) reads `none` too: its agy entries are gated by the usage-limit cooldown alone,
+since the quota is the devices' and no command here reads it.
 Where agy is installed, its reading fails closed: an `agy usage` that fails, as one too old to have
 the command, leaves agy no reading and a cap of 0. Without a state directory or with a fetch of its
 own, codex reads `codex-sessions` and agy `none`, gated by its usage-limit cooldown alone, as

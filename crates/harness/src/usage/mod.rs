@@ -455,7 +455,8 @@ impl AgentSource {
                 },
                 _ => Source::CodexSessions(need_codex_home()?.join("sessions")),
             },
-            // A host without agy has no quota of agy's to read, and runs no agy tick.
+            // A host without agy has no `agy usage` to read: its agy entries, dispatched to fleet
+            // devices if any, are gated by their cooldown alone.
             (None, "agy") => match (&fetch, &defaults.reading) {
                 (None, Some(reading)) if agy_installed(env) => Source::AgyUsage(reading.clone()),
                 _ => Source::None,
