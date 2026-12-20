@@ -461,8 +461,9 @@ pub(super) fn run(env: Lookup, task: &Task) -> ExitCode {
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
 }
 
-/// Runs the agent through the runner, in a process group of its own stopped whole at the timeout,
-/// and gives its answer and exit status, having said on stderr what went wrong and the trailer.
+/// Runs the agent through the runner, in a group of its own (a process group on Unix, a Job Object
+/// on Windows) stopped whole at the timeout, and gives its answer and exit status, having said on
+/// stderr what went wrong and the trailer.
 fn execute(env: Lookup, ready: &Ready, timeout: Duration) -> (String, i32) {
     let marker = mark(env, &ready.seat, Kind::Run);
     let started = Instant::now();

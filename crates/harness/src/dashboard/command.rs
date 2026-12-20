@@ -1,8 +1,10 @@
 //! Runs the dashboard's external commands: always an argv, never through a shell, stdin closed or
 //! fed a given input, with a timeout and a bound on the output kept.
 //!
-//! Each command runs in a process group of its own, so a timeout or an output past its bound
-//! stops whatever it started too, and a grandchild holding its pipes open cannot hang the read.
+//! Each command runs in a group of its own, a process group on Unix and a Job Object on Windows,
+//! so a timeout or an output past its bound stops whatever it started too, and a grandchild
+//! holding its pipes open cannot hang the read. On Windows closing the job ends what is left in it
+//! once the command has ended, too.
 
 use std::io::{self, Read, Write as _};
 use std::path::Path;
@@ -76,23 +78,50 @@ pub enum Environment {
     Exactly(Vec<(String, String)>),
 }
 
-/// Windows starts no process group here: only the command itself is stopped there.
-fn kill_group(child: &Child) {
+/// The command and what it starts: on Unix the process group it leads, on Windows the Job Object
+/// it was put in as soon as it started. Anything it started in that moment before is not in it.
+struct Group {
     #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id())
-        && let Some(pid) = rustix::process::Pid::from_raw(pid)
-    {
-        rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).ok();
-    }
-    #[cfg(not(unix))]
-    let _ = child;
+    leader: Option<rustix::process::Pid>,
+    #[cfg(windows)]
+    tree: fleet_win::job::Tree,
 }
 
-/// Kills the command's group while the command is still unreaped, so the group id is still its.
-fn stop(child: &mut Child) {
-    kill_group(child);
-    child.kill().ok();
-    child.wait().ok();
+impl Group {
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_wraps)]
+    fn of(child: &Child) -> io::Result<Self> {
+        Ok(Self {
+            leader: i32::try_from(child.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw),
+        })
+    }
+
+    #[cfg(windows)]
+    fn of(child: &Child) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        Ok(Self {
+            tree: fleet_win::job::Tree::adopt(child.as_raw_handle(), child.id())?,
+        })
+    }
+
+    /// Kills every process of the group. On Unix it must run while the command is unreaped, so
+    /// the group id is still its.
+    fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(leader) = self.leader {
+            rustix::process::kill_process_group(leader, rustix::process::Signal::KILL).ok();
+        }
+        #[cfg(windows)]
+        self.tree.end();
+    }
+
+    fn stop(&self, child: &mut Child) {
+        self.kill();
+        child.kill().ok();
+        child.wait().ok();
+    }
 }
 
 fn read_capped(mut pipe: impl Read, limit: usize, overflowed: &AtomicBool) -> Vec<u8> {
@@ -184,6 +213,19 @@ pub fn run_in(
         program: name.clone(),
         error,
     })?;
+    // A command that could not be put in a group of its own is not run: its descendants could not
+    // be stopped.
+    let group = match Group::of(&child) {
+        Ok(group) => group,
+        Err(error) => {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(RunError::Spawn {
+                program: name,
+                error,
+            });
+        }
+    };
     // Written from a thread of its own: a command that prints before it reads would otherwise fill
     // its stdout pipe while this waits on its stdin. Once the command ends, the write fails and the
     // thread ends with it.
@@ -206,14 +248,14 @@ pub fn run_in(
     }
     let status = loop {
         if overflowed.load(Ordering::SeqCst) {
-            stop(&mut child);
+            group.stop(&mut child);
             return Err(RunError::TooLarge(max_stdout));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
-                stop(&mut child);
+                group.stop(&mut child);
                 return Err(RunError::Spawn {
                     program: name,
                     error,
@@ -221,7 +263,7 @@ pub fn run_in(
             }
         }
         if Instant::now() >= deadline {
-            stop(&mut child);
+            group.stop(&mut child);
             return Err(RunError::Timeout {
                 program: name,
                 timeout,
@@ -241,7 +283,7 @@ pub fn run_in(
             // and its id cannot have been reused.
             if !stragglers {
                 stragglers = true;
-                kill_group(&child);
+                group.kill();
             }
             receiver.recv_timeout(DRAIN_GRACE).unwrap_or_default()
         }
@@ -349,5 +391,43 @@ mod tests {
             10,
         );
         assert!(result.is_err_and(|error| error.to_string().starts_with("FileNotFoundError")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_ends_what_the_command_started_too() {
+        let dir = std::env::temp_dir().join(format!("command-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The second cmd starts a second in, once the first is in its Job Object, and would write
+        // late.txt three seconds after that unless ended with it.
+        std::fs::write(
+            dir.join("tree.cmd"),
+            "@echo off\r\nping -n 2 127.0.0.1 >NUL\r\nstart \"\" /b cmd /d /c \"ping -n 4 127.0.0.1 >NUL & echo late> late.txt\"\r\nping -n 60 127.0.0.1 >NUL\r\n",
+        )
+        .unwrap();
+        let argv: Vec<String> = ["cmd.exe", "/d", "/c", "tree.cmd"]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect();
+        let result = run_in(
+            &argv,
+            Environment::Inherit(vec![]),
+            Some(&dir),
+            None,
+            Duration::from_secs(3),
+            1024,
+        );
+        assert!(matches!(result, Err(RunError::Timeout { .. })));
+        thread::sleep(Duration::from_secs(6));
+        assert!(
+            !dir.join("late.txt").exists(),
+            "the grandchild outlived the job"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
