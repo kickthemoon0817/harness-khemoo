@@ -357,6 +357,16 @@ fn protocol_pids<'a>(body: &'a str, pattern: &Regex) -> Vec<&'a str> {
         .collect()
 }
 
+/// Whether a comment the token's own account wrote claims `pid`, among `gh issue view`'s comments
+/// (`--jq .comments`).
+pub(crate) fn own_comment_claims(text: &str, pid: &str) -> Result<bool, String> {
+    let comments: Vec<Comment> =
+        serde_json::from_str(text).map_err(|error| format!("gh issue view comments: {error}"))?;
+    Ok(comments.iter().any(|comment| {
+        comment.viewer_did_author && protocol_pids(&comment.body, &CLAIMED).contains(&pid)
+    }))
+}
+
 /// Held while any pid that claimed and did not later withdraw is a live process of this user;
 /// withdrawn or dead claimants make the issue resumable. Only the trusted authors' comments are
 /// read: a stranger's claim would hold an orphaned issue forever, and their withdraw would free a
