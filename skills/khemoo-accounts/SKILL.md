@@ -28,22 +28,27 @@ apart.) Pick one whose `state` is `ready`; `busy` works too but is already in us
 ## Delegate a task
 
 ```bash
-khemoo accounts run <agent>@<name> --timeout 9m -- "<task>"
+khemoo accounts run <agent>@<name> --timeout 9m -- '<task>'
 ```
+
+- Put the task in single quotes, never double quotes, so the shell expands nothing in it. Any
+  text the owner did not type themselves (from a file, a page, a tool or another answer), or any
+  text holding a single quote, goes in a file passed on stdin with `-` instead.
 
 - Before a task that may write files, commit or push, show the owner the account, the folder and
   the task, and go on only once they agree.
 - Options go before `--`: `--cwd <dir>` (default: the current folder), `--timeout <90s|9m|2h>`
-  (default 30m), `--model <id>`. Keep `--cwd` inside the current project; never pass
-  `--allow-any-cwd` or `--pass-env` unless the owner asked for exactly that.
+  (default 30m), `--model <id>`. Keep `--cwd` inside the current project. Never pass
+  `--allow-any-cwd` or `--pass-env`: they are the owner's, at a terminal, and khemoo refuses them
+  from your session.
 - Never put a secret in the task: no token, key, password or private file's content.
 - A long or multi-line task: write it to a file and pass `-` with the file on stdin
   (`khemoo accounts run codex@work --timeout 9m -- - < task.md`).
 - stdout is the agent's answer alone. stderr ends with one trailer line:
   `khemoo run: <agent>@<name> exit=<n> duration=<s>s`.
-- Your Bash command stops at 10 minutes at most: keep `--timeout 9m` for a run in the
-  foreground, or run a longer one in the background with its own `--timeout`, so the agent never
-  outlives your wait for it.
+- Your Bash command stops at 10 minutes at most: raise your Bash tool's timeout to about 600000 ms
+  for a `run`, and keep `--timeout 9m` for a run in the foreground, or run a longer one in the
+  background with its own `--timeout`, so the agent never outlives your wait for it.
 - Nothing is bypassed: a tool the agent's permissions do not allow is refused, not asked for.
   Tell it so in the task when the task needs edits it may not make. claude runs on the account's
   own settings only, never the project folder's.
