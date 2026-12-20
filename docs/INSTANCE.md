@@ -1233,7 +1233,8 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   wait to the next.
 - **Waiting is bounded** by `--wait`, else `LEASE_WAIT_S`, else 300 seconds. When it runs out the
   tick should not wait on: `harness lease run` adds the line `waiting on <kind>` to the Harness trace
-  block of the tick's claim comment (best effort, through `gh`), and exits 75 with a line on stderr,
+  block of the tick's claim comment (best effort, through `gh`; only a comment the token's own
+  account wrote, never a stranger's copy of its claim line), and exits 75 with a line on stderr,
   `harness lease: pause: …`, that tells the tick to post the pause with the resume recipe and end,
   which frees its seat and its budget.
 - **After the grant** it runs `$HARNESS_HOME/libexec/usage-ok.sh`, and with `--expect S` it checks
