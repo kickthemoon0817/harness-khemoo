@@ -681,9 +681,11 @@ agy has no accounts for ticks: it keeps one sign-in in the OS keyring and its co
 says so, and ticks name agy plainly (`agy:<model>`). For the owner, that one sign-in may carry a
 name: `khemoo accounts add agy <name>` makes `<root>/agy/agy-<name>/`, mode 700 and empty, a marker
 meaning "the agy sign-in in the OS keychain is this account", and khemoo and the dashboard's
-Accounts panel then list it as `agy@<name>` in place of `agy@default`. The marker is checked as an
-account folder is (a private root, no symlink, the name rule), and two of them are refused: agy
-holds one sign-in. No tick reads it.
+Accounts panel then list it as `agy@<name>` in place of `agy@default`. Further names are further
+agy accounts, whose sign-ins wait in their folders while `<root>/agy/.default` names the one agy's
+store holds ([khemoo accounts use](#khemoo-accounts-use)); with one folder and no `.default`, that
+one is agy's. The folders are checked as an account folder is (a private root, no symlink, the name
+rule). No tick reads them.
 
 A name is 1 to 32 of `a-z`, `0-9` and `-`, not starting with `-`. The root is an absolute path;
 write it with `$HOME`, not `~`, since the dashboard expands only `$HOME` in a path key. An account
@@ -711,7 +713,7 @@ another agent as a sub-agent, and either would otherwise sign in as the default 
 
 | Agent | Variables unset |
 |---|---|
-| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` (it names one Keychain store for every folder), `AWS_BEARER_TOKEN_BEDROCK` |
+| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` (it names one Keychain store for every folder; set empty again for the account the default store holds, [below](#khemoo-accounts-use)), `AWS_BEARER_TOKEN_BEDROCK` |
 | `codex` | `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_IDENTITY_TOKEN_FILE` |
 | `agy` | `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 | Google SDKs | `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_GENAI_USE_GCA`, `GOOGLE_CLOUD_ACCESS_TOKEN`, `GEMINI_DEFAULT_AUTH_TYPE`, `GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`, `CLOUDSDK_CONFIG`, `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` |
@@ -733,10 +735,11 @@ and khemoo says so and does nothing.
 
 | Command | What it does |
 |---|---|
-| `khemoo accounts [--json]` | lists each account folder found as `harness accounts` does (below), and `agy@default`, whose sign-in reads `unknown`: agy keeps it in the OS keychain. Each has one state, the worst that holds, and the list runs worst first: `signed-out` (the CLI says it is not signed in), `ended` (Claude's sign-in end has passed), `ending` (it ends within 7 days), `limited` (a usage window at `USAGE_CEILING_PCT`, or every model `TICK_MODELS`, `LANE_MODEL` and `SUPERVISOR_MODEL` give the account cooling after a usage limit, `model-cooldown/<agent>@<name>:<model>`; while only some cool, the others still run, and the detail names each cooling model and until when, `claude-opus-5-5 cooling until 14:05Z`, beside its state), `busy` (a live tick or the supervisor runs on it, named `slot <n>` or `supervisor`, after its project's name with `HARNESS_PROJECTS_DIR`), `ready`, else `unknown` (agy, or a check that failed or has not run). A claude account shows `ends YYYY-MM-DD (in N days)` and its plan; a codex account, whose CLI reports no end, `signed in, end not reported` and when that was last confirmed. A signed-out, ended or ending account names `khemoo accounts login <agent>@<name>`. Without `--json` and only while its output is a terminal, each signed-in claude account shows its email, asked live and never kept (**Sign-in**, below); piped or redirected, as to a file or a log, the list shows none. Either way a `warning:` line names any two accounts signed in to the same email, which would spend one account's usage limits as two, without naming the email; the default `~/.claude` sign-in is not compared. `--json` adds `state`, `days_left` (null without an end) and `plan` to each account, and `detail`: the full window, where it runs, and each model cooling until when. The dashboard reads the same states |
-| `khemoo accounts add <agent> <name>` | makes `<root>/<agent>/<agent>-<name>` and its missing parents, mode 700 (on Windows a protected DACL of the user, SYSTEM and the Administrators alone), notes the providers' terms, then runs `claude auth login` or `codex login` in the terminal with the folder's variable set and every variable of the table above unset, and prints the sign-in it then finds. It refuses a folder that exists, a bad name and an agent other than `claude`, `codex` or `agy`. A sign-in that fails or is cancelled leaves the folder. `add agy <name>` only names agy's one account: it makes the empty marker folder above, runs no sign-in, and is refused while one is named |
-| `khemoo accounts login <agent>@<name>` | the same sign-in on an existing folder. One made by hand that its group or every user can read but not write, such as 755, is first narrowed to 700 (bits removed only) with a line saying so; one they can write to is refused, since others may have put files in it: look through it and `chmod go-w` it by hand, or remove it and `add` again. On Windows an empty one others may read but not write gets the DACL `add` gives; one that holds files already is refused, since its files keep entries of their own and others may have read the sign-in: remove it and `add` again, or fix its permissions and its files' by hand and sign in again so the token changes; one others may write to is refused as on Unix; `agy@default`, or `agy@<name>` once named, starts `agy` itself, which signs in inside its own session, and exits 0 only if `agy` did, which says nothing of its sign-in |
-| `khemoo accounts remove <agent>@<name>` | for `agy@<name>`, moves only its marker folder to the Trash, so it reads `agy@default` again, and says it signed nothing out: agy has no sign-out command, and its sign-in stays in the OS keychain. For the others, signs the account out first with its own CLI (`claude auth logout` or `codex logout`, run as a sign-in is), so the sign-in its folder holds ends rather than lying in the Trash, and moves nothing when that fails; `--keep-signed-in` skips it. A claude `<folder>/.credentials.json` still there after the sign-out would still sign the folder in (Linux and Windows keep the login there, and macOS falls back to it), so `remove` names it, without reading it, and says it goes to the Trash with the folder. On macOS, where Claude Code keeps a folder's sign-in in the Keychain under the service named below, it then asks `security find-generic-password -s <service>` (never `-w`, so no secret is read) and, when an entry is left, prints the `security delete-generic-password -s <service>` that deletes it; `add` warns of an entry an earlier account at the same path left. Then it moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies, a name taken there becoming `<name> 2` and on, and on Windows the Recycle Bin, through the shell's `ITransferSource::RecycleItem`, which leaves a folder the bin cannot hold (one too large) where it is rather than deleting it; a folder on a network share, a mapped drive's included, has no Recycle Bin and is refused before the sign-out. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account; it prints the directories it looked in. `HARNESS_PROJECTS_DIR` is read from the environment only, so on a host serving a projects folder export it in the shell first, or the projects' ticks go unseen. Unless a harness.env was read, `HARNESS_STATE` is set or `HARNESS_PROJECTS_DIR` names a projects folder, where the ticks are kept is a guess, and it refuses. On Unix a folder on another volume than the Trash is left where it is. Once moved, the account's kept sign-in checks and the launcher's marks are deleted from every state folder |
+| `khemoo accounts [--json]` | lists each account folder found as `harness accounts` does (below), and each agy account, or `agy@default`, whose sign-in reads `unknown`: agy keeps it in the OS keychain. The account each agent's default store holds is marked `(default)`, and `--json` gives each account `default`; a warning names an interrupted `use`. Each has one state, the worst that holds, and the list runs worst first: `signed-out` (the CLI says it is not signed in), `ended` (Claude's sign-in end has passed), `ending` (it ends within 7 days), `limited` (a usage window at `USAGE_CEILING_PCT`, or every model `TICK_MODELS`, `LANE_MODEL` and `SUPERVISOR_MODEL` give the account cooling after a usage limit, `model-cooldown/<agent>@<name>:<model>`; while only some cool, the others still run, and the detail names each cooling model and until when, `claude-opus-5-5 cooling until 14:05Z`, beside its state), `busy` (a live tick or the supervisor runs on it, named `slot <n>` or `supervisor`, after its project's name with `HARNESS_PROJECTS_DIR`), `ready`, else `unknown` (agy, or a check that failed or has not run). A claude account shows `ends YYYY-MM-DD (in N days)` and its plan; a codex account, whose CLI reports no end, `signed in, end not reported` and when that was last confirmed. A signed-out, ended or ending account names `khemoo accounts login <agent>@<name>`. Without `--json` and only while its output is a terminal, each signed-in claude account shows its email, asked live and never kept (**Sign-in**, below); piped or redirected, as to a file or a log, the list shows none. Either way a `warning:` line names any two accounts signed in to the same email, which would spend one account's usage limits as two, without naming the email; the default `~/.claude` sign-in is not compared. `--json` adds `state`, `days_left` (null without an end) and `plan` to each account, and `detail`: the full window, where it runs, and each model cooling until when. The dashboard reads the same states |
+| `khemoo accounts add <agent> <name>` | makes `<root>/<agent>/<agent>-<name>` and its missing parents, mode 700 (on Windows a protected DACL of the user, SYSTEM and the Administrators alone), notes the providers' terms, then runs `claude auth login` or `codex login` in the terminal with the folder's variable set and every variable of the table above unset, and prints the sign-in it then finds. It refuses a folder that exists, a bad name and an agent other than `claude`, `codex` or `agy`. A sign-in that fails or is cancelled leaves the folder. The first `add agy <name>` only names agy's account: it makes the empty marker folder above and runs no sign-in. Once one is named, `add agy <name>` signs agy in to a new account ([khemoo accounts use](#khemoo-accounts-use)) |
+| `khemoo accounts login <agent>@<name>` | the same sign-in on an existing folder. One made by hand that its group or every user can read but not write, such as 755, is first narrowed to 700 (bits removed only) with a line saying so; one they can write to is refused, since others may have put files in it: look through it and `chmod go-w` it by hand, or remove it and `add` again. On Windows an empty one others may read but not write gets the DACL `add` gives; one that holds files already is refused, since its files keep entries of their own and others may have read the sign-in: remove it and `add` again, or fix its permissions and its files' by hand and sign in again so the token changes; one others may write to is refused as on Unix; `agy@default`, or the `agy@<name>` agy's store holds, starts `agy` itself, which signs in inside its own session, and exits 0 only if `agy` did, which says nothing of its sign-in; the account the default store holds signs in to the default store |
+| `khemoo accounts use <agent>@<name> [--adopt <name>]` | makes the account the default sign-in of its agent's CLI, moving the one the default store held back into its own account's folder ([khemoo accounts use](#khemoo-accounts-use)) |
+| `khemoo accounts remove <agent>@<name>` | refuses the account the default store holds. For `agy@<name>` agy's store holds, moves only its marker folder to the Trash, so it reads `agy@default` again, and says it signed nothing out: agy has no sign-out command, and its sign-in stays in the OS keychain; for another agy account, its folder with the sign-in saved in it. For the others, signs the account out first with its own CLI (`claude auth logout` or `codex logout`, run as a sign-in is), so the sign-in its folder holds ends rather than lying in the Trash, and moves nothing when that fails; `--keep-signed-in` skips it. A claude `<folder>/.credentials.json` still there after the sign-out would still sign the folder in (Linux and Windows keep the login there, and macOS falls back to it), so `remove` names it, without reading it, and says it goes to the Trash with the folder. On macOS, where Claude Code keeps a folder's sign-in in the Keychain under the service named below, it then asks `security find-generic-password -s <service>` (never `-w`, so no secret is read) and, when an entry is left, prints the `security delete-generic-password -s <service>` that deletes it; `add` warns of an entry an earlier account at the same path left. Then it moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies, a name taken there becoming `<name> 2` and on, and on Windows the Recycle Bin, through the shell's `ITransferSource::RecycleItem`, which leaves a folder the bin cannot hold (one too large) where it is rather than deleting it; a folder on a network share, a mapped drive's included, has no Recycle Bin and is refused before the sign-out. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account; it prints the directories it looked in. `HARNESS_PROJECTS_DIR` is read from the environment only, so on a host serving a projects folder export it in the shell first, or the projects' ticks go unseen. Unless a harness.env was read, `HARNESS_STATE` is set or `HARNESS_PROJECTS_DIR` names a projects folder, where the ticks are kept is a guess, and it refuses. On Unix a folder on another volume than the Trash is left where it is. Once moved, the account's kept sign-in checks and the launcher's marks are deleted from every state folder |
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
 every project's with `HARNESS_PROJECTS_DIR`, so the list and each launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher, the dashboard or another
@@ -798,7 +801,8 @@ each account with no reading or one past `USAGE_MAX_AGE`, fetch commands include
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
 of the account is under way. It:
 
-- reads that folder's sign-in only, where Claude Code keeps it and in Claude Code's order (seen
+- reads that folder's sign-in only (the default store's while it holds the account's,
+  [below](#khemoo-accounts-use)), where Claude Code keeps it and in Claude Code's order (seen
   with Claude Code 2.1.353): on macOS the Keychain generic password `Claude Code-credentials-<first
   8 hex digits of the SHA-256 of the folder's path>`, through
   `/usr/bin/security find-generic-password -s <service> -w`, then, when the item is missing, the
@@ -843,7 +847,8 @@ for `USAGE_REFRESH_AFTER`. While the reading is not fresh and is older than that
 is the reading's (`no reading (the usage fetch failed: <reason>)` in `harness accounts`,
 `khemoo accounts`, `check` and the dashboard) and the account's cap is 0. The fetch reads the
 folder's own store whatever `CLAUDE_SECURESTORAGE_CONFIG_DIR` names, since a tick, the sign-in check
-and the renewal all run without it. The built-in fetch refuses an account without a state
+and the renewal all run without it, and the default store for the account it holds, whose ticks,
+check and renewal run with it empty. The built-in fetch refuses an account without a state
 directory, and on Windows with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` set (Claude Code
 then keeps the sign-in in the Credential Manager, which the fetch does not read): the account is
 refused as no reading, and the launcher logs `<agent>@<name>: no usage fetch for this account:
@@ -911,7 +916,150 @@ state blocks nothing. `check` prints the list (`account:` lines), `harness healt
 dashboard shows it ([Dashboard sources](#dashboard-sources)). The snapshot holds an account's usage
 to its named fields too, with no path of its folder. `harness accounts env <agent@account>...`
 prints the env(1) arguments each tick on one runs with, one a line (an `--unset=<name>` for each
-variable of the table above, then `VARIABLE=folder`), or names each account refused and exits 1.
+variable of the table above, then `VARIABLE=folder`, and for the account the default store holds
+`CLAUDE_SECURESTORAGE_CONFIG_DIR=` too, or `CODEX_HOME=~/.codex` in place of the folder), or names
+each account refused, and each of an agent whose sign-ins `khemoo accounts use` is moving, and
+exits 1. A bare `codex` or `agy` prints nothing, and is refused only while its default store is
+being moved.
+
+### khemoo accounts use
+
+`khemoo accounts use <agent>@<name>` makes an enrolled account the default sign-in of its agent's
+CLI: the one the owner's own `claude`, `codex` and `agy` read when started plainly, sessions
+already running included, with no `/login`.
+
+**One store at a time.** A sign-in lives in exactly one store. `use X` *moves* X's sign-in from its
+account's store into the agent's default store, and *moves* the sign-in the default store held
+back into the store of the account that held it; nothing is copied, overwritten or discarded.
+Copying would hold one refresh token in two places, and a refresh token works once: whichever copy
+renews first leaves the other dead, signed out. The whole stored value moves, MCP servers' tokens
+beside the sign-in included, so they go with their account.
+
+| Agent | Default store | An account's store |
+|---|---|---|
+| `claude`, macOS | the Keychain generic password `Claude Code-credentials` (account `$USER`), else `~/.claude/.credentials.json` | the Keychain item `Claude Code-credentials-<first 8 hex digits of the SHA-256 of the folder's path>`, else `<folder>/.credentials.json`; a sign-in moved in goes to the file, which Claude Code reads when the folder has no item and moves into one on its next write |
+| `claude`, Linux and Windows | `~/.claude/.credentials.json` (`%USERPROFILE%\.claude`) | `<folder>/.credentials.json` |
+| `codex` | `~/.codex/auth.json` | `<folder>/auth.json` |
+| `agy`, macOS | the Keychain item service `gemini`, account `antigravity` | `<root>/agy/agy-<name>/oauth-token` |
+| `agy`, Linux | the Secret Service item `service=gemini username=antigravity`, through `secret-tool` | the same file |
+
+A store whose two places both hold a sign-in is left alone and refused, since the CLI uses only the
+first and the other may be an older sign-in; so is a value not in its CLI's shape (Claude Code's or
+Codex's JSON, agy's `go-keyring-base64:` or JSON), such as a Keychain item `security` printed as
+hex. `<root>/<agent>/.default` (mode 600) names the account the default store holds; its folder
+then holds no sign-in. The list shows it as `agent@name (default)`, and `--json` gives each account
+`default`.
+
+**The first time.** The default store holds a sign-in no account is named for, and `use` refuses
+rather than discard it: `khemoo accounts use --adopt <name> <agent>@<target>` first makes
+`<agent>@<name>`'s folder, empty and owner-only, and marks it the default, so the swap then moves
+that sign-in into it. With `<target>` the same as `<name>`, it only names it. An empty default
+store needs no `--adopt`.
+
+**Each step.** `use` holds `<root>/<agent>/.use.lock`, so one swap of an agent runs at a time; a
+second waits 3 s, then refuses. `login` and `remove` hold it shared while they run, so neither
+signs in to or out of a store a swap is moving, and a `use` meanwhile refuses. While `use` holds
+it, `harness accounts env` refuses every account of the agent, and a bare `codex` or `agy` too
+(the runner asks for those when `AGENT_ACCOUNTS_DIR` is set), so no tick starts on a store
+mid-swap. After it takes that lock, it looks for live ticks and running CLIs again two seconds
+later, to see a tick that read `harness accounts env` just before. Then, under the CLIs' own
+locks:
+
+1. it reads the default store, the account's store and the store of the account the default
+   holds, which must be empty, and refuses a value too long for the place it goes to;
+2. it writes `<root>/<agent>/.use-journal` (mode 600): the accounts, the step, and a SHA-256 of
+   each value it moves, never a value;
+3. it writes the default store's value into its account's store, then the account's value into the
+   default store, then deletes it from the account's store, then marks the account the default,
+   then removes the journal. The journal names each step done before the next begins, and each
+   write replaces a whole store (a file written beside it, synced and renamed over it, or one
+   Keychain item) and is read back before it counts. A write into the default store that fails
+   is undone at once: the copy kept of the default's value is removed, and nothing has moved.
+
+The locks are the ones each CLI takes around its own writes, read from Claude Code 2.1.353 with
+strace and from claude-swap (github.com/realiti4/claude-swap, `claude_locks.py`) and Codex's source
+(`codex-rs/login/src/auth/storage.rs`, `storage_commit.rs`):
+
+| CLI | Lock, taken in this order |
+|---|---|
+| Claude Code | the directories `<store>/.oauth_refresh.lock` and `<store>.lock`, which it makes around a renewal, then `<store>/.storage-write.lock`, which it makes around a write of the store; `<store>` is `~/.claude` for the default and the folder for an account. `mkdir` is the lock (npm's proper-lockfile). A renewal finding one held does not renew; a write waits about 7 s, then writes anyway, so `use` holds that one only while it writes |
+| Codex | an advisory lock on `<home>/auth.lock`, then on `<home>/auth.json.lock` |
+| agy | none |
+
+The locks are waited for 5 s in all; one held longer is refused, never taken over. While `use`
+holds Claude Code's, it dates them again every 2 s, as their holders do, so no Claude Code takes one
+for a lock a dead process left; and on Unix, one taken over all the same is left to its new holder.
+Claude Code takes over a lock older than a minute that a process left when it died; with no
+`claude` running on that store, remove such a directory by hand (`rmdir`).
+
+**An interrupted `use`.** A `use` stopped mid-swap leaves the journal. Until it is gone,
+`harness accounts env` refuses the agent's accounts and the list warns of it. The next `use` of the
+agent, of any account, completes it first, or undoes it when nothing had moved yet: it compares
+what each store holds with the journal's digests and carries on from the step it names. When a
+store changed since in a way the journal cannot account for (a session renewed the sign-in the
+interrupted swap was moving, or a `/login`), it moves nothing more and says so: each sign-in is
+then still in its account's store or the default store, and once they are as they should be,
+removing the journal by hand ends it.
+
+**While an account is the default.** Its folder holds no sign-in, so whatever runs on it reads the
+default store: its ticks, the supervisor, its sign-in check, a sign-in or sign-out in the terminal
+and its usage fetch, with the variables `harness accounts env` prints for it:
+
+| Agent | Runs with |
+|---|---|
+| `claude` | `CLAUDE_CONFIG_DIR=<folder>`, for its settings, and `CLAUDE_SECURESTORAGE_CONFIG_DIR=` set empty. Empty pins the default credential store, its Keychain item, file and locks, even with `CLAUDE_CONFIG_DIR` set (Claude Code 2.1.144 on, per anthropics/claude-code#79223; seen with 2.1.353, whose renewal then takes `~/.claude/.oauth_refresh.lock`). So its ticks and the owner's own sessions renew one sign-in under one lock. The built-in usage fetch reads the default store |
+| `codex` | `CODEX_HOME=~/.codex`, the default folder, since Codex keeps its sign-in in `CODEX_HOME` itself: its ticks use the default folder's config too, and its usage reads `~/.codex/sessions`, which the owner's own sessions on that account write as well |
+| `agy` | nothing: its ticks name agy plainly and use its one store |
+
+A bare `claude` or `codex` entry of `TICK_MODELS`, which runs on the default store, then runs on that
+account too, and is counted apart from it. `remove` refuses the default account: make another the
+default first, which moves its sign-in back into its folder. `login` of the default account signs
+in to the default store.
+
+**Refusals and risks.**
+
+- `use` refuses while a live tick or the supervisor of this host runs on either account, or for
+  codex a bare `codex` tick (with `HARNESS_PROJECTS_DIR`, every project's), as `remove` does, and like it needs `HARNESS_STATE`,
+  `HARNESS_PROJECTS_DIR` or a harness.env to know where they are.
+- `claude` processes of this user are named (pid) but not refused: one on the default store takes
+  the new sign-in up when it next reads the store, at once on Linux and Windows, within about 30 s on
+  macOS, where Claude Code keeps its Keychain read that long. One renewing meanwhile is held off by
+  its own locks, and reads the store again under them: that is why the locks matter. One running on
+  an account's folder as its own store (`CLAUDE_CONFIG_DIR` set to it, the store not pinned) is
+  refused: it would go on renewing the sign-in that moved. One whose environment cannot be read
+  is named apart, since it might be such a one: quit it if it is. `/status` in a session may still name
+  the previous account's email, which Claude Code keeps in `~/.claude.json` apart from the sign-in.
+- A `codex` process running on a store that moves (`CODEX_HOME` unset, `~/.codex`, or either
+  account's folder), or one whose environment cannot be read, is refused: Codex reads `auth.json`
+  again only for the account it started with, and would renew the old one from memory, spending a
+  refresh token that moved.
+- An `agy` process or Antigravity (its desktop app included) running is refused: both keep the
+  sign-in in memory and write a renewal back to the keyring. Quit them first. On macOS, `security`
+  may ask once to be allowed to agy's Keychain item, since agy made it.
+- Refused outright: on Windows with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN`; `CLAUDE_CONFIG_DIR` or
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` set in the shell to anything but the default (on macOS, set at
+  all: a folder named, even `~/.claude`, names another Keychain item); `CODEX_HOME` set to anything
+  but `~/.codex`; a Codex `config.toml` (the default's or the account's) whose
+  `cli_auth_credentials_store` is not `file`, since the sign-in is then in the OS keyring; agy on
+  Windows, whose Credential Manager entry no tool writes without the secret on a command line; agy
+  while `~/.gemini/jetski-standalone-oauth-token` exists, since which of its stores agy reads is then
+  unknown; a Keychain value too long for one `security -i` line (about 2 KB of sign-in).
+- A sign-in reaches `security` and `secret-tool` on stdin only (`security -i` with
+  `add-generic-password -U -a <account> -s <service> -X <hex>`; `-w` last would make `security`
+  prompt on the terminal), never in an argument, and is never printed or logged.
+
+**agy's accounts.** Once one agy account is named, `khemoo accounts add agy <name>` signs agy in to
+another: it saves the sign-in agy's store holds into its account's `oauth-token`, empties the store
+(no `/logout`, which would revoke it), and starts `agy`. A sign-in agy's store holds when `agy`
+exits is `<name>`'s; with none, the saved one is put back. It refuses as `use` does. Only the
+account agy's store holds can `login`; `remove` of another moves its folder to the Trash with the
+sign-in saved in it, and of the one agy's store holds only while it is the only one.
+
+**Recovering by hand.** Each value is always whole in one of: the default store, an account's
+store, or, mid-swap, both. To undo a swap by hand, run `use` back to the previous account. To
+start over, move each value to where it belongs (the Keychain items through `security`, the files
+with their mode kept at 600), set `<root>/<agent>/.default` to the account the default store holds,
+or remove it when none does, and remove `.use-journal`.
 
 ## Supervisor
 

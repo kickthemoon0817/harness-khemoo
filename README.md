@@ -71,14 +71,22 @@ khemoo accounts                      # each account, agent@name: signed in or ou
 khemoo accounts add claude work      # make the folder, owner-only, and run claude auth login in it
 khemoo accounts login codex@work     # sign an account in again; agy@default starts agy to sign in
 khemoo accounts remove claude@work   # sign it out, then move its folder to the Trash; nothing is deleted
+khemoo accounts use claude@work      # make it the sign-in your own claude uses, running sessions too
 ```
 
 An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`, else
-`$HOME/.khemoo/agents`. agy keeps its one sign-in in the OS keychain, so it has one account,
-`agy@default`. A sign-in runs the agent's own CLI in the terminal with every credential variable
-unset: nothing is copied into `~/.claude`, `~/.codex` or `~/.gemini`, and no credential is read or
-printed. Read the providers' terms first: several accounts for separate purposes, not to get around
-one workload's rate limits. `khemoo accounts --help` gives the rest.
+`$HOME/.khemoo/agents`. agy keeps its sign-in in the OS keychain, `agy@default` until named. A
+sign-in runs the agent's own CLI in the terminal with every credential variable unset, and no
+credential is printed. Read the providers' terms first: several accounts for separate purposes,
+not to get around one workload's rate limits. `khemoo accounts --help` gives the rest.
+
+`use` moves a sign-in, never copies it: the account's goes into the default store your own
+`claude`, `codex` or `agy` reads, and the one that was there goes back into its own account's
+folder, so no refresh token is ever held twice. The first time, `--adopt <name>` names the sign-in
+already there. Claude sessions already running take the new one up within about 30 s; `use`
+refuses while a tick runs on either account, while a `codex` runs on a sign-in it moves, and while
+`agy` or Antigravity runs. An interrupted `use` is completed or undone by the next
+([khemoo accounts use](docs/INSTANCE.md#khemoo-accounts-use)).
 
 ## Core and instance
 
