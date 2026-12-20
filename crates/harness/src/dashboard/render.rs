@@ -2447,7 +2447,7 @@ fn pulls_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="pulls-h"><span>{}Pull requests</span> <span class="sub">{}</span> <span class="sub">{} open</span></h2>"#,
-            r#"<div class="scroll" role="region" aria-labelledby="pulls-h"><table>"#,
+            r#"<div class="scroll hscroll" role="region" aria-labelledby="pulls-h"><table>"#,
             r#"<colgroup><col><col style="width:160px"><col style="width:96px"><col style="width:104px"></colgroup>{rows}</table></div></article>"#
         ),
         github_mark("gh-github"),
@@ -2695,7 +2695,7 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:17%"><col style="width:120px"><col style="width:17%">"#,
+            r#"<div class="scroll hscroll" role="region" aria-labelledby="accounts-h"><table class="wide"><colgroup><col style="width:17%"><col style="width:120px"><col style="width:17%">"#,
             r#"<col style="width:72px"><col><col style="width:44px"><col style="width:136px"></colgroup>"#,
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th>"#,
             r#"<th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table></div></article>"#
