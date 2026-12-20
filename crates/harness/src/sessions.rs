@@ -238,3 +238,33 @@ mod tests {
         assert!(!state.exists());
     }
 }
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::io::Read as _;
+
+    /// A marker is never written in place: one already there, open in a reader, keeps what it held
+    /// while the new one is renamed over its name, so no reader sees one half written.
+    #[test]
+    fn a_marker_is_replaced_by_a_rename_never_rewritten_in_place() {
+        let state = std::env::temp_dir().join(format!("sessions-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        let first = record(&state, "claude@work", Kind::Session).unwrap();
+        let path = first.path.clone();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let second = record(&state, "claude@work", Kind::Run).unwrap();
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert!(seen.ends_with(" claude@work session\n"), "{seen:?}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .ends_with(" claude@work run\n")
+        );
+        std::mem::forget(first);
+        drop(second);
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+}
