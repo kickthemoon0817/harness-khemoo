@@ -87,14 +87,13 @@ html.pinned .side~main{padding-left:calc(232px + 32px);transform:none;transition
 html.views .view:not(.current){display:none}
 html.views .view+.view{margin-top:0}
 header{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
-.masthead{display:flex;justify-content:flex-end;align-items:baseline;gap:12px;min-height:24px;font-size:13px}
+/* The title leads every view, the harness's state beside it; when the page was read sits at the far end. */
+.masthead{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;min-height:32px;margin:0 0 40px;font-size:13px}
 .masthead>*{min-width:0}
-.state{position:relative;padding:6px;margin:-6px}
-.state::after{content:attr(data-label);position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);
-padding:3px 8px;border-radius:6px;background:var(--bg);color:var(--ink);font-size:12px;white-space:nowrap;
-border:1px solid var(--hair);box-shadow:0 0 0 8px var(--bg);opacity:0;pointer-events:none;
-transition:opacity 150ms var(--ease)}
-.state:hover::after,.state:focus-visible::after{opacity:1}
+.masthead h1{margin:0;font-size:22px;line-height:1.2;font-weight:600;letter-spacing:-.015em}
+.masthead .repo{margin-left:4px;font-size:14px;font-weight:400;letter-spacing:0;color:var(--ink2)}
+.masthead .state{padding:4px 10px;border-radius:999px;background:var(--fill);font-weight:500}
+.masthead .updated{margin-left:auto}
 /* Only the chevron shows; the zone's name is in the open list and the tooltip. WebKit still lays the
    hidden name out past the box, widening the page, unless the box clips it. */
 .tz{appearance:none;-webkit-appearance:none;width:20px;height:20px;padding:0;border:0;border-radius:4px;overflow:hidden;

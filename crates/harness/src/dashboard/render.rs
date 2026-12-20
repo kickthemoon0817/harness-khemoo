@@ -393,6 +393,7 @@ const VIEWS: [(&str, &str, &[&str]); 13] = [
 pub fn sections(snapshot: &Value, access_token: &str) -> Vec<(String, String)> {
     let query = query_of(access_token);
     let mut sections = vec![
+        ("masthead".to_owned(), masthead(snapshot)),
         ("header".to_owned(), header(snapshot)),
         ("attention".to_owned(), panels::attention_panel(snapshot)),
     ];
@@ -532,7 +533,7 @@ pub fn document(
             r#"<button class="pin" type="button" aria-pressed="false" aria-label="Keep the sidebar open" title="Keep the sidebar open" hidden>"#,
             r#"<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">"#,
             r#"<path class="head" d="M10 3v6l-3 4h10l-3-4V3z"/><path d="M8 3h8M12 13v8"/></svg></button>{nav}</nav>"#,
-            r#"<main id="main" tabindex="-1">{views}</main></div></body></html>"#
+            r#"<main id="main" tabindex="-1">{masthead}{views}</main></div></body></html>"#
         ),
         refresh = refresh_s,
         query = query,
@@ -545,6 +546,7 @@ pub fn document(
         marks = AGENT_MARKS,
         github_marks = GITHUB_MARKS,
         nav = slot("nav"),
+        masthead = slot("masthead"),
         views = views,
     )
 }
@@ -557,19 +559,43 @@ fn figure(label: &str, value: &str, detail: &str) -> String {
     )
 }
 
-/// The top bar: harness state, tick width, work waiting, usage windows and models.
+/// The page's title over every view: the dashboard's title and the repository it reads, whether
+/// the harness runs, and when the snapshot was taken.
+fn masthead(snapshot: &Value) -> String {
+    let harness = &snapshot["harness"];
+    // Why it is paused or held is the attention list's to say; here only the state shows.
+    let (level, label) = if truthy(&harness["paused"]) || truthy(&snapshot["projects"]["paused"]) {
+        ("warning", "Paused")
+    } else if truthy(&snapshot["hold"]) {
+        ("warning", "Held")
+    } else {
+        ("good", "Running")
+    };
+    let title = s(&snapshot["title"]);
+    format!(
+        concat!(
+            r#"<div class="masthead"><h1>{title} <span class="repo">{repo}</span></h1>"#,
+            r#"<span class="pill {level} state"><i></i>{label}</span>"#,
+            r#"<span class="sub num updated">updated {updated}</span>"#,
+            // Filled and shown by the page script, which converts every UTC clock on the page into
+            // the zone picked here; without the script the page stays in UTC.
+            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#
+        ),
+        title = escape(if title.is_empty() {
+            "Harness status"
+        } else {
+            title
+        }),
+        repo = repo_name(snapshot),
+        level = level,
+        label = label,
+        updated = clock(&snapshot["generated_at"], true),
+    )
+}
+
+/// The overview's figures: live ticks, work waiting, the pool, usage windows and sign-ins.
 fn header(snapshot: &Value) -> String {
     let harness = &snapshot["harness"];
-    // The page shows only the state; why it is paused stays in the JSON and the logs.
-    let (level, label) = if truthy(&harness["paused"]) {
-        ("paused", "Paused")
-    } else {
-        ("running", "Running")
-    };
-    let state_pill = format!(
-        r#"<span class="pill {} state" tabindex="0" role="img" aria-label="{label}" data-label="{label}"><i></i></span>"#,
-        status_level(level).unwrap_or(level)
-    );
     let allowed = if harness["last_allowed"].is_null() {
         String::new()
     } else {
@@ -604,22 +630,7 @@ fn header(snapshot: &Value) -> String {
     if truthy(&snapshot["usage"]["available"]) {
         agents.push_str(&others_block(&snapshot["usage"], &snapshot["accounts"]));
     }
-    format!(
-        concat!(
-            r#"<header><div class="masthead">{state}"#,
-            r#"<span class="sub num updated">updated {updated}</span>"#,
-            // Filled and shown by the page script, which converts every UTC clock on the page into
-            // the zone picked here; without the script the page stays in UTC.
-            r#"<select class="tz" data-keep aria-label="Time zone" hidden></select></div>"#,
-            r#"<div class="figures">{ticks}{waiting}{pool}</div>{agents}</header>"#
-        ),
-        state = state_pill,
-        ticks = ticks,
-        waiting = waiting,
-        pool = pool,
-        agents = agents,
-        updated = clock(&snapshot["generated_at"], true),
-    )
+    format!(r#"<header><div class="figures">{ticks}{waiting}{pool}</div>{agents}</header>"#)
 }
 
 /// The model priority list, best first, with the entries cooling down and the lane's model.
@@ -3266,6 +3277,29 @@ mod tests {
         }
         let at = json!({"name": "weekly", "used_pct": 3, "window_minutes": 10_080, "resets_at": "2025-12-05T10:40:00Z"});
         assert!(compact_uses(&[at]).contains("<span>resets 12-05 10:40Z</span>"));
+    }
+
+    #[test]
+    fn the_masthead_names_the_page_and_its_repository_and_labels_the_state() {
+        let head = masthead(&json!({"title": "<b>web</b>", "repo": "example/web", "harness": {}}));
+        assert!(
+            head.contains(r#"<h1>&lt;b&gt;web&lt;/b&gt; <span class="repo"><a href="https://github.com/example/web" target="_blank" rel="noopener noreferrer">example/web</a></span></h1>"#),
+            "{head}"
+        );
+        assert!(head.contains(r#"<span class="pill good state"><i></i>Running</span>"#));
+        let held = masthead(&json!({"hold": "the build farm is down", "harness": {}}));
+        assert!(held.contains("<h1>Harness status "), "{held}");
+        assert!(held.contains(r#"<span class="pill warning state"><i></i>Held</span>"#));
+        assert!(!held.contains("build farm"), "why is the attention list's");
+        for paused in [
+            json!({"harness": {"paused": true}, "hold": "x"}),
+            json!({"harness": {}, "projects": {"paused": true}}),
+        ] {
+            assert!(
+                masthead(&paused)
+                    .contains(r#"<span class="pill warning state"><i></i>Paused</span>"#)
+            );
+        }
     }
 
     #[test]

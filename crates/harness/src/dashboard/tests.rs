@@ -2759,7 +2759,7 @@ fn serves_page_json_and_health_on_loopback_without_the_github_token() {
     );
     let page = page.body;
     assert!(page.contains("<title>Fixture &lt;b&gt;harness&lt;/b&gt;</title>"));
-    assert!(!page.contains("<h1>"));
+    assert!(page.contains(r#"<h1>Fixture &lt;b&gt;harness&lt;/b&gt; <span class="repo"><a href="https://github.com/example/repo""#));
     assert!(
         page.contains(r#"<select class="tz" data-keep aria-label="Time zone" hidden></select>"#)
     );
@@ -3055,7 +3055,7 @@ fn sections_track_content_and_require_the_token() {
         .keys()
         .filter(|name| before[*name] != after[*name])
         .collect();
-    assert_eq!(differing, ["attention", "header", "nav"]);
+    assert_eq!(differing, ["attention", "masthead", "nav"]);
     let section = |name: &str| {
         request(
             port,
@@ -3068,9 +3068,9 @@ fn sections_track_content_and_require_the_token() {
         )
         .body
     };
-    let header = section("header");
-    assert!(header.contains(r#"data-label="Paused""#));
-    assert!(!header.contains("different reason"));
+    let masthead = section("masthead");
+    assert!(masthead.contains(r#"<span class="pill warning state"><i></i>Paused</span>"#));
+    assert!(!masthead.contains("different reason"));
     let attention = section("attention");
     assert!(attention.contains("different reason [redacted]"));
     assert!(!attention.contains(FAKE_TOKEN));
