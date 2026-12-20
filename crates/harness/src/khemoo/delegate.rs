@@ -816,6 +816,23 @@ fn signals() -> std::io::Result<impl std::future::Future<Output = i32>> {
     })
 }
 
+/// The exit status reported for the agent's: on Unix a signal, which the runner reads as its
+/// negative number, as 128 more, as a shell reports it; on Windows the code as it is, which may be
+/// an NTSTATUS no shell maps so.
+fn exit_of(status: i32) -> i32 {
+    if cfg!(unix) && status < 0 {
+        128 - status
+    } else {
+        status
+    }
+}
+
+/// The exit status of a run khemoo stopped on an interrupt: 128 more than the signal on Unix, as a
+/// shell reports one; 1 on Windows, whose console events are no signals.
+fn interrupted_exit(signal: i32) -> i32 {
+    if cfg!(unix) { 128 + signal } else { 1 }
+}
+
 /// Runs the agent through the runner, in a group of its own (a process group on Unix, a Job Object
 /// on Windows) stopped whole at the timeout or an interrupt, and gives its answer and exit status,
 /// having said on stderr what went wrong and the trailer.
@@ -845,12 +862,7 @@ leave the agent running"
     drop(marker);
     let (answer, exit) = match result {
         Ok(output) => {
-            // A signal reads as its negative number; a shell reports it as 128 more.
-            let mut exit = if output.status < 0 {
-                128 - output.status
-            } else {
-                output.status
-            };
+            let mut exit = exit_of(output.status);
             let mut answer = output.stdout;
             if ready.seat.agent == "agy" {
                 match agy_answer(&answer) {
@@ -891,7 +903,7 @@ leave the agent running"
                 "khemoo accounts: interrupted (signal {signal}); the agent and what it started \
 were stopped"
             );
-            (String::new(), 128 + signal)
+            (String::new(), interrupted_exit(signal))
         }
         Err(error @ RunError::TooLarge(_)) => {
             eprintln!("khemoo accounts: {error}; it was stopped");
@@ -1195,6 +1207,18 @@ mod tests {
         assert!(stands_for("claude", "opus", "claude-opus-4-1-20250805"));
         assert!(!stands_for("claude", "opus", "claude-opusx"));
         assert!(!stands_for("codex", "opus", "claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_signal_reads_as_128_more_on_unix_only() {
+        assert_eq!(exit_of(3), 3);
+        if cfg!(unix) {
+            assert_eq!((exit_of(-9), interrupted_exit(2)), (137, 130));
+        } else {
+            // STATUS_CONTROL_C_EXIT, as the runner gives it.
+            assert_eq!(exit_of(-1_073_741_510), -1_073_741_510);
+            assert_eq!(interrupted_exit(2), 1);
+        }
     }
 
     #[test]

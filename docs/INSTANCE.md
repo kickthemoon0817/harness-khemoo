@@ -760,7 +760,9 @@ as a sign-in check passes them) and the folder variable, so no `GH_TOKEN`, `SSH_
 refused). It runs through the dashboard's runner: in a group of its own, a process group on
 Unix and a Job Object on Windows, stopped whole at `--timeout` (`90s`, `30m`, `2h`; default `30m`,
 at most `24h`), which exits 124. SIGINT, SIGTERM or SIGHUP to khemoo (Ctrl-C, Ctrl-Break or the
-console closing on Windows) stops it the same way and exits 128 plus the signal. stdout is the
+console closing on Windows) stops it the same way and exits 128 plus the signal on Unix, 1 on
+Windows. An agent a signal ended reads `exit=` 128 plus the signal on Unix; on Windows the trailer
+gives the agent's code as it is, and khemoo exits 1 for one over 255. stdout is the
 answer alone; stderr ends with one trailer line, `khemoo run: <agent>@<name> exit=<n>
 duration=<s>s`, after the agent's stderr when it failed. khemoo exits with the agent's status.
 While it runs the account reads `busy (run)`. It is bounded thus:
