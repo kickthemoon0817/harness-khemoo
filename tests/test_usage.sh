@@ -21,8 +21,8 @@ cache() {  # $1 five, $2 week, $3 age in seconds (default 0)
 }
 rollout() {  # $1 primary used %, $2 its reset in seconds from now, $3 age of the file in seconds
     local f="$H/sessions/2026/11/28/rollout-a.jsonl"
-    printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":%s,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
-        "$1" "$(( $(date +%s) + $2 ))" > "$f"
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":%s,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$(( $(date +%s) + $2 ))" > "$f"
     local at=$(( $(date +%s) - $3 ))
     touch -d "@$at" "$f" 2>/dev/null || touch -t "$(date -r "$at" +%Y%m%d%H%M.%S)" "$f"
 }

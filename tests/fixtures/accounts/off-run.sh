@@ -78,8 +78,8 @@ unset HARNESS_TICK FLEET_SESSION HARNESS_STATE GH_TOKEN SUPERVISOR \
     $(compgen -v USAGE_) $(compgen -v ANTHROPIC_) $(compgen -v OPENAI_)
 export HARNESS_HOME="$H" HARNESS_PATH="$H/fakebin:$PATH" PATH="$H/fakebin:$PATH" HOME="$H/home"
 printf '{"timestamp": %s000, "data": {"fiveHourPercent": 10, "weeklyPercent": 20}}\n' "$(date +%s)" > "$H/usage-cache.json"
-printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
-    "$(( $(date +%s) + 3600 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) + 3600 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
 settle() {
     local n=0 quiet=0
     while [ "$quiet" -lt 3 ] && [ "$n" -lt 400 ]; do

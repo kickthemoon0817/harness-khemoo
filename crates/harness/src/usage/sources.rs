@@ -215,7 +215,8 @@ fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
             .and_then(|bytes| parse_normalized(&bytes))
     });
     let mut newest = match (sessions, app) {
-        (Ok(sessions), Some(Ok(app))) if app.taken_ms > sessions.taken_ms => app,
+        // A tie goes to the app server's, read for this purpose alone.
+        (Ok(sessions), Some(Ok(app))) if app.taken_ms >= sessions.taken_ms => app,
         (Ok(sessions), _) => sessions,
         (Err(_), Some(app)) => app?,
         (Err(_), None) => return Err(NO_READING_YET.to_owned()),
@@ -472,8 +473,8 @@ pub fn window(
     })
 }
 
-/// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when that
-/// file was last written. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
+/// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when its
+/// line says, or when the file was last written if that is earlier. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
 /// goes newest first by name and stops at the first that reads, after [`ROLLOUTS_TRIED`] at most.
 /// The limit flags of that `rate_limits` come beside it.
 fn read_codex_sessions(dir: &Path) -> Result<(Reading, LimitFlags), String> {
@@ -487,13 +488,21 @@ fn read_codex_sessions(dir: &Path) -> Result<(Reading, LimitFlags), String> {
                 for name in newest_first(&day, is_rollout)? {
                     let path = day.join(name);
                     match rollout_windows(&path) {
-                        Ok(Rollout { windows, flags }) => {
+                        Ok(Rollout {
+                            windows,
+                            flags,
+                            at_ms,
+                        }) => {
                             let modified = std::fs::metadata(&path)
                                 .and_then(|meta| meta.modified())
                                 .map_err(|error| format!("{}: {error}", path.display()))?;
-                            let taken_ms = modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
-                                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-                            });
+                            let modified_ms =
+                                modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
+                                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                                });
+                            // The line's own time, unless the file says it is older: a later
+                            // write to the file says nothing of when Codex read these figures.
+                            let taken_ms = at_ms.map_or(modified_ms, |at| at.min(modified_ms));
                             let reading = Reading {
                                 taken_ms,
                                 windows,
@@ -567,6 +576,8 @@ fn rollout_windows(path: &Path) -> Result<Rollout, String> {
 pub struct Rollout {
     pub windows: Vec<Window>,
     pub flags: LimitFlags,
+    /// When the line was written, as its `timestamp` says.
+    pub at_ms: Option<u64>,
 }
 
 /// `spend_control_reached` and `rate_limit_reached_type`, as the rollout gives them.
@@ -606,7 +617,18 @@ pub fn parse_rollout_tail(tail: &[u8]) -> Result<Rollout, String> {
             spend: limits.get("spend_control_reached").cloned(),
             reached: limits.get("rate_limit_reached_type").cloned(),
         };
-        return Ok(Rollout { windows, flags });
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let at_ms = event
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(crate::dashboard::text::parse_iso)
+            .filter(|at| at.is_finite() && *at > 0.0)
+            .map(|at| (at * 1000.0) as u64);
+        return Ok(Rollout {
+            windows,
+            flags,
+            at_ms,
+        });
     }
     Err("no rate_limits in the newest rollout".to_owned())
 }
@@ -1074,6 +1096,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(used(&read(&app).unwrap()), [("weekly", 48.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rollout_is_as_old_as_its_line_and_a_tie_goes_to_the_app_server() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        // Written just now, but the figures are of the line's time, September's.
+        std::fs::write(
+            day.join("rollout-2026-12-20T10-00-00-a.jsonl"),
+            CODEX_LINE.to_owned() + "\n",
+        )
+        .unwrap();
+        let reading = read(&Source::CodexSessions(home.join("sessions"))).unwrap();
+        assert_eq!(
+            reading.taken_ms,
+            crate::supervisor::epoch_of("2026-09-19T12:35:05Z").unwrap() * 1000 + 2
+        );
+        let kept = dir.join("codex.json");
+        std::fs::write(
+            &kept,
+            normalized_document(reading.taken_ms, &[window_of("five_hour", 5.0, 300)]),
+        )
+        .unwrap();
+        let app = Source::CodexApp {
+            home: home.clone(),
+            reading: kept,
+        };
+        assert_eq!(used(&read(&app).unwrap()), [("five_hour", 5.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -138,8 +138,8 @@ cache() {  # $1 = the account folder, $2 = its 5-hour percent
     printf '{"timestamp": %s000, "data": {"fiveHourPercent": %s, "weeklyPercent": 10}}\n' "$(date +%s)" "$2" > "$1/usage-cache.json"
 }
 cache "$A/claude/claude-work" 10; cache "$A/claude/claude-home" 40
-printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
-    "$(( $(date +%s) + 3600 ))" > "$A/codex/codex-work/sessions/2026/11/28/rollout-a.jsonl"
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) + 3600 ))" > "$A/codex/codex-work/sessions/2026/11/28/rollout-a.jsonl"
 settle() {
     local n=0 quiet=0
     while [ "$quiet" -lt 3 ] && [ "$n" -lt 400 ]; do
