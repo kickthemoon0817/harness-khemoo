@@ -264,9 +264,12 @@ impl Fetcher {
         // of a sign-in being moved, would spend it.
         let account_dir = self.account.dir.parent().unwrap_or(&self.account.dir);
         let fetched = crate::swap::hold(&self.account.agent, account_dir).and_then(|_held| {
+            // Chosen again under the lock: a use may have moved the sign-in since the fetch was
+            // made.
+            let stores = crate::swap::stores_now(&self.account.dir, &self.stores)?;
             fetch_with(
                 &self.tools,
-                &self.stores,
+                &stores,
                 &self.reading,
                 &renew,
                 super::now_ms(),

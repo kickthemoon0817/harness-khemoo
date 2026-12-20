@@ -1667,11 +1667,32 @@ it; until then no {agent} account's tick starts",
 /// For `crate::usage::claude`'s fetch: the stores Claude Code reads the sign-in of the claude
 /// account folder `dir` from while the default store holds it, its folder's own holding none.
 pub fn claude_default_stores(dir: &Path) -> Option<Vec<crate::usage::claude::Store>> {
-    use crate::usage::claude::Store;
     let name = dir.file_name()?.to_str()?.strip_prefix("claude-")?;
     if accounts::default_name(dir.parent()?)? != name {
         return None;
     }
+    default_claude_stores()
+}
+
+/// For `crate::usage::claude`'s fetch, under the swap lock: the stores of the claude account folder
+/// `dir` as they are now, where `chosen` are the ones its fetch was made with. While the default
+/// store holds its sign-in they are the default's; once it no longer does, they are no longer.
+pub fn stores_now(
+    dir: &Path,
+    chosen: &[crate::usage::claude::Store],
+) -> Result<Vec<crate::usage::claude::Store>, String> {
+    if let Some(stores) = claude_default_stores(dir) {
+        return Ok(stores);
+    }
+    if default_claude_stores().as_deref() == Some(chosen) {
+        return crate::usage::claude::stores(&|_| None, dir);
+    }
+    Ok(chosen.to_vec())
+}
+
+/// The stores Claude Code reads its default sign-in from.
+fn default_claude_stores() -> Option<Vec<crate::usage::claude::Store>> {
+    use crate::usage::claude::Store;
     let file = Store::File(accounts::default_dir("claude")?.join(".credentials.json"));
     Some(if Os::HOST == Os::Mac {
         vec![Store::Keychain(CLAUDE_SERVICE.to_owned()), file]

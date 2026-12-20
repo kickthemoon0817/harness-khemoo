@@ -1481,3 +1481,25 @@ fn mcp_sign_ins_too_long_to_write_back_beside_the_targets_keep_it_from_moving() 
     );
     assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
 }
+
+#[test]
+fn a_fetch_made_while_its_account_was_the_default_reads_its_folder_once_it_is_not() {
+    use crate::usage::claude::Store;
+    let scratch = Scratch::new("fetch-moved");
+    let work = scratch.folder("claude", "work");
+    std::fs::write(scratch.agents().join("claude/.default"), "work\n").unwrap();
+    let chosen = claude_default_stores(&work).unwrap();
+    assert_eq!(stores_now(&work, &chosen).unwrap(), chosen);
+    std::fs::remove_file(scratch.agents().join("claude/.default")).unwrap();
+    let now = stores_now(&work, &chosen).unwrap();
+    assert_eq!(
+        now.last(),
+        Some(&Store::File(work.join(".credentials.json")))
+    );
+    let own = vec![Store::File(scratch.root.join("elsewhere.json"))];
+    assert_eq!(
+        stores_now(&work, &own).unwrap(),
+        own,
+        "a fetch's own stores are kept"
+    );
+}
