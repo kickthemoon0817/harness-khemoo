@@ -197,6 +197,31 @@ pub fn length_name(minutes: u64) -> String {
     }
 }
 
+/// A window's name for people: `5-hour` and `Weekly` by its name or its length, after its group
+/// where it names one (agy's `gemini_weekly` reads `Gemini weekly`), else its name in words.
+pub fn window_label(name: &str, minutes: u64) -> String {
+    let capital = |text: &str| {
+        let mut letters = text.chars();
+        letters.next().map_or_else(String::new, |first| {
+            format!("{}{}", first.to_ascii_uppercase(), letters.as_str())
+        })
+    };
+    let grouped = |suffix: &str, length: &str| {
+        name.strip_suffix(suffix)
+            .filter(|group| !group.is_empty())
+            .map(|group| format!("{} {length}", capital(group)))
+    };
+    if let Some(label) = grouped("_five_hour", "5-hour").or_else(|| grouped("_weekly", "weekly")) {
+        return label;
+    }
+    match (name, minutes) {
+        ("limit_reached", _) => "Limit reached".to_owned(),
+        ("five_hour", _) | (_, 300) => "5-hour".to_owned(),
+        ("weekly" | "seven_day", _) | (_, 10_080) => "Weekly".to_owned(),
+        _ => capital(&name.replace('_', " ")),
+    }
+}
+
 /// `windows` renamed by their lengths; two of one length are refused, as one name twice is.
 fn named_by_length(windows: Vec<Window>) -> Result<Vec<Window>, String> {
     let mut names = HashSet::new();
@@ -898,6 +923,24 @@ mod tests {
         let why = read(&source).unwrap_err();
         assert!(why.starts_with("not a usage document"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_read_for_people() {
+        for (name, minutes, label) in [
+            ("five_hour", 300, "5-hour"),
+            ("weekly", 10_080, "Weekly"),
+            ("seven_day", 10_080, "Weekly"),
+            ("primary", 300, "5-hour"),
+            ("secondary", 10_080, "Weekly"),
+            ("gemini_weekly", 10_080, "Gemini weekly"),
+            ("other_five_hour", 300, "Other 5-hour"),
+            ("limit_reached", 300, "Limit reached"),
+            ("1440_minutes", 1440, "1440 minutes"),
+            ("monthly", 43_200, "Monthly"),
+        ] {
+            assert_eq!(window_label(name, minutes), label, "{name}");
+        }
     }
 
     #[test]

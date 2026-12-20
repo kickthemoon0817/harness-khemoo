@@ -1083,7 +1083,13 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
         (_, Some(left)) if left < ending_s => (State::Ending, None),
         _ if full.is_some() => (
             State::Limited,
-            full.map(|window| format!("{} at {:.0} %", window.name, window.used_pct)),
+            full.map(|window| {
+                format!(
+                    "{} at {:.0} %",
+                    usage::sources::window_label(&window.name, window.window_minutes),
+                    window.used_pct
+                )
+            }),
         ),
         _ if all_cooling => (State::Limited, cooling_text.clone()),
         _ if no_reading.is_some() => (State::NoReading, with_cooling(no_reading)),
@@ -2017,7 +2023,7 @@ mod logic_tests {
         let found = status(&full, &calm, now);
         assert_eq!(
             (found.state, found.detail.as_deref()),
-            (State::Limited, Some("five_hour at 90 %"))
+            (State::Limited, Some("5-hour at 90 %"))
         );
         let under = AgentUsage {
             windows: vec![window(89.0)],

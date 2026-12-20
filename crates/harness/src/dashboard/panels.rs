@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::render::{
     agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link, lines, list,
     many_projects, model_order, percent, pill, project_prefix, reset_text, s, sample_time,
-    sign_in_ends, t, truthy,
+    sign_in_ends, t, truthy, window_label,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -468,7 +468,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
                     lines([
                         format!(
                             r#"{} <b class="num">{}</b>"#,
-                            e(&window["name"]),
+                            escape(&window_label(window)),
                             percent(&window["used_pct"])
                         ),
                         resets
@@ -920,7 +920,7 @@ mod tests {
             "<p class=\"flag sub\"><span>Model order: default</span></p>",
             "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
             "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td><span class=\"lines\"><span>share 0.5</span><span>SEAT_CAP 2</span></span></td>",
-            "<div class=\"window\"><span class=\"lines\"><span>five_hour <b class=\"num\">42 %</b></span><span>resets ",
+            "<div class=\"window\"><span class=\"lines\"><span>5-hour <b class=\"num\">42 %</b></span><span>resets ",
             "<b style=\"width:42%\"></b>",
             "<span class=\"pill good\"><i></i>signed in</span>",
             "<b>codex</b></td><td class=\"num\">0 <span class=\"sub\">of cap 1</span></td><td><span class=\"sub\">-</span>",

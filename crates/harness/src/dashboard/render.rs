@@ -699,30 +699,21 @@ pub(super) fn freshness_pill(agent: &Value) -> String {
     }
 }
 
-/// A window's label: its length, `5-hour` or `Weekly`, after its group where it names one (agy's
-/// `gemini_weekly` reads `Gemini weekly`), else its name.
+/// A window's label ([`crate::usage::sources::window_label`]).
 pub(super) fn window_label(window: &Value) -> String {
-    let name = s(&window["name"]);
-    let grouped = |suffix: &str, length: &str| {
-        name.strip_suffix(suffix)
-            .filter(|group| !group.is_empty())
-            .map(|group| {
-                let mut letters = group.chars();
-                let first = letters.next().map(|c| c.to_ascii_uppercase());
-                format!("{}{} {length}", first.unwrap_or_default(), letters.as_str())
-            })
-    };
-    if let Some(label) = grouped("_five_hour", "5-hour").or_else(|| grouped("_weekly", "weekly")) {
-        return label;
-    }
-    if name == "limit_reached" {
-        return "Limit reached".to_owned();
-    }
-    match window["window_minutes"].as_u64() {
-        Some(300) => "5-hour".to_owned(),
-        Some(10_080) => "Weekly".to_owned(),
-        _ => name.replace('_', " "),
-    }
+    crate::usage::sources::window_label(
+        s(&window["name"]),
+        window["window_minutes"].as_u64().unwrap_or(0),
+    )
+}
+
+/// A plan as its CLI names it, for people: `max_20x` reads `Max 20x`.
+fn plan_label(plan: &str) -> String {
+    let words = plan.replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        format!("{}{}", first.to_ascii_uppercase(), letters.as_str())
+    })
 }
 
 /// `windows` in the order they are shown: each group together, in the order the reading first
@@ -2561,10 +2552,9 @@ fn accounts_panel(snapshot: &Value) -> String {
                     String::new()
                 }
             });
-            let plan = if account["plan"].is_null() {
-                r#"<span class="sub">-</span>"#.to_owned()
-            } else {
-                e(&account["plan"])
+            let plan = match account["plan"].as_str() {
+                Some(plan) => escape(&plan_label(plan)),
+                None => r#"<span class="sub">-</span>"#.to_owned(),
             };
             let key = match account["account"].as_str() {
                 Some(name) => format!("{}@{name}", s(&account["agent"])),
@@ -3077,7 +3067,7 @@ mod tests {
             {"agent": "codex", "account": "gone", "state": "signed-out", "days_left": null, "plan": null,
              "sign_in": {"state": "signed_out"}, "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "full", "state": "limited", "days_left": 20, "plan": "max_20x",
-             "detail": "five_hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
+             "detail": "5-hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "new", "state": "unknown", "days_left": null, "plan": null,
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60}]}})
@@ -3087,17 +3077,17 @@ mod tests {
     fn accounts_show_their_state_end_and_plan() {
         let panel = accounts_panel(&accounts_snapshot("max_20x"));
         for text in [
-            "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>max</td>",
+            "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th><th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead>"#,
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
             "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
-            "<td>max_20x</td>",
+            "<td>Max 20x</td>",
             "<span class=\"pill info\"><i></i>busy</span></td>",
             "<td><span class=\"lines\"><span><span class=\"sub\">max_20x</span></span><span><span class=\"sub\">read 1m ago</span></span></span></td>",
             "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
             "<span class=\"pill critical\"><i></i>signed out</span>",
             "<span class=\"pill warning\"><i></i>limited</span></td>",
-            "<span class=\"sub\">five_hour at 92 %</span>",
+            "<span class=\"sub\">5-hour at 92 %</span>",
             "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
