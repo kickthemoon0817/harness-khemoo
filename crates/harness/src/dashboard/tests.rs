@@ -2276,7 +2276,7 @@ fn both_fleet_panels_render_from_the_command() {
         "dev-a.example.com",
         "claude 1/2",
         "aider watch only",
-        "Example GPU 50 %",
+        "Example GPU 50%",
         "16.0 / 64.0 GB",
         "unreachable: ssh exited 255",
         "<h2 id=\"sessions-h\">Agent sessions <span class=\"sub\">2 running",
@@ -3325,7 +3325,7 @@ fn every_agents_windows_are_weighed_into_the_pool() {
         assert!(rendered.contains(text), "{text}");
     }
     let figure = rendered
-        .split("<span class=\"v num\">82 %</span>")
+        .split("<span class=\"v num\">82%</span>")
         .nth(1)
         .and_then(|rest| rest.split("</div>").next())
         .unwrap_or_default();

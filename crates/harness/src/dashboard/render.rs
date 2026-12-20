@@ -319,7 +319,7 @@ fn number_of(value: f64, decimals: usize) -> String {
 pub(super) fn percent(value: &Value) -> String {
     value
         .as_f64()
-        .map_or_else(|| "-".to_owned(), |value| format!("{value:.0} %"))
+        .map_or_else(|| "-".to_owned(), |value| format!("{value:.0}%"))
 }
 
 fn gb(megabytes: &Value) -> String {
@@ -928,12 +928,15 @@ fn usage_block(usage: &Value) -> (String, String) {
                 .iter()
                 .map(|step| format!(r#"<span class="tick" style="left:{step:.0}%"></span>"#))
                 .collect();
-            let step_text: Vec<String> = list(&window["steps"]).iter().map(t).collect();
+            let step_text: Vec<String> = list(&window["steps"])
+                .iter()
+                .map(|step| format!("{}%", t(step)))
+                .collect();
             write!(
                 uses,
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter{level}" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="meter{level}" title="steps {steps}"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
@@ -1965,7 +1968,7 @@ fn records_panel(snapshot: &Value) -> String {
         };
         let held = share("held_s");
         let used =
-            share("used_s").map_or_else(String::new, |used| format!("card in use {used:.0} %"));
+            share("used_s").map_or_else(String::new, |used| format!("card in use {used:.0}%"));
         let of = span.map_or_else(String::new, |span| {
             let hours = span / 3600.0;
             if hours.fract() == 0.0 {
@@ -1983,7 +1986,7 @@ fn records_panel(snapshot: &Value) -> String {
         };
         figures.push_str(&figure(
             &lines([e(&resource["device"]), e(&resource["resource"])]),
-            &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0} %")),
+            &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0}%")),
             &format!(
                 r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
                 held.unwrap_or(0.0),
@@ -3118,7 +3121,7 @@ mod tests {
             {"agent": "codex", "account": "gone", "state": "signed-out", "days_left": null, "plan": null,
              "sign_in": {"state": "signed_out"}, "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "full", "state": "limited", "days_left": 20, "plan": "max_20x",
-             "detail": "5-hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
+             "detail": "5-hour at 92%", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "new", "state": "unknown", "days_left": null, "plan": null,
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60}]}})
@@ -3138,7 +3141,7 @@ mod tests {
             "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
             "<span class=\"pill critical\"><i></i>signed out</span>",
             "<span class=\"pill warning\"><i></i>limited</span></td>",
-            "<span class=\"sub\">5-hour at 92 %</span>",
+            "<span class=\"sub\">5-hour at 92%</span>",
             "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
@@ -3212,7 +3215,7 @@ mod tests {
             {"agent": "claude", "cap": 0, "reading": {"state": "fresh"}, "windows": [window(85.0, 0)]}]}))
         .1;
         assert!(
-            block.contains(r#"<span class="meter critical" title="steps 60, 70, 80 %">"#),
+            block.contains(r#"<span class="meter critical" title="steps 60%, 70%, 80%">"#),
             "{block}"
         );
     }
@@ -3221,12 +3224,12 @@ mod tests {
     fn every_account_shows_its_windows_in_the_accounts_view() {
         let panel = accounts_panel(&every_agent_snapshot("other_five_hour"));
         for text in [
-            r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20 %</span>"#,
-            r#"<span class="w">Weekly</span><span class="meter warning"><b style="width:72%"></b></span><span class="v num">72 %</span><span class="note num"></span>"#,
+            r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20%</span>"#,
+            r#"<span class="w">Weekly</span><span class="meter warning"><b style="width:72%"></b></span><span class="v num">72%</span><span class="note num"></span>"#,
             r#"<span class="w">Limit reached</span><span class="meter critical"><b style="width:100%"></b></span>"#,
             // Each of agy's groups together, shortest first.
-            r#"<span class="w">Gemini 5-hour</span><span class="meter warning"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
-            r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0 %</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
+            r#"<span class="w">Gemini 5-hour</span><span class="meter warning"><b style="width:60%"></b></span><span class="v num">60%</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
+            r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0%</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
             "</svg>agy@default</td>",
             r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,
             "</svg>codex@work</td>",
@@ -3473,9 +3476,9 @@ mod tests {
         let snapshot = records_snapshot("dev-a", "gpu0", &json!(9720));
         let panel = records_section(&snapshot).expect("a records section");
         for text in [
-            r#"<span class="k"><span class="lines"><span>dev-a</span><span>gpu0</span></span></span><span class="v num">60 %</span>"#,
+            r#"<span class="k"><span class="lines"><span>dev-a</span><span>gpu0</span></span></span><span class="v num">60%</span>"#,
             r#"<b style="width:60%"></b>"#,
-            "<span>slot held of 6 h</span><span>card in use 45 %</span></span>",
+            "<span>slot held of 6 h</span><span>card in use 45%</span></span>",
             r#"<div class="kv">dev-a: not_supported: this fleetd keeps no records</div>"#,
             r#"<h3>Today <span class="sub">2026-11-29</span></h3>"#,
             "<span>busy by issue</span><span>repo#7 <b>50m</b></span><span>repo#42 <b>10m</b></span>",
@@ -3511,7 +3514,7 @@ mod tests {
         let panel = records_section(&snapshot).expect("a records section");
         assert!(
             panel.contains(
-                "<span>slot held of 6 h</span><span>card in use 0 %</span><span>2h00m sampled</span>"
+                "<span>slot held of 6 h</span><span>card in use 0%</span><span>2h00m sampled</span>"
             ),
             "{panel}"
         );

@@ -918,7 +918,7 @@ mod tests {
             "<p class=\"flag sub\"><span>Model order: default</span></p>",
             "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
             "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td><span class=\"lines\"><span>share 0.5</span><span>SEAT_CAP 2</span></span></td>",
-            "<div class=\"window\"><span class=\"lines\"><span>5-hour <b class=\"num\">42 %</b></span><span>resets ",
+            "<div class=\"window\"><span class=\"lines\"><span>5-hour <b class=\"num\">42%</b></span><span>resets ",
             "<b style=\"width:42%\"></b>",
             "<span class=\"pill good\"><i></i>signed in</span>",
             "<b>codex</b></td><td class=\"num\">0 <span class=\"sub\">of cap 1</span></td><td><span class=\"sub\">-</span>",

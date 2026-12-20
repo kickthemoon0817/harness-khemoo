@@ -1096,7 +1096,7 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
             State::Limited,
             full.map(|window| {
                 format!(
-                    "{} at {:.0} %",
+                    "{} at {:.0}%",
                     usage::sources::window_label(&window.name, window.window_minutes),
                     window.used_pct
                 )
@@ -2045,7 +2045,7 @@ mod logic_tests {
         let found = status(&full, &calm, now);
         assert_eq!(
             (found.state, found.detail.as_deref()),
-            (State::Limited, Some("5-hour at 90 %"))
+            (State::Limited, Some("5-hour at 90%"))
         );
         // A window of a length another shares is named by its own name.
         let opus = AgentUsage {
@@ -2058,7 +2058,7 @@ mod logic_tests {
         };
         assert_eq!(
             status(&opus, &calm, now).detail.as_deref(),
-            Some("Weekly Opus at 95 %")
+            Some("Weekly Opus at 95%")
         );
         let under = AgentUsage {
             windows: vec![window(89.0)],
