@@ -7,8 +7,9 @@
 //!
 //! It never renews a token itself. Claude Code's refresh tokens rotate: a renewal whose answer is
 //! not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
-//! the account out. When the token has expired, `claude auth status` on the folder renews it, and
-//! Claude Code saves the renewal to its own store; the fetch then reads the store again.
+//! the account out. When the token has expired, a one-word Claude Code call on the folder renews
+//! it ([`RENEW_ARGS`]), and Claude Code saves the renewal to its own store; the fetch then reads the
+//! store again.
 //!
 //! The token stays in memory: it reaches curl on its stdin, never in an argument, and no error,
 //! log or file holds it, nor the email or organization the store may hold beside it. The reading
@@ -31,8 +32,29 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// A token this close to its end is renewed first, so it cannot expire on its way to the API.
 const RENEW_MARGIN_MS: u64 = 5 * 60 * 1000;
 const SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
-/// As long as the sign-in check gives `claude auth status`.
-const RENEW_TIMEOUT: Duration = Duration::from_secs(20);
+/// Leaves the usage request its own time within the fetch's minute.
+const RENEW_TIMEOUT: Duration = Duration::from_secs(40);
+/// The call that has Claude Code renew an expired token. `claude auth status` reports the sign-in
+/// without renewing it on macOS (Claude Code 2.1.353); a real request renews it, which costs a
+/// tiny amount of the account's usage, and only while the account sits idle past its token's 8
+/// hours. The cheapest model and one turn keep it tiny; no built-in tool (`--tools ""`), no MCP
+/// server, no settings file and so no hook (`--restricted`), and no skill leave it nothing to act
+/// with, and nothing of it is saved. The prompt follows `-p` directly: `--tools` takes every word
+/// up to the next flag.
+const RENEW_ARGS: &[&str] = &[
+    "-p",
+    "Reply with the single word ok.",
+    "--model",
+    "haiku",
+    "--max-turns",
+    "1",
+    "--tools",
+    "",
+    "--restricted",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+];
 const CURL_MAX_TIME_S: u64 = 15;
 /// curl's own `--max-time` ends the request; this much later the process is stopped.
 const CURL_SLACK: Duration = Duration::from_secs(5);
@@ -214,7 +236,7 @@ impl Fetcher {
     /// Runs it, each step given at most what is left before `deadline`, and keeps when and why
     /// it failed beside the reading ([`last_failure`]), or clears that once it writes one.
     pub fn run(&self, deadline: Instant) -> Result<Fetched, String> {
-        let renew = || renew(&self.claude, &self.account, deadline);
+        let renew = || renew(&self.claude, &self.account, std::env::vars(), deadline);
         let fetched = fetch_with(
             &self.tools,
             &self.stores,
@@ -270,26 +292,32 @@ pub fn last_failure(reading: &Path) -> Option<Failure> {
     })
 }
 
-/// Has Claude Code renew the account's expired token: `claude auth status` on the folder, as the
-/// sign-in check runs it, and in the folder, so no project's `.claude/settings.json` of the
-/// caller's working directory applies. Claude Code saves the renewal to its own store.
-fn renew(claude: &str, account: &Account, deadline: Instant) -> Result<(), String> {
-    let env = crate::accounts::check_env(std::env::vars(), account);
+/// Has Claude Code renew the account's expired token through [`RENEW_ARGS`], on the folder with the
+/// environment the sign-in check gets of `inherited`, so no credential variable outranks the
+/// folder's sign-in, and in the folder, so no project's `.claude/settings.json` of the caller's
+/// working directory applies. Claude Code saves the renewal to its own store. Any exit will do: a
+/// call refused, at the account's limit say, may still have renewed it, and the store read again
+/// shows whether it did.
+fn renew(
+    claude: &str,
+    account: &Account,
+    inherited: impl Iterator<Item = (String, String)>,
+    deadline: Instant,
+) -> Result<(), String> {
+    let env = crate::accounts::check_env(inherited, account);
     let (status, _) = run(
         claude,
-        &["auth", "status", "--json"],
+        RENEW_ARGS,
         b"",
         within(deadline, RENEW_TIMEOUT)?,
         &env,
         Some(&account.dir),
         false,
     )
-    .map_err(|why| format!("could not run claude auth status to renew the expired token: {why}"))?;
+    .map_err(|why| format!("could not run Claude Code to renew the expired token: {why}"))?;
     match status {
         Some(_) => Ok(()),
-        None => {
-            Err("claude auth status was stopped before it renewed the expired token".to_owned())
-        }
+        None => Err("Claude Code was stopped before it renewed the expired token".to_owned()),
     }
 }
 
@@ -319,7 +347,7 @@ fn fetch_with(
         sign_in = read_sign_in(tools, stores, deadline)?;
         if sign_in.ends_before(now_ms) {
             return Err(
-                "the sign-in has expired and claude auth status did not renew it: sign the account in again"
+                "the sign-in has expired and Claude Code did not renew it: sign the account in again"
                     .to_owned(),
             );
         }
@@ -966,7 +994,7 @@ mod tests {
         let credentials = scratch.path(".credentials.json");
         std::fs::write(&credentials, stored(FRESH, NOW - 1)).unwrap();
         let renewals = std::cell::Cell::new(0);
-        // As `claude auth status` does: the renewal saved to the store, every other key kept.
+        // As Claude Code does on a real call: the renewal saved to the store, every other key kept.
         let renew = || {
             renewals.set(renewals.get() + 1);
             std::fs::write(&credentials, stored(RENEWED, NOW + 3_600_000)).unwrap();
@@ -986,32 +1014,54 @@ mod tests {
         assert!(seen[0].contains(RENEWED) && !seen[0].contains(FRESH));
     }
 
-    #[test]
-    fn claude_auth_status_renews_in_the_account_folder_with_its_folder_alone() {
-        let scratch = Scratch::new();
-        let api = api(200, USAGE);
-        let credentials = scratch.path(".credentials.json");
-        std::fs::write(&credentials, stored(FRESH, NOW - 1)).unwrap();
-        let account = Account {
+    fn account_in(scratch: &Scratch) -> Account {
+        Account {
             agent: "claude".to_owned(),
             name: "work".to_owned(),
             dir: scratch.dir.clone(),
-        };
-        // As Claude Code 2.1.353 does on `auth status` with an expired token: it renews it and
-        // saves the renewal to the folder's store, keeping the store's other keys.
+        }
+    }
+
+    /// A fake claude as Claude Code 2.1.353 behaves on macOS with an expired token: `auth status`
+    /// reports the sign-in and leaves the token as it was, and a `-p` call renews it, saving the
+    /// renewal to the folder's store and keeping the store's other keys. Each call logs its
+    /// arguments, one a line, its working directory and its environment.
+    fn renewing_claude(scratch: &Scratch) -> String {
         let claude = scratch.path("claude");
         crate::accounts::tests::write_executable(
             &claude,
             &format!(
-                "#!/bin/sh\necho \"$* pwd=$(pwd -P) dir=$CLAUDE_CONFIG_DIR\" > '{0}/claude.log'\n\
-                 printf '%s' '{1}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
-                 echo '{{\"loggedIn\": true, \"email\": \"owner@example.com\"}}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/claude.args'\npwd -P > '{0}/claude.pwd'\n\
+                 env > '{0}/claude.env'\n\
+                 if [ \"$1\" = -p ]; then\n\
+                 printf '%s' '{1}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\necho ok\n\
+                 else\necho '{{\"loggedIn\": true, \"email\": \"owner@example.com\"}}'\nfi\n",
                 scratch.dir.display(),
                 stored(RENEWED, NOW + 3_600_000)
             ),
         );
-        let claude = claude.display().to_string();
-        let renewal = || renew(&claude, &account, later());
+        claude.display().to_string()
+    }
+
+    #[test]
+    fn a_one_word_call_renews_in_the_account_folder_with_no_credential_variable() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let credentials = scratch.path(".credentials.json");
+        std::fs::write(&credentials, stored(FRESH, NOW - 1)).unwrap();
+        let account = account_in(&scratch);
+        let claude = renewing_claude(&scratch);
+        let inherited = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/owner"),
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-caller"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-caller"),
+            ("ANTHROPIC_AUTH_TOKEN", "caller-auth-token"),
+            ("CLAUDE_CONFIG_DIR", "/elsewhere"),
+            ("GH_TOKEN", "ghp_caller"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let renewal = || renew(&claude, &account, inherited.clone().into_iter(), later());
         fetch_with(
             &scratch.tools(&api),
             &[scratch.store()],
@@ -1021,20 +1071,60 @@ mod tests {
             later(),
         )
         .unwrap();
-        let dir = scratch.dir.canonicalize().unwrap();
         assert_eq!(
-            std::fs::read_to_string(scratch.path("claude.log")).unwrap(),
-            format!(
-                "auth status --json pwd={} dir={}\n",
-                dir.display(),
-                scratch.dir.display()
-            )
+            std::fs::read_to_string(scratch.path("claude.args")).unwrap(),
+            "-p\nReply with the single word ok.\n--model\nhaiku\n--max-turns\n1\n--tools\n\n\
+             --restricted\n--strict-mcp-config\n--disable-slash-commands\n--no-session-persistence\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(scratch.path("claude.pwd")).unwrap(),
+            format!("{}\n", scratch.dir.canonicalize().unwrap().display())
+        );
+        let env = std::fs::read_to_string(scratch.path("claude.env")).unwrap();
+        assert!(
+            env.lines()
+                .any(|line| line == format!("CLAUDE_CONFIG_DIR={}", scratch.dir.display())),
+            "{env}"
+        );
+        for caller in ["caller", "/elsewhere", "ANTHROPIC_", "OAUTH", "GH_TOKEN"] {
+            assert!(!env.contains(caller), "{env}");
+        }
         assert!(api.seen.lock().unwrap()[0].contains(RENEWED));
         assert!(
             std::fs::read_to_string(&credentials)
                 .unwrap()
                 .contains("mcp-secret-token")
+        );
+    }
+
+    #[test]
+    fn a_token_still_valid_never_runs_the_renewal() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let account = account_in(&scratch);
+        let claude = renewing_claude(&scratch);
+        let renewal = || renew(&claude, &account, std::env::vars(), later());
+        for expires_at in [Some(NOW + RENEW_MARGIN_MS + 1), None] {
+            let mut store = serde_json::from_str::<Value>(&stored(FRESH, 0)).unwrap();
+            store["claudeAiOauth"]["expiresAt"] = json!(expires_at);
+            std::fs::write(scratch.path(".credentials.json"), store.to_string()).unwrap();
+            let fetched = fetch_with(
+                &scratch.tools(&api),
+                &[scratch.store()],
+                &scratch.cache(),
+                &renewal,
+                NOW,
+                later(),
+            );
+            assert_eq!(fetched, Ok(Fetched::Written), "{expires_at:?}");
+            assert!(!scratch.path("claude.args").exists(), "{expires_at:?}");
+        }
+        assert!(
+            api.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|seen| seen.contains(FRESH))
         );
     }
 
@@ -1057,11 +1147,7 @@ mod tests {
     #[test]
     fn a_renewal_that_hangs_is_stopped_at_the_deadline_with_what_it_started() {
         let scratch = Scratch::new();
-        let account = Account {
-            agent: "claude".to_owned(),
-            name: "work".to_owned(),
-            dir: scratch.dir.clone(),
-        };
+        let account = account_in(&scratch);
         let claude = scratch.path("claude");
         crate::accounts::tests::write_executable(
             &claude,
@@ -1074,6 +1160,7 @@ mod tests {
         let error = renew(
             &claude.display().to_string(),
             &account,
+            std::env::vars(),
             start + Duration::from_secs(5),
         )
         .unwrap_err();
@@ -1084,7 +1171,7 @@ mod tests {
         );
         assert_eq!(
             error,
-            "claude auth status was stopped before it renewed the expired token"
+            "Claude Code was stopped before it renewed the expired token"
         );
         let child = std::fs::read_to_string(scratch.path("child")).unwrap();
         assert!(gone(child.trim()), "what it started is stopped too");
@@ -1166,12 +1253,8 @@ mod tests {
         let scratch = Scratch::new();
         let api = api(200, USAGE);
         std::fs::write(scratch.path(".credentials.json"), stored(FRESH, NOW - 1)).unwrap();
-        let account = Account {
-            agent: "claude".to_owned(),
-            name: "work".to_owned(),
-            dir: scratch.dir.clone(),
-        };
-        let renewal = || renew("/nonexistent/claude", &account, later());
+        let account = account_in(&scratch);
+        let renewal = || renew("/nonexistent/claude", &account, std::env::vars(), later());
         let error = fetch_with(
             &scratch.tools(&api),
             &[scratch.store()],
@@ -1183,7 +1266,7 @@ mod tests {
         .unwrap_err();
         assert!(
             error.starts_with(
-                "could not run claude auth status to renew the expired token: /nonexistent/claude: "
+                "could not run Claude Code to renew the expired token: /nonexistent/claude: "
             ),
             "{error}"
         );
