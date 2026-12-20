@@ -160,6 +160,26 @@ else
     check "dashboard.sh starts, reports and stops its server" '[ "${out%% *}" = 0 ] && [ "${out##* }" = no ] && [ "$(cut -d" " -f3 <<<"$out")" = 0 ]' "$out"
 fi
 
+# --- dashboard.sh under a projects folder finds a dashboard still running from the home's state ---
+mkdir -p "$H/projects/web"; : > "$H/projects/web/harness.env"
+in_web() { HARNESS_PROJECTS_DIR="$H/projects" HARNESS_INSTANCE_DIR="$H/projects/web" "$H/bin/dashboard.sh" "$@"; }
+DASHBOARD_DATA_DIR="$H/state/dashboard" "$H/bin/dashboard.sh" --port 0 --remote-interval 0 --claimable-interval 0 >/dev/null 2>&1
+pid=$(cut -d' ' -f1 "$H/state/dashboard/dashboard.pid" 2>/dev/null)
+status=$(in_web status); stopped=$(in_web stop)
+alive=no; kill -0 "$pid" 2>/dev/null && alive=yes
+check "dashboard.sh status and stop under a projects folder find the dashboard in the home's state" \
+    '[ -n "$pid" ] && [ "${status#running pid $pid }" != "$status" ] && [ "$stopped" = "stopped pid $pid" ] && [ "$alive" = no ] && [ ! -e "$H/state/dashboard/dashboard.pid" ]' \
+    "pid=$pid status=$status stopped=$stopped alive=$alive"
+sleep 30 & other=$!
+echo "$other 8787" > "$H/state/dashboard/dashboard.pid"
+status=$(in_web status); stopped=$(in_web stop)
+alive=no; kill -0 "$other" 2>/dev/null && alive=yes
+kill "$other" 2>/dev/null
+check "a pid there that is no dashboard is left alone" \
+    '[ "$status" = "not running" ] && [ "$stopped" = "not running" ] && [ "$alive" = yes ]' \
+    "status=$status stopped=$stopped alive=$alive"
+rm -f "$H/state/dashboard/dashboard.pid"
+
 # --- dashboard.sh open: the opener gets a private page that forwards, never the URL and its token --
 openers="$H/openers"
 mkdir -p "$openers"

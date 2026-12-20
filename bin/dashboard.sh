@@ -75,6 +75,17 @@ opening=""
 [ "${1:-}" = open ] && { opening=1; shift; }
 
 case "${1:-}" in
+  status | stop)
+    # Under a projects folder, a dashboard started before its data moved to its project's state
+    # keeps its pid file in the home's; without this, stop misses it and the next start finds
+    # its port taken. Only a live dashboard there is taken, as running_pid checks.
+    if [ -z "${DASHBOARD_DATA_DIR:-}" ] && [ -n "${HARNESS_PROJECTS_DIR:-}" ] && ! running_pid > /dev/null \
+      && [ "$DATA" = "$(cd "${HARNESS_INSTANCE_DIR:-$H/instance}" 2>/dev/null && pwd -P)/state/dashboard" ]; then
+      PIDFILE="$H/state/dashboard/dashboard.pid"
+      if running_pid > /dev/null; then URLFILE="$H/state/dashboard/dashboard.url"; else PIDFILE="$DATA/dashboard.pid"; fi
+    fi ;;
+esac
+case "${1:-}" in
   status)
     if p=$(running_pid); then echo "running pid $p $(running_url)"; exit 0; fi
     echo "not running"; exit 1 ;;
