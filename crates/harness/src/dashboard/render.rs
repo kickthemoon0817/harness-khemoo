@@ -917,8 +917,18 @@ fn usage_block(usage: &Value) -> (String, String) {
             .ok();
             continue;
         }
+        // A stale reading allows no tick and a holding one at most one, whatever its windows
+        // allow: each window's cap says so, and why.
+        let reading = s(&agent["reading"]["state"]);
+        let seat_cap = agent["cap"]
+            .as_u64()
+            .filter(|_| matches!(reading, "stale" | "holding"));
         let mut uses = String::new();
         for window in ordered(windows) {
+            let cap = match (seat_cap, window["cap"].as_u64()) {
+                (Some(seat), Some(own)) if seat < own => format!("{seat} ({reading})"),
+                _ => t(&window["cap"]),
+            };
             let steps: Vec<f64> = list(&window["steps"])
                 .iter()
                 .filter_map(Value::as_f64)
@@ -945,7 +955,7 @@ fn usage_block(usage: &Value) -> (String, String) {
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
-                cap = t(&window["cap"]),
+                cap = cap,
                 resets = resets_span(window),
             )
             .ok();
@@ -3218,6 +3228,20 @@ mod tests {
             block.contains(r#"<span class="meter critical" title="steps 60%, 70%, 80%">"#),
             "{block}"
         );
+    }
+
+    #[test]
+    fn a_window_of_a_seat_its_freshness_zeroes_shows_the_seats_cap_and_why() {
+        let window =
+            json!({"name": "five_hour", "used_pct": 20.0, "steps": [60, 70, 80], "cap": 4});
+        let block = |state: &str, cap: u64| {
+            usage_block(&json!({"available": true, "agents": [
+                {"agent": "codex", "cap": cap, "reading": {"state": state}, "windows": [window.clone()]}]}))
+            .1
+        };
+        assert!(block("stale", 0).contains("<span>cap 0 (stale)</span>"));
+        assert!(block("holding", 1).contains("<span>cap 1 (holding)</span>"));
+        assert!(block("fresh", 4).contains("<span>cap 4</span>"));
     }
 
     #[test]

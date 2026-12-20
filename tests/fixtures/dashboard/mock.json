@@ -2693,7 +2693,7 @@
    {
     "age_s": 1260,
     "agent": "codex",
-    "cap": 2,
+    "cap": 0,
     "cooling": true,
     "reading": {
      "state": "stale"
