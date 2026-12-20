@@ -147,7 +147,7 @@ pub fn read(source: &Source) -> Result<Reading, String> {
         Source::Json(path) => parse_normalized(&read_file(path)?),
         Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?, true),
         Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
-        Source::CodexSessions(dir) => read_codex_sessions(dir),
+        Source::CodexSessions(dir) => read_codex_sessions(dir).map(|(reading, _)| reading),
         Source::CodexApp { home, reading } => read_codex_app(home, reading),
         Source::AgyUsage(path) => read_kept(path),
         Source::None | Source::Unset => Err("no source".to_owned()),
@@ -166,10 +166,19 @@ fn read_kept(path: &Path) -> Result<Reading, String> {
 /// a window keeps one name, and its `USAGE_STEPS_codex_<window>`, whichever was newer. Both hold
 /// until their windows reset, as a rollout's does: any run on this home writes a newer rollout.
 /// With no app-server reading yet, a missing or unreadable rollout is [`NO_READING_YET`]: the
-/// fetch either writes one or keeps why it failed, and that reason is shown instead.
+/// fetch either writes one or keeps why it failed, and that reason is shown instead. A limit the
+/// rollout flags reads as the app server's does ([`with_limit`]), so a newer rollout cannot wipe
+/// a block the answer showed.
 fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
-    let sessions = read_codex_sessions(&home.join("sessions")).and_then(|mut reading| {
+    let sessions = read_codex_sessions(&home.join("sessions")).and_then(|(mut reading, flags)| {
         reading.windows = named_by_length(reading.windows)?;
+        if codex_flagged(
+            flags.spend.as_ref(),
+            flags.reached.as_ref(),
+            "the rollout's",
+        )? {
+            reading.windows = with_limit(reading.windows)?;
+        }
         Ok(reading)
     });
     let app = if reading.exists() {
@@ -185,6 +194,42 @@ fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
     };
     newest.holds_until_reset = true;
     Ok(newest)
+}
+
+/// The window a limit Codex flags reads as: full, so the seat allows nothing until a reading
+/// without the flag.
+pub const LIMIT_WINDOW: &str = "limit_reached";
+
+/// Whether Codex flags a limit reached: spend control reached (`spend`), or a limit of any kind
+/// (`reached`, its name). A null or missing flag is none; either of another type is no reading,
+/// `whose` naming where it came from.
+pub fn codex_flagged(
+    spend: Option<&Value>,
+    reached: Option<&Value>,
+    whose: &str,
+) -> Result<bool, String> {
+    let spend = match spend {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(spend)) => *spend,
+        Some(_) => return Err(format!("{whose} spend control is not true or false")),
+    };
+    let reached = match reached {
+        None | Some(Value::Null) => false,
+        Some(Value::String(_)) => true,
+        Some(_) => return Err(format!("{whose} limit reached is not a name")),
+    };
+    Ok(spend || reached)
+}
+
+/// `windows` and a full [`LIMIT_WINDOW`] as long as the shortest of them, five hours without one.
+pub fn with_limit(mut windows: Vec<Window>) -> Result<Vec<Window>, String> {
+    let minutes = windows
+        .iter()
+        .map(|window| window.window_minutes)
+        .min()
+        .unwrap_or(300);
+    windows.push(window(LIMIT_WINDOW.to_owned(), 100.0, minutes, None)?);
+    Ok(windows)
 }
 
 /// A window's name by its length: `five_hour` for 300 minutes, `weekly` for 10080, else
@@ -402,7 +447,8 @@ pub fn window(
 /// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when that
 /// file was last written. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
 /// goes newest first by name and stops at the first that reads, after [`ROLLOUTS_TRIED`] at most.
-fn read_codex_sessions(dir: &Path) -> Result<Reading, String> {
+/// The limit flags of that `rate_limits` come beside it.
+fn read_codex_sessions(dir: &Path) -> Result<(Reading, LimitFlags), String> {
     let mut tried = 0;
     let mut last_error = format!("{}: no rollout-*.jsonl", dir.display());
     for year in newest_first(dir, is_number)? {
@@ -413,18 +459,19 @@ fn read_codex_sessions(dir: &Path) -> Result<Reading, String> {
                 for name in newest_first(&day, is_rollout)? {
                     let path = day.join(name);
                     match rollout_windows(&path) {
-                        Ok(windows) => {
+                        Ok(Rollout { windows, flags }) => {
                             let modified = std::fs::metadata(&path)
                                 .and_then(|meta| meta.modified())
                                 .map_err(|error| format!("{}: {error}", path.display()))?;
                             let taken_ms = modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
                                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
                             });
-                            return Ok(Reading {
+                            let reading = Reading {
                                 taken_ms,
                                 windows,
                                 holds_until_reset: true,
-                            });
+                            };
+                            return Ok((reading, flags));
                         }
                         Err(error) => last_error = error,
                     }
@@ -470,8 +517,8 @@ fn newest_first(dir: &Path, keep: fn(&str) -> bool) -> Result<Vec<String>, Strin
     Ok(names)
 }
 
-/// The windows of the last `rate_limits` in the tail of the rollout at `path`.
-fn rollout_windows(path: &Path) -> Result<Vec<Window>, String> {
+/// The last `rate_limits` in the tail of the rollout at `path`.
+fn rollout_windows(path: &Path) -> Result<Rollout, String> {
     let mut file =
         crate::regular::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let len = file
@@ -487,9 +534,23 @@ fn rollout_windows(path: &Path) -> Result<Vec<Window>, String> {
     parse_rollout_tail(&tail).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The windows of the last line in `tail` whose `payload.rate_limits` is an object. A line cut by
-/// the tail's start, or one still being written, does not parse and is passed over.
-pub fn parse_rollout_tail(tail: &[u8]) -> Result<Vec<Window>, String> {
+/// A rollout's `rate_limits`: its windows and its limit flags.
+#[derive(Debug, PartialEq)]
+pub struct Rollout {
+    pub windows: Vec<Window>,
+    pub flags: LimitFlags,
+}
+
+/// `spend_control_reached` and `rate_limit_reached_type`, as the rollout gives them.
+#[derive(Debug, Default, PartialEq)]
+pub struct LimitFlags {
+    pub spend: Option<Value>,
+    pub reached: Option<Value>,
+}
+
+/// The last line in `tail` whose `payload.rate_limits` is an object. A line cut by the tail's
+/// start, or one still being written, does not parse and is passed over.
+pub fn parse_rollout_tail(tail: &[u8]) -> Result<Rollout, String> {
     for line in tail.split(|&byte| byte == b'\n').rev() {
         if !contains(line, b"\"rate_limits\"") {
             continue;
@@ -504,7 +565,7 @@ pub fn parse_rollout_tail(tail: &[u8]) -> Result<Vec<Window>, String> {
         else {
             continue;
         };
-        return ["primary", "secondary"]
+        let windows = ["primary", "secondary"]
             .into_iter()
             .filter_map(|name| {
                 limits
@@ -512,7 +573,12 @@ pub fn parse_rollout_tail(tail: &[u8]) -> Result<Vec<Window>, String> {
                     .filter(|window| !window.is_null())
                     .map(|window| codex_window(name, window))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
+        let flags = LimitFlags {
+            spend: limits.get("spend_control_reached").cloned(),
+            reached: limits.get("rate_limit_reached_type").cloned(),
+        };
+        return Ok(Rollout { windows, flags });
     }
     Err("no rate_limits in the newest rollout".to_owned())
 }
@@ -736,7 +802,7 @@ mod tests {
         let tail = format!(
             "{older}\n{{\"type\":\"other\"}}\n{CODEX_LINE}\n{{\"partial\": \"rate_limits\""
         );
-        let windows = parse_rollout_tail(tail.as_bytes()).unwrap();
+        let windows = parse_rollout_tail(tail.as_bytes()).unwrap().windows;
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].name, "primary");
         assert!((windows[0].used_pct - 48.0).abs() < f64::EPSILON);
@@ -748,6 +814,7 @@ mod tests {
         );
         let names: Vec<_> = parse_rollout_tail(both.as_bytes())
             .unwrap()
+            .windows
             .into_iter()
             .map(|w| w.name)
             .collect();
@@ -770,7 +837,10 @@ mod tests {
             r#""primary":{"used_percent":48.0,"window_minutes":10080,"resets_at":1790412153}"#,
             r#""primary":null"#,
         );
-        assert_eq!(parse_rollout_tail(neither.as_bytes()), Ok(Vec::new()));
+        assert_eq!(
+            parse_rollout_tail(neither.as_bytes()).map(|rollout| rollout.windows),
+            Ok(Vec::new())
+        );
     }
 
     #[test]
@@ -941,6 +1011,54 @@ mod tests {
         ] {
             assert_eq!(window_label(name, minutes), label, "{name}");
         }
+    }
+
+    #[test]
+    fn a_newer_rollout_keeps_a_limit_it_flags() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        let app = Source::CodexApp {
+            home: home.clone(),
+            reading: dir.join("codex.json"),
+        };
+        let rollout = day.join("rollout-2026-12-20T10-00-00-a.jsonl");
+        let flagged = |flags: &str| {
+            CODEX_LINE.replace(
+                r#""credits":{"has_credits":false}"#,
+                &format!(r#""credits":{{"has_credits":false}},{flags}"#),
+            ) + "\n"
+        };
+        for flags in [
+            r#""spend_control_reached":true,"rate_limit_reached_type":null"#,
+            r#""spend_control_reached":null,"rate_limit_reached_type":"rate_limit_reached""#,
+        ] {
+            std::fs::write(&rollout, flagged(flags)).unwrap();
+            let reading = read(&app).unwrap();
+            assert_eq!(
+                used(&reading),
+                [("weekly", 48.0), (LIMIT_WINDOW, 100.0)],
+                "{flags}"
+            );
+            // codex-sessions reads the windows alone, as it always has.
+            let sessions = read(&Source::CodexSessions(home.join("sessions"))).unwrap();
+            assert_eq!(used(&sessions), [("primary", 48.0)]);
+        }
+        std::fs::write(
+            &rollout,
+            flagged(r#""spend_control_reached":false,"rate_limit_reached_type":null"#),
+        )
+        .unwrap();
+        assert_eq!(used(&read(&app).unwrap()), [("weekly", 48.0)]);
+        std::fs::write(&rollout, flagged(r#""spend_control_reached":"yes""#)).unwrap();
+        assert_eq!(
+            read(&app),
+            Err(NO_READING_YET.to_owned()),
+            "an odd flag is no reading"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -35,9 +35,6 @@ const REQUESTS: &str = concat!(
     r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}"#,
     "\n",
 );
-/// The window a limit the answer flags is read as: full, so the seat allows nothing until a
-/// reading without the flag.
-const LIMIT_WINDOW: &str = "limit_reached";
 
 /// The fetch of one Codex home, with everything it reads from the settings taken up front.
 pub struct Fetcher {
@@ -183,7 +180,7 @@ fn error_code(message: &Value) -> String {
 /// named by its `windowDurationMins` ([`sources::length_name`]), never by its place: a plan with
 /// only a weekly limit gives it as `primary`. A null window is absent. `ordinaryUsageAllowed`
 /// false, `spendControlReached` true or any `rateLimitReachedType` adds a full window
-/// [`LIMIT_WINDOW`]. Anything missing or odd is no reading: `ordinaryUsageAllowed` null, as the
+/// [`sources::LIMIT_WINDOW`]. Anything missing or odd is no reading: `ordinaryUsageAllowed` null, as the
 /// protocol says, tells nothing.
 pub fn windows_of(result: &Value) -> Result<Vec<Window>, String> {
     let allowed = result
@@ -194,18 +191,11 @@ pub fn windows_of(result: &Value) -> Result<Vec<Window>, String> {
         .get("rateLimits")
         .filter(|limits| limits.is_object())
         .ok_or("codex app-server's answer has no rateLimits")?;
-    let spend_reached = match limits.get("spendControlReached") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(reached)) => *reached,
-        Some(_) => {
-            return Err("codex app-server's spendControlReached is not true or false".into());
-        }
-    };
-    let limit_reached = match limits.get("rateLimitReachedType") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(_)) => true,
-        Some(_) => return Err("codex app-server's rateLimitReachedType is not a name".into()),
-    };
+    let flagged = sources::codex_flagged(
+        limits.get("spendControlReached"),
+        limits.get("rateLimitReachedType"),
+        "codex app-server's",
+    )?;
     let mut windows: Vec<Window> = Vec::new();
     for place in ["primary", "secondary"] {
         let Some(raw) = limits.get(place).filter(|raw| !raw.is_null()) else {
@@ -236,18 +226,8 @@ pub fn windows_of(result: &Value) -> Result<Vec<Window>, String> {
         }
         windows.push(sources::window(name, used, minutes, resets)?);
     }
-    if !allowed || spend_reached || limit_reached {
-        let minutes = windows
-            .iter()
-            .map(|window| window.window_minutes)
-            .min()
-            .unwrap_or(300);
-        windows.push(sources::window(
-            LIMIT_WINDOW.to_owned(),
-            100.0,
-            minutes,
-            None,
-        )?);
+    if !allowed || flagged {
+        windows = sources::with_limit(windows)?;
     }
     if windows.is_empty() {
         return Err("codex app-server's answer names no window".to_owned());
@@ -258,6 +238,7 @@ pub fn windows_of(result: &Value) -> Result<Vec<Window>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::sources::LIMIT_WINDOW;
 
     /// The owner's real answer, trimmed of its account id and banner.
     const ANSWER: &str = r#"{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1797760395},"secondary":{"usedPercent":40.5,"windowDurationMins":10080,"resetsAt":1798347195},"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"spendControlReached":false,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":{},"accountId":"acct-SECRET"}"#;
