@@ -75,8 +75,8 @@ EOF
 ln -s claude "$H/fakebin/codex"
 chmod +x "$H/fakebin/"* "$H/instance/hooks/hold"
 mkdir -p "$H/home/.codex/sessions/2026/11/28"
-printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
-    "$(( $(date +%s) + 86400 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) + 86400 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
 git -C "$H/target" init -q
 env_file() {  # $1 = TICK_MODELS, then extra lines
     local models=$1; shift
@@ -95,6 +95,8 @@ TICK_MODELS=$models
 MAX_SLOTS=1
 USAGE_CACHE=$H/usage-cache.json
 USAGE_FETCH=$H/no-fetch
+# The fake agy runs ticks only; its quota, from agy usage, is test_usage.sh's.
+USAGE_SOURCE_agy=none
 CHAIN_MIN_TICK_S=100000
 NET_BACKOFF_S=1
 EOF

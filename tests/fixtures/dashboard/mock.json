@@ -17,24 +17,88 @@
      "method": "oauth",
      "state": "signed_in"
     },
-    "state": "ending"
+    "state": "ending",
+    "windows": [
+     {
+      "cap": 2,
+      "long": true,
+      "name": "weekly",
+      "resets_at": "2026-12-04T10:40:00Z",
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 31.0,
+      "window_minutes": 10080
+     }
+    ]
    },
    {
-    "age_s": 1260,
+    "account": "home",
+    "age_s": null,
     "agent": "codex",
-    "cap": 2,
+    "cap": 0,
+    "days_left": null,
+    "detail": "no reading yet",
+    "plan": null,
+    "reading": {
+     "state": "unreadable",
+     "detail": "no reading yet"
+    },
+    "sign_in": {
+     "expires_at": null,
+     "method": "chatgpt",
+     "state": "signed_in"
+    },
+    "state": "no-reading",
+    "windows": []
+   },
+   {
+    "age_s": 64,
+    "agent": "codex",
+    "cap": 4,
     "days_left": null,
     "detail": "slot 2",
     "plan": null,
     "reading": {
-     "state": "stale"
+     "state": "fresh"
     },
     "sign_in": {
      "expires_at": null,
      "method": "api key",
      "state": "signed_in"
     },
-    "state": "busy"
+    "state": "busy",
+    "account": "work",
+    "windows": [
+     {
+      "cap": 8,
+      "long": false,
+      "name": "five_hour",
+      "resets_at": 1795955400,
+      "steps": [
+       60,
+       70,
+       80
+      ],
+      "used_pct": 22.0,
+      "window_minutes": 300
+     },
+     {
+      "cap": 8,
+      "long": true,
+      "name": "weekly",
+      "resets_at": 1796484600,
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 47.0,
+      "window_minutes": 10080
+     }
+    ]
    },
    {
     "account": "work",
@@ -52,22 +116,107 @@
      "method": "oauth",
      "state": "signed_in"
     },
-    "state": "ready"
+    "state": "ready",
+    "windows": [
+     {
+      "cap": 4,
+      "long": false,
+      "name": "five_hour",
+      "resets_at": "2026-11-29T12:15:00Z",
+      "steps": [
+       60,
+       70,
+       80
+      ],
+      "used_pct": 64.0,
+      "window_minutes": 300
+     },
+     {
+      "cap": 8,
+      "long": true,
+      "name": "weekly",
+      "resets_at": "2026-12-02T14:00:00Z",
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 52.0,
+      "window_minutes": 10080
+     }
+    ]
    },
    {
-    "age_s": null,
+    "age_s": 48,
     "agent": "agy",
-    "cap": 1,
+    "cap": 4,
     "days_left": null,
     "detail": null,
     "plan": null,
     "reading": {
-     "state": "unmetered"
+     "state": "fresh"
     },
     "sign_in": {
-     "state": "unknown"
+     "state": "unknown",
+     "reason": "agy keeps it in the OS keychain"
     },
-    "state": "unknown"
+    "state": "unknown",
+    "account": "default",
+    "source": "agy-usage",
+    "windows": [
+     {
+      "cap": 8,
+      "long": true,
+      "name": "gemini_weekly",
+      "resets_at": "2026-12-03T04:58:56Z",
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 18.0,
+      "window_minutes": 10080
+     },
+     {
+      "cap": 4,
+      "long": false,
+      "name": "gemini_five_hour",
+      "resets_at": "2026-11-29T14:58:56Z",
+      "steps": [
+       60,
+       70,
+       80
+      ],
+      "used_pct": 61.0,
+      "window_minutes": 300
+     },
+     {
+      "cap": 8,
+      "long": true,
+      "name": "other_weekly",
+      "resets_at": null,
+      "steps": [
+       80,
+       85,
+       88
+      ],
+      "used_pct": 0.0,
+      "window_minutes": 10080
+     },
+     {
+      "cap": 8,
+      "long": false,
+      "name": "other_five_hour",
+      "resets_at": null,
+      "steps": [
+       60,
+       70,
+       80
+      ],
+      "used_pct": 0.0,
+      "window_minutes": 300
+     }
+    ]
    }
   ],
   "error": null
@@ -2558,7 +2707,7 @@
      {
       "cap": 2,
       "long": false,
-      "name": "primary",
+      "name": "five_hour",
       "resets_at": "2026-11-29T11:05:00Z",
       "steps": [
        60,
@@ -2569,20 +2718,6 @@
       "window_minutes": 300
      }
     ]
-   },
-   {
-    "age_s": null,
-    "agent": "agy",
-    "cap": 1,
-    "cooling": false,
-    "reading": {
-     "state": "unmetered"
-    },
-    "running": 0,
-    "sign_in": {
-     "state": "unknown"
-    },
-    "windows": []
    }
   ],
   "available": true,

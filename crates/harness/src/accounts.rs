@@ -375,6 +375,9 @@ pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
     }
 }
 
+/// agy's one account's name while no folder names it.
+pub const AGY_DEFAULT: &str = "default";
+
 /// agy's one account, `agy@<name>` once a folder names it, else `agy@default`, with its usage.
 /// Its sign-in reads unknown: agy keeps it in the OS keychain, where nothing here asks for it.
 pub fn agy_usage(env: Lookup, name: &str, now: u64) -> Result<AgentUsage, String> {
@@ -564,6 +567,19 @@ pub(crate) fn check_env(
     inherited: impl Iterator<Item = (String, String)>,
     account: &Account,
 ) -> Vec<(String, String)> {
+    let mut env = passed_env(inherited);
+    env.push((
+        account.variable().to_owned(),
+        account.dir.display().to_string(),
+    ));
+    env
+}
+
+/// `inherited` held to [`CHECK_PASSES`] and `LC_*`: what an agent's CLI asked by the harness runs
+/// with, so no credential variable of the caller's signs it in.
+pub(crate) fn passed_env(
+    inherited: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
     inherited
         .filter(|(name, _)| {
             CHECK_PASSES
@@ -571,10 +587,6 @@ pub(crate) fn check_env(
                 .any(|passed| passed.eq_ignore_ascii_case(name))
                 || name.starts_with("LC_")
         })
-        .chain(std::iter::once((
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        )))
         .collect()
 }
 
@@ -896,6 +908,8 @@ pub enum State {
     Ending,
     /// A usage window at its ceiling, or cooling after a usage limit.
     Limited,
+    /// No reading it can be weighed by, unreadable or stale, so its cap is 0 whatever its sign-in.
+    NoReading,
     /// A live tick, the supervisor, or the owner's own session or run is on it.
     Busy,
     Ready,
@@ -910,6 +924,7 @@ impl State {
             Self::Ended => "ended",
             Self::Ending => "ending",
             Self::Limited => "limited",
+            Self::NoReading => "no-reading",
             Self::Busy => "busy",
             Self::Ready => "ready",
             Self::Unknown => "unknown",
@@ -1023,8 +1038,9 @@ impl Activity {
 }
 
 /// The account's state: signed out, ended or ending as its last check says, else limited while a
-/// usage window is at its ceiling or every model the lists give it cools down, else busy while a
-/// tick runs on it, else ready once seen signed in and unknown otherwise. Some of its models
+/// usage window is at its ceiling or every model the lists give it cools down, else no-reading while
+/// its reading is unreadable or stale, so it can run nothing, else busy while a tick runs on it,
+/// else ready once seen signed in and unknown otherwise. Some of its models
 /// cooling leave it usable: the detail names them. An agent with no account folders, agy, runs
 /// on its one sign-in, so its ticks and cooldowns are its bare name's.
 pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
@@ -1066,6 +1082,11 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
         (Some(first), Some(cooling)) => Some(format!("{first}; {cooling}")),
         (first, cooling) => first.or(cooling),
     };
+    let no_reading = match &usage.reading {
+        usage::Freshness::Unreadable(why) => Some(why.clone()),
+        usage::Freshness::Stale => Some("the reading is stale".to_owned()),
+        _ => None,
+    };
     let ending_s = i64::try_from(ENDING_DAYS * 86_400).unwrap_or(i64::MAX);
     let (state, detail) = match (sign_in.map(|sign_in| sign_in.state), left_s) {
         (Some(SignState::SignedOut), _) => (State::SignedOut, None),
@@ -1073,9 +1094,16 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
         (_, Some(left)) if left < ending_s => (State::Ending, None),
         _ if full.is_some() => (
             State::Limited,
-            full.map(|window| format!("{} at {:.0} %", window.name, window.used_pct)),
+            full.map(|window| {
+                format!(
+                    "{} at {:.0} %",
+                    usage::sources::window_label(&window.name, window.window_minutes),
+                    window.used_pct
+                )
+            }),
         ),
         _ if all_cooling => (State::Limited, cooling_text.clone()),
+        _ if no_reading.is_some() => (State::NoReading, with_cooling(no_reading)),
         _ if busy.is_some() => (State::Busy, with_cooling(busy.map(|at| at.join(", ")))),
         (Some(SignState::SignedIn), _) => (State::Ready, with_cooling(None)),
         _ => (State::Unknown, with_cooling(None)),
@@ -1119,16 +1147,30 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 
 /// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
 /// checked again first when there is a state directory to keep the answer in, and each account
-/// with no reading, or one past `USAGE_MAX_AGE`, fetched again ([`usage::refresh_unread`]). A
-/// check that cannot be made there is said on stderr, and the list shows the checks kept.
-pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
+/// with no reading, or one past `USAGE_MAX_AGE`, fetched again ([`usage::refresh_unread`]), with
+/// `agy` agy's one sign-in among them. A check that cannot be made there is said on stderr, and the
+/// list shows the checks kept.
+pub fn listed(env: Lookup, now: u64, agy: bool) -> Result<Vec<AgentUsage>, String> {
     if let Some(state) = usage::state_dir(env)
         && let Err(why) = refresh_found(env, &state, now, usize::MAX)
     {
         eprintln!("sign-ins not checked again: {why}");
     }
-    usage::refresh_unread(env, &found(env)?)?;
+    usage::refresh_unread(env, &seats(env, agy)?)?;
     usages(env)
+}
+
+/// Each account folder found as a seat, `(agent, Some(name))`, and with `agy` agy's one sign-in,
+/// whose seat is its bare name.
+pub fn seats(env: Lookup, agy: bool) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut seats: Vec<(String, Option<String>)> = found(env)?
+        .into_iter()
+        .map(|(agent, name)| (agent, Some(name)))
+        .collect();
+    if agy {
+        seats.push(("agy".to_owned(), None));
+    }
+    Ok(seats)
 }
 
 /// How many sign-ins the dashboard checks again a round: each may take a CLI's whole timeout, and
@@ -1174,6 +1216,9 @@ pub fn line(usage: &AgentUsage, now: u64) -> String {
 /// An account's cap, its reading where it has none to trust, and each window's use.
 pub fn usage_text(usage: &AgentUsage) -> String {
     let reading = match &usage.reading {
+        usage::Freshness::Unreadable(message) if message == usage::sources::NO_READING_YET => {
+            ", no reading yet".to_owned()
+        }
         usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
         usage::Freshness::Stale => ", the reading is stale".to_owned(),
         _ => String::new(),
@@ -1195,7 +1240,7 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let now = now_s();
-    let usages = listed(env, now)?;
+    let usages = listed(env, now, false)?;
     if json {
         println!(
             "{}",
@@ -2000,7 +2045,20 @@ mod logic_tests {
         let found = status(&full, &calm, now);
         assert_eq!(
             (found.state, found.detail.as_deref()),
-            (State::Limited, Some("five_hour at 90 %"))
+            (State::Limited, Some("5-hour at 90 %"))
+        );
+        // A window of a length another shares is named by its own name.
+        let opus = AgentUsage {
+            windows: vec![usage::WindowCap {
+                name: "seven_day_opus".to_owned(),
+                window_minutes: 10_080,
+                ..window(95.0)
+            }],
+            ..ends("2026-12-20T00:00:00Z")
+        };
+        assert_eq!(
+            status(&opus, &calm, now).detail.as_deref(),
+            Some("Weekly Opus at 95 %")
         );
         let under = AgentUsage {
             windows: vec![window(89.0)],
@@ -2116,6 +2174,42 @@ mod logic_tests {
             State::Limited,
             "agy's cooldowns are its bare name's"
         );
+        // Signed in, but with nothing to weigh it by: it runs nothing, so it is not ready.
+        let unread = |reading: usage::Freshness| AgentUsage {
+            reading,
+            cap: 0,
+            ..ends("2026-12-20T00:00:00Z")
+        };
+        let found = status(
+            &unread(usage::Freshness::Unreadable(
+                usage::sources::NO_READING_YET.to_owned(),
+            )),
+            &busy,
+            now,
+        );
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (State::NoReading, Some("no reading yet")),
+            "no reading outranks a live tick"
+        );
+        assert_eq!(
+            state(&unread(usage::Freshness::Stale), &calm),
+            State::NoReading
+        );
+        assert_eq!(
+            state(&unread(usage::Freshness::Unmetered), &calm),
+            State::Ready,
+            "a seat no window gates is ready"
+        );
+        let ending_unread = AgentUsage {
+            reading: usage::Freshness::Stale,
+            ..ends("2026-12-02T00:00:00Z")
+        };
+        assert_eq!(
+            state(&ending_unread, &calm),
+            State::Ending,
+            "an ending sign-in outranks no reading"
+        );
         let found = status(&ends("2026-12-04T12:00:00Z"), &calm, now);
         assert_eq!(
             (found.days_left, found.plan.as_deref()),
@@ -2133,6 +2227,7 @@ mod logic_tests {
             State::Unknown,
             State::Ready,
             State::Busy,
+            State::NoReading,
             State::Limited,
             State::Ending,
             State::Ended,
@@ -2147,6 +2242,7 @@ mod logic_tests {
                 "ended",
                 "ending",
                 "limited",
+                "no-reading",
                 "busy",
                 "ready",
                 "unknown"

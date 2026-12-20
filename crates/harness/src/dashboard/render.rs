@@ -602,7 +602,11 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
-    let (pool, agents) = usage_block(&snapshot["usage"]);
+    let (mut pool, mut agents) = usage_block(&snapshot["usage"]);
+    pool.push_str(&soonest_end(&snapshot["accounts"]));
+    if truthy(&snapshot["usage"]["available"]) {
+        agents.push_str(&others_block(&snapshot["usage"], &snapshot["accounts"]));
+    }
     format!(
         concat!(
             r#"<header><div class="masthead">{state}"#,
@@ -663,15 +667,16 @@ pub(super) fn model_order(harness: &Value) -> String {
 }
 
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.
-pub(super) fn reset_text(resets: &Value) -> String {
+/// `None` without one that reads as a time, such as the empty one a cache gives a plan without
+/// that window: no reset is said then, rather than `resets -`.
+pub(super) fn reset_text(resets: &Value) -> Option<String> {
+    #[allow(clippy::cast_precision_loss)]
     match resets {
-        #[allow(clippy::cast_precision_loss)]
-        Value::Number(seconds) => seconds.as_u64().map_or_else(
-            || "-".to_owned(),
-            |seconds| clock_epoch(seconds as f64, false),
-        ),
-        Value::String(_) => clock(resets, false),
-        _ => "-".to_owned(),
+        Value::Number(seconds) => seconds
+            .as_u64()
+            .map(|seconds| clock_epoch(seconds as f64, false)),
+        Value::String(text) => parse_iso(text).map(|epoch| clock_epoch(epoch, false)),
+        _ => None,
     }
 }
 
@@ -684,12 +689,165 @@ pub(super) fn freshness_pill(agent: &Value) -> String {
         "holding" => pill("info", &format!("holding, read {age} ago")),
         "stale" => pill("warning", &format!("stale {age}")),
         "unmetered" => pill("idle", "unmetered"),
+        // A built-in fetch that has not written yet: nothing is wrong, and its path says nothing.
+        "unreadable" if reading["detail"] == crate::usage::sources::NO_READING_YET => {
+            pill("idle", crate::usage::sources::NO_READING_YET)
+        }
         "unreadable" => pill(
             "critical",
             &format!("unreadable: {}", s(&reading["detail"])),
         ),
         other => pill("idle", other),
     }
+}
+
+/// A window's label ([`crate::usage::sources::window_label`]).
+pub(super) fn window_label(window: &Value) -> String {
+    crate::usage::sources::window_label(
+        s(&window["name"]),
+        window["window_minutes"].as_u64().unwrap_or(0),
+    )
+}
+
+/// A plan as its CLI names it, for people: `max_20x` reads `Max 20x`.
+fn plan_label(plan: &str) -> String {
+    let words = plan.replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        format!("{}{}", first.to_ascii_uppercase(), letters.as_str())
+    })
+}
+
+/// `windows` in the order they are shown: each group together, in the order the reading first
+/// names it, and within it shortest first.
+fn ordered(windows: &[Value]) -> Vec<&Value> {
+    let group = |window: &Value| {
+        let name = s(&window["name"]);
+        name.strip_suffix("_five_hour")
+            .or_else(|| name.strip_suffix("_weekly"))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut groups: Vec<String> = Vec::new();
+    for window in windows {
+        let group = group(window);
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    let mut ordered: Vec<&Value> = windows.iter().collect();
+    ordered.sort_by_key(|window| {
+        (
+            groups.iter().position(|seen| *seen == group(window)),
+            window["window_minutes"].as_u64().unwrap_or(u64::MAX),
+        )
+    });
+    ordered
+}
+
+/// A window's reset, as a span, when the reading gives one.
+fn resets_span(window: &Value) -> String {
+    reset_text(&window["resets_at"])
+        .map_or_else(String::new, |at| format!("<span>resets {at}</span>"))
+}
+
+/// An account's windows, compact: a row each of its label, a bar of its use, the use and its reset.
+pub(super) fn compact_uses(windows: &[Value]) -> String {
+    let rows: String = ordered(windows)
+        .into_iter()
+        .map(|window| {
+            let used = window["used_pct"].as_f64().unwrap_or(0.0);
+            format!(
+                concat!(
+                    r#"<div><span class="w">{label}</span>"#,
+                    r#"<span class="meter"><b style="width:{width:.0}%"></b></span>"#,
+                    r#"<span class="v num">{percent}</span><span class="note num">{resets}</span></div>"#
+                ),
+                label = escape(&window_label(window)),
+                width = used.clamp(0.0, 100.0),
+                percent = percent(&window["used_pct"]),
+                resets = resets_span(window),
+            )
+        })
+        .collect();
+    format!(r#"<div class="uses compact">{rows}</div>"#)
+}
+
+/// Each account and agent the seats leave out (`accounts`, as the Accounts view lists them), with its
+/// fullest window and when its sign-in ends: a row of figures per agent, under the seats'. agy's
+/// one sign-in is its seat whatever name it carries. The Accounts view gives every window.
+fn others_block(usage: &Value, accounts: &Value) -> String {
+    let seats = list(&usage["agents"]);
+    let seated = |account: &Value| {
+        seats.iter().any(|seat| {
+            seat["agent"] == account["agent"]
+                && (seat["account"] == account["account"] || seat["agent"] == "agy")
+        })
+    };
+    let mut groups: Vec<(&str, String)> = Vec::new();
+    for account in list(&accounts["accounts"]) {
+        if seated(account) {
+            continue;
+        }
+        let agent = s(&account["agent"]);
+        let at = groups
+            .iter()
+            .position(|(name, _)| *name == agent)
+            .unwrap_or_else(|| {
+                groups.push((agent, String::new()));
+                groups.len() - 1
+            });
+        let name = escape(&format!("{agent}@{}", s(&account["account"])));
+        let fullest = list(&account["windows"]).iter().max_by(|a, b| {
+            let used = |window: &Value| window["used_pct"].as_f64().unwrap_or(0.0);
+            used(a).total_cmp(&used(b))
+        });
+        let uses = fullest.map_or_else(String::new, |window| {
+            compact_uses(std::slice::from_ref(window))
+        });
+        write!(
+            groups[at].1,
+            r#"<div class="figure usage"><span class="k">{}{name}</span>{uses}<span class="note num">{}</span></div>"#,
+            agent_mark(agent),
+            lines(
+                [format!("cap {}", t(&account["cap"])), freshness_pill(account)]
+                    .into_iter()
+                    .chain(sign_in_ends(account))
+            )
+        )
+        .ok();
+    }
+    groups
+        .iter()
+        .map(|(_, figures)| format!(r#"<div class="figures others">{figures}</div>"#))
+        .collect()
+}
+
+/// The account whose sign-in ends soonest, as a figure: how long it has left, and which it is.
+fn soonest_end(accounts: &Value) -> String {
+    let Some((account, days)) = list(&accounts["accounts"])
+        .iter()
+        .filter_map(|account| Some((account, account["days_left"].as_i64()?)))
+        .min_by_key(|(_, days)| *days)
+    else {
+        return String::new();
+    };
+    let left = match days {
+        ..0 => "ended".to_owned(),
+        0 => "< 1 day".to_owned(),
+        1 => "1 day".to_owned(),
+        days => format!("{days} days"),
+    };
+    let detail = format!(
+        r#"<span class="note">{}, {}</span>"#,
+        escape(&format!(
+            "{}@{}",
+            s(&account["agent"]),
+            s(&account["account"])
+        )),
+        escape(&clock(&account["sign_in"]["expires_at"], false))
+    );
+    figure("Next sign-in end", &left, &detail)
 }
 
 /// The pool's cap as a figure, and each agent's usage windows as meters marked at their steps with
@@ -740,10 +898,8 @@ fn usage_block(usage: &Value) -> (String, String) {
             .ok();
             continue;
         }
-        let mut windows: Vec<&Value> = windows.iter().collect();
-        windows.sort_by_key(|window| window["window_minutes"].as_u64().unwrap_or(u64::MAX));
         let mut uses = String::new();
-        for window in windows {
+        for window in ordered(windows) {
             let steps: Vec<f64> = list(&window["steps"])
                 .iter()
                 .filter_map(Value::as_f64)
@@ -754,16 +910,6 @@ fn usage_block(usage: &Value) -> (String, String) {
                 .map(|step| format!(r#"<span class="tick" style="left:{step:.0}%"></span>"#))
                 .collect();
             let step_text: Vec<String> = list(&window["steps"]).iter().map(t).collect();
-            let resets = if window["resets_at"].is_null() {
-                String::new()
-            } else {
-                format!("<span>resets {}</span>", reset_text(&window["resets_at"]))
-            };
-            let label = match window["window_minutes"].as_u64() {
-                Some(300) => "5-hour".to_owned(),
-                Some(10_080) => "Weekly".to_owned(),
-                _ => s(&window["name"]).replace('_', " "),
-            };
             write!(
                 uses,
                 concat!(
@@ -771,13 +917,13 @@ fn usage_block(usage: &Value) -> (String, String) {
                     r#"<span class="meter" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
-                label = escape(&label),
+                label = escape(&window_label(window)),
                 steps = step_text.join(", "),
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
                 cap = t(&window["cap"]),
-                resets = resets,
+                resets = resets_span(window),
             )
             .ok();
         }
@@ -2379,27 +2525,34 @@ pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
 }
 
 /// An account's state as a pill, critical once it can run nothing, a warning while it soon will
-/// not, with what decided it beneath.
+/// not or has no reading to run by.
 pub(super) fn account_state(account: &Value) -> String {
     let (level, word) = match s(&account["state"]) {
         "signed-out" => ("critical", "signed out"),
         "ended" => ("critical", "sign-in ended"),
         "ending" => ("warning", "sign-in ending"),
         "limited" => ("warning", "limited"),
+        "no-reading" => ("warning", "no reading"),
         "busy" => ("info", "busy"),
         "ready" => ("good", "ready"),
         _ => ("idle", "unknown"),
     };
-    let detail = if account["detail"].is_null() {
+    pill(level, word)
+}
+
+/// What decided an account's state, and its reading. A no-reading state's why is its reading's,
+/// which the reading's pill says once.
+fn account_detail(account: &Value) -> String {
+    let decided = if account["detail"].is_null() || account["state"] == "no-reading" {
         String::new()
     } else {
         format!(r#"<span class="sub">{}</span>"#, e(&account["detail"]))
     };
-    lines([pill(level, word), detail])
+    lines([decided, freshness_pill(account)])
 }
 
-/// Each account folder, worst first: its state, its sign-in as last checked and when that ends,
-/// its plan and the ticks its usage allows.
+/// Each account folder and agy's one sign-in, worst first: its state, its sign-in as last checked
+/// and when that ends, its plan, the ticks its usage allows and its windows.
 fn accounts_panel(snapshot: &Value) -> String {
     let view = &snapshot["accounts"];
     let mut rows: String = list(&view["accounts"])
@@ -2416,6 +2569,13 @@ fn accounts_panel(snapshot: &Value) -> String {
                 "unknown" => "sign-in unknown".to_owned(),
                 _ => "not checked yet".to_owned(),
             };
+            // Why it cannot be told, as agy's: kept in the OS keychain.
+            let reason = match sign_in["reason"].as_str() {
+                Some(reason) if sign_in["state"] == "unknown" => {
+                    format!(r#"<span class="sub">{}</span>"#, escape(reason))
+                }
+                _ => String::new(),
+            };
             let ends = sign_in_ends(account).unwrap_or_else(|| {
                 if sign_in["state"] == "signed_in" {
                     r#"<span class="sub">end not reported</span>"#.to_owned()
@@ -2423,28 +2583,33 @@ fn accounts_panel(snapshot: &Value) -> String {
                     String::new()
                 }
             });
-            let plan = if account["plan"].is_null() {
-                r#"<span class="sub">-</span>"#.to_owned()
-            } else {
-                e(&account["plan"])
+            let plan = match account["plan"].as_str() {
+                Some(plan) => escape(&plan_label(plan)),
+                None => r#"<span class="sub">-</span>"#.to_owned(),
             };
             let key = match account["account"].as_str() {
                 Some(name) => format!("{}@{name}", s(&account["agent"])),
                 None => s(&account["agent"]).to_owned(),
             };
+            let windows = list(&account["windows"]);
+            let uses = if windows.is_empty() {
+                r#"<span class="sub">-</span>"#.to_owned()
+            } else {
+                compact_uses(windows)
+            };
             format!(
-                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td class="num">cap {}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td>{uses}</td><td class="num">{}</td><td>{}</td></tr>"#,
                 agent_mark(s(&account["agent"])),
                 escape(&key),
                 account_state(account),
-                lines([signed, ends]),
+                lines([signed, reason, ends]),
                 t(&account["cap"]),
-                freshness_pill(account)
+                account_detail(account)
             )
         })
         .collect();
     if rows.is_empty() {
-        r#"<tr><td class="empty">no account folder</td></tr>"#.clone_into(&mut rows);
+        r#"<tr><td class="empty" colspan="7">no account folder</td></tr>"#.clone_into(&mut rows);
     }
     let error = if view["error"].is_null() {
         String::new()
@@ -2454,8 +2619,10 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:18%"><col style="width:16%"><col style="width:24%">"#,
-            r#"<col style="width:80px"><col style="width:70px"><col></colgroup>{rows}</table></div></article>"#
+            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:14%"><col style="width:128px"><col style="width:17%">"#,
+            r#"<col style="width:72px"><col><col style="width:48px"><col style="width:170px"></colgroup>"#,
+            r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th>"#,
+            r#"<th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table></div></article>"#
         ),
         error = error,
         rows = rows,
@@ -2931,7 +3098,7 @@ mod tests {
             {"agent": "codex", "account": "gone", "state": "signed-out", "days_left": null, "plan": null,
              "sign_in": {"state": "signed_out"}, "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "full", "state": "limited", "days_left": 20, "plan": "max_20x",
-             "detail": "five_hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
+             "detail": "5-hour at 92 %", "sign_in": {"state": "signed_in", "expires_at": "2025-03-19T10:40:00Z"},
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60},
             {"agent": "claude", "account": "new", "state": "unknown", "days_left": null, "plan": null,
              "cap": 0, "reading": {"state": "fresh"}, "age_s": 60}]}})
@@ -2941,14 +3108,17 @@ mod tests {
     fn accounts_show_their_state_end_and_plan() {
         let panel = accounts_panel(&accounts_snapshot("max_20x"));
         for text in [
-            "claude@old</td><td><span class=\"lines\"><span><span class=\"pill critical\"><i></i>sign-in ended</span></span></span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>max</td>",
+            "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
+            r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th><th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead>"#,
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
             "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
-            "<td>max_20x</td>",
-            "<span class=\"pill info\"><i></i>busy</span></span><span><span class=\"sub\">max_20x</span></span>",
+            "<td>Max 20x</td>",
+            "<span class=\"pill info\"><i></i>busy</span></td>",
+            "<td><span class=\"lines\"><span><span class=\"sub\">max_20x</span></span><span><span class=\"sub\">read 1m ago</span></span></span></td>",
             "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
             "<span class=\"pill critical\"><i></i>signed out</span>",
-            "<span class=\"pill warning\"><i></i>limited</span></span><span><span class=\"sub\">five_hour at 92 %</span></span>",
+            "<span class=\"pill warning\"><i></i>limited</span></td>",
+            "<span class=\"sub\">5-hour at 92 %</span>",
             "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
@@ -2964,6 +3134,133 @@ mod tests {
             3,
             "the plan, method and detail, each escaped: {hostile}"
         );
+    }
+
+    fn every_agent_snapshot(hostile: &str) -> Value {
+        let window = |name: &str, used: f64, minutes: u64, resets: Value| {
+            json!({"name": name, "used_pct": used, "window_minutes": minutes, "resets_at": resets,
+                   "long": minutes >= 1440, "steps": [60, 70, 80], "cap": 4})
+        };
+        let claude_windows = json!([
+            window("weekly", 31.0, 10_080, json!("2026-12-24T00:00:00Z")),
+            window("five_hour", 12.0, 300, json!("2026-12-20T09:00:00Z")),
+        ]);
+        json!({
+            "usage": {"available": true, "width": 4, "pool_cap": 4, "room": 4, "cooling": [], "agents": [
+                {"agent": "claude", "account": "work", "cap": 4, "running": 0, "windows": claude_windows,
+                 "reading": {"state": "fresh"}, "age_s": 30}]},
+            "accounts": {"error": null, "accounts": [
+                {"agent": "claude", "account": "work", "state": "ready", "cap": 4, "plan": "max",
+                 "days_left": 20, "sign_in": {"state": "signed_in", "expires_at": "2026-01-09T10:40:00Z"},
+                 "reading": {"state": "fresh"}, "age_s": 30,
+                 "windows": claude_windows},
+                {"agent": "claude", "account": "home", "state": "ending", "cap": 2, "plan": "pro",
+                 "days_left": 3, "sign_in": {"state": "signed_in", "expires_at": "2025-12-23T10:40:00Z"},
+                 "reading": {"state": "fresh"}, "age_s": 90,
+                 "windows": [window("weekly", 72.0, 10_080, Value::Null)]},
+                {"agent": "codex", "account": "work", "state": "ready", "cap": 0, "plan": null,
+                 "sign_in": {"state": "signed_in"}, "windows": [], "age_s": null,
+                 "reading": {"state": "unreadable", "detail": "no reading yet"}},
+                {"agent": "codex", "account": "home", "state": "limited", "cap": 0, "plan": null,
+                 "sign_in": {"state": "signed_in"}, "reading": {"state": "fresh"}, "age_s": 60,
+                 "windows": [window("five_hour", 20.0, 300, json!(1_797_760_395)),
+                             window("weekly", 35.0, 10_080, json!(1_798_347_195)),
+                             window("limit_reached", 100.0, 300, Value::Null)]},
+                {"agent": "agy", "account": "default", "state": "unknown", "cap": 4, "plan": null,
+                 "sign_in": {"state": "unknown", "reason": "agy keeps it in the OS keychain"}, "reading": {"state": "fresh"}, "age_s": 60,
+                 "windows": [window("gemini_weekly", 10.0, 10_080, json!(1_798_347_195)),
+                             window("gemini_five_hour", 60.0, 300, Value::Null),
+                             window("other_weekly", 0.0, 10_080, Value::Null),
+                             window(hostile, 0.0, 300, Value::Null)]}]}
+        })
+    }
+
+    #[test]
+    fn every_account_shows_its_windows_in_the_accounts_view() {
+        let panel = accounts_panel(&every_agent_snapshot("other_five_hour"));
+        for text in [
+            r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20 %</span>"#,
+            r#"<span class="w">Weekly</span><span class="meter"><b style="width:72%"></b></span><span class="v num">72 %</span><span class="note num"></span>"#,
+            r#"<span class="w">Limit reached</span><span class="meter"><b style="width:100%"></b></span>"#,
+            // Each of agy's groups together, shortest first.
+            r#"<span class="w">Gemini 5-hour</span><span class="meter"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
+            r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0 %</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
+            "</svg>agy@default</td>",
+            r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,
+            "</svg>codex@work</td>",
+            r#"<span class="pill idle"><i></i>no reading yet</span>"#,
+        ] {
+            assert!(panel.contains(text), "{text}\n{panel}");
+        }
+        assert!(!panel.contains("unreadable"), "{panel}");
+        let hostile = accounts_panel(&every_agent_snapshot("<img src=x>_weekly"));
+        assert!(!hostile.contains("<img"), "{hostile}");
+        assert!(hostile.contains("&lt;img src=x&gt; weekly"), "{hostile}");
+    }
+
+    #[test]
+    fn a_window_without_a_reset_time_says_none() {
+        for resets in [Value::Null, json!(""), json!("soon"), json!(-1)] {
+            let window = json!({"name": "weekly", "used_pct": 3, "window_minutes": 10_080, "resets_at": resets});
+            let shown = compact_uses(&[window]);
+            assert!(!shown.contains("resets"), "{resets}: {shown}");
+        }
+        let at = json!({"name": "weekly", "used_pct": 3, "window_minutes": 10_080, "resets_at": "2025-12-05T10:40:00Z"});
+        assert!(compact_uses(&[at]).contains("<span>resets 12-05 10:40Z</span>"));
+    }
+
+    #[test]
+    fn the_overview_shows_every_account_the_seats_leave_out_by_agent() {
+        let snapshot = every_agent_snapshot("other_five_hour");
+        let head = header(&snapshot);
+        let others = &head[head.find(r#"<div class="figures others">"#).expect(&head)..];
+        let order = ["claude@home", "codex@work", "codex@home", "agy@default"];
+        for key in order {
+            assert!(
+                others.contains(&format!("</svg>{key}</span>")),
+                "{key}\n{others}"
+            );
+        }
+        let at = |key: &str| others.find(&format!("</svg>{key}</span>")).unwrap();
+        assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])));
+        assert_eq!(
+            others.matches(r#"<div class="figures others">"#).count(),
+            3,
+            "a row per agent"
+        );
+        assert!(!others.contains("claude@work"), "a seat shows once, above");
+        assert!(others.contains(r#"<span class="pill idle"><i></i>no reading yet</span>"#));
+        // Each with its fullest window alone, and when its sign-in ends.
+        let agy = &others[at("agy@default")..];
+        assert!(
+            agy.contains(r#"<span class="w">Gemini 5-hour</span>"#),
+            "{agy}"
+        );
+        assert!(
+            !agy.contains("Gemini weekly") && !agy.contains("Other"),
+            "{agy}"
+        );
+        let codex = &others[at("codex@home")..at("agy@default")];
+        assert!(
+            codex.contains("Limit reached") && !codex.contains(">Weekly<"),
+            "{codex}"
+        );
+        assert!(
+            others[at("claude@home")..].contains("ends in 3 days"),
+            "{others}"
+        );
+        // The soonest end of every account, a seat's included.
+        assert!(
+            head.contains(r#"<span class="k">Next sign-in end</span><span class="v num">3 days</span><span class="note">claude@home, 12-23 10:40Z</span>"#),
+            "{head}"
+        );
+        // agy's seat in the lists stands for its one sign-in, whatever name it carries.
+        let mut seated = snapshot.clone();
+        seated["usage"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"agent": "agy", "cap": 4, "windows": [], "reading": {"state": "fresh"}}));
+        assert!(!header(&seated).contains("</svg>agy@default</span>"));
     }
 
     #[test]

@@ -22,6 +22,12 @@ echo "Work the queue." > "$H/instance/prompts/tick.md"
 cat > "$H/fakebin/agent" <<'FAKE'
 #!/usr/bin/env bash
 name=${0##*/}
+# Codex's app server, which the usage fetch asks for the account's limits: the rollout's figure.
+if [ "${1:-}" = app-server ]; then
+    read -r _; read -r _; read -r _
+    echo '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":4102444800}}}}'
+    exit 0
+fi
 cat >/dev/null
 {
     echo "argv: $*"
@@ -72,8 +78,8 @@ unset HARNESS_TICK FLEET_SESSION HARNESS_STATE GH_TOKEN SUPERVISOR \
     $(compgen -v USAGE_) $(compgen -v ANTHROPIC_) $(compgen -v OPENAI_)
 export HARNESS_HOME="$H" HARNESS_PATH="$H/fakebin:$PATH" PATH="$H/fakebin:$PATH" HOME="$H/home"
 printf '{"timestamp": %s000, "data": {"fiveHourPercent": 10, "weeklyPercent": 20}}\n' "$(date +%s)" > "$H/usage-cache.json"
-printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
-    "$(( $(date +%s) + 3600 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) + 3600 ))" > "$H/home/.codex/sessions/2026/11/28/rollout-a.jsonl"
 settle() {
     local n=0 quiet=0
     while [ "$quiet" -lt 3 ] && [ "$n" -lt 400 ]; do
@@ -81,7 +87,8 @@ settle() {
         sleep 0.05; n=$((n + 1))
     done
 }
-norm() { sed -E -e "s|$H|H|g" -e 's/[0-9]{8}T[0-9]{6}Z/TS/g' -e 's/"(taken_ms|age_s|generated_epoch|resets_at|remaining_s)":[0-9.]+/"\1":N/g'; }
+norm() { sed -E -e "s|$H|H|g" -e 's/[0-9]{8}T[0-9]{6}Z/TS/g' -e 's/"(taken_ms|age_s|generated_epoch|resets_at|remaining_s)":[0-9.]+/"\1":N/g' \
+    -e 's/codex-home-[0-9a-f]{12}\.lock/codex-home-HASH.lock/'; }
 touch "$H/limit"
 "$H/bin/tick.sh"; settle
 for f in claude codex fetch; do echo "--- $f"; cat "$H/seen/$f" 2>/dev/null; done

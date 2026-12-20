@@ -64,6 +64,12 @@ exit 0
 EOF
 cat > "$H/fakebin/codex" <<'EOF'
 #!/usr/bin/env bash
+# Codex's app server, which the usage fetch asks for the account's limits: the rollout's figure.
+if [ "${1:-}" = app-server ]; then
+    read -r _; read -r _; read -r _
+    echo '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":4102444800}}}}'
+    exit 0
+fi
 if [ "${1:-}" = login ]; then
     [ -e "$CODEX_HOME/auth.json" ] && { echo "Logged in using ChatGPT" >&2; exit 0; }
     echo "Not logged in" >&2
@@ -132,8 +138,8 @@ cache() {  # $1 = the account folder, $2 = its 5-hour percent
     printf '{"timestamp": %s000, "data": {"fiveHourPercent": %s, "weeklyPercent": 10}}\n' "$(date +%s)" "$2" > "$1/usage-cache.json"
 }
 cache "$A/claude/claude-work" 10; cache "$A/claude/claude-home" 40
-printf '{"timestamp":"2026-11-28T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
-    "$(( $(date +%s) + 3600 ))" > "$A/codex/codex-work/sessions/2026/11/28/rollout-a.jsonl"
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":30,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) + 3600 ))" > "$A/codex/codex-work/sessions/2026/11/28/rollout-a.jsonl"
 settle() {
     local n=0 quiet=0
     while [ "$quiet" -lt 3 ] && [ "$n" -lt 400 ]; do
@@ -158,7 +164,7 @@ check "accounts off: the supervisor, a lane tick chaining into a bare model's an
 check_with
 check "check passes with every account folder in place" '[ "$rc" -eq 0 ] && grep -q "instance complete" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
 check "check prints each account's sign-in and method from its own CLI" \
-    'grep -q "^account:       claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z; cap 1 five_hour=10% weekly=10%$" "$H/check.txt" && grep -q "^account:       codex@work: signed in (chatgpt); cap 1 primary=30%$" "$H/check.txt"' \
+    'grep -q "^account:       claude@work: signed in (claude.ai), ends 2099-01-01T00:00:00.000Z; cap 1 five_hour=10% weekly=10%$" "$H/check.txt" && grep -q "^account:       codex@work: signed in (chatgpt); cap 1 weekly=30%$" "$H/check.txt"' \
     "$(grep account: "$H/check.txt")"
 check "each account's CLI was asked with its own folder" \
     'grep -qx "$A/claude/claude-work" "$H/seen/claude.auth" && grep -qx "$A/claude/claude-home" "$H/seen/claude.auth" && ! grep -qx default "$H/seen/claude.auth"' \
@@ -236,7 +242,7 @@ check "the marker and the slot record name the account" \
 check "usage-ok.sh in the tick checks its own account's reading" \
     'grep -q "^usage=claude@work: five_hour=10% weekly=10% .*: go on$" "$H/seen/claude.ticks"' "$(cat "$H/seen/claude.ticks")"
 check "the allocator's line counts each account on its own" \
-    'grep -q "claude@work=1\[five_hour:10%,weekly:10%\] claude@home=1\[five_hour:40%,weekly:10%\] codex@work=1\[primary:30%\] pool=1" "$LOG"' "$(cat "$LOG")"
+    'grep -q "claude@work=1\[five_hour:10%,weekly:10%\] claude@home=1\[five_hour:40%,weekly:10%\] codex@work=1\[weekly:30%\] pool=1" "$LOG"' "$(cat "$LOG")"
 check "the trailer names the account" 'grep -qE "^\[tick.sh\] exit=0 .*agent=claude@work model=model-a( summary=none)?$" "$S"/logs/tick-*.log' "$(cat "$S"/logs/tick-*.log)"
 check "a tick on an account gets none of the default account's credential variables" \
     'grep -qx "keys=unset unset unset unset unset unset unset" "$H/seen/claude.ticks"' "$(cat "$H/seen/claude.ticks")"
@@ -261,7 +267,7 @@ launch
 check "a signed-out account is logged once and counts as cap 0" \
     '[ "$(grep -c "claude@home is signed out; none of its ticks start until it signs in again" "$LOG")" = 1 ] && grep -q "claude@home=0\[" "$LOG"' "$(cat "$LOG")"
 check "with one account cooling and the other signed out, the tick moves on to codex's account" \
-    '[ "$(grep -c "^dir=" "$H/seen/claude.ticks")" = 1 ] && grep -qx "dir=$A/codex/codex-work" "$H/seen/codex.ticks" && grep -qx "marker=state=$S slot=1 agent=codex@work model=model-x kind=work" "$H/seen/codex.ticks" && grep -q "^usage=codex@work: primary=30%" "$H/seen/codex.ticks"' \
+    '[ "$(grep -c "^dir=" "$H/seen/claude.ticks")" = 1 ] && grep -qx "dir=$A/codex/codex-work" "$H/seen/codex.ticks" && grep -qx "marker=state=$S slot=1 agent=codex@work model=model-x kind=work" "$H/seen/codex.ticks" && grep -q "^usage=codex@work: weekly=30%" "$H/seen/codex.ticks"' \
     "claude=$(cat "$H/seen/claude.ticks") codex=$(cat "$H/seen/codex.ticks" 2>/dev/null)"
 jq '.checked_at = 0' "$S/accounts/claude@home.json" > "$H/old.json" && cp "$H/old.json" "$S/accounts/claude@home.json"
 "$H/bin/tick.sh"; settle
@@ -345,7 +351,7 @@ write_env "USAGE_SOURCE_claude_work=json:$H/work.json"
 printf '{"timestamp": %s000, "windows": [{"name": "hourly", "used_pct": 75, "window_minutes": 60}]}\n' "$(date +%s)" > "$H/work.json"
 out=$(set -a; . "$H/instance/harness.env"; set +a; HARNESS_STATE="$S" "$HARNESS_BIN" usage --json | jq -c '[.agents[] | [.agent, .account, .source, .cap]]')
 check "USAGE_SOURCE_<agent>_<account> replaces one account's reading" \
-    '[ "$out" = "[[\"claude\",\"work\",\"json:$H/work.json\",1],[\"claude\",\"home\",\"claude-cache:$A/claude/claude-home/usage-cache.json\",1],[\"codex\",\"work\",\"codex-sessions:$A/codex/codex-work/sessions\",1]]" ]' "$out"
+    '[ "$out" = "[[\"claude\",\"work\",\"json:$H/work.json\",1],[\"claude\",\"home\",\"claude-cache:$A/claude/claude-home/usage-cache.json\",1],[\"codex\",\"work\",\"codex-app:$A/codex/codex-work\",1]]" ]' "$out"
 
 
 # --- the supervisor ----------------------------------------------------------------------------------

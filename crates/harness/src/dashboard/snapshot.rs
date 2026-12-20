@@ -523,15 +523,20 @@ impl Collector {
     /// Each account folder with its last sign-in check and its usage, never checked again here:
     /// the accounts' thread asks the agents' CLIs, so a page is never kept waiting on one.
     /// Each is listed worst first with its state, days left and plan, as `khemoo accounts` gives
-    /// them, and agy's one account once a folder names it (`khemoo accounts`, which reports a
-    /// folder it refuses).
+    /// them, with agy's one account, `agy@<name>` once a folder names it, else `agy@default` where
+    /// agy is installed (`khemoo accounts` reports a folder it refuses).
     fn accounts_view(&self, now: f64) -> Value {
         let lookup = |key: &str| self.usage_setting(key);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let now_s = now.max(0.0) as u64;
         let read = crate::accounts::usages(&lookup).and_then(|mut usages| {
-            if let Ok(Some(name)) = crate::accounts::agy_name(&lookup) {
-                usages.push(crate::accounts::agy_usage(&lookup, &name, now_s)?);
+            let name = crate::accounts::agy_name(&lookup).ok().flatten();
+            if name.is_some() || crate::usage::agy_installed(&lookup) {
+                usages.push(crate::accounts::agy_usage(
+                    &lookup,
+                    name.as_deref().unwrap_or(crate::accounts::AGY_DEFAULT),
+                    now_s,
+                )?);
             }
             Ok((usages, crate::accounts::Activity::read(&lookup)?))
         });
