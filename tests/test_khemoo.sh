@@ -396,6 +396,7 @@ check "the task came on stdin, in the folder given" '[ "$(cat "$S/claude-task")"
 the task" ]'
 echo hang > "$T/hang"
 env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" HARNESS_HOME="$T/harness-home" HARNESS_STATE="$T/state" FAKE_SEEN="$S" KHEMOO_TEST_TERMINAL=1 \
+    KHEMOO_TEST_SECURITY="$T/security" KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_GDBUS="$T/gdbus" \
     USAGE_SOURCE_claude_home="json:$T/reading.json" "$KHEMOO_BIN" accounts run claude@home --pass-env FAKE_SEEN -- - <"$T/hang" >"$T/hang.out" 2>"$T/hang.err" &
 khemoo_pid=$!
 for _ in $(seq 100); do [ -s "$S/hang-child" ] && break; sleep 0.1; done
@@ -408,6 +409,7 @@ check "it stops the agent and what it started" '! kill -0 "$hang_child" 2>/dev/n
 check "and leaves no marker" '[ -z "$(ls -A "$T/state/sessions")" ]'
 rm -f "$S/hang-child"
 env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" HARNESS_HOME="$T/harness-home" HARNESS_STATE="$T/state" FAKE_SEEN="$S" KHEMOO_TEST_TERMINAL=1 \
+    KHEMOO_TEST_SECURITY="$T/security" KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_GDBUS="$T/gdbus" \
     USAGE_SOURCE_claude_home="json:$T/reading.json" "$KHEMOO_BIN" accounts run claude@home --pass-env FAKE_SEEN -- - <"$T/hang" >/dev/null 2>&1 &
 khemoo_pid=$!
 for _ in $(seq 100); do [ -s "$S/hang-child" ] && break; sleep 0.1; done
@@ -443,7 +445,7 @@ check "no run passed a permission bypass" '! grep -rqE "dangerous|yolo|full-acce
 
 # install-skill writes the skill built into khemoo into the scratch home's Claude Code skills folder.
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
+skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin KHEMOO_TEST_SECURITY="$T/security" "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
 skill claude
 check "install-skill claude writes the skill it was built with, marked with its version" \
     '[ "$rc" -eq 0 ] && cmp -s "$H/.claude/skills/khemoo-accounts/SKILL.md" "$repo/skills/khemoo-accounts/SKILL.md" && [ "$(mode_of "$H/.claude/skills/khemoo-accounts/SKILL.md")" = 600 ] && grep -q "^khemoo .* skill [0-9a-f]*$" "$H/.claude/skills/khemoo-accounts/.khemoo-skill" && grep -q "^installed " <<<"$out"'
