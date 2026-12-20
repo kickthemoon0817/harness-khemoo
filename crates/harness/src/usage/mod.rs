@@ -830,14 +830,21 @@ pub fn assess(
     }
     let age_s = now_ms.saturating_sub(reading.taken_ms) / 1000;
     let fresh = age_s <= settings.max_age_s;
+    // A limit flagged with no reset known lifts once its reading is old, as a stale reading's
+    // one tick checks it again: kept, it would hold the seat at nothing for good.
+    let lifted =
+        |w: &Window| !fresh && w.name == sources::LIMIT_WINDOW && w.resets_at_s().is_none();
     let holding = !fresh
         && reading.holds_until_reset
-        && reading.windows.iter().all(|w| w.resets_at_s().is_some());
+        && reading
+            .windows
+            .iter()
+            .all(|w| w.resets_at_s().is_some() || lifted(w));
     let now_s = now_ms / 1000;
     for window in reading.windows {
         let steps = steps_of(env, settings, &source.agent, &window)?;
         let long = window.window_minutes >= LONG_WINDOW_MINUTES;
-        let used_pct = if window.resets_at_s().is_some_and(|at| at <= now_s) {
+        let used_pct = if window.resets_at_s().is_some_and(|at| at <= now_s) || lifted(&window) {
             0.0
         } else {
             window.used_pct
@@ -2414,6 +2421,77 @@ mod tests {
             )
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flagged_limit_lifts_when_its_window_resets_or_with_none_known_once_old() {
+        let dir = std::env::temp_dir().join(format!("usage-limit-lifts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("codex-home");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(dir.join("state/usage")).unwrap();
+        let now_s = now_ms() / 1000;
+        // The 5-hour window hit its limit and reset a minute ago; the rollout is an hour old.
+        let rollout = day.join("rollout-2026-12-20T10-00-00-a.jsonl");
+        std::fs::write(
+            &rollout,
+            format!(
+                r#"{{"payload":{{"rate_limits":{{"primary":{{"used_percent":100,"window_minutes":300,"resets_at":{}}},"rate_limit_reached_type":"rate_limit_reached"}}}}}}"#,
+                now_s - 60
+            ) + "\n",
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&rollout)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let (state, home_text) = (
+            dir.join("state").display().to_string(),
+            home.display().to_string(),
+        );
+        let env = env_of(&[
+            ("HARNESS_STATE", state.as_str()),
+            ("CODEX_HOME", home_text.as_str()),
+        ]);
+        let s = Settings::from_env(&env).unwrap();
+        // The app server fails meanwhile.
+        std::fs::write(
+            dir.join("state/usage/codex.json.failed"),
+            format!(
+                r#"{{"at_ms": {}, "reason": "codex app-server ended without answering"}}"#,
+                now_ms()
+            ),
+        )
+        .unwrap();
+        let usage = agent_usage(&env, &s, "codex", None, false).unwrap();
+        assert_eq!(
+            (&usage.reading, usage.cap),
+            (&Freshness::Holding, 1),
+            "{:?}",
+            usage.windows
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A limit with no reset known: at nothing while fresh, lifted once old.
+        let limited = |taken_ms: u64| Reading {
+            taken_ms,
+            windows: vec![Window {
+                name: sources::LIMIT_WINDOW.to_owned(),
+                used_pct: 100.0,
+                window_minutes: 300,
+                resets_at: None,
+            }],
+            holds_until_reset: true,
+        };
+        let source = json_source("codex");
+        let weigh = |taken_ms| assess(&env, &s, &source, Ok(limited(taken_ms)), NOW_MS).unwrap();
+        let fresh = weigh(NOW_MS);
+        assert_eq!((&fresh.reading, fresh.cap), (&Freshness::Fresh, 0));
+        let old = weigh(NOW_MS - 3_600_000);
+        assert_eq!((&old.reading, old.cap), (&Freshness::Holding, 1));
     }
 
     // A fetch runs a stand-in CLI.

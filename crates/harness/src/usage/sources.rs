@@ -190,12 +190,13 @@ fn read_kept(path: &Path) -> Result<Reading, String> {
 fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
     let sessions = read_codex_sessions(&home.join("sessions")).and_then(|(mut reading, flags)| {
         reading.windows = named_by_length(reading.windows)?;
-        if codex_flagged(
+        let flag = codex_flagged(
             flags.spend.as_ref(),
             flags.reached.as_ref(),
             "the rollout's",
-        )? {
-            reading.windows = with_limit(reading.windows)?;
+        )?;
+        if flag != Flag::None {
+            reading.windows = with_limit(reading.windows, flag == Flag::Named)?;
         }
         Ok(reading)
     });
@@ -217,18 +218,28 @@ fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
     Ok(newest)
 }
 
-/// The window a limit Codex flags reads as: full, so the seat allows nothing until a reading
-/// without the flag.
+/// The window a limit Codex flags reads as: full, so the seat allows nothing until it resets or a
+/// reading comes without the flag.
 pub const LIMIT_WINDOW: &str = "limit_reached";
 
-/// Whether Codex flags a limit reached: spend control reached (`spend`), or a limit of any kind
-/// (`reached`, its name). A null or missing flag is none; either of another type is no reading,
+/// A limit Codex flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    None,
+    /// Spend control reached, or usage not allowed: no window says which.
+    Spend,
+    /// A rate limit reached, which a window at its limit shows.
+    Named,
+}
+
+/// The limit Codex flags: a limit of any kind reached (`reached`, its name), else spend control
+/// reached (`spend`). A null or missing flag is none; either of another type is no reading,
 /// `whose` naming where it came from.
 pub fn codex_flagged(
     spend: Option<&Value>,
     reached: Option<&Value>,
     whose: &str,
-) -> Result<bool, String> {
+) -> Result<Flag, String> {
     let spend = match spend {
         None | Some(Value::Null) => false,
         Some(Value::Bool(spend)) => *spend,
@@ -239,17 +250,37 @@ pub fn codex_flagged(
         Some(Value::String(_)) => true,
         Some(_) => return Err(format!("{whose} limit reached is not a name")),
     };
-    Ok(spend || reached)
+    Ok(if reached {
+        Flag::Named
+    } else if spend {
+        Flag::Spend
+    } else {
+        Flag::None
+    })
 }
 
-/// `windows` and a full [`LIMIT_WINDOW`] as long as the shortest of them, five hours without one.
-pub fn with_limit(mut windows: Vec<Window>) -> Result<Vec<Window>, String> {
+/// `windows` and a full [`LIMIT_WINDOW`] as long as the shortest of them, five hours without one,
+/// resetting when the limit should lift: with `named`, when a window at its limit resets, else when
+/// the last of them does. With no reset known it has none, and lifts once its reading is past
+/// `USAGE_MAX_AGE` (`crate::usage::assess`).
+pub fn with_limit(mut windows: Vec<Window>, named: bool) -> Result<Vec<Window>, String> {
     let minutes = windows
         .iter()
         .map(|window| window.window_minutes)
         .min()
         .unwrap_or(300);
-    windows.push(window(LIMIT_WINDOW.to_owned(), 100.0, minutes, None)?);
+    let full = windows
+        .iter()
+        .filter(|window| named && window.used_pct >= 100.0)
+        .filter_map(Window::resets_at_s)
+        .max();
+    let resets = full.or_else(|| windows.iter().filter_map(Window::resets_at_s).max());
+    windows.push(window(
+        LIMIT_WINDOW.to_owned(),
+        100.0,
+        minutes,
+        resets.map(Value::from),
+    )?);
     Ok(windows)
 }
 

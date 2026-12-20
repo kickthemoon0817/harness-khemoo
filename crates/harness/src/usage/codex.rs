@@ -212,7 +212,7 @@ pub fn windows_of(result: &Value) -> Result<Vec<Window>, String> {
         .get("rateLimits")
         .filter(|limits| limits.is_object())
         .ok_or("codex app-server's answer has no rateLimits")?;
-    let flagged = sources::codex_flagged(
+    let flag = sources::codex_flagged(
         limits.get("spendControlReached"),
         limits.get("rateLimitReachedType"),
         "codex app-server's",
@@ -247,8 +247,8 @@ pub fn windows_of(result: &Value) -> Result<Vec<Window>, String> {
         }
         windows.push(sources::window(name, used, minutes, resets)?);
     }
-    if !allowed || flagged {
-        windows = sources::with_limit(windows)?;
+    if !allowed || flag != sources::Flag::None {
+        windows = sources::with_limit(windows, flag == sources::Flag::Named)?;
     }
     if windows.is_empty() {
         return Err("codex app-server's answer names no window".to_owned());
@@ -328,8 +328,16 @@ mod tests {
             assert_eq!(names(&windows), ["five_hour", "weekly", LIMIT_WINDOW]);
             assert!((windows[2].used_pct - 100.0).abs() < f64::EPSILON);
             assert_eq!(windows[2].window_minutes, 300);
-            assert_eq!(windows[2].resets_at, None);
+            // No window is at its limit, so it lifts when the last of them resets.
+            assert_eq!(windows[2].resets_at_s(), Some(1_798_347_195));
         }
+        // A rate limit reached lifts when the window at its limit resets.
+        let five_full = windows_of(&answer(|value| {
+            value["rateLimits"]["rateLimitReachedType"] = "rate_limit_reached".into();
+            value["rateLimits"]["primary"]["usedPercent"] = 100.into();
+        }))
+        .unwrap();
+        assert_eq!(five_full[2].resets_at_s(), Some(1_797_760_395));
         // With no window left to read, the flag alone is one.
         let only = windows_of(&answer(|value| {
             value["ordinaryUsageAllowed"] = false.into();
@@ -338,6 +346,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(names(&only), [LIMIT_WINDOW]);
+        assert_eq!(only[0].resets_at, None, "no reset known");
         // A null spend control is unknown, not reached.
         let unknown = windows_of(&answer(|value| {
             value["rateLimits"]["spendControlReached"] = Value::Null;

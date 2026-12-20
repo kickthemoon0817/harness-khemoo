@@ -657,7 +657,9 @@ instance's own when `CODEX_HOME` is set; `codex@<name>.json`; `agy.json`).
   `rateLimits.primary` and `.secondary` (`usedPercent`, `windowDurationMins`, `resetsAt`), named
   by length. `ordinaryUsageAllowed` false, `spendControlReached` true or any
   `rateLimitReachedType` add a window `limit_reached` at 100 %, so the seat allows nothing until a
-  reading without it. A refusal, no answer, `ordinaryUsageAllowed` null or missing, a window
+  reading without it or until the limit lifts: it resets when a window at its limit does (a
+  `rateLimitReachedType`), else when the last window does, and with no reset known at all it lifts
+  once its reading is past `USAGE_MAX_AGE`, whose one tick then checks it again. A refusal, no answer, `ordinaryUsageAllowed` null or missing, a window
   without its length, or any other odd part is no reading: the account id, plan and credits beside
   the windows are never kept, and a refusal's message is not passed on, only its code.
 - agy: `agy usage --json`, at most 30 s. It reads `command.data.groups[].buckets[]`, never the
