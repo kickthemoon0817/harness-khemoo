@@ -3794,8 +3794,17 @@ fn account_of<'a>(snapshot: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{key} is not listed: {}", snapshot["accounts"]))
 }
 
-const CODEX_LIMITS: &str = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1797760395},"secondary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":1798347195}},"accountId":"acct-SECRET"}}"#;
-const AGY_QUOTA: &str = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"2026-12-27T04:58:56Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.4}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#;
+const CODEX_LIMITS: &str = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":FIVE_HOUR},"secondary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":WEEKLY}},"accountId":"acct-SECRET"}}"#;
+const AGY_QUOTA: &str = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"WEEKLY"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.4}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#;
+
+/// Unix seconds `seconds` from now. A reading's reset is set from now: a fixed time passes, and
+/// a window past its reset reads as unused.
+fn from_now(seconds: u64) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+        + seconds
+}
 
 #[test]
 fn the_collector_fetches_each_accounts_and_agys_reading_and_a_page_only_reads_them() {
@@ -3804,10 +3813,15 @@ fn the_collector_fetches_each_accounts_and_agys_reading_and_a_page_only_reads_th
     std::fs::create_dir_all(root.join("codex/codex-work")).ok();
     let ran = harness.home.join("ran");
     let codex = harness.home.join("fake-codex");
+    let limits = CODEX_LIMITS
+        .replace("FIVE_HOUR", &from_now(3 * 3600).to_string())
+        .replace("WEEKLY", &from_now(6 * 86_400).to_string());
+    #[allow(clippy::cast_precision_loss)]
+    let quota = AGY_QUOTA.replace("WEEKLY", &super::text::iso(from_now(6 * 86_400) as f64));
     crate::accounts::tests::write_executable(
         &codex,
         &format!(
-            "#!/bin/sh\necho \"codex $1\" >> '{}'\nif [ \"$1\" = app-server ]; then read -r a; read -r b; read -r c; echo '{CODEX_LIMITS}'; exec sleep 30; fi\necho 'Logged in using ChatGPT'\n",
+            "#!/bin/sh\necho \"codex $1\" >> '{}'\nif [ \"$1\" = app-server ]; then read -r a; read -r b; read -r c; echo '{limits}'; exec sleep 30; fi\necho 'Logged in using ChatGPT'\n",
             ran.display()
         ),
     );
@@ -3815,7 +3829,7 @@ fn the_collector_fetches_each_accounts_and_agys_reading_and_a_page_only_reads_th
     crate::accounts::tests::write_executable(
         &agy,
         &format!(
-            "#!/bin/sh\necho \"agy $1\" >> '{}'\necho '{AGY_QUOTA}'\n",
+            "#!/bin/sh\necho \"agy $1\" >> '{}'\necho '{quota}'\n",
             ran.display()
         ),
     );

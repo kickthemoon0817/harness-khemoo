@@ -834,7 +834,7 @@ mod tests {
     #[test]
     fn the_claude_cache_gives_both_windows() {
         let reading = parse_claude_cache(
-            br#"{"timestamp": 1700000000000, "data": {"fiveHourPercent": 61, "weeklyPercent": 12.5, "weeklyResetsAt": "2026-12-01T00:00:00Z"}}"#,
+            br#"{"timestamp": 1700000000000, "data": {"fiveHourPercent": 61, "weeklyPercent": 12.5, "weeklyResetsAt": "2099-12-01T00:00:00Z"}}"#,
             true,
         )
         .unwrap();
@@ -845,7 +845,7 @@ mod tests {
         assert!((reading.windows[0].used_pct - 61.0).abs() < f64::EPSILON);
         assert_eq!(
             reading.windows[1].resets_at,
-            Some(Value::from("2026-12-01T00:00:00Z"))
+            Some(Value::from("2099-12-01T00:00:00Z"))
         );
     }
 
