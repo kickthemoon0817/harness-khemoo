@@ -895,7 +895,7 @@ pub enum State {
     Ending,
     /// A usage window at its ceiling, or cooling after a usage limit.
     Limited,
-    /// A live tick or the supervisor runs on it.
+    /// A live tick, the supervisor, or the owner's own session or run is on it.
     Busy,
     Ready,
     /// Its sign-in cannot be told: agy's, or a check that failed or has not run.
@@ -939,14 +939,14 @@ pub struct Activity {
     /// Each key's models cooling after a usage limit, with when each cooldown ends.
     pub cooling: BTreeMap<String, BTreeMap<String, u64>>,
     /// Where each key runs: `slot <n>` or `supervisor`, after its project's name in a projects
-    /// folder.
+    /// folder, or `session` or `run` for the owner's own ([`crate::sessions`]).
     pub busy: BTreeMap<String, Vec<String>>,
 }
 
 impl Activity {
     /// Read now from the settings and every state folder of the host, as the usage caps count
     /// them: the lists' models, the cooldowns of `MODEL_COOLDOWN_S` and `harness ticks`' live
-    /// ticks. An entry of a list that does not parse names no model here (`check` refuses it), and
+    /// ticks; and from this state folder, where khemoo keeps them, the owner's sessions. An entry of a list that does not parse names no model here (`check` refuses it), and
     /// a state folder whose ticks cannot be read adds none.
     pub fn read(env: Lookup) -> Result<Self, String> {
         let mut activity = Self {
@@ -1006,6 +1006,13 @@ impl Activity {
                 };
                 activity.busy.entry(tick.key()).or_default().push(at);
             }
+        }
+        for (key, kind) in crate::sessions::live(&own) {
+            activity
+                .busy
+                .entry(key)
+                .or_default()
+                .push(kind.as_str().to_owned());
         }
         Ok(activity)
     }
@@ -1847,6 +1854,14 @@ pub(crate) mod tests {
         let mut busy = activity.busy["claude@work"].clone();
         busy.sort();
         assert_eq!(busy, ["api supervisor", "web slot 2"]);
+        let session =
+            crate::sessions::record(&own, "codex@home", crate::sessions::Kind::Session).unwrap();
+        assert_eq!(
+            Activity::read(&env).unwrap().busy["codex@home"],
+            ["session"],
+            "the owner's own session, from this state folder"
+        );
+        drop(session);
         let short = env_of(&[
             ("HARNESS_STATE", own.to_str().unwrap()),
             ("MODEL_COOLDOWN_S", "0"),
