@@ -387,18 +387,20 @@ check "agy reads the task as one stream-json line and its result's response is t
     '[ "$rc" -eq 0 ] && [ "$out" = "agy'"'"'s answer" ] && [ "$(cat "$S/agy-argv")" = "--input-format stream-json --output-format stream-json" ] && [ "$(jq -r .message.content "$S/agy-task")" = "a task" ]'
 check "no run passed a permission bypass" '! grep -rqE "dangerous|yolo|full-access" "$S"/claude "$S"/codex "$S"/agy-argv'
 
-# install-skill links this checkout's skill into the scratch home's Claude Code skills folder.
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# install-skill copies this checkout's skill into the scratch home's Claude Code skills folder.
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin HARNESS_HOME="$repo" "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
 skill claude
-check "install-skill claude links the skill and says so" \
-    '[ "$rc" -eq 0 ] && [ "$(readlink "$H/.claude/skills/khemoo-accounts")" = "$repo/skills/khemoo-accounts" ] && grep -q "^linked " <<<"$out"'
+check "install-skill claude copies the skill, marked with its version, and says so" \
+    '[ "$rc" -eq 0 ] && [ ! -L "$H/.claude/skills/khemoo-accounts" ] && cmp -s "$H/.claude/skills/khemoo-accounts/SKILL.md" "$repo/skills/khemoo-accounts/SKILL.md" && grep -q "^khemoo .* skill [0-9a-f]*$" "$H/.claude/skills/khemoo-accounts/.khemoo-skill" && grep -q "^copied " <<<"$out"'
+skill claude
+check "a second install changes nothing" '[ "$rc" -eq 0 ] && grep -q "nothing was changed" <<<"$out"'
 skill codex
 check "install-skill codex says not yet" '[ "$rc" -ne 0 ] && grep -q "not yet" <<<"$out"'
-rm "$H/.claude/skills/khemoo-accounts" && mkdir "$H/.claude/skills/khemoo-accounts"
+rm -r "$H/.claude/skills/khemoo-accounts" && mkdir "$H/.claude/skills/khemoo-accounts"
 skill claude
 check "install-skill refuses a path something else holds" \
-    '[ "$rc" -ne 0 ] && grep -q "is there already" <<<"$out" && [ ! -L "$H/.claude/skills/khemoo-accounts" ]'
+    '[ "$rc" -ne 0 ] && grep -q "is there already" <<<"$out" && [ -z "$(ls -A "$H/.claude/skills/khemoo-accounts")" ]'
 
 check "no output holds a credential or an organization" '! grep -qE "$SENTINEL|Example Org" "$OUT"'
 check "output that is no terminal shows no email, the warning of a shared one included" \

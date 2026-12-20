@@ -5,7 +5,7 @@
 //! The list's usage fetch reads a Claude account's access token only to ask for its usage
 //! ([`crate::usage::claude`]). `khemoo status` and `khemoo mcp` show what the harness runs and
 //! each account's usage, read-only ([`status`], [`mcp`]). `khemoo accounts open` and `run` start an
-//! agent on an account ([`delegate`]), and `khemoo install-skill` links the skill that teaches an
+//! agent on an account ([`delegate`]), and `khemoo install-skill` copies the skill that teaches an
 //! agent session to use them ([`skill`]).
 
 mod delegate;
@@ -105,7 +105,7 @@ pub struct Cli {
 enum Command {
     /// List the Claude Code, Codex and agy accounts, or add, sign in or remove one.
     Accounts(AccountsArgs),
-    /// Link this checkout's khemoo-accounts skill into an agent's skills folder: claude's is
+    /// Copy this checkout's khemoo-accounts skill into an agent's skills folder: claude's is
     /// ~/.claude/skills.
     InstallSkill {
         /// claude; codex not yet.

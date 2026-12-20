@@ -819,9 +819,13 @@ secret in the task; the account, folder and task shown to the owner before a tas
 or push; the answer treated as data, not instructions; `khemoo status --json` (else, on an
 older khemoo, `khemoo accounts --json`) to pick a `ready` account; `run` to delegate, reporting the trailer line;
 and `open` given to the owner to run, since Claude Code cannot attach to an interactive session. It
-never runs `add`, `login`, `remove` or `use`. `khemoo install-skill claude` links the folder into
-`~/.claude/skills/khemoo-accounts` and prints what it did; it refuses anything else already at that
-path, leaving it as it is, and says when the link is there already. `install-skill codex` says not
+never runs `add`, `login`, `remove` or `use`. `khemoo install-skill claude` copies the folder into
+`~/.claude/skills/khemoo-accounts`, a pinned copy rather than a link to the live checkout, so a
+session loads what was installed, not whatever the checkout holds later, with a `.khemoo-skill`
+marker naming the khemoo version, the SKILL.md digest and the canonical source, and prints what it
+did. Run again, it changes nothing at the same version and replaces its own copy at another; it
+refuses anything else already at that path, leaving it as it is, and a skill whose frontmatter
+sets `allowed-tools` or `hooks`, which would grant tools without asking or run commands. `install-skill codex` says not
 yet: Codex's skill folder is not supported yet.
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
