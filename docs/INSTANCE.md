@@ -1022,7 +1022,7 @@ and the dashboard behave as if none of it existed, and a `state/directive.json` 
 | `SUPERVISOR_MIN_INTERVAL_S` | 600 | and never sooner after its last start; a failed run doubles the wait each time |
 | `SUPERVISOR_MAX_DIRECTIVE_S` | 21600 | the latest a directive's `expires_at` may be; a later one is clamped |
 | `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `harness usage check`, at least every 15 minutes |
-| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators |
+| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators. `harness claimable` also reads the claim and withdraw lines of the logins it names; empty, it names nobody there ([Queue count](#queue-count)) |
 
 Ticks post as the account `GH_TOKEN` belongs to. When that is an operator's own account, a tick's
 comment that opens with `Operator` would read as that operator's ruling to a later tick. The lint
@@ -1385,6 +1385,13 @@ With the supervisor on, the count of `ISSUE_LABEL` also gets `QUEUE_TOTAL_FILE`,
 write how many open `ISSUE_LABEL` issues it listed, claimed ones included, as one integer; the
 supervisor's queue event compares that number, which a claim never moves. `$HARNESS_BIN claimable`
 and the `gh issue list` fallback write it; a count that does not leaves the event off.
+
+`$HARNESS_BIN claimable` holds a `WIP_LABEL` issue while a claim comment names a live pid that no
+later withdraw line names. Anyone can comment on a public repository, so it reads those lines only
+in comments by the account its `gh` posts as (`GH_TOKEN` when the config sets it; GitHub marks them
+`viewerDidAuthor`), or by a login `OPERATOR_LOGINS` names. A stranger's claim line holds nothing and
+their withdraw line frees nothing. A claim naming pid 1 or less holds nothing either, since init
+never ends. The count is only right when ticks post as that same account.
 
 A count that fails or prints anything but an integer is an error, logged to `allocator.log` as
 `ERROR queue count failed (label <l>: exit <n>, output '...', stderr '...')`. The launcher then counts

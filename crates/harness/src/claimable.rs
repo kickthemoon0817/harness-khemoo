@@ -7,6 +7,10 @@
 //! claimable, and none labelled `FIRST_LABEL` is claimable anywhere; an issue labelled `LANE_LABEL`
 //! (the model lane; off when empty) without `FIRST_LABEL` counts only while no `FIRST_LABEL` issue is
 //! claimable anywhere. So low-priority work and lane work wait for the take-first queue.
+//!
+//! Anyone can comment on a public repository, so a claim or withdraw line counts only in a comment
+//! the account of this `gh`'s token wrote (the account ticks post as), or one a login
+//! `OPERATOR_LOGINS` names wrote.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -18,14 +22,17 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::config::Config;
 use crate::gh;
 use crate::home::{env_nonempty, harness_home};
+use crate::operator::Authors;
 
 #[derive(clap::Args)]
 #[command(after_help = "\
 Reads GH_REPO (required), ISSUE_LABEL, WIP_LABEL, SIGNOFF_LABEL, OPERATOR_LABEL, FIRST_LABEL, LOW_LABEL
-and LANE_LABEL, and the local claims under $HARNESS_STATE/locks (else $HARNESS_HOME/state/locks). With
-QUEUE_TOTAL_FILE set, it also writes there how many open ISSUE_LABEL issues it listed, claimed ones included.")]
+and LANE_LABEL, harness.env's OPERATOR_LOGINS, and the local claims under $HARNESS_STATE/locks (else
+$HARNESS_HOME/state/locks). With QUEUE_TOTAL_FILE set, it also writes there how many open ISSUE_LABEL
+issues it listed, claimed ones included.")]
 pub struct Args {}
 
 static CLAIMED: LazyLock<Regex> =
@@ -52,6 +59,25 @@ struct Label {
     name: String,
 }
 
+/// An issue comment as `gh issue view --json comments` gives it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Comment {
+    #[serde(default)]
+    body: String,
+    /// GitHub gives none for a deleted account.
+    #[serde(default)]
+    author: Option<Author>,
+    /// Whether the token's own account wrote it.
+    #[serde(default)]
+    viewer_did_author: bool,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    login: String,
+}
+
 impl Issue {
     fn has(&self, label: &str) -> bool {
         self.labels.iter().any(|own| own.name == label)
@@ -68,6 +94,8 @@ struct Queue {
     low: String,
     lane: String,
     claim_locks: Option<PathBuf>,
+    /// The logins besides the token's own whose claim and withdraw lines count.
+    operators: Vec<String>,
     open: HashSet<u64>,
 }
 
@@ -112,6 +140,7 @@ fn count() -> Result<usize, String> {
         low: setting("LOW_LABEL", "ai:low"),
         lane: setting("LANE_LABEL", ""),
         claim_locks,
+        operators: operator_logins(),
         open: HashSet::new(),
     };
     // gh's own message reaches the caller, which logs the last line of what the count printed.
@@ -131,6 +160,22 @@ fn count() -> Result<usize, String> {
             .map_err(|error| format!("QUEUE_TOTAL_FILE: {error}"))?;
     }
     queue.count(&issues)
+}
+
+/// `OPERATOR_LOGINS`, a rail, from harness.env alone. Unset or unreadable, it names nobody: the
+/// owner, members and collaborators it stands for when unset are not this check's to trust.
+fn operator_logins() -> Vec<String> {
+    let Ok(config) = Config::load(|key| key == "OPERATOR_LOGINS") else {
+        return Vec::new();
+    };
+    match Authors::from_env(&|key| config.get(key)) {
+        Ok(Authors::Logins(logins)) => logins,
+        Ok(Authors::Associated) => Vec::new(),
+        Err(message) => {
+            eprintln!("harness claimable: {message}; only the token's own claims count");
+            Vec::new()
+        }
+    }
 }
 
 impl Queue {
@@ -231,18 +276,14 @@ impl Queue {
         ))
     }
 
-    /// Held while any pid that claimed and did not later withdraw is alive; withdrawn or dead
-    /// claimants make the issue resumable.
     fn claimant_alive(&self, number: u64) -> Result<bool, String> {
-        let comments = self.view(number, "comments", ".comments[].body")?;
-        let withdrawn: HashSet<&str> = WITHDRAWN
-            .captures_iter(&comments)
-            .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
-            .collect();
-        Ok(CLAIMED
-            .captures_iter(&comments)
-            .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
-            .any(|pid| !withdrawn.contains(pid) && alive(pid)))
+        let text = self.view(number, "comments", ".comments")?;
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
+        let comments: Vec<Comment> = serde_json::from_str(&text)
+            .map_err(|error| format!("gh issue view {number} comments: {error}"))?;
+        Ok(claim_held(&comments, &self.operators))
     }
 
     /// The local claim is taken before the comment, so it sees a claimant the comments do not
@@ -295,10 +336,44 @@ impl Queue {
     }
 }
 
+/// Held while any pid that claimed and did not later withdraw is alive; withdrawn or dead
+/// claimants make the issue resumable. Only the trusted authors' comments are read: a stranger's
+/// claim would hold an orphaned issue forever, and their withdraw would free a live one.
+fn claim_held(comments: &[Comment], operators: &[String]) -> bool {
+    let trusted: Vec<&str> = comments
+        .iter()
+        .filter(|comment| {
+            comment.viewer_did_author
+                || comment.author.as_ref().is_some_and(|author| {
+                    operators
+                        .iter()
+                        .any(|login| login.eq_ignore_ascii_case(&author.login))
+                })
+        })
+        .map(|comment| comment.body.as_str())
+        .collect();
+    let pids = |pattern: &'static Regex| {
+        trusted
+            .iter()
+            .flat_map(|body| pattern.captures_iter(body))
+            .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
+            .collect::<Vec<_>>()
+    };
+    let withdrawn: HashSet<&str> = pids(&WITHDRAWN).into_iter().collect();
+    pids(&CLAIMED)
+        .into_iter()
+        .any(|pid| !withdrawn.contains(pid) && alive(pid))
+}
+
 /// Whether the process `pid` (decimal digits) exists. Signal 0 tests it without sending one; a
 /// process of another user refuses the signal, and is alive.
 fn alive(pid: &str) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // Pid 1 is init and lives as long as the host: no tick is ever it, so a claim naming it would
+    // hold its issue for good.
+    if pid.parse::<u64>().is_ok_and(|pid| pid <= 1) {
         return false;
     }
     #[cfg(not(unix))]
@@ -325,13 +400,111 @@ fn alive_unix(pid: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::alive;
+    use super::*;
 
     #[test]
     fn this_process_is_alive_and_nonsense_is_not() {
         assert!(alive(&std::process::id().to_string()));
-        for pid in ["", "0", "-1", "abc", "99999999999"] {
+        for pid in ["", "0", "1", "01", "-1", "abc", "99999999999"] {
             assert!(!alive(pid), "{pid}");
         }
+    }
+
+    fn comment(login: &str, own: bool, body: &str) -> Comment {
+        Comment {
+            body: body.to_owned(),
+            author: Some(Author {
+                login: login.to_owned(),
+            }),
+            viewer_did_author: own,
+        }
+    }
+
+    fn claiming(pid: &str) -> String {
+        format!(
+            "Claimed.\n<details><summary>Harness trace</summary>\nharness tick 2026-12-01T00:00:00Z pid {pid} claiming, budget 60 min\n</details>"
+        )
+    }
+
+    fn live() -> String {
+        std::process::id().to_string()
+    }
+
+    #[test]
+    fn the_tokens_own_claim_holds_the_issue() {
+        assert!(claim_held(
+            &[comment("harness-bot", true, &claiming(&live()))],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_strangers_claim_is_ignored() {
+        assert!(!claim_held(
+            &[comment("stranger", false, &claiming(&live()))],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn an_operator_logins_claim_counts_whatever_its_case() {
+        let operators = ["Owner-A".to_owned()];
+        assert!(claim_held(
+            &[comment("owner-a", false, &claiming(&live()))],
+            &operators
+        ));
+        assert!(!claim_held(
+            &[comment("owner-b", false, &claiming(&live()))],
+            &operators
+        ));
+    }
+
+    #[test]
+    fn a_claim_naming_pid_1_or_0_holds_nothing() {
+        for pid in ["0", "1"] {
+            assert!(
+                !claim_held(&[comment("harness-bot", true, &claiming(pid))], &[]),
+                "{pid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_strangers_withdraw_does_not_release_a_live_claim() {
+        let comments = [
+            comment("harness-bot", true, &claiming(&live())),
+            comment(
+                "stranger",
+                false,
+                &format!("harness tick pid {} withdrawing", live()),
+            ),
+        ];
+        assert!(claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn the_tokens_own_withdraw_releases_its_claim() {
+        let comments = [
+            comment("harness-bot", true, &claiming(&live())),
+            comment(
+                "harness-bot",
+                true,
+                &format!("harness tick pid {} withdrawing", live()),
+            ),
+        ];
+        assert!(!claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn gh_comments_read_with_and_without_an_author() {
+        let text = r#"[{"author":{"login":"harness-bot"},"authorAssociation":"OWNER","body":"x","viewerDidAuthor":true},
+            {"author":null,"authorAssociation":"NONE","body":"y","viewerDidAuthor":false}]"#;
+        let comments: Vec<Comment> = serde_json::from_str(text).unwrap();
+        assert!(comments[0].viewer_did_author);
+        assert_eq!(
+            comments[0].author.as_ref().map(|a| a.login.as_str()),
+            Some("harness-bot")
+        );
+        assert!(comments[1].author.is_none());
     }
 }
