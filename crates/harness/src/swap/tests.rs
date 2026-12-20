@@ -1456,3 +1456,28 @@ fn a_swap_interrupted_with_only_its_marker_left_to_write_is_completed() {
         Some(claude("default"))
     );
 }
+
+#[test]
+fn mcp_sign_ins_too_long_to_write_back_beside_the_targets_keep_it_from_moving() {
+    let scratch = Scratch::new("long-rest");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    let item = scratch.keychain(&crate::khemoo::keychain_service(&work));
+    let mut value: Value = serde_json::from_str(&claude("work")).unwrap();
+    value["mcpOAuth"] = serde_json::json!({"server": {"accessToken": "m".repeat(4500)}});
+    let value = value.to_string();
+    std::fs::write(&item, &value).unwrap();
+    std::fs::write(
+        scratch.keychain("Claude Code-credentials"),
+        claude("default"),
+    )
+    .unwrap();
+    let error = run(&scratch, &host, "claude", "work", Some("home")).unwrap_err();
+    assert!(error.contains("MCP and plugin sign-ins"), "{error}");
+    assert_eq!(read(&item), Some(value));
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(claude("default"))
+    );
+    assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
+}

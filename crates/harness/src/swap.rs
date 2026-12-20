@@ -2043,6 +2043,22 @@ aside, keeping it, and run this again",
     // Each value is checked against the place it goes to before anything moves, and the outgoing
     // sign-in against the default store too, which a later `use` puts it back into.
     fits(agent, &default, held.as_ref(), &moving)?;
+    // What stays in the target's own place once its sign-in leaves is written back there: Claude
+    // Code writes an item longer than security's line through its command line, so the MCP
+    // sign-ins an account's ticks gathered may be more than a line holds.
+    if let Some(found) = &source
+        && let Some(rest) = join(&agent.name, None, found.kept.as_ref())?
+    {
+        to.places[found.at].fits(&rest).map_err(|why| {
+            format!(
+                "{why}: what stays in {} beside {}'s sign-in, its MCP and plugin sign-ins, could \
+not be written back without it, so nothing moves; sign out of some of that account's MCP servers \
+and run this again",
+                to.places[found.at],
+                agent.key(target)
+            )
+        })?;
+    }
     if let (Some(outgoing), Some(back)) = (&outgoing, &back) {
         fits(agent, back, resting.as_ref(), outgoing)?;
         fits(agent, &default, held.as_ref(), outgoing).map_err(|why| {
@@ -2152,7 +2168,15 @@ fn forward(
                             "its own store holds another sign-in now",
                         ));
                     }
-                    put(agent, to, Some(found), None)?;
+                    put(agent, to, Some(found), None).map_err(|why| {
+                        format!(
+                            "{}; to repair it by hand, remove the claudeAiOauth key (or the whole \
+value, for codex and agy) from {}, keeping what else it holds: the default store holds that \
+sign-in already",
+                            stuck(agent, journal, &why),
+                            to.places[found.at]
+                        )
+                    })?;
                 }
                 journal.phase = Phase::Cleared;
                 agent.keep(journal)?;
