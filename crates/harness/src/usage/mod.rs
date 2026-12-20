@@ -851,9 +851,16 @@ fn backing_off(settings: &Settings, source: &AgentSource, now: u64) -> bool {
 
 /// The built-in fetch's last failure as the reason an account has no fresh reading, when it
 /// failed after the reading it has was taken: the reason says more than a missing or stale file.
+/// A `codex-app` reading from a rollout is none of that fetch's: it keeps its own allowance past
+/// `USAGE_MAX_AGE`, which a failed app server would otherwise take, locking the seat out.
 fn fetch_failure(source: &AgentSource, usage: &AgentUsage) -> Option<String> {
     let reading = source.kept()?;
     if usage.reading == Freshness::Fresh {
+        return None;
+    }
+    if let (Source::CodexApp { .. }, Some(taken)) = (&source.source, usage.taken_ms)
+        && sources::kept_taken_ms(reading) != Some(taken)
+    {
         return None;
     }
     let failure = claude::last_failure(reading)?;
@@ -2077,6 +2084,86 @@ mod tests {
                 .unwrap_err()
                 .starts_with("USAGE_FETCH_codex: codex-app:/home/dev-a/.codex is refreshed by the built-in fetch")
         );
+    }
+
+    #[test]
+    fn a_failed_app_fetch_leaves_an_old_rollout_its_one_tick() {
+        let dir = std::env::temp_dir().join(format!("usage-app-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("codex-home");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(dir.join("state/usage")).unwrap();
+        let now_s = now_ms() / 1000;
+        let rollout = day.join("rollout-2026-12-20T10-00-00-a.jsonl");
+        std::fs::write(
+            &rollout,
+            format!(
+                r#"{{"payload":{{"rate_limits":{{"primary":{{"used_percent":20,"window_minutes":300,"resets_at":{}}}}}}}}}"#,
+                now_s + 3600
+            ) + "\n",
+        )
+        .unwrap();
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&rollout)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let (state, home_text) = (
+            dir.join("state").display().to_string(),
+            home.display().to_string(),
+        );
+        let env = env_of(&[
+            ("HARNESS_STATE", state.as_str()),
+            ("CODEX_HOME", home_text.as_str()),
+        ]);
+        let s = Settings::from_env(&env).unwrap();
+        let kept = dir.join("state/usage/codex.json");
+        let fail = || {
+            std::fs::write(
+                format!("{}.failed", kept.display()),
+                format!(
+                    r#"{{"at_ms": {}, "reason": "codex app-server ended without answering"}}"#,
+                    now_ms()
+                ),
+            )
+            .unwrap();
+        };
+        fail();
+        let usage = agent_usage(&env, &s, "codex", None, false).unwrap();
+        assert_eq!(
+            (&usage.reading, usage.cap),
+            (&Freshness::Holding, 1),
+            "the rollout's allowance stands"
+        );
+        // Once the app server's own reading is the one read, its fetch's failure is its reason.
+        std::fs::write(
+            &kept,
+            sources::normalized_document(
+                now_ms() - 2_400_000,
+                &[Window {
+                    name: "five_hour".to_owned(),
+                    used_pct: 20.0,
+                    window_minutes: 300,
+                    resets_at: Some(Value::from(now_s + 3600)),
+                }],
+            ),
+        )
+        .unwrap();
+        fail();
+        let usage = agent_usage(&env, &s, "codex", None, false).unwrap();
+        assert_eq!(
+            (&usage.reading, usage.cap),
+            (
+                &Freshness::Unreadable(
+                    "the usage fetch failed: codex app-server ended without answering".to_owned()
+                ),
+                0
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A fetch runs a stand-in CLI.

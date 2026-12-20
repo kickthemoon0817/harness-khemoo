@@ -162,6 +162,14 @@ fn read_kept(path: &Path) -> Result<Reading, String> {
     parse_normalized(&read_file(path)?)
 }
 
+/// When the reading a built-in fetch keeps at `path` was taken, if it reads.
+pub fn kept_taken_ms(path: &Path) -> Option<u64> {
+    read_file(path)
+        .ok()
+        .and_then(|bytes| parse_normalized(&bytes).ok())
+        .map(|reading| reading.taken_ms)
+}
+
 /// The newer of the rollouts' reading and the app server's, each window named by its length, so
 /// a window keeps one name, and its `USAGE_STEPS_codex_<window>`, whichever was newer. Both hold
 /// until their windows reset, as a rollout's does: any run on this home writes a newer rollout.
