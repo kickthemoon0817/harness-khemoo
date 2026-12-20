@@ -981,8 +981,11 @@ exported, every project's state folder. They show:
 - **accounts**: each account folder and agy's one account, worst first: `account`
   (`agent@name`), `state` (as `khemoo accounts` gives it, from the newest sign-in check any of the
   host's state folders keeps),
-  `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
-  `windows` (`name`, `used_pct`, `resets_at`), `cap`, `checked_at`, when the sign-in check its
+  `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `none-yet` before a built-in
+  fetch's first reading, `unreadable` or `unmetered`), `windows` (`name`, `used_pct`,
+  `resets_at`; a name of a fixed set, `five_hour`, `weekly`, Codex's `<n>_minutes` and
+  `limit_reached`, agy's `gemini_weekly`, `gemini_five_hour`, `other_weekly` and
+  `other_five_hour` among them, any other left out), `cap`, `checked_at`, when the sign-in check its
   state comes from was made (null for agy), and `read_at`, when its usage reading was taken.
 - **queue**: each state folder's `project`, `paused_by_file` (`state/paused`, or `HOST_PAUSED=1`
   in host.env; false says nothing of a commented-out cron line or a supervisor's quiet directive,
