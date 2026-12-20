@@ -285,8 +285,10 @@ fn digits(text: &str) -> Option<u64> {
         .flatten()
 }
 
-/// The tick, with the issue of the newest claim its pid took since it started: a pid reused since
-/// an older tick's claim is not that tick.
+/// The tick, with the issue of the newest claim its pid took since it started, so a pid reused
+/// since an older tick's claim is not taken for that tick; else the newest its pid holds at all,
+/// since a runner that retries an attempt moves the attempt's claims to the new pid with their
+/// time kept (`claims_move` in bin/tick.sh).
 fn run(project: Option<&str>, tick: &Tick, claims: &[Claim], models: &[String], now: u64) -> Run {
     let started = now.saturating_sub(tick.age_s).saturating_sub(CLAIM_SLACK_S);
     Run {
@@ -300,6 +302,12 @@ fn run(project: Option<&str>, tick: &Tick, claims: &[Claim], models: &[String], 
             .iter()
             .filter(|claim| claim.pid == tick.pid && claim.since >= started)
             .max_by_key(|claim| claim.since)
+            .or_else(|| {
+                claims
+                    .iter()
+                    .filter(|claim| claim.pid == tick.pid)
+                    .max_by_key(|claim| claim.since)
+            })
             .map(|claim| claim.issue),
     }
 }
@@ -747,8 +755,10 @@ mod tests {
         let now = epoch_of("2026-12-01T00:10:00Z").unwrap();
         for (name, text) in [
             ("claim.42", "42 4242 2026-12-01T00:01:00Z\n"),
-            // An older tick's claim, from before this one started under the same pid.
+            // An older claim of the same pid, which a newer one since the tick started outranks.
             ("claim.7", "7 4242 2026-11-30T23:00:00Z\n"),
+            // A claim a retry moved to its new attempt's pid, its time kept from before.
+            ("claim.8", "8 5555 2026-11-30T23:30:00Z\n"),
             // Another tick's, and records that are not claims.
             ("claim.9", "9 999 2026-12-01T00:05:00Z\n"),
             ("claim.11", "12 4242 2026-12-01T00:09:00Z\n"),
@@ -785,6 +795,14 @@ mod tests {
             &models,
             now,
         );
+        let retried = run(
+            Some("api"),
+            &tick(5555, 2, "claude", None, "claude-opus-5-5"),
+            &claims,
+            &models,
+            now,
+        );
+        assert_eq!(retried.issue, Some(8), "a moved claim stays the tick's");
         assert_eq!(supervisor.kind, "supervisor");
         assert_eq!(supervisor.agent.as_deref(), Some("claude"));
         assert_eq!(supervisor.model, None);

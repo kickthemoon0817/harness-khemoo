@@ -922,7 +922,8 @@ exported, every project's state folder. They show:
 
 - **running**: each live tick and supervisor run (`harness ticks`): `project` (null for the
   instance's own state), `slot` (0 for the supervisor), `kind`, `agent` (`agent@account` or the
-  agent), `model`, `running_s` and `issue`, from the newest claim its tick took since it started.
+  agent), `model`, `running_s` and `issue`: the newest claim its tick took since it started, else
+  the newest its pid holds, as a retried attempt's claims keep their first time.
 - **accounts**: each account folder and agy's one account, worst first: `account`
   (`agent@name`), `state` (as `khemoo accounts` gives it, from the last kept sign-in check),
   `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
