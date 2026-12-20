@@ -964,6 +964,13 @@ fn page_renders_every_panel_and_escapes() {
         );
     }
     assert!(!page.contains("<th>"));
+    for meter in page.split(r#"<span class="meter"#).skip(1) {
+        let tag = meter.split('>').next().unwrap_or_default();
+        assert!(
+            tag.contains(r#"role="meter""#) || tag.contains(r#"aria-hidden="true""#),
+            "a meter reads as one: {tag}"
+        );
+    }
 }
 
 #[test]

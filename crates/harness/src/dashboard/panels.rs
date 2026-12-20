@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use super::render::{
     account_key, agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link,
-    lines, list, many_projects, model_order, percent, pill, project_prefix, reset_text, s,
-    sample_time, sign_in_ends, t, truthy, usage_level, window_label,
+    lines, list, many_projects, meter_role, model_order, percent, pill, project_prefix, reset_text,
+    s, sample_time, sign_in_ends, t, truthy, usage_level, window_label,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -479,7 +479,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
                 let resets = reset_text(&window["resets_at"])
                     .map_or_else(String::new, |at| format!("resets {at}"));
                 format!(
-                    r#"<div class="window">{}<span class="meter{}"><b style="width:{:.0}%"></b></span></div>"#,
+                    r#"<div class="window">{}<span class="meter{}"{}><b style="width:{:.0}%"></b></span></div>"#,
                     lines([
                         format!(
                             r#"{} <b class="num">{}</b>"#,
@@ -489,6 +489,11 @@ pub fn seats_panel(snapshot: &Value) -> String {
                         resets
                     ]),
                     usage_level(window),
+                    meter_role(
+                        &escape(&window_label(window)),
+                        used,
+                        &percent(&window["used_pct"])
+                    ),
                     used.clamp(0.0, 100.0)
                 )
             })

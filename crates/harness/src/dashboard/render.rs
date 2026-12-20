@@ -822,6 +822,15 @@ fn resets_span(window: &Value) -> String {
         .map_or_else(String::new, |at| format!("<span>resets {at}</span>"))
 }
 
+/// What makes a meter's bar one to a screen reader: its name, its value of 100 and how that reads.
+/// Callers escape `label` and `text`.
+pub(super) fn meter_role(label: &str, percent: f64, text: &str) -> String {
+    format!(
+        r#" role="meter" aria-label="{label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{:.0}" aria-valuetext="{text}""#,
+        percent.clamp(0.0, 100.0)
+    )
+}
+
 /// An account's windows, compact: a row each of its label, a bar of its use, the use and its reset.
 pub(super) fn compact_uses(windows: &[Value]) -> String {
     let rows: String = ordered(windows)
@@ -831,11 +840,16 @@ pub(super) fn compact_uses(windows: &[Value]) -> String {
             format!(
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter{level}"><b style="width:{width:.0}%"></b></span>"#,
+                    r#"<span class="meter{level}"{role}><b style="width:{width:.0}%"></b></span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num">{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
                 level = usage_level(window),
+                role = meter_role(
+                    &escape(&window_label(window)),
+                    used,
+                    &percent(&window["used_pct"])
+                ),
                 width = used.clamp(0.0, 100.0),
                 percent = percent(&window["used_pct"]),
                 resets = resets_span(window),
@@ -961,7 +975,7 @@ fn usage_block(usage: &Value) -> (String, String) {
         if windows.is_empty() {
             write!(
                 rows,
-                r#"<div class="figure"><span class="k">{name}</span><span class="meter"><b class="none"></b></span><span class="note num">{}</span></div>"#,
+                r#"<div class="figure"><span class="k">{name}</span><span class="meter" aria-hidden="true"><b class="none"></b></span><span class="note num">{}</span></div>"#,
                 lines([
                     format!("cap {}", t(&agent["cap"])),
                     format!("{}{cooling}", freshness_pill(agent))
@@ -999,12 +1013,17 @@ fn usage_block(usage: &Value) -> (String, String) {
                 uses,
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter{level}" title="steps {steps}"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="meter{level}" title="steps {steps}"{role}><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
                 level = usage_level(window),
                 steps = step_text.join(", "),
+                role = meter_role(
+                    &escape(&window_label(window)),
+                    used,
+                    &format!("{}, cap {cap}", percent(&window["used_pct"]))
+                ),
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
@@ -1046,14 +1065,15 @@ pub(super) fn meter_row(label: &str, value: &Value, total: &Value, text: &str) -
         (Some(value), Some(total)) => Some(value / total),
         _ => None,
     };
-    let bar = match fraction {
+    let meter = match fraction {
         Some(fraction) => format!(
-            r#"<b style="width:{:.1}%"></b>"#,
+            r#"<span class="meter"{}><b style="width:{:.1}%"></b></span>"#,
+            meter_role(label, fraction * 100.0, text),
             (fraction * 100.0).clamp(0.0, 100.0)
         ),
-        None => r#"<b class="none"></b>"#.to_owned(),
+        None => r#"<span class="meter" aria-hidden="true"><b class="none"></b></span>"#.to_owned(),
     };
-    format!(r#"<span class="k">{label}</span><span class="meter">{bar}</span><em>{text}</em>"#)
+    format!(r#"<span class="k">{label}</span>{meter}<em>{text}</em>"#)
 }
 
 /// One machine: status, meters, sparklines, slots, device processes and containers; the device
@@ -2059,7 +2079,16 @@ fn records_panel(snapshot: &Value) -> String {
             &lines([e(&resource["device"]), e(&resource["resource"])]),
             &held.map_or_else(|| "-".to_owned(), |held| format!("{held:.0}%")),
             &format!(
-                r#"<span class="meter"><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
+                r#"<span class="meter"{}><b style="width:{:.0}%"></b></span><span class="note num">{}</span>"#,
+                meter_role(
+                    &escape(&format!(
+                        "{} {} slot held",
+                        s(&resource["device"]),
+                        s(&resource["resource"])
+                    )),
+                    held.unwrap_or(0.0),
+                    &held.map_or_else(|| "unknown".to_owned(), |held| format!("{held:.0}%"))
+                ),
                 held.unwrap_or(0.0),
                 lines([format!("slot held{of}"), used, short])
             ),
@@ -2997,7 +3026,8 @@ fn flow_device(device: &Value) -> String {
             "device".to_owned()
         };
         usage = format!(
-            r#"<div class="sub">{name}</div><div class="use"><span class="sub">Device</span><span class="meter"><b style="width:{width:.0}%"></b></span><span class="num">{}</span></div>"#,
+            r#"<div class="sub">{name}</div><div class="use"><span class="sub">Device</span><span class="meter"{}><b style="width:{width:.0}%"></b></span><span class="num">{}</span></div>"#,
+            meter_role("Device", width, &percent(util)),
             percent(util)
         );
         if !device["gpu_mem_total_mb"].is_null() {
@@ -3290,7 +3320,7 @@ mod tests {
             {"agent": "claude", "cap": 0, "reading": {"state": "fresh"}, "windows": [window(85.0, 0)]}]}))
         .1;
         assert!(
-            block.contains(r#"<span class="meter critical" title="steps 60%, 70%, 80%">"#),
+            block.contains(r#"<span class="meter critical" title="steps 60%, 70%, 80%" role="meter" aria-label="5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="85" aria-valuetext="85%, cap 0">"#),
             "{block}"
         );
     }
@@ -3313,12 +3343,12 @@ mod tests {
     fn every_account_shows_its_windows_in_the_accounts_view() {
         let panel = accounts_panel(&every_agent_snapshot("other_five_hour"));
         for text in [
-            r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20%</span>"#,
-            r#"<span class="w">Weekly</span><span class="meter warning"><b style="width:72%"></b></span><span class="v num">72%</span><span class="note num"></span>"#,
-            r#"<span class="w">Limit reached</span><span class="meter critical"><b style="width:100%"></b></span>"#,
+            r#"<span class="w">5-hour</span><span class="meter" role="meter" aria-label="5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="20" aria-valuetext="20%"><b style="width:20%"></b></span><span class="v num">20%</span>"#,
+            r#"<span class="w">Weekly</span><span class="meter warning" role="meter" aria-label="Weekly" aria-valuemin="0" aria-valuemax="100" aria-valuenow="72" aria-valuetext="72%"><b style="width:72%"></b></span><span class="v num">72%</span><span class="note num"></span>"#,
+            r#"<span class="w">Limit reached</span><span class="meter critical" role="meter" aria-label="Limit reached" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="100%"><b style="width:100%"></b></span>"#,
             // Each of agy's groups together, shortest first.
-            r#"<span class="w">Gemini 5-hour</span><span class="meter warning"><b style="width:60%"></b></span><span class="v num">60%</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
-            r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0%</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
+            r#"<span class="w">Gemini 5-hour</span><span class="meter warning" role="meter" aria-label="Gemini 5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" aria-valuetext="60%"><b style="width:60%"></b></span><span class="v num">60%</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
+            r#"<span class="w">Other 5-hour</span><span class="meter" role="meter" aria-label="Other 5-hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0%"><b style="width:0%"></b></span><span class="v num">0%</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
             "</svg>agy@<wbr>default</td>",
             r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,
             "</svg>codex@<wbr>work</td>",
@@ -3653,9 +3683,9 @@ mod tests {
             r#"<tr><td>arm</td><td class="num">2</td><td>30s</td><td>10m</td></tr>"#,
             "<span><b>2</b> asked</span><span>mean wait <b>5m</b></span><span><b>1</b> got none</span>",
             "<h3>Last 7 days ",
-            r#"<span class="k">11-29</span><span class="meter"><b style="width:100.0%"></b></span><em>1h00m</em>"#,
-            r#"<span class="k">11-28</span><span class="meter"><b style="width:50.0%"></b></span><em>30m</em>"#,
-            r#"<span class="k">11-23</span><span class="meter"><b style="width:0.0%"></b></span><em>0s</em>"#,
+            r#"<span class="k">11-29</span><span class="meter" role="meter" aria-label="11-29" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="1h00m"><b style="width:100.0%"></b></span><em>1h00m</em>"#,
+            r#"<span class="k">11-28</span><span class="meter" role="meter" aria-label="11-28" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-valuetext="30m"><b style="width:50.0%"></b></span><em>30m</em>"#,
+            r#"<span class="k">11-23</span><span class="meter" role="meter" aria-label="11-23" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0s"><b style="width:0.0%"></b></span><em>0s</em>"#,
         ] {
             assert!(panel.contains(text), "{text}\n{panel}");
         }
