@@ -18,6 +18,7 @@
 //! tick's own shell has none of it.
 
 pub mod claude;
+pub mod codex;
 pub mod sources;
 mod tick;
 
@@ -32,7 +33,7 @@ use serde_json::Value;
 
 use crate::accounts::{Account, SignIn, SignState};
 use crate::home::harness_home;
-pub use sources::{Reading, Source, Window};
+pub use sources::{Defaults, Reading, Source, Window};
 
 /// A window this long or longer is a long one.
 const LONG_WINDOW_MINUTES: u64 = 24 * 60;
@@ -387,6 +388,8 @@ pub enum Fetch {
     Command(PathBuf),
     /// The built-in fetch of a Claude Code account ([`claude`]).
     Claude,
+    /// The built-in fetch of a Codex home, through its app server ([`codex`]).
+    CodexApp,
 }
 
 /// Where one agent's or account's reading comes from, and what refreshes it.
@@ -402,41 +405,71 @@ pub struct AgentSource {
 
 impl AgentSource {
     /// `USAGE_SOURCE_<agent>` and `USAGE_FETCH_<agent>`. Claude reads its cache, `USAGE_CACHE`, and
-    /// refreshes it with `USAGE_FETCH`; codex reads its session rollouts; any other agent must name
-    /// its source, `none` included, and without one it allows nothing.
+    /// refreshes it with `USAGE_FETCH`; codex reads the newer of its session rollouts and its app
+    /// server's answer (`codex-app`), refreshed by its built-in fetch into the state directory, or
+    /// with a fetch command of its own, or no state directory, its rollouts alone. Any other agent
+    /// must name its source, `none` included, and without one it allows nothing.
     pub fn from_env(env: Lookup, agent: &str) -> Result<Self, String> {
-        let home = || env("HOME").map(PathBuf::from);
-        let need_home = || home().ok_or_else(|| "HOME is not set".to_owned());
         let key = format!("USAGE_SOURCE_{agent}");
+        let codex_home = env("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".codex")));
+        // A Codex home of its own is this instance's alone, so its reading is too.
+        let state = if agent == "codex" && env("CODEX_HOME").is_some() {
+            state_dir(env)
+        } else {
+            fetch_state(env)?
+        };
+        let defaults = Defaults {
+            codex_home,
+            reading: state.map(|state| state.join("usage").join(format!("{agent}.json"))),
+        };
+        let mut fetch = agent_fetch(env, agent);
+        let need_codex_home = || {
+            defaults
+                .codex_home
+                .clone()
+                .ok_or_else(|| "HOME is not set".to_owned())
+        };
         let source = match (env(&key), agent) {
             (Some(text), _) => {
-                let codex_home = || {
-                    env("CODEX_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| home().map(|home| home.join(".codex")))
-                        .map(|dir| dir.join("sessions"))
-                };
-                Source::parse(&text, codex_home).map_err(|message| format!("{key}: {message}"))?
+                Source::parse(&text, &defaults).map_err(|message| format!("{key}: {message}"))?
             }
             (None, "claude") => Source::ClaudeCache(match env("USAGE_CACHE") {
                 Some(path) => PathBuf::from(path),
-                None => need_home()?.join(".claude/usage-cache.json"),
+                None => env("HOME")
+                    .map(PathBuf::from)
+                    .ok_or("HOME is not set")?
+                    .join(".claude/usage-cache.json"),
             }),
-            (None, "codex") => Source::CodexSessions(match env("CODEX_HOME") {
-                Some(dir) => PathBuf::from(dir).join("sessions"),
-                None => need_home()?.join(".codex/sessions"),
-            }),
+            (None, "codex") => match (&fetch, &defaults.reading) {
+                (None, Some(reading)) => Source::CodexApp {
+                    home: need_codex_home()?,
+                    reading: reading.clone(),
+                },
+                _ => Source::CodexSessions(need_codex_home()?.join("sessions")),
+            },
             // agy shows its quota only in an interactive panel: its usage-limit cooldown gates it.
             (None, "agy") => Source::None,
             (None, _) => Source::Unset,
         };
+        built_in(agent, &source, &mut fetch, &format!("USAGE_FETCH_{agent}"))?;
         Ok(Self {
             agent: agent.to_owned(),
             account: None,
             source,
-            fetch: agent_fetch(env, agent),
+            fetch,
             refusal: None,
         })
+    }
+
+    /// The reading its built-in fetch keeps, beside which that fetch keeps its last failure.
+    fn kept(&self) -> Option<&Path> {
+        match (&self.fetch, &self.source) {
+            (Some(Fetch::Claude), Source::Json(path))
+            | (Some(Fetch::CodexApp), Source::CodexApp { reading: path, .. }) => Some(path),
+            _ => None,
+        }
     }
 
     /// An account's: `USAGE_SOURCE_<agent>_<account>` and `USAGE_FETCH_<agent>_<account>`, a `-` of
@@ -455,34 +488,46 @@ impl AgentSource {
         let fetch_key = format!("USAGE_FETCH_{own}");
         let mut refusal = None;
         let mut fetch = env(&fetch_key).map(|path| Fetch::Command(PathBuf::from(path)));
+        let state = fetch_state(env)?;
+        let defaults = Defaults {
+            codex_home: Some(account.dir.clone()),
+            reading: state
+                .as_ref()
+                .map(|state| claude::reading_path(state, &account)),
+        };
         let source = match env(&own_key) {
-            Some(text) => Source::parse(&text, || Some(sessions.clone()))
+            Some(text) => Source::parse(&text, &defaults)
                 .map_err(|message| format!("{own_key}: {message}"))?,
             None if agent == "claude" && fetch.is_some() => {
                 Source::ClaudeCache(account.dir.join("usage-cache.json"))
             }
-            None if agent == "claude" => {
-                match (fetch_state(env)?, claude::stores(env, &account.dir)) {
-                    (Some(state), Ok(_)) => {
-                        fetch = Some(Fetch::Claude);
-                        Source::Json(claude::reading_path(&state, &account))
-                    }
-                    (None, _) => {
-                        refusal = Some(format!(
-                            "no usage fetch for this account: no state directory to keep the built-in fetch's reading in; set HARNESS_STATE or {fetch_key}"
-                        ));
-                        Source::Unset
-                    }
-                    (_, Err(why)) => {
-                        refusal = Some(format!(
-                            "no usage fetch for this account: {why}; set {fetch_key}"
-                        ));
-                        Source::Unset
-                    }
+            None if agent == "claude" => match (&state, claude::stores(env, &account.dir)) {
+                (Some(state), Ok(_)) => {
+                    fetch = Some(Fetch::Claude);
+                    Source::Json(claude::reading_path(state, &account))
                 }
-            }
-            None => Source::CodexSessions(sessions.clone()),
+                (None, _) => {
+                    refusal = Some(format!(
+                        "no usage fetch for this account: no state directory to keep the built-in fetch's reading in; set HARNESS_STATE or {fetch_key}"
+                    ));
+                    Source::Unset
+                }
+                (_, Err(why)) => {
+                    refusal = Some(format!(
+                        "no usage fetch for this account: {why}; set {fetch_key}"
+                    ));
+                    Source::Unset
+                }
+            },
+            None => match (&fetch, defaults.reading) {
+                (None, Some(reading)) => Source::CodexApp {
+                    home: account.dir.clone(),
+                    reading,
+                },
+                _ => Source::CodexSessions(sessions),
+            },
         };
+        built_in(&agent, &source, &mut fetch, &fetch_key)?;
         if matches!(
             source,
             Source::ClaudeCache(_) | Source::ClaudeCacheWeekly(_)
@@ -531,6 +576,40 @@ impl AgentSource {
         }
         (set, remove)
     }
+}
+
+/// Sets the built-in fetch of a `codex-app` source, which no fetch command writes,
+/// refusing one named beside it and such a source on another agent.
+fn built_in(
+    agent: &str,
+    source: &Source,
+    fetch: &mut Option<Fetch>,
+    fetch_key: &str,
+) -> Result<(), String> {
+    let (owner, built_in) = match source {
+        Source::CodexApp { .. } => ("codex", Fetch::CodexApp),
+        _ => return Ok(()),
+    };
+    let named = source.describe();
+    if agent != owner {
+        return Err(format!("{named} reads {owner}'s usage, not {agent}'s"));
+    }
+    if fetch.is_some() {
+        return Err(format!(
+            "{fetch_key}: {named} is refreshed by the built-in fetch alone; unset one"
+        ));
+    }
+    *fetch = Some(built_in);
+    Ok(())
+}
+
+/// The agent's CLI a built-in fetch runs: `AGENT_BIN_<agent>`, else its name on PATH. A unit test
+/// that names none gets a stand-in that cannot run, so no test asks the owner's own account.
+fn fetch_bin(env: Lookup, agent: &str) -> String {
+    if cfg!(test) && env(&format!("AGENT_BIN_{agent}")).is_none() {
+        return "/nonexistent/stand-in".to_owned();
+    }
+    crate::accounts::bin(env, agent)
 }
 
 /// `USAGE_FETCH_<agent>`; for claude, else `USAGE_FETCH`, else the usual fetch script.
@@ -736,7 +815,7 @@ fn read_refreshed(
     let old = reading.as_ref().map_or(true, |reading| {
         reading.taken_ms > now || (now - reading.taken_ms) / 1000 >= settings.refresh_after_s
     });
-    let in_tick = env("HARNESS_TICK").is_some() && source.fetch == Some(Fetch::Claude);
+    let in_tick = env("HARNESS_TICK").is_some() && source.kept().is_some();
     if !old || in_tick || backing_off(settings, source, now) {
         return reading;
     }
@@ -753,24 +832,20 @@ fn read_refreshed(
 
 /// Whether the built-in fetch of `source` failed less than `USAGE_REFRESH_AFTER` ago, and waits
 /// that long before it tries again: a fetch that fails each firing would ask the API, and run the
-/// renewal, every couple of minutes for nothing.
+/// renewal or start the agent's CLI, every couple of minutes for nothing.
 fn backing_off(settings: &Settings, source: &AgentSource, now: u64) -> bool {
-    let Source::Json(reading) = &source.source else {
-        return false;
-    };
-    source.fetch == Some(Fetch::Claude)
-        && claude::last_failure(reading).is_some_and(|failure| {
+    source.kept().is_some_and(|reading| {
+        claude::last_failure(reading).is_some_and(|failure| {
             failure.at_ms <= now && (now - failure.at_ms) / 1000 < settings.refresh_after_s
         })
+    })
 }
 
 /// The built-in fetch's last failure as the reason an account has no fresh reading, when it
 /// failed after the reading it has was taken: the reason says more than a missing or stale file.
 fn fetch_failure(source: &AgentSource, usage: &AgentUsage) -> Option<String> {
-    let Source::Json(reading) = &source.source else {
-        return None;
-    };
-    if source.fetch != Some(Fetch::Claude) || usage.reading == Freshness::Fresh {
+    let reading = source.kept()?;
+    if usage.reading == Freshness::Fresh {
         return None;
     }
     let failure = claude::last_failure(reading)?;
@@ -784,6 +859,7 @@ fn fetch_failure(source: &AgentSource, usage: &AgentUsage) -> Option<String> {
 enum Job {
     Command(PathBuf, AgentSource),
     Claude(claude::Fetcher),
+    Codex(codex::Fetcher),
 }
 
 impl Job {
@@ -800,6 +876,9 @@ impl Job {
             (Some(Fetch::Claude), _, _) => {
                 Err("the built-in fetch writes only a Claude account's own reading".to_owned())
             }
+            (Some(Fetch::CodexApp), _, Source::CodexApp { home, reading }) => {
+                Ok(Some(Self::Codex(codex::Fetcher::new(env, home, reading))))
+            }
             _ => Ok(None),
         }
     }
@@ -813,30 +892,36 @@ impl Job {
                 Ok(claude::Fetched::Written)
             }
             Self::Claude(fetcher) => fetcher.run(deadline),
+            Self::Codex(fetcher) => fetcher.run(deadline),
         }
     }
 }
 
-/// Refreshes, all at once, the reading of each account of `found` (as `(agent, name)`) that has
-/// none, or one past `USAGE_MAX_AGE` or dated ahead of this host's clock, as `harness accounts`
-/// and `khemoo accounts` list them: a reading merely past `USAGE_REFRESH_AFTER` is the launcher's
-/// to refresh, and a listing waits at most [`LISTING_DEADLINE`] in all.
-pub fn refresh_unread(env: Lookup, found: &[(String, String)]) -> Result<(), String> {
-    refresh_unread_by(env, found, Instant::now() + LISTING_DEADLINE)
+/// Refreshes, all at once, the reading of each seat of `seats` (as `(agent, account)`) that has
+/// none, or one past `USAGE_MAX_AGE` or dated ahead of this host's clock, as `harness accounts`,
+/// `khemoo accounts` and the dashboard's collector list them: a reading merely past
+/// `USAGE_REFRESH_AFTER` is the launcher's to refresh, and a listing waits at most
+/// [`LISTING_DEADLINE`] in all.
+pub fn refresh_unread(env: Lookup, seats: &[(String, Option<String>)]) -> Result<(), String> {
+    refresh_unread_by(env, seats, Instant::now() + LISTING_DEADLINE)
 }
 
 fn refresh_unread_by(
     env: Lookup,
-    found: &[(String, String)],
+    seats: &[(String, Option<String>)],
     deadline: Instant,
 ) -> Result<(), String> {
     let settings = Settings::from_env(env)?;
     let now = now_ms();
-    let jobs: Vec<Job> = found
+    let jobs: Vec<Job> = seats
         .iter()
         .filter_map(|(agent, name)| {
-            let account = Account::resolve(env, agent, name).ok()?;
-            let source = AgentSource::for_account(env, account).ok()?;
+            let source = match name {
+                Some(name) => {
+                    AgentSource::for_account(env, Account::resolve(env, agent, name).ok()?).ok()?
+                }
+                None => AgentSource::from_env(env, agent).ok()?,
+            };
             let unread = sources::read(&source.source).map_or(true, |reading| {
                 reading.taken_ms > now || (now - reading.taken_ms) / 1000 > settings.max_age_s
             });
@@ -1198,14 +1283,15 @@ fn shared_sources<'a>(
                 Err(_) => continue,
             },
         };
-        let (Source::Json(path)
-        | Source::ClaudeCache(path)
-        | Source::ClaudeCacheWeekly(path)
-        | Source::CodexSessions(path)) = &source.source
-        else {
-            continue;
+        let path = match &source.source {
+            Source::Json(path)
+            | Source::ClaudeCache(path)
+            | Source::ClaudeCacheWeekly(path)
+            | Source::CodexSessions(path) => path.clone(),
+            Source::CodexApp { home, .. } => home.join("sessions"),
+            Source::None | Source::Unset => continue,
         };
-        let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let path = path.canonicalize().unwrap_or(path);
         let key = key_of(&agent, account.as_deref());
         if let Some((_, other, other_account)) = seen.iter().find(|(seen, _, _)| *seen == path)
             && (account.is_some() || *other_account)
@@ -1921,6 +2007,112 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codex_reads_its_built_in_fetch_where_a_state_directory_keeps_it() {
+        let stated = env_of(&[("HOME", "/home/dev-a"), ("HARNESS_STATE", "/st")]);
+        let codex = AgentSource::from_env(&stated, "codex").unwrap();
+        assert_eq!(
+            (codex.source, codex.fetch),
+            (
+                Source::CodexApp {
+                    home: "/home/dev-a/.codex".into(),
+                    reading: "/st/usage/codex.json".into()
+                },
+                Some(Fetch::CodexApp)
+            )
+        );
+        let own = env_of(&[
+            ("HOME", "/home/dev-a"),
+            ("HARNESS_STATE", "/st"),
+            ("USAGE_FETCH_codex", "/c.sh"),
+        ]);
+        assert_eq!(
+            AgentSource::from_env(&own, "codex").unwrap().source,
+            Source::CodexSessions("/home/dev-a/.codex/sessions".into()),
+            "a fetch command of the agent's own keeps the source it was written for"
+        );
+        let both = env_of(&[
+            ("HARNESS_STATE", "/st"),
+            ("HOME", "/home/dev-a"),
+            ("USAGE_SOURCE_codex", "codex-app"),
+            ("USAGE_FETCH_codex", "/c.sh"),
+        ]);
+        assert!(
+            AgentSource::from_env(&both, "codex")
+                .unwrap_err()
+                .starts_with("USAGE_FETCH_codex: codex-app:/home/dev-a/.codex is refreshed by the built-in fetch")
+        );
+    }
+
+    // A fetch runs a stand-in CLI.
+    #[cfg(unix)]
+    #[test]
+    fn codex_is_fetched_when_unread_but_never_from_a_tick() {
+        let dir = std::env::temp_dir().join(format!("usage-built-ins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("codex-home")).unwrap();
+        let codex = dir.join("codex");
+        let log = dir.join("ran");
+        let codex_answer = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1797760395}}}}"#;
+        crate::accounts::tests::write_executable(
+            &codex,
+            &format!(
+                "#!/bin/sh\necho codex >> '{}'\nread -r a; read -r b; read -r c\necho '{codex_answer}'\nexec sleep 30\n",
+                log.display()
+            ),
+        );
+        let state = dir.join("state");
+        let (state_text, codex_text, home_text) = (
+            state.display().to_string(),
+            codex.display().to_string(),
+            dir.join("codex-home").display().to_string(),
+        );
+        let base = [
+            ("HARNESS_STATE", state_text.as_str()),
+            ("AGENT_BIN_codex", codex_text.as_str()),
+            ("CODEX_HOME", home_text.as_str()),
+        ];
+        let in_tick = env_of(&[base.as_slice(), &[("HARNESS_TICK", "1")]].concat());
+        let s = Settings::from_env(&in_tick).unwrap();
+        let usage = agent_usage(&in_tick, &s, "codex", None, true).unwrap();
+        assert_eq!(
+            usage.reading,
+            Freshness::Unreadable(sources::NO_READING_YET.to_owned()),
+            "a tick only reads"
+        );
+        assert!(!log.exists(), "a tick started no CLI");
+        let env = env_of(&base);
+        let seats = [("codex".to_owned(), None)];
+        refresh_unread(&env, &seats).unwrap();
+        let codex_usage = agent_usage(&env, &s, "codex", None, false).unwrap();
+        assert_eq!(codex_usage.reading, Freshness::Fresh);
+        assert_eq!(codex_usage.windows[0].name, "five_hour");
+        assert!((codex_usage.windows[0].used_pct - 20.0).abs() < f64::EPSILON);
+        // Fresh now: a second listing starts nothing.
+        refresh_unread(&env, &seats).unwrap();
+        let ran = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(ran.lines().count(), 1, "{ran}");
+
+        // A failing fetch shows its reason, and is not run again until USAGE_REFRESH_AFTER.
+        std::fs::remove_file(state.join("usage/codex.json")).unwrap();
+        crate::accounts::tests::write_executable(
+            &codex,
+            &format!("#!/bin/sh\necho codex >> '{}'\nexit 4\n", log.display()),
+        );
+        let source = AgentSource::from_env(&env, "codex").unwrap();
+        assert!(read_refreshed(&env, &s, &source).is_err());
+        let usage = agent_usage(&env, &s, "codex", None, true).unwrap();
+        assert_eq!(
+            usage.reading,
+            Freshness::Unreadable(
+                "the usage fetch failed: codex app-server ended without answering".to_owned()
+            )
+        );
+        let ran = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(ran.lines().count(), 2, "backed off: {ran}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn candidate(entry: &str, cooling: bool, cap: u32, running: u32) -> Candidate {
         Candidate {
             entry: Entry::parse(entry, "claude").unwrap(),
@@ -2113,9 +2305,9 @@ mod tests {
         let mut pairs = vec![("AGENT_ACCOUNTS_DIR", root_text.as_str())];
         pairs.extend(keys.iter().map(|key| (key.as_str(), fetch_text.as_str())));
         let env = env_of(&pairs);
-        let found: Vec<(String, String)> = names
+        let found: Vec<(String, Option<String>)> = names
             .iter()
-            .map(|name| ("claude".to_owned(), (*name).to_owned()))
+            .map(|name| ("claude".to_owned(), Some((*name).to_owned())))
             .collect();
         let (hung, found) = found.split_last().unwrap();
         let start = Instant::now();
@@ -2330,10 +2522,49 @@ mod tests {
             "claude's own fetch would read another account's login: the built-in one reads its folder's"
         );
         assert_eq!(
-            of(&codex).source,
-            Source::CodexSessions(codex.dir.join("sessions"))
+            (of(&codex).source, of(&codex).fetch, of(&codex).refusal),
+            (
+                Source::CodexApp {
+                    home: codex.dir.clone(),
+                    reading: "/state/usage/codex@client-2.json".into()
+                },
+                Some(Fetch::CodexApp),
+                None
+            ),
+            "a codex account's app server answers before its first run writes a rollout"
         );
-        assert_eq!(of(&codex).refusal, None);
+        let own_codex_fetch = env_of(&[
+            ("HARNESS_STATE", "/state"),
+            ("USAGE_FETCH_codex_client_2", "/c.sh"),
+        ]);
+        let source = AgentSource::for_account(&own_codex_fetch, codex.clone()).unwrap();
+        assert_eq!(
+            (source.source, source.fetch),
+            (
+                Source::CodexSessions(codex.dir.join("sessions")),
+                Some(Fetch::Command("/c.sh".into()))
+            ),
+            "a fetch of its own keeps the rollouts it was written beside"
+        );
+        let both = env_of(&[
+            ("HARNESS_STATE", "/state"),
+            ("USAGE_SOURCE_codex_client_2", "codex-app"),
+            ("USAGE_FETCH_codex_client_2", "/c.sh"),
+        ]);
+        assert!(
+            AgentSource::for_account(&both, codex.clone())
+                .unwrap_err()
+                .starts_with("USAGE_FETCH_codex_client_2: codex-app:")
+        );
+        let foreign = env_of(&[
+            ("HARNESS_STATE", "/state"),
+            ("USAGE_SOURCE_claude_work", "codex-app"),
+        ]);
+        assert!(
+            AgentSource::for_account(&foreign, claude.clone())
+                .unwrap_err()
+                .contains("reads codex's usage, not claude's")
+        );
         assert_eq!(
             AgentSource::from_env(&env, "claude").unwrap().fetch,
             Some(Fetch::Command("/f.sh".into())),
@@ -2353,13 +2584,20 @@ mod tests {
             "a bare codex-sessions names the account's own"
         );
         let inherited = env_of(&[
+            ("HARNESS_STATE", "/state"),
             ("USAGE_SOURCE_codex", "json:/c.json"),
             ("USAGE_FETCH_codex", "/c.sh"),
         ]);
         let of = |account: &Account| AgentSource::for_account(&inherited, account.clone()).unwrap();
         assert_eq!(
             (of(&codex).source, of(&codex).fetch),
-            (Source::CodexSessions(codex.dir.join("sessions")), None),
+            (
+                Source::CodexApp {
+                    home: codex.dir.clone(),
+                    reading: "/state/usage/codex@client-2.json".into()
+                },
+                Some(Fetch::CodexApp)
+            ),
             "an account never takes its agent's source or fetch"
         );
         let weekly = env_of(&[(

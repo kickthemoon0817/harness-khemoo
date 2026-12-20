@@ -564,6 +564,19 @@ pub(crate) fn check_env(
     inherited: impl Iterator<Item = (String, String)>,
     account: &Account,
 ) -> Vec<(String, String)> {
+    let mut env = passed_env(inherited);
+    env.push((
+        account.variable().to_owned(),
+        account.dir.display().to_string(),
+    ));
+    env
+}
+
+/// `inherited` held to [`CHECK_PASSES`] and `LC_*`: what an agent's CLI asked by the harness runs
+/// with, so no credential variable of the caller's signs it in.
+pub(crate) fn passed_env(
+    inherited: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
     inherited
         .filter(|(name, _)| {
             CHECK_PASSES
@@ -571,10 +584,6 @@ pub(crate) fn check_env(
                 .any(|passed| passed.eq_ignore_ascii_case(name))
                 || name.starts_with("LC_")
         })
-        .chain(std::iter::once((
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        )))
         .collect()
 }
 
@@ -1116,7 +1125,11 @@ pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
     {
         eprintln!("sign-ins not checked again: {why}");
     }
-    usage::refresh_unread(env, &found(env)?)?;
+    let found: Vec<(String, Option<String>)> = found(env)?
+        .into_iter()
+        .map(|(agent, name)| (agent, Some(name)))
+        .collect();
+    usage::refresh_unread(env, &found)?;
     usages(env)
 }
 

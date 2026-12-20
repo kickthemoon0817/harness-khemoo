@@ -34,19 +34,27 @@ pub enum Source {
     ClaudeCacheWeekly(PathBuf),
     /// Codex's session rollouts, which record the account's limits as codex last saw them.
     CodexSessions(PathBuf),
+    /// The Codex home's own figures: the newer of its rollouts' and of the app server's answer,
+    /// which the built-in fetch keeps at `reading` (`crate::usage::codex`).
+    CodexApp { home: PathBuf, reading: PathBuf },
     /// No window: only the usage-limit cooldown gates the agent.
     None,
     /// No source named, for an agent that has no default one.
     Unset,
 }
 
+/// What a bare source value names for the seat it is read for.
+#[derive(Clone, Debug, Default)]
+pub struct Defaults {
+    /// The Codex home a bare `codex-sessions` or `codex-app` names.
+    pub codex_home: Option<PathBuf>,
+    /// Where the seat's built-in fetch keeps its reading: none without a state directory.
+    pub reading: Option<PathBuf>,
+}
+
 impl Source {
-    /// Parses a `USAGE_SOURCE_<agent>` value; `codex_default` is the sessions directory a bare
-    /// `codex-sessions` names.
-    pub fn parse(
-        value: &str,
-        codex_default: impl FnOnce() -> Option<PathBuf>,
-    ) -> Result<Self, String> {
+    /// Parses a `USAGE_SOURCE_<agent>` value.
+    pub fn parse(value: &str, defaults: &Defaults) -> Result<Self, String> {
         let (kind, path) = match value.split_once(':') {
             Some((kind, path)) => (kind, Some(path)),
             None => (value, None),
@@ -54,17 +62,33 @@ impl Source {
         let path = path.filter(|path| !path.is_empty()).map(PathBuf::from);
         let need =
             |path: Option<PathBuf>| path.ok_or(format!("{kind} needs a path: {kind}:<path>"));
+        let reading = || {
+            defaults.reading.clone().ok_or_else(|| {
+                format!("{kind} needs a state directory to keep its reading in: set HARNESS_STATE")
+            })
+        };
         match kind {
             "json" => Ok(Self::Json(need(path)?)),
             "claude-cache" => Ok(Self::ClaudeCache(need(path)?)),
             "claude-cache-weekly" => Ok(Self::ClaudeCacheWeekly(need(path)?)),
             "codex-sessions" => path
-                .or_else(codex_default)
+                .or_else(|| {
+                    defaults
+                        .codex_home
+                        .as_ref()
+                        .map(|home| home.join("sessions"))
+                })
                 .map(Self::CodexSessions)
                 .ok_or_else(|| "codex-sessions needs a directory, or HOME set".to_owned()),
+            "codex-app" => Ok(Self::CodexApp {
+                home: path
+                    .or_else(|| defaults.codex_home.clone())
+                    .ok_or("codex-app needs a Codex home, or HOME set")?,
+                reading: reading()?,
+            }),
             "none" if path.is_none() => Ok(Self::None),
             _ => Err(format!(
-                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>] or none"
+                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>], codex-app[:<dir>] or none"
             )),
         }
     }
@@ -75,6 +99,7 @@ impl Source {
             Self::ClaudeCache(path) => format!("claude-cache:{}", path.display()),
             Self::ClaudeCacheWeekly(path) => format!("claude-cache-weekly:{}", path.display()),
             Self::CodexSessions(dir) => format!("codex-sessions:{}", dir.display()),
+            Self::CodexApp { home, .. } => format!("codex-app:{}", home.display()),
             Self::None => "none".to_owned(),
             Self::Unset => "unset".to_owned(),
         }
@@ -108,6 +133,9 @@ pub struct Reading {
     pub holds_until_reset: bool,
 }
 
+/// What a built-in fetch's source says before its first reading, in place of a missing file's path.
+pub const NO_READING_YET: &str = "no reading yet";
+
 /// Reads the source; `None` has no reading.
 pub fn read(source: &Source) -> Result<Reading, String> {
     match source {
@@ -115,8 +143,76 @@ pub fn read(source: &Source) -> Result<Reading, String> {
         Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?, true),
         Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
         Source::CodexSessions(dir) => read_codex_sessions(dir),
+        Source::CodexApp { home, reading } => read_codex_app(home, reading),
         Source::None | Source::Unset => Err("no source".to_owned()),
     }
+}
+
+/// The newer of the rollouts' reading and the app server's, each window named by its length, so
+/// a window keeps one name, and its `USAGE_STEPS_codex_<window>`, whichever was newer. Both hold
+/// until their windows reset, as a rollout's does: any run on this home writes a newer rollout.
+/// With no app-server reading yet, a missing or unreadable rollout is [`NO_READING_YET`]: the
+/// fetch either writes one or keeps why it failed, and that reason is shown instead.
+fn read_codex_app(home: &Path, reading: &Path) -> Result<Reading, String> {
+    let sessions = read_codex_sessions(&home.join("sessions")).and_then(|mut reading| {
+        reading.windows = named_by_length(reading.windows)?;
+        Ok(reading)
+    });
+    let app = if reading.exists() {
+        Some(parse_normalized(&read_file(reading)?))
+    } else {
+        None
+    };
+    let mut newest = match (sessions, app) {
+        (Ok(sessions), Some(Ok(app))) if app.taken_ms > sessions.taken_ms => app,
+        (Ok(sessions), _) => sessions,
+        (Err(_), Some(app)) => app?,
+        (Err(_), None) => return Err(NO_READING_YET.to_owned()),
+    };
+    newest.holds_until_reset = true;
+    Ok(newest)
+}
+
+/// A window's name by its length: `five_hour` for 300 minutes, `weekly` for 10080, else
+/// `<minutes>_minutes`.
+pub fn length_name(minutes: u64) -> String {
+    match minutes {
+        300 => "five_hour".to_owned(),
+        10_080 => "weekly".to_owned(),
+        _ => format!("{minutes}_minutes"),
+    }
+}
+
+/// `windows` renamed by their lengths; two of one length are refused, as one name twice is.
+fn named_by_length(windows: Vec<Window>) -> Result<Vec<Window>, String> {
+    let mut names = HashSet::new();
+    windows
+        .into_iter()
+        .map(|window| {
+            let name = length_name(window.window_minutes);
+            if !names.insert(name.clone()) {
+                return Err(format!("two windows of {} minutes", window.window_minutes));
+            }
+            Ok(Window { name, ..window })
+        })
+        .collect()
+}
+
+/// A built-in fetch's reading as the normalized document [`parse_normalized`] reads: the windows'
+/// figures alone.
+pub fn normalized_document(taken_ms: u64, windows: &[Window]) -> String {
+    let windows: Vec<Value> = windows
+        .iter()
+        .map(|window| {
+            serde_json::json!({
+                "name": window.name,
+                "used_pct": window.used_pct,
+                "window_minutes": window.window_minutes,
+                "resets_at": window.resets_at,
+            })
+        })
+        .collect();
+    serde_json::json!({"timestamp": taken_ms, "windows": windows}).to_string()
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
@@ -221,7 +317,8 @@ pub fn parse_claude_cache(bytes: &[u8], five_hour: bool) -> Result<Reading, Stri
     })
 }
 
-fn window(
+/// A window, its name, figure, length and reset checked as a normalized document's are.
+pub fn window(
     name: String,
     used_pct: f64,
     window_minutes: u64,
@@ -410,28 +507,46 @@ mod tests {
 
     #[test]
     fn sources_parse() {
-        let none = || None;
+        let none = Defaults::default();
         assert_eq!(
-            Source::parse("json:/u/a.json", none),
+            Source::parse("json:/u/a.json", &none),
             Ok(Source::Json("/u/a.json".into()))
         );
         assert_eq!(
-            Source::parse("claude-cache:/u/c.json", none),
+            Source::parse("claude-cache:/u/c.json", &none),
             Ok(Source::ClaudeCache("/u/c.json".into()))
         );
         assert_eq!(
-            Source::parse("claude-cache-weekly:/u/c.json", none),
+            Source::parse("claude-cache-weekly:/u/c.json", &none),
             Ok(Source::ClaudeCacheWeekly("/u/c.json".into()))
         );
+        let seat = Defaults {
+            codex_home: Some("/h/.codex".into()),
+            reading: Some("/st/usage/codex.json".into()),
+        };
         assert_eq!(
-            Source::parse("codex-sessions", || Some("/h/.codex/sessions".into())),
+            Source::parse("codex-sessions", &seat),
             Ok(Source::CodexSessions("/h/.codex/sessions".into()))
         );
         assert_eq!(
-            Source::parse("codex-sessions:/s", none),
+            Source::parse("codex-sessions:/s", &none),
             Ok(Source::CodexSessions("/s".into()))
         );
-        assert_eq!(Source::parse("none", none), Ok(Source::None));
+        assert_eq!(
+            Source::parse("codex-app", &seat),
+            Ok(Source::CodexApp {
+                home: "/h/.codex".into(),
+                reading: "/st/usage/codex.json".into()
+            })
+        );
+        assert_eq!(
+            Source::parse("codex-app:/other", &seat),
+            Ok(Source::CodexApp {
+                home: "/other".into(),
+                reading: "/st/usage/codex.json".into()
+            })
+        );
+        assert_eq!(Source::parse("none", &none), Ok(Source::None));
         for bad in [
             "json",
             "json:",
@@ -442,9 +557,20 @@ mod tests {
             "http://x",
             "",
             "codex-sessions",
+            "codex-app",
         ] {
-            assert!(Source::parse(bad, none).is_err(), "{bad}");
+            assert!(Source::parse(bad, &none).is_err(), "{bad}");
         }
+        // Without a state directory there is nowhere to keep the fetch's reading.
+        let stateless = Defaults {
+            reading: None,
+            ..seat
+        };
+        assert!(
+            Source::parse("codex-app", &stateless)
+                .unwrap_err()
+                .contains("state directory")
+        );
     }
 
     #[test]
@@ -676,6 +802,94 @@ mod tests {
         let result = read(&Source::CodexSessions(dir.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(result.is_err());
+    }
+
+    fn window_of(name: &str, used_pct: f64, window_minutes: u64) -> Window {
+        Window {
+            name: name.to_owned(),
+            used_pct,
+            window_minutes,
+            resets_at: Some(Value::from(1_790_000_000_u64)),
+        }
+    }
+
+    fn used(reading: &Reading) -> Vec<(&str, f64)> {
+        reading
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.used_pct))
+            .collect()
+    }
+
+    #[test]
+    fn a_codex_home_reads_the_newer_of_its_rollouts_and_the_app_servers_answer() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let kept = dir.join("usage/codex@work.json");
+        let source = Source::CodexApp {
+            home: home.clone(),
+            reading: kept.clone(),
+        };
+        // Before any run or fetch: no path, no OS error.
+        assert_eq!(read(&source), Err(NO_READING_YET.to_owned()));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        assert_eq!(read(&source), Err(NO_READING_YET.to_owned()));
+
+        std::fs::create_dir_all(dir.join("usage")).unwrap();
+        let answer = |taken_ms: u64| {
+            normalized_document(
+                taken_ms,
+                &[
+                    window_of("five_hour", 5.0, 300),
+                    window_of("weekly", 10.0, 10_080),
+                ],
+            )
+        };
+        std::fs::write(&kept, answer(1_000_000_000_000)).unwrap();
+        let reading = read(&source).unwrap();
+        assert_eq!(used(&reading), [("five_hour", 5.0), ("weekly", 10.0)]);
+        assert!(reading.holds_until_reset);
+
+        // A rollout written since is newer, its windows named by their length as the answer's are.
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-12-20T10-00-00-a.jsonl"),
+            CODEX_LINE.to_owned() + "\n",
+        )
+        .unwrap();
+        let reading = read(&source).unwrap();
+        assert_eq!(used(&reading), [("weekly", 48.0)]);
+        assert!(reading.holds_until_reset);
+
+        // An answer taken after the rollout was written wins again.
+        let later = reading.taken_ms + 1000;
+        std::fs::write(&kept, answer(later)).unwrap();
+        let reading = read(&source).unwrap();
+        assert_eq!(reading.taken_ms, later);
+        assert_eq!(used(&reading), [("five_hour", 5.0), ("weekly", 10.0)]);
+
+        // A broken answer is no reading of its own: the rollout reads, and without it the
+        // answer's fault shows rather than "no reading yet".
+        std::fs::write(&kept, "not json").unwrap();
+        assert_eq!(used(&read(&source).unwrap()), [("weekly", 48.0)]);
+        std::fs::remove_dir_all(home.join("sessions")).unwrap();
+        let why = read(&source).unwrap_err();
+        assert!(why.starts_with("not a usage document"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rollout_windows_of_one_length_are_refused_by_length_name() {
+        let two = vec![
+            window_of("primary", 1.0, 300),
+            window_of("secondary", 2.0, 300),
+        ];
+        assert!(named_by_length(two).is_err());
+        assert_eq!(length_name(300), "five_hour");
+        assert_eq!(length_name(10_080), "weekly");
+        assert_eq!(length_name(1440), "1440_minutes");
     }
 
     #[test]
