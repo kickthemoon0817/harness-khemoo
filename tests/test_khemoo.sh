@@ -61,13 +61,16 @@ case "$*" in
         touch "$CODEX_HOME/signed-in" ;;
 esac
 EOF
-# agy signs in by leaving $FAKE_AGY_SIGNS_IN in its keyring item, where it is set.
+# agy signs in by leaving $FAKE_AGY_SIGNS_IN where it keeps its sign-in, where it is set: the
+# Keychain on macOS, and elsewhere its file, since khemoo runs here with no session bus.
 cat > "$T/bin/agy" <<'EOF'
 #!/bin/sh
 echo "args=$# keys=${GEMINI_API_KEY:-unset},${GOOGLE_API_KEY:-unset},${GOOGLE_APPLICATION_CREDENTIALS:-unset},${ANTHROPIC_API_KEY:-unset}" >> "$FAKE_SEEN/agy"
 if [ -n "${FAKE_AGY_SIGNS_IN:-}" ]; then
-    item=agy; [ "$(uname -s)" = Darwin ] && item=gemini
-    printf %s "$FAKE_AGY_SIGNS_IN" > "$FAKE_SEEN/keychain/$item"
+    item=$HOME/.gemini/antigravity-cli/antigravity-oauth-token
+    [ "$(uname -s)" = Darwin ] && item=$FAKE_SEEN/keychain/gemini
+    mkdir -p "$(dirname "$item")"
+    printf %s "$FAKE_AGY_SIGNS_IN" > "$item"
 fi
 EOF
 # A keyring tool runs with none of khemoo's environment: where each keeps its items is written in.
@@ -357,7 +360,8 @@ bare
 check "and otherwise starts, with no variable of its own" '[ "$rc" -eq 0 ] && [ -z "$env_out" ]'
 
 # agy: a second name signs agy in to a new account, saving the first in its folder.
-if [ "$(uname -s)" = Darwin ]; then agy_item=$S/keychain/gemini; else agy_item=$S/keychain/agy; fi
+if [ "$(uname -s)" = Darwin ]; then agy_item=$S/keychain/gemini; else agy_item=$H/.gemini/antigravity-cli/antigravity-oauth-token; fi
+mkdir -p "$(dirname "$agy_item")"
 k -- add agy one
 printf %s "go-keyring-base64:$SECRET-agy-one" > "$agy_item"
 ki agy@two FAKE_AGY_SIGNS_IN="go-keyring-base64:$SECRET-agy-two" -- add agy two

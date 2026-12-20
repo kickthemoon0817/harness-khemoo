@@ -92,6 +92,8 @@ pub struct Host {
     pub codex_home: Option<String>,
     pub credman: bool,
     pub agy_file_only: bool,
+    /// Whether a session bus is there to reach Linux's Secret Service over.
+    pub session_bus: bool,
 }
 
 impl Host {
@@ -120,6 +122,8 @@ impl Host {
             credman: var("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN").is_some_and(|v| !v.is_empty()),
             agy_file_only: var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                 .is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no")),
+            session_bus: var("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+                || var("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists()),
         })
     }
 }
@@ -946,21 +950,31 @@ khemoo moves none of them",
                     mirror.display()
                 ));
             }
-            let file = Place::File(home.join(".gemini/antigravity-cli/antigravity-oauth-token"));
-            let places = match (host.agy_file_only, host.os) {
-                (true, _) => vec![file],
-                (false, Os::Mac) => vec![
-                    Place::Keychain {
-                        service: AGY_SERVICE.to_owned(),
-                        account: AGY_USER.to_owned(),
-                    },
-                    file,
-                ],
-                (false, _) => vec![Place::SecretService, file],
+            let cli = home.join(".gemini/antigravity-cli");
+            let file = Place::File(cli.join("antigravity-oauth-token"));
+            // agy 1.6 keeps its sign-in in the file with no session bus to reach the Secret
+            // Service, and once it has found the keyring out of reach, which it marks.
+            let unreachable =
+                std::fs::symlink_metadata(cli.join("cache/antigravity-keyring-unavailable"))
+                    .is_ok();
+            let (places, write_to) = match (host.agy_file_only, host.os) {
+                (true, _) => (vec![file], 0),
+                (false, Os::Mac) => (
+                    vec![
+                        Place::Keychain {
+                            service: AGY_SERVICE.to_owned(),
+                            account: AGY_USER.to_owned(),
+                        },
+                        file,
+                    ],
+                    0,
+                ),
+                (false, _) if !host.session_bus => (vec![file], 0),
+                (false, _) => (vec![Place::SecretService, file], usize::from(unreachable)),
             };
             Ok(Store {
                 places,
-                write_to: 0,
+                write_to,
                 outer: Vec::new(),
                 inner: Vec::new(),
                 timeout: ASKING_TIMEOUT,
@@ -2391,6 +2405,7 @@ mod logic_tests {
             codex_home: None,
             credman: false,
             agy_file_only: false,
+            session_bus: true,
         }
     }
 
@@ -2526,6 +2541,15 @@ mod logic_tests {
         let mut file_only = host(Os::Mac);
         file_only.agy_file_only = true;
         assert_eq!(default_store(&file_only, "agy").unwrap().places.len(), 1);
+        let mut headless = host(Os::Linux);
+        headless.session_bus = false;
+        assert_eq!(
+            default_store(&headless, "agy").unwrap().places,
+            [Place::File(PathBuf::from(
+                "/home/dev-a/.gemini/antigravity-cli/antigravity-oauth-token"
+            ))],
+            "with no session bus agy keeps its sign-in in the file"
+        );
     }
 
     #[test]

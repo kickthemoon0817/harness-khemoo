@@ -114,6 +114,7 @@ else echo "(@ao [], @ao [])"; fi
             codex_home: None,
             credman: false,
             agy_file_only: false,
+            session_bus: true,
         }
     }
 
@@ -1058,4 +1059,24 @@ fn a_locked_secret_service_item_is_never_taken_for_none() {
         "nothing moved"
     );
     assert!(!one.join(AGY_SAVED).exists());
+}
+
+#[test]
+fn agy_writes_where_it_found_the_keyring_out_of_reach() {
+    let scratch = Scratch::new("agy-marker");
+    let host = scratch.host(Os::Linux);
+    assert_eq!(default_store(&host, "agy").unwrap().write_to, 0);
+    let cache = scratch.root.join("home/.gemini/antigravity-cli/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("antigravity-keyring-unavailable"), "").unwrap();
+    let store = default_store(&host, "agy").unwrap();
+    assert_eq!(store.places.len(), 2, "both are still read");
+    assert_eq!(
+        store.places[store.write_to],
+        Place::File(
+            scratch
+                .root
+                .join("home/.gemini/antigravity-cli/antigravity-oauth-token")
+        )
+    );
 }
