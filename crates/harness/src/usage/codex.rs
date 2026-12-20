@@ -44,6 +44,18 @@ pub struct Fetcher {
     program: String,
     env: Vec<(String, String)>,
     reading: PathBuf,
+    /// What one fetch of the home at a time holds ([`home_lock`]).
+    lock: PathBuf,
+}
+
+/// The lock of the Codex home `home`, beside `reading`: one per home's `auth.json`, not per
+/// reading, since two readings of one home, as two projects' sources may name, would run two app
+/// servers on one sign-in at once, each free to refresh its token.
+pub fn home_lock(reading: &Path, home: &Path) -> PathBuf {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
+    let auth = home.join("auth.json");
+    let hash = crate::dashboard::text::sha256_hex(auth.as_os_str().as_encoded_bytes());
+    reading.with_file_name(format!("codex-home-{}", &hash[..12]))
 }
 
 impl Fetcher {
@@ -56,6 +68,7 @@ impl Fetcher {
             program: super::fetch_bin(env, "codex"),
             env: vars,
             reading: reading.to_owned(),
+            lock: home_lock(reading, home),
         }
     }
 
@@ -65,7 +78,7 @@ impl Fetcher {
     }
 
     fn fetch(&self, deadline: Instant) -> Result<Fetched, String> {
-        let Some(_lock) = claude::single_flight(&self.reading)? else {
+        let Some(_lock) = claude::single_flight(&self.lock)? else {
             return Ok(Fetched::Busy);
         };
         let dir = super::BareDir::new(self.reading.parent().unwrap_or(Path::new(".")))?;
@@ -456,6 +469,7 @@ mod server_tests {
                     ),
                 ],
                 reading: self.reading(),
+                lock: home_lock(&self.reading(), &self.0.join("home")),
             }
         }
 
@@ -521,6 +535,26 @@ printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"prim
         let ran_in = Path::new(cwd.trim_end());
         assert_eq!(cwd.lines().count(), 1, "it was empty: {cwd}");
         assert!(!ran_in.starts_with(&scratch.0) && !ran_in.exists(), "{cwd}");
+    }
+
+    #[test]
+    fn one_fetch_of_a_home_runs_at_a_time_whichever_reading_it_writes() {
+        let scratch = Scratch::new("lock");
+        let fetcher = scratch.fetcher(scratch.codex(SERVER));
+        // Another seat's reading of the same home holds its lock.
+        let other = scratch.0.join("usage/codex-elsewhere.json");
+        let held = claude::single_flight(&home_lock(&other, &scratch.0.join("home")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetcher.run(later()), Ok(Fetched::Busy));
+        assert!(!scratch.reading().exists());
+        drop(held);
+        assert_eq!(fetcher.run(later()), Ok(Fetched::Written));
+        // Another home's lock is its own.
+        assert_ne!(
+            home_lock(&other, &scratch.0.join("home")),
+            home_lock(&other, &scratch.0.join("other-home"))
+        );
     }
 
     #[test]

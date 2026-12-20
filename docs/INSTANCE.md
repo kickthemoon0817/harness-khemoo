@@ -641,7 +641,9 @@ without one its cap is 0 and `check` names the key.
 *The built-in fetches of codex and agy* run as the Claude one does ([Accounts](#accounts)): when
 `harness usage refresh`, an owner's `check --agent`, `harness accounts`, `khemoo accounts` or the
 dashboard's collector find the reading old, never from a tick (`HARNESS_TICK` set), one at a time
-under `<reading>.lock`, keeping why one failed in `<reading>.failed` and waiting
+under `<reading>.lock` (a Codex home's under one lock however many readings name it,
+`codex-home-<12 hex digits of the SHA-256 of its auth.json's path>.lock`, so no two app servers run
+on one sign-in), keeping why one failed in `<reading>.failed` and waiting
 `USAGE_REFRESH_AFTER` before trying again. A reading that holds until its windows reset, the app server's or a
 rollout's, keeps its one tick past `USAGE_MAX_AGE` however the fetch has failed since: that tick's
 run writes the rollout the fetch could not, so a failing app server never locks codex out. Each runs its agent's CLI (`AGENT_BIN_<agent>`) with only
