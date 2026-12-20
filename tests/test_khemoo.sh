@@ -117,9 +117,16 @@ k() {
         HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
         KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_PROCESSES="$T/processes" \
         CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
-        "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
+        "$KHEMOO_BIN" accounts "$@" <"${KHEMOO_STDIN:-/dev/null}" 2>&1)
     rc=$?
     printf '%s\n' "$out" >> "$OUT"
+}
+# ki KEY [VAR=value...] -- ARGS...: k at a terminal, which a debug build takes KHEMOO_TEST_TERMINAL
+# for, with KEY typed to confirm.
+ki() {
+    local key=$1; shift
+    printf '%s\n' "$key" > "$T/typed"
+    KHEMOO_STDIN="$T/typed" k KHEMOO_TEST_TERMINAL=1 "$@"
 }
 unset_keys() { printf 'unset%.0s,' "$@" | sed 's/,$//'; }
 
@@ -296,9 +303,16 @@ fi
 signin default > "$default_store"; signin alpha > "$alpha_store"
 : > "$S/security"
 k CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "use is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "refused without one on stdin and stdout" <<<"$out"'
+ki claude@alpha CLAUDECODE=1 CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "and under an agent" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out"'
+ki claude@other CLAUDE_CONFIG_DIR= -- use claude@alpha
+check "a key not typed in full moves nothing" \
+    '[ "$rc" -ne 0 ] && grep -q "claude@alpha was not typed; nothing was moved" <<<"$out" && [ "$(cat "$default_store")" = "$(signin default)" ]'
+ki claude@alpha CLAUDE_CONFIG_DIR= -- use claude@alpha
 check "use refuses a default sign-in no account is named for, naming --adopt" \
     '[ "$rc" -ne 0 ] && grep -qF "khemoo accounts use --adopt <name> claude@alpha" <<<"$out" && [ "$(cat "$default_store")" = "$(signin default)" ]'
-k CLAUDE_CONFIG_DIR= -- use --adopt beta claude@alpha
+ki claude@alpha CLAUDE_CONFIG_DIR= -- use --adopt beta claude@alpha
 check "use --adopt names the default sign-in and swaps" \
     '[ "$rc" -eq 0 ] && grep -qF "claude@alpha is now claude'"'"'s default sign-in; claude@beta is back in its own folder" <<<"$out"'
 check "the default store holds alpha's sign-in, alpha's own store none" \
@@ -308,7 +322,7 @@ check "beta's folder, owner-only, holds the default's, owner-only" \
 check "the marker names alpha, owner-only" '[ "$(cat "$A/claude/.default")" = alpha ] && [ "$(mode_of "$A/claude/.default")" = 600 ]'
 check "no lock or journal is left behind" \
     '[ ! -e "$H/.claude/.oauth_refresh.lock" ] && [ ! -e "$H/.claude.lock" ] && [ ! -e "$H/.claude/.storage-write.lock" ] && [ ! -e "$A/claude/.use-journal" ]'
-k CLAUDE_CONFIG_DIR= -- use claude@alpha
+ki claude@alpha CLAUDE_CONFIG_DIR= -- use claude@alpha
 check "use on the default again changes nothing" '[ "$rc" -eq 0 ] && grep -qF "claude@alpha is claude'"'"'s default sign-in" <<<"$out"'
 env_out=$(env -i HOME="$H" PATH=/usr/bin:/bin AGENT_ACCOUNTS_DIR="$A" "$HARNESS_BIN" accounts env claude@alpha claude@beta 2>&1)
 check "alpha's ticks keep its folder and pin the default store; beta's run on its folder" \
@@ -322,9 +336,9 @@ check "--json marks the default" \
     '[ "$(grep -v "^khemoo: " <<<"$out" | jq -c "[.accounts[] | select(.agent == \"claude\") | [.account, .default]] | sort")" = "[[\"alpha\",true],[\"beta\",false],[\"home\",false]]" ]'
 k CLAUDE_CONFIG_DIR= -- remove claude@alpha --yes
 check "remove refuses the default sign-in's account" '[ "$rc" -ne 0 ] && grep -q "default sign-in" <<<"$out" && [ -d "$A/claude/claude-alpha" ]'
-k CLAUDE_CONFIG_DIR=/elsewhere -- use claude@beta
+ki claude@beta CLAUDE_CONFIG_DIR=/elsewhere -- use claude@beta
 check "use refuses while CLAUDE_CONFIG_DIR moves the owner's default" '[ "$rc" -ne 0 ] && grep -q "CLAUDE_CONFIG_DIR is set" <<<"$out"'
-k CLAUDE_CONFIG_DIR= -- use claude@beta
+ki claude@beta CLAUDE_CONFIG_DIR= -- use claude@beta
 check "use swaps back" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$default_store")" = "$(signin default)" ] && [ ! -e "$A/claude/claude-beta/.credentials.json" ] && [ "$(cat "$A/claude/.default")" = beta ]'
 check "alpha's sign-in went back to its folder's file" '[ "$(cat "$A/claude/claude-alpha/.credentials.json")" = "$(signin alpha)" ]'
@@ -342,7 +356,7 @@ check "and otherwise starts, with no variable of its own" '[ "$rc" -eq 0 ] && [ 
 if [ "$(uname -s)" = Darwin ]; then agy_item=$S/keychain/gemini; else agy_item=$S/keychain/agy; fi
 k -- add agy one
 printf %s "go-keyring-base64:$SECRET-agy-one" > "$agy_item"
-k FAKE_AGY_SIGNS_IN="go-keyring-base64:$SECRET-agy-two" -- add agy two
+ki agy@two FAKE_AGY_SIGNS_IN="go-keyring-base64:$SECRET-agy-two" -- add agy two
 check "add agy for a second name signs agy in to it" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-two" ] && [ "$(cat "$A/agy/.default")" = two ]'
 check "the first one's sign-in waits in its folder, owner-only" \
@@ -350,16 +364,16 @@ check "the first one's sign-in waits in its folder, owner-only" \
 k -- login agy@one
 check "login refuses an agy account whose sign-in waits in its folder" '[ "$rc" -ne 0 ] && grep -q "use agy@one first" <<<"$out"'
 echo "4242 antigravity" > "$T/processes"
-k -- use agy@one
+ki agy@one -- use agy@one
 check "use refuses while Antigravity runs" '[ "$rc" -ne 0 ] && grep -q "antigravity (pid 4242) runs" <<<"$out" && [ "$(cat "$A/agy/.default")" = two ]'
 : > "$T/processes"
-k -- use agy@one
+ki agy@one -- use agy@one
 check "use agy@one makes it agy's again" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(cat "$A/agy/agy-two/oauth-token")" = "go-keyring-base64:$SECRET-agy-two" ]'
 k --
 check "the list shows both agy accounts, one the default" \
     'grep -q "^agy@one (default): " <<<"$out" && grep -q "^agy@two: unknown; sign-in unknown (kept in its folder" <<<"$out"'
-k -- add agy three
+ki agy@three -- add agy three
 check "an agy sign-in that makes none puts the saved one back" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(cat "$A/agy/.default")" = one ] && [ ! -e "$A/agy/agy-one/oauth-token" ]'
 check "no agy sign-in reached a keyring tool's command line" '! grep -q "$SECRET" "$S/security"'

@@ -39,7 +39,10 @@ holds; that account's ticks then run on the default store. The first time, the d
 holds a sign-in no account is named for, and use refuses: --adopt <name> first names it,
 making the empty folder of <agent>@<name>. use refuses while a tick runs on either account, while
 codex runs on a sign-in it moves, and while agy or Antigravity runs; claude sessions take the new
-sign-in up within about 30 s. An interrupted use is completed or undone by the next one.
+sign-in up within about 30 s. An interrupted use is completed or undone by the next one. use,
+and add agy for a second account, are the owner's at a terminal: refused without one on stdin
+and stdout, or under an agent (CLAUDECODE, HARNESS_TICK, HARNESS_SUPERVISOR or FLEET_SESSION
+set), and they ask for the account to be typed.
 
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
@@ -630,7 +633,17 @@ fn add_agy(env: Lookup, origin: &Origin, name: &str) -> Result<bool, String> {
         );
     }
     if accounts::agy_name(env)?.is_some() {
-        known_state(origin, &format!("agy@{name}"))?;
+        let key = format!("agy@{name}");
+        known_state(origin, &key)?;
+        owners_terminal("add agy for a second account")?;
+        if !confirmed_move(
+            &key,
+            "This saves agy's sign-in in its account's folder, empties agy's store and starts agy \
+to sign in to",
+        ) {
+            eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
+            return Ok(false);
+        }
         let host = crate::swap::Host::of_this()?;
         let idle = |keys: &[String]| idle(env, keys);
         let checks = crate::swap::Checks {
@@ -1021,6 +1034,18 @@ fn use_account(
         );
     }
     known_state(origin, text)?;
+    owners_terminal("use")?;
+    let key = format!("{agent}@{name}");
+    if !confirmed_move(
+        &key,
+        &format!(
+            "This moves the sign-in your own {agent} uses back into its account's folder, and \
+makes its default sign-in"
+        ),
+    ) {
+        eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
+        return Ok(false);
+    }
     let host = crate::swap::Host::of_this()?;
     let idle = |keys: &[String]| idle(env, keys);
     let checks = crate::swap::Checks {
@@ -1218,6 +1243,59 @@ fn confirmed(key: &str, dir: &Path) -> Result<bool, String> {
     );
     let _ = std::io::stdout().flush();
     Ok(typed(std::io::stdin().lock(), key))
+}
+
+/// Whether the owner typed `key` after `what`, said at the terminal [`owners_terminal`] checked.
+fn confirmed_move(key: &str, what: &str) -> bool {
+    print!("{what} {key}. Type {key} to go on: ");
+    let _ = std::io::stdout().flush();
+    typed(std::io::stdin().lock(), key)
+}
+
+/// Refuses `what`, which moves the sign-in the owner's own CLI uses, unless the owner runs it at a
+/// terminal: never under a tick, the supervisor, a fleet session or a Claude Code session, which
+/// carry `HARNESS_TICK`, `HARNESS_SUPERVISOR`, `FLEET_SESSION` and `CLAUDECODE`, and only with a
+/// terminal on stdin and stdout. An agent must not switch the owner's sign-in on its own. This is
+/// the check `khemoo open` gets in #115, under the same names.
+fn owners_terminal(what: &str) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let terminal =
+        test_terminal() || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
+    let agent = [
+        "CLAUDECODE",
+        "HARNESS_TICK",
+        "HARNESS_SUPERVISOR",
+        "FLEET_SESSION",
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    terminal_rule(what, agent, terminal)
+}
+
+fn terminal_rule(what: &str, agent: Option<&str>, terminal: bool) -> Result<(), String> {
+    if let Some(name) = agent {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused under an agent ({name} is set)"
+        ));
+    }
+    if !terminal {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused without one on stdin and stdout"
+        ));
+    }
+    Ok(())
+}
+
+/// A debug build, which the shell suite runs, takes `KHEMOO_TEST_TERMINAL` for a terminal; a
+/// release build has no such door.
+#[cfg(debug_assertions)]
+fn test_terminal() -> bool {
+    crate::config::env_nonempty("KHEMOO_TEST_TERMINAL").is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn test_terminal() -> bool {
+    false
 }
 
 fn typed(mut input: impl BufRead, key: &str) -> bool {
@@ -2539,6 +2617,25 @@ mod logic_tests {
         assert_eq!(piped[4], lines[4], "the warning names no email, and stays");
         let json = document(&rated, &[]).to_string();
         assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
+    }
+
+    #[test]
+    fn only_the_owner_at_a_terminal_moves_a_sign_in() {
+        assert_eq!(terminal_rule("use", None, true), Ok(()));
+        assert!(
+            terminal_rule("use", None, false)
+                .unwrap_err()
+                .contains("refused without one")
+        );
+        for name in [
+            "CLAUDECODE",
+            "HARNESS_TICK",
+            "HARNESS_SUPERVISOR",
+            "FLEET_SESSION",
+        ] {
+            let error = terminal_rule("use", Some(name), true).unwrap_err();
+            assert!(error.contains(&format!("{name} is set")), "{error}");
+        }
     }
 
     #[test]
