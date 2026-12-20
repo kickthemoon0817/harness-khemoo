@@ -1,0 +1,816 @@
+//! `khemoo status`: what the harness runs now, each account's state and usage, and each project's
+//! queue, for the owner and the agent sessions they work in.
+//!
+//! Read-only and local: built from the settings and state files the harness keeps, never by
+//! running an agent's CLI, fetching, or taking a lock, so reading it changes nothing. What it shows
+//! is the fields of the structs below alone, each held to a narrow form (a name, a number, a time)
+//! rather than passed through from a document read elsewhere: an email, an organization, a token,
+//! a path, log text or an issue's title that a reader gains later cannot reach a session through
+//! it.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::accounts;
+use crate::dashboard::files;
+use crate::supervisor::{epoch_of, iso_of};
+use crate::ticks::Tick;
+use crate::usage::{self, AgentUsage, Freshness, Lookup};
+
+/// The most claim files of a state folder looked at, and the most read of each.
+const CLAIMS_LIMIT: usize = 4096;
+const CLAIM_FILE: u64 = 4096;
+/// How much of allocator.log's end is read for the launcher's last count.
+const ALLOCATOR_TAIL: u64 = 64 * 1024;
+/// How long before its tick's start a claim may be dated: the two clocks are read apart.
+const CLAIM_SLACK_S: u64 = 5;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Status {
+    pub taken_at: String,
+    pub running: Vec<Run>,
+    pub accounts: Vec<AccountView>,
+    pub queue: Vec<Queue>,
+    /// The parts that could not be read, by name. Why stays on stderr: it may name a path.
+    pub unreadable: Vec<&'static str>,
+}
+
+/// A live tick or supervisor run.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Run {
+    /// Its project in the projects folder; none for the instance's own state.
+    pub project: Option<String>,
+    /// 0 for the supervisor, which holds no slot.
+    pub slot: u32,
+    /// work, lane, landing or supervisor.
+    pub kind: &'static str,
+    /// `agent@account`, or the agent alone.
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub running_s: u64,
+    /// The issue its claim names.
+    pub issue: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountView {
+    /// `agent@name`.
+    pub account: String,
+    /// ready, busy, limited, ending, ended, signed-out or unknown.
+    pub state: &'static str,
+    /// Whole days until its sign-in ends, negative once it has; none where the CLI gives no end.
+    pub days_left: Option<i64>,
+    pub plan: Option<String>,
+    /// fresh, holding, stale, unreadable or unmetered. Why a reading is unreadable is left out: it
+    /// may name the account's folder.
+    pub reading: &'static str,
+    pub windows: Vec<WindowView>,
+    /// The ticks its usage allows at once.
+    pub cap: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WindowView {
+    pub name: String,
+    pub used_pct: f64,
+    pub resets_at: Option<String>,
+}
+
+/// A project's queue as its state folder holds it: no count is asked of GitHub here.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Queue {
+    pub project: Option<String>,
+    /// `<state>/paused`, or `HOST_PAUSED=1` in the projects folder's host.env. A commented-out
+    /// cron line pauses the harness too, which only crontab(1) could tell.
+    pub paused: bool,
+    /// `<state>/held`, which the launcher keeps while the instance's hook holds it.
+    pub held: bool,
+    /// The launcher's last count of claimable issues, from allocator.log, and when it took it:
+    /// the launcher writes a line only when it starts a tick.
+    pub claimable: Option<u64>,
+    pub counted_at: Option<String>,
+}
+
+/// The status as the settings `env` and the state folders say at `now`. With `accounts_on`
+/// false, as when `AGENT_ACCOUNTS_DIR` is set empty, no account is listed. Each part that cannot
+/// be read is named in `unreadable`, and why is returned beside the status.
+pub fn read(env: Lookup, accounts_on: bool, now: u64) -> (Status, Vec<String>) {
+    let mut status = Status {
+        taken_at: iso_of(now),
+        running: Vec::new(),
+        accounts: Vec::new(),
+        queue: Vec::new(),
+        unreadable: Vec::new(),
+    };
+    let mut why = Vec::new();
+    match states(env) {
+        Ok(states) => {
+            let host_paused = crate::host::projects_dir(env)
+                .ok()
+                .flatten()
+                .is_some_and(|dir| crate::host::paused(&dir));
+            for (project, state) in states {
+                match crate::ticks::scan(&state.to_string_lossy()) {
+                    Ok(ticks) => {
+                        let claims = claims(&state);
+                        status.running.extend(
+                            ticks
+                                .iter()
+                                .map(|tick| run(project.as_deref(), tick, &claims, now)),
+                        );
+                    }
+                    Err(error) => {
+                        mark(&mut status, "running");
+                        why.push(format!("the live ticks of {}: {error}", state.display()));
+                    }
+                }
+                if state.is_dir() {
+                    status.queue.push(queue(project, &state, host_paused));
+                }
+            }
+        }
+        Err(error) => {
+            mark(&mut status, "running");
+            mark(&mut status, "queue");
+            why.push(error);
+        }
+    }
+    if accounts_on {
+        match account_views(env, now) {
+            Ok(views) => status.accounts = views,
+            Err(error) => {
+                mark(&mut status, "accounts");
+                why.push(format!("the accounts: {error}"));
+            }
+        }
+    }
+    (status, why)
+}
+
+fn mark(status: &mut Status, part: &'static str) {
+    if !status.unreadable.contains(&part) {
+        status.unreadable.push(part);
+    }
+}
+
+/// The host's state folders with their projects' names, as the usage caps count them.
+fn states(env: Lookup) -> Result<Vec<(Option<String>, PathBuf)>, String> {
+    let own =
+        usage::state_dir(env).ok_or("no harness state directory: set HARNESS_STATE".to_owned())?;
+    crate::host::named_states(env, &own)
+}
+
+/// A `<state>/locks/claim.<issue>` record: `<issue> <tick pid> <since>`.
+struct Claim {
+    issue: u64,
+    pid: u32,
+    since: u64,
+}
+
+fn claims(state: &Path) -> Vec<Claim> {
+    let Ok(entries) = std::fs::read_dir(state.join("locks")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let issue = name.to_str()?.strip_prefix("claim.")?;
+            let issue = digits(issue)?;
+            Some((issue, entry.path()))
+        })
+        .take(CLAIMS_LIMIT)
+        .filter_map(|(issue, path)| {
+            let text = files::read_text_limited(&path, CLAIM_FILE).ok()?;
+            let mut fields = text.split_whitespace();
+            (digits(fields.next()?)? == issue).then_some(())?;
+            Some(Claim {
+                issue,
+                pid: fields.next()?.parse().ok()?,
+                since: epoch_of(fields.next()?)?,
+            })
+        })
+        .collect()
+}
+
+/// A whole number written in digits alone, as the harness writes one.
+fn digits(text: &str) -> Option<u64> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// The tick, with the issue of the newest claim its pid took since it started: a pid reused since
+/// an older tick's claim is not that tick.
+fn run(project: Option<&str>, tick: &Tick, claims: &[Claim], now: u64) -> Run {
+    let started = now.saturating_sub(tick.age_s).saturating_sub(CLAIM_SLACK_S);
+    Run {
+        project: project.map(str::to_owned),
+        slot: tick.slot,
+        kind: tick.kind.as_str(),
+        agent: key(&tick.agent, tick.account.as_deref()),
+        model: model(&tick.model),
+        running_s: tick.age_s,
+        issue: claims
+            .iter()
+            .filter(|claim| claim.pid == tick.pid && claim.since >= started)
+            .max_by_key(|claim| claim.since)
+            .map(|claim| claim.issue),
+    }
+}
+
+fn queue(project: Option<String>, state: &Path, host_paused: bool) -> Queue {
+    let count = last_count(state);
+    Queue {
+        project,
+        paused: host_paused || state.join("paused").exists(),
+        held: state.join("held").exists(),
+        claimable: count.as_ref().map(|(count, _)| *count),
+        counted_at: count.map(|(_, at)| at),
+    }
+}
+
+/// The last `claimable=<n>` of `<state>/logs/allocator.log`, with its line's time. Only the
+/// number and the leading stamp are taken from the line.
+fn last_count(state: &Path) -> Option<(u64, String)> {
+    let tail = files::read_tail(&state.join("logs/allocator.log"), ALLOCATOR_TAIL);
+    tail.lines().rev().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let at = stamp(words.next()?)?;
+        let count = words.find_map(|word| word.strip_prefix("claimable="))?;
+        Some((digits(count)?, at))
+    })
+}
+
+/// The launcher's `YYYYMMDDTHHMMSSZ` as an ISO time.
+fn stamp(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes[..8]
+            .iter()
+            .chain(&bytes[9..15])
+            .all(u8::is_ascii_digit);
+    if !shaped {
+        return None;
+    }
+    let iso = format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &text[0..4],
+        &text[4..6],
+        &text[6..8],
+        &text[9..11],
+        &text[11..13],
+        &text[13..15]
+    );
+    epoch_of(&iso).map(iso_of)
+}
+
+/// `agent@account` or `agent`, when each part is a name the harness gives one.
+fn key(agent: &str, account: Option<&str>) -> Option<String> {
+    (usage::valid_agent(agent) && account.is_none_or(accounts::valid_name))
+        .then(|| usage::key_of(agent, account))
+}
+
+/// A model id as the model lists name one: a letter or digit, then letters, digits and `._-:[]`,
+/// with at most one `@` part of letters, digits, `_` and `-`, a Vertex version. No email reads as
+/// one: its domain holds a dot.
+fn model(text: &str) -> Option<String> {
+    let (name, version) = match text.split_once('@') {
+        Some((name, version)) => (name, Some(version)),
+        None => (text, None),
+    };
+    let ok = text.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:[]".contains(&byte))
+        && version.is_none_or(|version| {
+            !version.is_empty()
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        });
+    ok.then(|| text.to_owned())
+}
+
+/// A plan's or a window's name: 1 to 32 of letters, digits, `.`, `_` and `-`.
+fn word(text: &str) -> Option<String> {
+    (!text.is_empty()
+        && text.len() <= 32
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+    .then(|| text.to_owned())
+}
+
+/// A reset time as a source gives it, Unix seconds or an ISO time, as an ISO time.
+fn time(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(number) => number.as_u64().map(iso_of),
+        Value::String(text) => epoch_of(text).map(iso_of),
+        _ => None,
+    }
+}
+
+/// Every account folder found and agy's one account, worst first, as `khemoo accounts` lists them
+/// but from what is kept alone: no sign-in is checked and no reading fetched.
+fn account_views(env: Lookup, now: u64) -> Result<Vec<AccountView>, String> {
+    let mut usages = accounts::usages(env)?;
+    // Two folders naming agy's account are listed as `khemoo accounts` lists them: as its default.
+    let agy = accounts::agy_name(env).ok().flatten();
+    usages.push(accounts::agy_usage(
+        env,
+        agy.as_deref().unwrap_or(super::DEFAULT),
+        now,
+    )?);
+    let activity = accounts::Activity::read(env)?;
+    let mut rated: Vec<(AgentUsage, accounts::Status)> = usages
+        .into_iter()
+        .map(|usage| {
+            let status = accounts::status(&usage, &activity, now);
+            (usage, status)
+        })
+        .collect();
+    rated.sort_by_key(|(_, status)| status.state);
+    Ok(rated
+        .iter()
+        .filter_map(|(usage, status)| account_view(usage, status))
+        .collect())
+}
+
+fn account_view(usage: &AgentUsage, status: &accounts::Status) -> Option<AccountView> {
+    Some(AccountView {
+        account: key(&usage.agent, usage.account.as_deref())?,
+        state: status.state.as_str(),
+        days_left: status.days_left,
+        plan: status.plan.as_deref().and_then(word),
+        reading: match usage.reading {
+            Freshness::Fresh => "fresh",
+            Freshness::Holding => "holding",
+            Freshness::Stale => "stale",
+            Freshness::Unreadable(_) => "unreadable",
+            Freshness::Unmetered => "unmetered",
+        },
+        windows: usage
+            .windows
+            .iter()
+            .filter_map(|window| {
+                Some(WindowView {
+                    name: word(&window.name)?,
+                    used_pct: Some(window.used_pct).filter(|pct| pct.is_finite())?,
+                    resets_at: window.resets_at.as_ref().and_then(time),
+                })
+            })
+            .collect(),
+        cap: usage.cap,
+    })
+}
+
+/// The status as lines for a terminal.
+pub fn text(status: &Status) -> String {
+    let mut text = String::from("running now\n");
+    if status.running.is_empty() {
+        text.push_str("  nothing\n");
+    }
+    for run in &status.running {
+        let place = match run.kind {
+            "supervisor" => "supervisor".to_owned(),
+            kind => format!("slot {} ({kind})", run.slot),
+        };
+        let _ = write!(
+            text,
+            "  {}{place}: ",
+            project_prefix(run.project.as_deref())
+        );
+        let _ = write!(
+            text,
+            "{} {}, {}",
+            run.agent.as_deref().unwrap_or("?"),
+            run.model.as_deref().unwrap_or("?"),
+            span(run.running_s)
+        );
+        if let Some(issue) = run.issue {
+            let _ = write!(text, ", #{issue}");
+        }
+        text.push('\n');
+    }
+    text.push_str("accounts\n");
+    if status.accounts.is_empty() {
+        text.push_str("  none\n");
+    }
+    for account in &status.accounts {
+        let _ = write!(text, "  {}: {}", account.account, account.state);
+        match account.days_left {
+            Some(days) if days < 0 => {
+                let _ = write!(text, ", sign-in ended {} days ago", -days);
+            }
+            Some(days) => {
+                let _ = write!(text, ", sign-in ends in {days} days");
+            }
+            None => {}
+        }
+        if let Some(plan) = &account.plan {
+            let _ = write!(text, ", plan {plan}");
+        }
+        let _ = write!(text, ", reading {}, cap {}", account.reading, account.cap);
+        for window in &account.windows {
+            let _ = write!(text, "; {} {:.0}%", window.name, window.used_pct);
+            if let Some(at) = &window.resets_at {
+                let _ = write!(text, " until {at}");
+            }
+        }
+        text.push('\n');
+    }
+    text.push_str("queue\n");
+    if status.queue.is_empty() {
+        text.push_str("  no state folder\n");
+    }
+    for queue in &status.queue {
+        let name = queue.project.as_deref().unwrap_or("this instance");
+        let _ = write!(text, "  {name}: ");
+        match (queue.claimable, &queue.counted_at) {
+            (Some(count), Some(at)) => {
+                let _ = write!(text, "{count} claimable at {at}");
+            }
+            _ => text.push_str("no count yet"),
+        }
+        if queue.paused {
+            text.push_str(", paused");
+        }
+        if queue.held {
+            text.push_str(", held");
+        }
+        text.push('\n');
+    }
+    if !status.unreadable.is_empty() {
+        let _ = writeln!(text, "unreadable: {}", status.unreadable.join(", "));
+    }
+    text
+}
+
+fn project_prefix(project: Option<&str>) -> String {
+    project
+        .map(|project| format!("{project} "))
+        .unwrap_or_default()
+}
+
+/// A duration as a person reads it at a glance: `45s`, `12m`, `3h05m`.
+fn span(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        _ => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+// Built from files and values alone: they run on every OS.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::{SignIn, SignState};
+    use crate::dashboard::testkit::TempDir;
+    use crate::ticks::Kind;
+    use crate::usage::{Steps, WindowCap};
+
+    /// Text that must never reach the status: an email, an organization, a token, a credential
+    /// path, a log line and an issue's title.
+    const SECRETS: [&str; 6] = [
+        "owner@example.com",
+        "Acme Corporation",
+        "sk-ant-oat01-SECRET",
+        ".credentials.json",
+        "ERROR gh: HTTP 401",
+        "Rotate the signing key",
+    ];
+
+    fn assert_clean(json: &str) {
+        for secret in SECRETS {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+    }
+
+    fn window(name: &str, used_pct: f64, resets_at: Option<Value>) -> WindowCap {
+        WindowCap {
+            name: name.to_owned(),
+            used_pct,
+            window_minutes: 300,
+            resets_at,
+            long: false,
+            steps: Steps::parse("USAGE_STEPS", "50 75 90").unwrap(),
+            cap: 1,
+        }
+    }
+
+    #[test]
+    fn an_account_shows_its_allowlisted_fields_alone() {
+        let now = epoch_of("2026-12-01T00:00:00Z").unwrap();
+        let usage = AgentUsage {
+            agent: "claude".to_owned(),
+            account: Some("work".to_owned()),
+            sign_in: Some(SignIn {
+                state: SignState::SignedIn,
+                method: Some("owner@example.com".to_owned()),
+                expires_at: Some("2026-12-31T00:00:00Z".to_owned()),
+                plan: Some("max_20x".to_owned()),
+                checked_at: now,
+                reason: Some("Acme Corporation".to_owned()),
+            }),
+            source: "claude-cache:/home/dev-a/.khemoo/agents/claude/claude-work/.credentials.json"
+                .to_owned(),
+            reading: Freshness::Unreadable(
+                "/home/dev-a/.credentials.json: ERROR gh: HTTP 401 sk-ant-oat01-SECRET".to_owned(),
+            ),
+            taken_ms: Some(1),
+            windows: vec![
+                window("five_hour", 12.5, Some(Value::from(1_764_550_800_u64))),
+                window("owner@example.com", 50.0, None),
+                window(
+                    "seven_day",
+                    68.0,
+                    Some(Value::from("Rotate the signing key")),
+                ),
+                window("weekly", f64::NAN, None),
+            ],
+            cap: 2,
+            running: 0,
+            share: Some("Acme Corporation".to_owned()),
+            seat_cap: None,
+        };
+        let activity = accounts::Activity {
+            ceiling: 95.0,
+            ..accounts::Activity::default()
+        };
+        let status = accounts::status(&usage, &activity, now);
+        let view = account_view(&usage, &status).unwrap();
+        assert_eq!(
+            view,
+            AccountView {
+                account: "claude@work".to_owned(),
+                state: "ready",
+                days_left: Some(30),
+                plan: Some("max_20x".to_owned()),
+                reading: "unreadable",
+                windows: vec![
+                    WindowView {
+                        name: "five_hour".to_owned(),
+                        used_pct: 12.5,
+                        resets_at: Some("2025-12-01T01:00:00Z".to_owned()),
+                    },
+                    WindowView {
+                        name: "seven_day".to_owned(),
+                        used_pct: 68.0,
+                        resets_at: None,
+                    },
+                ],
+                cap: 2,
+            }
+        );
+        let plan_is_an_email = accounts::Status {
+            plan: Some("owner@example.com".to_owned()),
+            ..status
+        };
+        assert_eq!(account_view(&usage, &plan_is_an_email).unwrap().plan, None);
+        let json = serde_json::to_string(&view).unwrap();
+        assert_clean(&json);
+        assert!(
+            !json.contains("credentials") && !json.contains("/home"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_name_the_harness_would_not_give_is_left_out() {
+        assert_eq!(key("claude", Some("work")).as_deref(), Some("claude@work"));
+        assert_eq!(key("agy", None).as_deref(), Some("agy"));
+        for (agent, account) in [
+            ("claude", Some("owner@example.com")),
+            ("Claude", None),
+            ("claude", Some("Work")),
+            ("", None),
+        ] {
+            assert_eq!(key(agent, account), None, "{agent} {account:?}");
+        }
+        for good in [
+            "claude-opus-5-5",
+            "claude-opus-5-5[1m]",
+            "claude-opus-4@20250514",
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "gpt-5.1-codex",
+        ] {
+            assert_eq!(model(good).as_deref(), Some(good));
+        }
+        for bad in [
+            "owner@example.com",
+            "ERROR gh: HTTP 401",
+            "a/b",
+            "-x",
+            "",
+            &"m".repeat(129),
+        ] {
+            assert_eq!(model(bad), None, "{bad}");
+        }
+    }
+
+    fn tick(pid: u32, slot: u32, agent: &str, account: Option<&str>, model: &str) -> Tick {
+        Tick {
+            pid,
+            age_s: 600,
+            slot,
+            agent: agent.to_owned(),
+            account: account.map(str::to_owned),
+            model: model.to_owned(),
+            kind: if slot == 0 {
+                Kind::Supervisor
+            } else {
+                Kind::Work
+            },
+        }
+    }
+
+    #[test]
+    fn a_run_names_the_issue_its_tick_claimed_since_it_started() {
+        let dir = TempDir::new();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        let now = epoch_of("2026-12-01T00:10:00Z").unwrap();
+        for (name, text) in [
+            ("claim.42", "42 4242 2026-12-01T00:01:00Z\n"),
+            // An older tick's claim, from before this one started under the same pid.
+            ("claim.7", "7 4242 2026-11-30T23:00:00Z\n"),
+            // Another tick's, and records that are not claims.
+            ("claim.9", "9 999 2026-12-01T00:05:00Z\n"),
+            ("claim.11", "12 4242 2026-12-01T00:09:00Z\n"),
+            ("claim.guard", ""),
+            ("claim.+5", "5 4242 2026-12-01T00:09:00Z\n"),
+        ] {
+            std::fs::write(state.join("locks").join(name), text).unwrap();
+        }
+        let claims = claims(&state);
+        let work = run(
+            Some("api"),
+            &tick(4242, 1, "claude", Some("work"), "claude-opus-5-5"),
+            &claims,
+            now,
+        );
+        assert_eq!(
+            work,
+            Run {
+                project: Some("api".to_owned()),
+                slot: 1,
+                kind: "work",
+                agent: Some("claude@work".to_owned()),
+                model: Some("claude-opus-5-5".to_owned()),
+                running_s: 600,
+                issue: Some(42),
+            }
+        );
+        let supervisor = run(
+            None,
+            &tick(77, 0, "claude", None, "owner@example.com"),
+            &claims,
+            now,
+        );
+        assert_eq!(supervisor.kind, "supervisor");
+        assert_eq!(supervisor.agent.as_deref(), Some("claude"));
+        assert_eq!(supervisor.model, None);
+        assert_eq!(supervisor.issue, None);
+    }
+
+    #[test]
+    fn a_queue_reads_its_flags_and_the_last_count_but_no_text() {
+        let dir = TempDir::new();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("logs")).unwrap();
+        std::fs::write(
+            state.join("held"),
+            "GitHub is down for owner@example.com: ERROR gh: HTTP 401\n",
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("logs/allocator.log"),
+            "20261201T000000Z claude@work=2[five_hour:10%] pool=2 room=2 busy=0 claimable=3 -> spawning 2\n\
+             20261201T000500Z slot1 chains tick 2 after 300s: claude=1 pool=1 room=0 claimable=5 young=0\n\
+             20261201T000600Z ERROR gh: HTTP 401 for owner@example.com, Rotate the signing key\n\
+             not a stamp claimable=99\n",
+        )
+        .unwrap();
+        let queue = queue(Some("api".to_owned()), &state, false);
+        assert_eq!(
+            queue,
+            Queue {
+                project: Some("api".to_owned()),
+                paused: false,
+                held: true,
+                claimable: Some(5),
+                counted_at: Some("2026-12-01T00:05:00Z".to_owned()),
+            }
+        );
+        assert_clean(&serde_json::to_string(&queue).unwrap());
+        std::fs::write(state.join("paused"), "").unwrap();
+        std::fs::remove_file(state.join("held")).unwrap();
+        std::fs::remove_file(state.join("logs/allocator.log")).unwrap();
+        let paused = super::queue(None, &state, false);
+        assert!(paused.paused && !paused.held);
+        assert_eq!((paused.claimable, paused.counted_at), (None, None));
+        assert!(super::queue(None, &dir.path().join("other"), true).paused);
+    }
+
+    #[test]
+    fn the_whole_status_from_state_with_secrets_in_it_shows_none() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let state = root.join("state");
+        let agents = root.join("agents");
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        std::fs::create_dir_all(state.join("accounts")).unwrap();
+        std::fs::create_dir_all(agents.join("claude/claude-work")).unwrap();
+        std::fs::write(
+            agents.join("claude/claude-work/.credentials.json"),
+            r#"{"claudeAiOauth": {"accessToken": "sk-ant-oat01-SECRET"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            state.join("accounts/claude@work.json"),
+            r#"{"state": "signed_in", "method": "owner@example.com", "expires_at": null, "plan": "Acme Corporation", "checked_at": 1, "reason": "owner@example.com", "email": "owner@example.com"}"#,
+        )
+        .unwrap();
+        std::fs::write(state.join("held"), "Rotate the signing key\n").unwrap();
+        // This test's own process stands for a live tick.
+        let pid = std::process::id();
+        let identity = crate::process::identity(pid).unwrap();
+        std::fs::write(
+            state.join("locks/slot2.tick"),
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 lane\n",
+                identity.start, identity.boot
+            ),
+        )
+        .unwrap();
+        let paths = [
+            ("HARNESS_STATE", state.display().to_string()),
+            ("AGENT_ACCOUNTS_DIR", agents.display().to_string()),
+            ("HOME", root.display().to_string()),
+            ("USAGE_SOURCE_claude", "none".to_owned()),
+            ("USAGE_SOURCE_agy", "none".to_owned()),
+        ];
+        let env = move |key: &str| {
+            paths
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+        };
+        let (status, why) = read(&env, true, crate::supervisor::now_s());
+        assert!(why.is_empty(), "{why:?}");
+        assert!(status.unreadable.is_empty(), "{status:?}");
+        assert_eq!(status.running.len(), 1, "{status:?}");
+        assert_eq!(status.running[0].slot, 2);
+        assert_eq!(status.running[0].kind, "lane");
+        assert_eq!(status.running[0].agent.as_deref(), Some("claude@work"));
+        let keys: Vec<&str> = status
+            .accounts
+            .iter()
+            .map(|account| account.account.as_str())
+            .collect();
+        assert_eq!(keys, ["claude@work", "agy@default"]);
+        assert_eq!(status.queue.len(), 1);
+        assert!(status.queue[0].held);
+        let json = serde_json::to_string(&status).unwrap();
+        assert_clean(&json);
+        assert!(!json.contains(&root.display().to_string()), "{json}");
+        let lines = text(&status);
+        assert_clean(&lines);
+        assert!(
+            lines.contains("slot 2 (lane): claude@work claude-opus-5-5"),
+            "{lines}"
+        );
+        let (off, _) = read(&env, false, crate::supervisor::now_s());
+        assert!(off.accounts.is_empty() && off.unreadable.is_empty());
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_read_is_named_without_why() {
+        let dir = TempDir::new();
+        let state = dir.path().join("missing").display().to_string();
+        let env = move |key: &str| (key == "HARNESS_STATE").then(|| state.clone());
+        let (status, why) = read(&env, true, 1_000);
+        assert!(status.unreadable.contains(&"accounts"), "{status:?}");
+        assert!(!why.is_empty());
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("AGENT_ACCOUNTS_DIR"), "{json}");
+    }
+
+    #[test]
+    fn a_span_reads_at_a_glance() {
+        assert_eq!(span(45), "45s");
+        assert_eq!(span(12 * 60 + 5), "12m");
+        assert_eq!(span(3 * 3600 + 5 * 60), "3h05m");
+    }
+}

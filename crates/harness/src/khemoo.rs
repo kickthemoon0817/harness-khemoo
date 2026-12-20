@@ -3,7 +3,10 @@
 //! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
 //! credential is never copied or printed: the agent's CLI signs in to the folder it is pointed at.
 //! The list's usage fetch reads a Claude account's access token only to ask for its usage
-//! ([`crate::usage::claude`]).
+//! ([`crate::usage::claude`]). `khemoo status` shows what the harness runs and each account's
+//! usage, read-only ([`status`]).
+
+mod status;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
@@ -66,7 +69,8 @@ the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environm
 #[command(
     name = "khemoo",
     version,
-    about = "The owner's tools for the harness: enroll and manage coding-agent accounts"
+    about = "The owner's tools for the harness: enroll and manage coding-agent accounts, and see \
+what the harness runs"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -77,7 +81,23 @@ pub struct Cli {
 enum Command {
     /// List the Claude Code, Codex and agy accounts, or add, sign in or remove one.
     Accounts(AccountsArgs),
+    /// Show what the harness runs now, each account's state and usage, and each project's queue.
+    #[command(after_help = STATUS_HELP)]
+    Status {
+        /// Print a JSON document instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
 }
+
+const STATUS_HELP: &str = "\
+Read-only: it reads the state the harness keeps and runs no agent CLI, fetches nothing and changes
+nothing. Running now: each live tick and supervisor run with its project, slot, agent@account,
+model, how long it has run and the issue it claimed. Accounts: each one's state as khemoo accounts
+gives it, from its last kept sign-in check, its plan, its usage windows and its tick cap. Queue: per
+state folder, whether it is paused or held and the launcher's last claimable count. It shows names,
+numbers and times only: never an email, a token, a path, log text or an issue's title. With
+HARNESS_PROJECTS_DIR exported it covers every project of the folder.";
 
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true, after_help = ACCOUNTS_HELP)]
@@ -118,11 +138,39 @@ enum AccountsCommand {
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    match cli.command {
+        Command::Accounts(args) => accounts_command(&args),
+        Command::Status { json } => status_command(json),
+    }
+}
+
+fn status_command(json: bool) -> ExitCode {
+    let settings = Settings::load();
+    let env = |key: &str| settings.get(key);
+    eprintln!("khemoo: {}", settings.origin().describe());
+    let (status, why) = status::read(&env, !settings.accounts_off(), now_s());
+    for why in why {
+        eprintln!("khemoo status: cannot read {why}");
+    }
+    if json {
+        match serde_json::to_string(&status) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("khemoo status: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", status::text(&status));
+    }
+    ExitCode::SUCCESS
+}
+
+fn accounts_command(args: &AccountsArgs) -> ExitCode {
     let settings = Settings::load();
     let env = |key: &str| settings.get(key);
     let origin = settings.origin();
     eprintln!("khemoo: {}", origin.describe());
-    let Command::Accounts(args) = cli.command;
     if settings.accounts_off() {
         if args.json && args.command.is_none() {
             println!(r#"{{"accounts_off": true, "accounts": []}}"#);
@@ -1181,7 +1229,9 @@ mod tests {
     fn the_commands_parse() {
         let args = |words: &[&str]| {
             Cli::try_parse_from(words).map(|cli| {
-                let Command::Accounts(args) = cli.command;
+                let Command::Accounts(args) = cli.command else {
+                    panic!("not accounts: {words:?}");
+                };
                 (args.json, args.command)
             })
         };
@@ -2321,6 +2371,25 @@ mod logic_tests {
         assert_eq!(piped[4], lines[4], "the warning names no email, and stays");
         let json = document(&rated).to_string();
         assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
+    }
+
+    #[test]
+    fn status_parses() {
+        let parsed = |words: &[&str]| Cli::try_parse_from(words).map(|cli| cli.command);
+        assert!(matches!(
+            parsed(&["khemoo", "status"]),
+            Ok(Command::Status { json: false })
+        ));
+        assert!(matches!(
+            parsed(&["khemoo", "status", "--json"]),
+            Ok(Command::Status { json: true })
+        ));
+        for bad in [
+            &["khemoo", "status", "claude@work"][..],
+            &["khemoo", "status", "--bogus"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

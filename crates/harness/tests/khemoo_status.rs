@@ -1,0 +1,235 @@
+//! `khemoo status` run as the built binary on a projects folder with a live
+//! slot, a claim and accounts, with secrets planted where a careless reader would pick them up.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use harness::supervisor::{iso_of, now_s};
+use serde_json::{Value, json};
+
+const KHEMOO: &str = env!("CARGO_BIN_EXE_khemoo");
+
+/// Text that must never reach either output.
+const SECRETS: [&str; 5] = [
+    "owner@example.com",
+    "Acme Corporation",
+    "sk-ant-oat01-SECRET",
+    "Rotate the signing key",
+    "ERROR gh: HTTP 401",
+];
+
+/// A scratch folder: a projects folder of two projects, `api` running a live tick on
+/// `claude@work` with issue 42 claimed, and an accounts root holding that account.
+struct Host(PathBuf);
+
+impl Host {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("khemoo-status-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let projects = root.join("projects");
+        for project in ["api", "web"] {
+            std::fs::create_dir_all(projects.join(project).join("state/locks")).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        std::fs::write(projects.join("host.env"), "").unwrap();
+        let api = projects.join("api/state");
+        private_dir(&root.join("agents/claude/claude-work"));
+        std::fs::write(
+            root.join("agents/claude/claude-work/.credentials.json"),
+            r#"{"claudeAiOauth": {"accessToken": "sk-ant-oat01-SECRET"}, "email": "owner@example.com"}"#,
+        )
+        .unwrap();
+        let now = now_s();
+        std::fs::create_dir_all(api.join("accounts")).unwrap();
+        std::fs::write(
+            api.join("accounts/claude@work.json"),
+            json!({
+                "state": "signed_in",
+                "method": "claude.ai",
+                "expires_at": iso_of(now + 3 * 86_400 + 3_600),
+                "plan": "max",
+                "checked_at": now,
+                "email": "owner@example.com",
+                "organization": "Acme Corporation",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(api.join("held"), "Rotate the signing key\n").unwrap();
+        std::fs::create_dir_all(api.join("logs")).unwrap();
+        std::fs::write(
+            api.join("logs/allocator.log"),
+            "20261201T000000Z claude@work=1[five_hour:10%] pool=1 room=1 busy=0 claimable=4 -> spawning 1\n\
+             20261201T000100Z ERROR gh: HTTP 401 for owner@example.com\n",
+        )
+        .unwrap();
+        std::fs::write(projects.join("web/state/paused"), "").unwrap();
+        // This test's own process stands for the live tick.
+        let pid = std::process::id();
+        let identity = harness::process::identity(pid).unwrap();
+        std::fs::write(
+            api.join("locks/slot1.tick"),
+            format!(
+                "{pid} {} {} claude@work claude-opus-5-5 work\n",
+                identity.start, identity.boot
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            api.join("locks/claim.42"),
+            format!("42 {pid} {}\n", iso_of(now)),
+        )
+        .unwrap();
+        Self(root)
+    }
+
+    /// khemoo with an environment of this folder's alone, so no real account or state is read.
+    fn khemoo(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(KHEMOO);
+        command.args(args).env_clear();
+        for kept in ["PATH", "SystemRoot", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(kept) {
+                command.env(kept, value);
+            }
+        }
+        let projects = self.0.join("projects");
+        command
+            .env("HOME", &self.0)
+            .env("USERPROFILE", &self.0)
+            .env("HARNESS_HOME", self.0.join("checkout"))
+            .env("HARNESS_INSTANCE_DIR", projects.join("api"))
+            .env("HARNESS_PROJECTS_DIR", &projects)
+            .env("AGENT_ACCOUNTS_DIR", self.0.join("agents"))
+            .env("USAGE_SOURCE_agy", "none");
+        command
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn private_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+#[cfg(not(unix))]
+fn private_dir(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+}
+
+fn assert_clean(text: &str, root: &Path) {
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    assert!(!text.contains("credentials"), "{text}");
+    let root = root.display().to_string();
+    assert!(!text.contains(&root), "a path leaked: {text}");
+    let escaped = serde_json::to_string(&root).unwrap();
+    assert!(
+        !text.contains(escaped.trim_matches('"')),
+        "a path leaked: {text}"
+    );
+}
+
+/// What `khemoo status --json` gives of the host, checked against the folder's state.
+fn check_status(status: &Value) {
+    assert_eq!(status["unreadable"], json!([]), "{status}");
+    let running = status["running"].as_array().unwrap();
+    assert_eq!(running.len(), 1, "{status}");
+    let run = &running[0];
+    assert_eq!(run["project"], "api");
+    assert_eq!(run["slot"], 1);
+    assert_eq!(run["kind"], "work");
+    assert_eq!(run["agent"], "claude@work");
+    assert_eq!(run["model"], "claude-opus-5-5");
+    assert_eq!(run["issue"], 42);
+    assert!(run["running_s"].is_u64());
+    let accounts: Vec<&str> = status["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|account| account["account"].as_str().unwrap())
+        .collect();
+    assert_eq!(accounts, ["claude@work", "agy@default"]);
+    let work = &status["accounts"][0];
+    for field in [
+        "account",
+        "state",
+        "days_left",
+        "plan",
+        "reading",
+        "windows",
+        "cap",
+    ] {
+        assert!(work.get(field).is_some(), "{field} in {work}");
+    }
+    assert_eq!(work.as_object().unwrap().len(), 7, "{work}");
+    // Windows reads a folder's ACL, which a temporary folder's may fail: the kept check counts only
+    // where the folder passes.
+    if cfg!(unix) {
+        assert_eq!(work["state"], "ending", "{work}");
+        assert_eq!(work["days_left"], 3);
+        assert_eq!(work["plan"], "max");
+    } else {
+        assert!(
+            ["ending", "busy"].contains(&work["state"].as_str().unwrap()),
+            "{work}"
+        );
+    }
+    assert_eq!(
+        status["queue"],
+        json!([
+            {
+                "project": "api",
+                "paused": false,
+                "held": true,
+                "claimable": 4,
+                "counted_at": "2026-12-01T00:00:00Z",
+            },
+            {
+                "project": "web",
+                "paused": true,
+                "held": false,
+                "claimable": null,
+                "counted_at": null,
+            },
+        ])
+    );
+}
+
+#[test]
+fn status_json_shows_the_projects_runs_accounts_and_queues_and_nothing_else() {
+    let host = Host::new("json");
+    let output = host.khemoo(&["status", "--json"]).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    check_status(&status);
+    assert_clean(&stdout, &host.0);
+    let lines = host.khemoo(&["status"]).output().unwrap();
+    let text = String::from_utf8(lines.stdout).unwrap();
+    assert!(
+        text.contains("api slot 1 (work): claude@work claude-opus-5-5, "),
+        "{text}"
+    );
+    assert!(
+        text.contains("api: 4 claimable at 2026-12-01T00:00:00Z, held"),
+        "{text}"
+    );
+    assert!(text.contains("web: no count yet, paused"), "{text}");
+    assert_clean(&text, &host.0);
+}
