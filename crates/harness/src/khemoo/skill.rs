@@ -11,10 +11,6 @@ use std::process::ExitCode;
 const SKILL: &str = "khemoo-accounts";
 /// The file that marks a skill folder as one khemoo copied.
 const MARKER: &str = ".khemoo-skill";
-/// The frontmatter keys a skill may carry. Any other, such as `allowed-tools`, which grants tools
-/// without asking, or `hooks`, which runs commands, is refused, and so is any line YAML could read
-/// as more than one of these with its value.
-const KEYS: [&str; 2] = ["name", "description"];
 /// The most a skill's file may hold.
 const FILE_LIMIT: u64 = 1 << 20;
 
@@ -44,46 +40,61 @@ to the checkout"
     }
 }
 
-/// Why `text` is no skill khemoo installs, if it is not: its frontmatter must open the file at its
-/// first byte (no BOM) with `---`, and hold only `name: <text>` and `description: <text>` lines,
-/// one each and nothing else, so no YAML form (a quoted key, a flow mapping, an indented key, a
-/// continuation line or a comment) can carry another key past the check; and its body must hold
-/// no dynamic injection, `` !`cmd` `` or a ```` ```! ```` block, which Claude Code runs as it loads
-/// the skill.
+/// Why `text` is no skill khemoo installs, if it is not. It must be exactly
+/// `---\nname: <plain>\ndescription: <plain>\n---\n<body>`: the frontmatter at the first byte (no
+/// BOM), those two lines in that order and nothing else, so no YAML form (a quoted key, a flow
+/// mapping, an indented key, a continuation line or a comment) carries another key, such as
+/// `allowed-tools`, which grants tools without asking, or `hooks`, which runs commands. No control
+/// character but a newline or a tab, and no U+2028 or U+2029, may hide a line break; a value is a
+/// plain one-line text. Nowhere may the file hold a dynamic injection, `` !`cmd` `` or a
+/// ```` ```! ```` block, which Claude Code runs as it loads the skill.
 fn refusal(text: &str) -> Option<String> {
-    let Some(rest) = text.strip_prefix("---\n") else {
+    if let Some(odd) = text.chars().find(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+    }) {
+        return Some(format!(
+            "holds U+{:04X}: no control character but a newline or a tab",
+            u32::from(odd)
+        ));
+    }
+    if text.contains("!`") || text.contains("```!") {
+        return Some("runs a command as it loads (!` or ```!)".to_owned());
+    }
+    let mut lines = text.split('\n');
+    let opened = lines.next() == Some("---");
+    let name = lines.next().and_then(|line| line.strip_prefix("name: "));
+    let description = lines
+        .next()
+        .and_then(|line| line.strip_prefix("description: "));
+    let closed = lines.next() == Some("---");
+    if !opened {
         return Some("does not open with a --- line at its first byte".to_owned());
-    };
-    let Some((front, body)) = rest.split_once("\n---\n") else {
-        return Some("has no frontmatter closed by a --- line".to_owned());
-    };
-    let mut seen = Vec::new();
-    for line in front.lines() {
-        let key = line
-            .split_once(": ")
-            .filter(|(key, value)| KEYS.contains(key) && !value.trim().is_empty())
-            .map(|(key, _)| key);
-        match key {
-            Some(key) if !seen.contains(&key) => seen.push(key),
-            _ => {
-                return Some(format!(
-                    "has the frontmatter line '{line}': only name: and description: lines are \
-allowed"
-                ));
-            }
-        }
     }
-    if seen.len() != KEYS.len() {
-        return Some("lacks a name: or description: line".to_owned());
+    match (name, description, closed) {
+        (Some(name), Some(description), true) => [name, description]
+            .into_iter()
+            .find(|value| !plain(value))
+            .map(|value| format!("has '{value}' for a value: only plain one-line text is allowed")),
+        _ => Some(
+            "is not --- then name: <text> and description: <text> lines then ---: no other \
+frontmatter is allowed"
+                .to_owned(),
+        ),
     }
-    if body.contains("!`")
-        || body
-            .lines()
-            .any(|line| line.trim_start().starts_with("```!"))
-    {
-        return Some("runs a command as it loads (!` or a ```! block)".to_owned());
-    }
-    None
+}
+
+/// A frontmatter value YAML reads as the text it shows: not empty, not opening with a character
+/// that starts a quote, a collection, a block, an anchor, an alias or a tag, and holding no `: `,
+/// ` #` or `---`.
+fn plain(value: &str) -> bool {
+    !value.trim().is_empty()
+        && !value.starts_with([
+            '"', '\'', '{', '[', '|', '>', '&', '*', '!', '%', '@', '`', ' ', '#', '-',
+        ])
+        && !value.contains(": ")
+        && !value.contains(" #")
+        && !value.contains("---")
+        && !value.ends_with([' ', ':'])
 }
 
 fn install_in(home: &Path, checkout: &Path, agent: &str) -> Result<String, String> {
@@ -313,27 +324,48 @@ mod tests {
         for (skill, why) in [
             (
                 "---\nname: x\nallowed-tools: Bash\ndescription: y\n---\n",
-                "allowed-tools",
+                "no other frontmatter",
             ),
             (
                 "---\nname: x\n\"allowed-tools\": Bash\ndescription: y\n---\n",
-                "allowed-tools",
+                "no other frontmatter",
             ),
             (
-                "---\nname: x\n{hooks: {PreToolUse: []}}\ndescription: y\n---\n",
-                "hooks",
+                "---\nname: x\n{hooks: {PreToolUse: []}}\n---\n",
+                "no other frontmatter",
             ),
             ("\u{feff}---\nname: x\ndescription: y\n---\n", "first byte"),
-            ("---\nname: x\n  hooks: y\ndescription: y\n---\n", "hooks"),
-            ("---\nname: x\ndescription: y\n  more\n---\n", "more"),
+            (
+                "---\nname: x\n  hooks: y\ndescription: y\n---\n",
+                "no other frontmatter",
+            ),
+            (
+                "---\nname: x\ndescription: y\n  more\n---\n",
+                "no other frontmatter",
+            ),
             (
                 "---\nname: x\n# a comment\ndescription: y\n---\n",
-                "comment",
+                "no other frontmatter",
             ),
-            ("---\nname: x\nname: z\ndescription: y\n---\n", "name: z"),
-            ("---\nname: x\n---\n", "lacks"),
-            ("---\nname: x\ndescription: y\n", "closed"),
+            (
+                "---\ndescription: y\nname: x\n---\n",
+                "no other frontmatter",
+            ),
+            ("---\nname: x\n---\n", "no other frontmatter"),
+            ("---\nname: x\ndescription: y\n", "no other frontmatter"),
             ("name: x\n", "first byte"),
+            (
+                "---\nname: x\ndescription: y\rallowed-tools: Bash\n---\n",
+                "U+000D",
+            ),
+            (
+                "---\nname: x\ndescription: y\u{2028}allowed-tools: Bash\n---\n",
+                "U+2028",
+            ),
+            (
+                "---\nname: x\ndescription: y\u{85}hooks: z\n---\n",
+                "U+0085",
+            ),
             (
                 "---\nname: x\ndescription: y\n---\nsee !`date`\n",
                 "runs a command",
@@ -342,6 +374,31 @@ mod tests {
                 "---\nname: x\ndescription: y\n---\n```!\ndate\n```\n",
                 "runs a command",
             ),
+            (
+                "---\nname: x\ndescription: y\n---\nsay ```!\ndate\n```\n",
+                "runs a command",
+            ),
+            (
+                "---\nname: x\ndescription: y\n---\n> ```!\n> date\n",
+                "runs a command",
+            ),
+            (
+                "---\nname: x\ndescription: y\n---\n- ```!\n  date\n",
+                "runs a command",
+            ),
+            (
+                "---\nname: x\ndescription: runs !`date`\n---\n",
+                "runs a command",
+            ),
+            (
+                "---\nname: x\ndescription: a --- b\n---\n",
+                "plain one-line",
+            ),
+            ("---\nname: \"x\"\ndescription: y\n---\n", "plain one-line"),
+            ("---\nname: x\ndescription: {a: b}\n---\n", "plain one-line"),
+            ("---\nname: x\ndescription: |\n---\n", "plain one-line"),
+            ("---\nname: x\ndescription: y: z\n---\n", "plain one-line"),
+            ("---\nname: x\ndescription: &a y\n---\n", "plain one-line"),
         ] {
             let error = refusal(skill).unwrap_or_default();
             assert!(error.contains(why), "{skill:?}: {error}");
