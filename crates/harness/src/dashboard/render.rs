@@ -602,7 +602,10 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
-    let (pool, agents) = usage_block(&snapshot["usage"]);
+    let (pool, mut agents) = usage_block(&snapshot["usage"]);
+    if truthy(&snapshot["usage"]["available"]) {
+        agents.push_str(&others_block(&snapshot["usage"], &snapshot["accounts"]));
+    }
     format!(
         concat!(
             r#"<header><div class="masthead">{state}"#,
@@ -684,12 +687,145 @@ pub(super) fn freshness_pill(agent: &Value) -> String {
         "holding" => pill("info", &format!("holding, read {age} ago")),
         "stale" => pill("warning", &format!("stale {age}")),
         "unmetered" => pill("idle", "unmetered"),
+        // A built-in fetch that has not written yet: nothing is wrong, and its path says nothing.
+        "unreadable" if reading["detail"] == crate::usage::sources::NO_READING_YET => {
+            pill("idle", crate::usage::sources::NO_READING_YET)
+        }
         "unreadable" => pill(
             "critical",
             &format!("unreadable: {}", s(&reading["detail"])),
         ),
         other => pill("idle", other),
     }
+}
+
+/// A window's label: its length, `5-hour` or `Weekly`, after its group where it names one (agy's
+/// `gemini_weekly` reads `Gemini weekly`), else its name.
+pub(super) fn window_label(window: &Value) -> String {
+    let name = s(&window["name"]);
+    let grouped = |suffix: &str, length: &str| {
+        name.strip_suffix(suffix)
+            .filter(|group| !group.is_empty())
+            .map(|group| {
+                let mut letters = group.chars();
+                let first = letters.next().map(|c| c.to_ascii_uppercase());
+                format!("{}{} {length}", first.unwrap_or_default(), letters.as_str())
+            })
+    };
+    if let Some(label) = grouped("_five_hour", "5-hour").or_else(|| grouped("_weekly", "weekly")) {
+        return label;
+    }
+    if name == "limit_reached" {
+        return "Limit reached".to_owned();
+    }
+    match window["window_minutes"].as_u64() {
+        Some(300) => "5-hour".to_owned(),
+        Some(10_080) => "Weekly".to_owned(),
+        _ => name.replace('_', " "),
+    }
+}
+
+/// `windows` in the order they are shown: each group together, in the order the reading first
+/// names it, and within it shortest first.
+fn ordered(windows: &[Value]) -> Vec<&Value> {
+    let group = |window: &Value| {
+        let name = s(&window["name"]);
+        name.strip_suffix("_five_hour")
+            .or_else(|| name.strip_suffix("_weekly"))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut groups: Vec<String> = Vec::new();
+    for window in windows {
+        let group = group(window);
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    let mut ordered: Vec<&Value> = windows.iter().collect();
+    ordered.sort_by_key(|window| {
+        (
+            groups.iter().position(|seen| *seen == group(window)),
+            window["window_minutes"].as_u64().unwrap_or(u64::MAX),
+        )
+    });
+    ordered
+}
+
+/// A window's reset, as a span, when the reading gives one.
+fn resets_span(window: &Value) -> String {
+    if window["resets_at"].is_null() {
+        String::new()
+    } else {
+        format!("<span>resets {}</span>", reset_text(&window["resets_at"]))
+    }
+}
+
+/// An account's windows, compact: a row each of its label, a bar of its use, the use and its reset.
+pub(super) fn compact_uses(windows: &[Value]) -> String {
+    let rows: String = ordered(windows)
+        .into_iter()
+        .map(|window| {
+            let used = window["used_pct"].as_f64().unwrap_or(0.0);
+            format!(
+                concat!(
+                    r#"<div><span class="w">{label}</span>"#,
+                    r#"<span class="meter"><b style="width:{width:.0}%"></b></span>"#,
+                    r#"<span class="v num">{percent}</span><span class="note num">{resets}</span></div>"#
+                ),
+                label = escape(&window_label(window)),
+                width = used.clamp(0.0, 100.0),
+                percent = percent(&window["used_pct"]),
+                resets = resets_span(window),
+            )
+        })
+        .collect();
+    format!(r#"<div class="uses compact">{rows}</div>"#)
+}
+
+/// Each account and agent the seats leave out (`accounts`, as the Accounts view lists them), its
+/// windows compact: a row of figures per agent, under the seats'. agy's one sign-in is its seat
+/// whatever name it carries.
+fn others_block(usage: &Value, accounts: &Value) -> String {
+    let seats = list(&usage["agents"]);
+    let seated = |account: &Value| {
+        seats.iter().any(|seat| {
+            seat["agent"] == account["agent"]
+                && (seat["account"] == account["account"] || seat["agent"] == "agy")
+        })
+    };
+    let mut groups: Vec<(&str, String)> = Vec::new();
+    for account in list(&accounts["accounts"]) {
+        if seated(account) {
+            continue;
+        }
+        let agent = s(&account["agent"]);
+        let at = groups
+            .iter()
+            .position(|(name, _)| *name == agent)
+            .unwrap_or_else(|| {
+                groups.push((agent, String::new()));
+                groups.len() - 1
+            });
+        let name = escape(&format!("{agent}@{}", s(&account["account"])));
+        let windows = list(&account["windows"]);
+        let uses = if windows.is_empty() {
+            String::new()
+        } else {
+            compact_uses(windows)
+        };
+        write!(
+            groups[at].1,
+            r#"<div class="figure usage"><span class="k">{}{name}</span>{uses}<span class="note num">{}</span></div>"#,
+            agent_mark(agent),
+            lines([format!("cap {}", t(&account["cap"])), freshness_pill(account)])
+        )
+        .ok();
+    }
+    groups
+        .iter()
+        .map(|(_, figures)| format!(r#"<div class="figures others">{figures}</div>"#))
+        .collect()
 }
 
 /// The pool's cap as a figure, and each agent's usage windows as meters marked at their steps with
@@ -740,10 +876,8 @@ fn usage_block(usage: &Value) -> (String, String) {
             .ok();
             continue;
         }
-        let mut windows: Vec<&Value> = windows.iter().collect();
-        windows.sort_by_key(|window| window["window_minutes"].as_u64().unwrap_or(u64::MAX));
         let mut uses = String::new();
-        for window in windows {
+        for window in ordered(windows) {
             let steps: Vec<f64> = list(&window["steps"])
                 .iter()
                 .filter_map(Value::as_f64)
@@ -754,16 +888,6 @@ fn usage_block(usage: &Value) -> (String, String) {
                 .map(|step| format!(r#"<span class="tick" style="left:{step:.0}%"></span>"#))
                 .collect();
             let step_text: Vec<String> = list(&window["steps"]).iter().map(t).collect();
-            let resets = if window["resets_at"].is_null() {
-                String::new()
-            } else {
-                format!("<span>resets {}</span>", reset_text(&window["resets_at"]))
-            };
-            let label = match window["window_minutes"].as_u64() {
-                Some(300) => "5-hour".to_owned(),
-                Some(10_080) => "Weekly".to_owned(),
-                _ => s(&window["name"]).replace('_', " "),
-            };
             write!(
                 uses,
                 concat!(
@@ -771,13 +895,13 @@ fn usage_block(usage: &Value) -> (String, String) {
                     r#"<span class="meter" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
-                label = escape(&label),
+                label = escape(&window_label(window)),
                 steps = step_text.join(", "),
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
                 percent = percent(&window["used_pct"]),
                 cap = t(&window["cap"]),
-                resets = resets,
+                resets = resets_span(window),
             )
             .ok();
         }
@@ -2398,8 +2522,8 @@ pub(super) fn account_state(account: &Value) -> String {
     lines([pill(level, word), detail])
 }
 
-/// Each account folder, worst first: its state, its sign-in as last checked and when that ends,
-/// its plan and the ticks its usage allows.
+/// Each account folder and agy's one sign-in, worst first: its state, its sign-in as last checked
+/// and when that ends, its plan, the ticks its usage allows and its windows.
 fn accounts_panel(snapshot: &Value) -> String {
     let view = &snapshot["accounts"];
     let mut rows: String = list(&view["accounts"])
@@ -2432,8 +2556,14 @@ fn accounts_panel(snapshot: &Value) -> String {
                 Some(name) => format!("{}@{name}", s(&account["agent"])),
                 None => s(&account["agent"]).to_owned(),
             };
+            let windows = list(&account["windows"]);
+            let uses = if windows.is_empty() {
+                r#"<span class="sub">-</span>"#.to_owned()
+            } else {
+                compact_uses(windows)
+            };
             format!(
-                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td class="num">cap {}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td class="num">cap {}</td><td>{uses}</td><td>{}</td></tr>"#,
                 agent_mark(s(&account["agent"])),
                 escape(&key),
                 account_state(account),
@@ -2454,8 +2584,8 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:18%"><col style="width:16%"><col style="width:24%">"#,
-            r#"<col style="width:80px"><col style="width:70px"><col></colgroup>{rows}</table></div></article>"#
+            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:15%"><col style="width:13%"><col style="width:18%">"#,
+            r#"<col style="width:72px"><col style="width:56px"><col><col style="width:150px"></colgroup>{rows}</table></div></article>"#
         ),
         error = error,
         rows = rows,
@@ -2964,6 +3094,96 @@ mod tests {
             3,
             "the plan, method and detail, each escaped: {hostile}"
         );
+    }
+
+    fn every_agent_snapshot(hostile: &str) -> Value {
+        let window = |name: &str, used: f64, minutes: u64, resets: Value| {
+            json!({"name": name, "used_pct": used, "window_minutes": minutes, "resets_at": resets,
+                   "long": minutes >= 1440, "steps": [60, 70, 80], "cap": 4})
+        };
+        let claude_windows = json!([
+            window("weekly", 31.0, 10_080, json!("2026-12-24T00:00:00Z")),
+            window("five_hour", 12.0, 300, json!("2026-12-20T09:00:00Z")),
+        ]);
+        json!({
+            "usage": {"available": true, "width": 4, "pool_cap": 4, "room": 4, "cooling": [], "agents": [
+                {"agent": "claude", "account": "work", "cap": 4, "running": 0, "windows": claude_windows,
+                 "reading": {"state": "fresh"}, "age_s": 30}]},
+            "accounts": {"error": null, "accounts": [
+                {"agent": "claude", "account": "work", "state": "ready", "cap": 4, "plan": "max",
+                 "sign_in": {"state": "signed_in"}, "reading": {"state": "fresh"}, "age_s": 30,
+                 "windows": claude_windows},
+                {"agent": "claude", "account": "home", "state": "ready", "cap": 2, "plan": "pro",
+                 "sign_in": {"state": "signed_in"}, "reading": {"state": "fresh"}, "age_s": 90,
+                 "windows": [window("weekly", 72.0, 10_080, Value::Null)]},
+                {"agent": "codex", "account": "work", "state": "ready", "cap": 0, "plan": null,
+                 "sign_in": {"state": "signed_in"}, "windows": [], "age_s": null,
+                 "reading": {"state": "unreadable", "detail": "no reading yet"}},
+                {"agent": "codex", "account": "home", "state": "limited", "cap": 0, "plan": null,
+                 "sign_in": {"state": "signed_in"}, "reading": {"state": "fresh"}, "age_s": 60,
+                 "windows": [window("five_hour", 20.0, 300, json!(1_797_760_395)),
+                             window("weekly", 35.0, 10_080, json!(1_798_347_195)),
+                             window("limit_reached", 100.0, 300, Value::Null)]},
+                {"agent": "agy", "account": "default", "state": "unknown", "cap": 4, "plan": null,
+                 "sign_in": {"state": "unknown"}, "reading": {"state": "fresh"}, "age_s": 60,
+                 "windows": [window("gemini_weekly", 10.0, 10_080, json!(1_798_347_195)),
+                             window("gemini_five_hour", 60.0, 300, Value::Null),
+                             window("other_weekly", 0.0, 10_080, Value::Null),
+                             window(hostile, 0.0, 300, Value::Null)]}]}
+        })
+    }
+
+    #[test]
+    fn every_account_shows_its_windows_in_the_accounts_view() {
+        let panel = accounts_panel(&every_agent_snapshot("other_five_hour"));
+        for text in [
+            r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20 %</span>"#,
+            r#"<span class="w">Weekly</span><span class="meter"><b style="width:72%"></b></span><span class="v num">72 %</span><span class="note num"></span>"#,
+            r#"<span class="w">Limit reached</span><span class="meter"><b style="width:100%"></b></span>"#,
+            // Each of agy's groups together, shortest first.
+            r#"<span class="w">Gemini 5-hour</span><span class="meter"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
+            r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0 %</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
+            "</svg>agy@default</td>",
+            "</svg>codex@work</td>",
+            r#"<span class="pill idle"><i></i>no reading yet</span>"#,
+        ] {
+            assert!(panel.contains(text), "{text}\n{panel}");
+        }
+        assert!(!panel.contains("unreadable"), "{panel}");
+        let hostile = accounts_panel(&every_agent_snapshot("<img src=x>_weekly"));
+        assert!(!hostile.contains("<img"), "{hostile}");
+        assert!(hostile.contains("&lt;img src=x&gt; weekly"), "{hostile}");
+    }
+
+    #[test]
+    fn the_overview_shows_every_account_the_seats_leave_out_by_agent() {
+        let snapshot = every_agent_snapshot("other_five_hour");
+        let head = header(&snapshot);
+        let others = &head[head.find(r#"<div class="figures others">"#).expect(&head)..];
+        let order = ["claude@home", "codex@work", "codex@home", "agy@default"];
+        for key in order {
+            assert!(
+                others.contains(&format!("</svg>{key}</span>")),
+                "{key}\n{others}"
+            );
+        }
+        let at = |key: &str| others.find(&format!("</svg>{key}</span>")).unwrap();
+        assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])));
+        assert_eq!(
+            others.matches(r#"<div class="figures others">"#).count(),
+            3,
+            "a row per agent"
+        );
+        assert!(!others.contains("claude@work"), "a seat shows once, above");
+        assert!(head.contains(r#"<div class="uses compact">"#));
+        assert!(others.contains(r#"<span class="pill idle"><i></i>no reading yet</span>"#));
+        // agy's seat in the lists stands for its one sign-in, whatever name it carries.
+        let mut seated = snapshot.clone();
+        seated["usage"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"agent": "agy", "cap": 4, "windows": [], "reading": {"state": "fresh"}}));
+        assert!(!header(&seated).contains("</svg>agy@default</span>"));
     }
 
     #[test]
