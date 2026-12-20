@@ -3606,6 +3606,10 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
         ("USAGE_FETCH_claude_work".to_owned(), "/no-fetch".to_owned()),
         ("USAGE_FETCH_claude_home".to_owned(), "/no-fetch".to_owned()),
+        // No agy here, whatever the host running the test has: agy reads none, which a
+        // marker-named agy@studio still lists, its sign-in unknown.
+        ("AGENT_BIN_agy".to_owned(), "agy".to_owned()),
+        ("PATH".to_owned(), "/nonexistent".to_owned()),
     ];
     let snapshot = harness.collector_with(config, pinned()).snapshot();
     let caps: Vec<(Value, Value, Value)> = snapshot["usage"]["agents"]
@@ -3646,7 +3650,7 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
             (json!("home"), json!("signed-out"), json!(null)),
             (json!("work"), json!("ending"), json!(2)),
             (json!("bare"), json!("no-reading"), json!(null)),
-            (json!("studio"), json!("no-reading"), json!(null))
+            (json!("studio"), json!("unknown"), json!(null))
         ],
         "worst first"
     );
