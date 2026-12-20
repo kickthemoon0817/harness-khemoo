@@ -1419,3 +1419,40 @@ fn a_codex_store_an_administrator_or_a_symlink_moves_elsewhere_is_refused() {
             .contains("is a symlink")
     );
 }
+
+#[test]
+fn a_swap_interrupted_with_only_its_marker_left_to_write_is_completed() {
+    let (scratch, default, work, home) = interrupted("cleared", Phase::Cleared);
+    std::fs::write(&default, claude("work")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    let account = |email: &str| serde_json::json!({"emailAddress": email});
+    std::fs::write(
+        scratch.root.join("home/.claude.json"),
+        serde_json::json!({"oauthAccount": account("me@x")}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join(".claude.json"),
+        serde_json::json!({"oauthAccount": account("work@x")}).to_string(),
+    )
+    .unwrap();
+    let dir = scratch.agents().join("claude");
+    assert!(
+        in_progress("claude", Some(&dir)).is_some(),
+        "no tick starts meanwhile"
+    );
+    assert_eq!(
+        run(&scratch, &scratch.host(Os::Linux), "claude", "work", None),
+        Ok(Done::Already)
+    );
+    assert_eq!(read(&dir.join(".default")).as_deref(), Some("work\n"));
+    assert!(!dir.join(JOURNAL).exists());
+    let named: Value =
+        serde_json::from_str(&read(&scratch.root.join("home/.claude.json")).unwrap()).unwrap();
+    assert_eq!(named["oauthAccount"], account("work@x"));
+    assert_eq!(read(&default), Some(claude("work")));
+    assert_eq!(
+        read(&home.join(".credentials.json")),
+        Some(claude("default"))
+    );
+}
