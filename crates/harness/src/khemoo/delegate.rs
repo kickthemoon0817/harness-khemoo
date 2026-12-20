@@ -661,6 +661,12 @@ fn stands_for(agent: &str, model: &str, id: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
+/// Whether two model names name one model, either way round: a cooldown may be kept under an
+/// alias (`claude@work:opus`) as well as under a full id.
+fn same_model(agent: &str, one: &str, other: &str) -> bool {
+    stands_for(agent, one, other) || stands_for(agent, other, one)
+}
+
 /// Why the account `key` may not start work on `model` for its cooldowns: every model the lists
 /// give it cooling, or the model asked for, else, with none asked for, the first the lists give
 /// it, the one its ticks would run first.
@@ -673,7 +679,10 @@ fn cooling_refusal(
     let cooling = activity.cooling.get(key)?;
     let listed = activity.models.get(key);
     if listed.is_some_and(|listed| {
-        !listed.is_empty() && listed.iter().all(|id| cooling.contains_key(id))
+        !listed.is_empty()
+            && listed
+                .iter()
+                .all(|id| cooling.keys().any(|cool| same_model(agent, id, cool)))
     }) {
         let until = cooling.values().max().copied().unwrap_or_default();
         return Some(format!(
@@ -684,7 +693,7 @@ fn cooling_refusal(
     let wanted = model.or_else(|| listed.and_then(|listed| listed.first()).map(String::as_str))?;
     cooling
         .iter()
-        .find(|(id, _)| stands_for(agent, wanted, id))
+        .find(|(id, _)| same_model(agent, wanted, id))
         .map(|(id, until)| {
             format!(
                 "{id} is cooling after a usage limit until {}",
@@ -1313,6 +1322,15 @@ mod tests {
         );
         let both = activity(&["claude-opus-5-5", "claude-sonnet-5"]);
         let why = cooling_refusal(key, "claude", Some("haiku"), &both).unwrap();
+        assert!(why.starts_with("limited: every model"), "{why}");
+        let alias = activity(&["opus"]);
+        for model in [Some("claude-opus-5-5"), Some("opus"), None] {
+            let why = cooling_refusal(key, "claude", model, &alias).unwrap_or_default();
+            assert!(why.starts_with("opus is cooling"), "{model:?}: {why}");
+        }
+        assert_eq!(cooling_refusal(key, "claude", Some("sonnet"), &alias), None);
+        let both_aliases = activity(&["opus", "sonnet"]);
+        let why = cooling_refusal(key, "claude", Some("haiku"), &both_aliases).unwrap();
         assert!(why.starts_with("limited: every model"), "{why}");
         assert!(stands_for("claude", "opus", "claude-opus-4-1-20250805"));
         assert!(!stands_for("claude", "opus", "claude-opusx"));
