@@ -947,8 +947,9 @@ pub struct Activity {
 impl Activity {
     /// Read now from the settings and every state folder of the host, as the usage caps count
     /// them: the lists' models, the cooldowns of `MODEL_COOLDOWN_S` and `harness ticks`' live
-    /// ticks; and from this state folder, where khemoo keeps them, the owner's sessions. An entry of a list that does not parse names no model here (`check` refuses it), and
-    /// a state folder whose ticks cannot be read adds none.
+    /// ticks, and the owner's sessions khemoo keeps there. An entry of a list that does not parse
+    /// names no model here (`check` refuses it), and a state folder whose ticks cannot be read adds
+    /// none.
     pub fn read(env: Lookup) -> Result<Self, String> {
         let mut activity = Self {
             ceiling: usage::Settings::from_env(env)?.ceiling,
@@ -1007,13 +1008,15 @@ impl Activity {
                 };
                 activity.busy.entry(tick.key()).or_default().push(at);
             }
-        }
-        for (key, kind) in crate::sessions::live(&own) {
-            activity
-                .busy
-                .entry(key)
-                .or_default()
-                .push(kind.as_str().to_owned());
+            // The khemoo that started one kept it in its own state folder, which on a projects
+            // host may be any project's.
+            for (key, kind) in crate::sessions::live(&state) {
+                activity
+                    .busy
+                    .entry(key)
+                    .or_default()
+                    .push(kind.as_str().to_owned());
+            }
         }
         Ok(activity)
     }
@@ -1857,12 +1860,15 @@ pub(crate) mod tests {
         assert_eq!(busy, ["api supervisor", "web slot 2"]);
         let session =
             crate::sessions::record(&own, "codex@home", crate::sessions::Kind::Session).unwrap();
+        let run = crate::sessions::record(&api, "codex@home", crate::sessions::Kind::Run).unwrap();
+        let mut sessions = Activity::read(&env).unwrap().busy["codex@home"].clone();
+        sessions.sort();
         assert_eq!(
-            Activity::read(&env).unwrap().busy["codex@home"],
-            ["session"],
-            "the owner's own session, from this state folder"
+            sessions,
+            ["run", "session"],
+            "the owner's own, from every state folder of the host"
         );
-        drop(session);
+        drop((session, run));
         let short = env_of(&[
             ("HARNESS_STATE", own.to_str().unwrap()),
             ("MODEL_COOLDOWN_S", "0"),

@@ -800,8 +800,9 @@ A khemoo killed outright (SIGKILL) has no chance to stop the agent itself: on Un
 once khemoo is gone (Linux's parent-death signal would need unsafe code, set between fork and
 exec); a pid reused within that second keeps it waiting. On Windows the Job Object, closed when
 khemoo ends, ends what it holds. On Windows, anything the agent starts in the moment before it joins its Job
-Object is not in it. The owner's markers live in `$HARNESS_STATE/sessions/<key>.<pid>` (`pid
-start boot key kind`), live while the pid has the start time and boot recorded, as a slot file is;
+Object is not in it. The owner's markers live in the khemoo's own
+`$HARNESS_STATE/sessions/<key>.<pid>` (`pid start boot key kind`), read from every state folder of
+the host as ticks are (each project's with `HARNESS_PROJECTS_DIR`), live while the pid has the start time and boot recorded, as a slot file is;
 `open`'s, which an exec leaves in place, is passed over once the CLI exits and swept by the next
 marker written. They count toward no seat.
 
