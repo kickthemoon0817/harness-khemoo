@@ -1,0 +1,2 @@
+# The skill is compiled into khemoo and written out as it is: LF on every OS.
+skills/**/*.md text eol=lf

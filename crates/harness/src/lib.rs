@@ -33,6 +33,7 @@ mod regular;
 pub mod release;
 #[cfg(unix)]
 pub mod session;
+pub mod sessions;
 pub mod supervisor;
 pub mod swap;
 pub mod ticks;

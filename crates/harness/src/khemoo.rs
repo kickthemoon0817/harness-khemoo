@@ -4,7 +4,15 @@
 //! an account the default sign-in ([`crate::swap`]). A credential is never copied or printed: the
 //! agent's CLI signs in to the folder it is pointed at, and `use` moves a sign-in between stores.
 //! The list's usage fetch reads a Claude account's access token only to ask for its usage
-//! ([`crate::usage::claude`]).
+//! ([`crate::usage::claude`]). `khemoo status` and `khemoo mcp` show what the harness runs and
+//! each account's usage, read-only ([`status`], [`mcp`]). `khemoo accounts open` and `run` start an
+//! agent on an account ([`delegate`]), and `khemoo install-skill` writes the skill that teaches an
+//! agent session to use them ([`skill`]).
+
+mod delegate;
+mod mcp;
+mod skill;
+mod status;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
@@ -46,6 +54,9 @@ and add agy for a second account, are the owner's at a terminal: refused without
 and stdout, or under an agent (CLAUDECODE, HARNESS_TICK, HARNESS_SUPERVISOR or FLEET_SESSION
 set), and they ask for the account to be typed.
 
+add, login, remove and open are the owner's, at a terminal: each is refused without a terminal on
+stdin, remove --yes too, and in a Claude Code session (CLAUDECODE set).
+
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
 default account never signs in in its place; the account the default store holds signs in to
@@ -68,12 +79,29 @@ unless --yes is given, and refuses while a live tick of this host's harness runs
 a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
 go unseen. It prints the state directories it looked in.
 
+open starts the agent's interactive CLI on the account in this terminal, as a sign-in runs it,
+in khemoo's place (Windows: waited for, its exit code passed on). After -- it passes only claude's
+--model, --resume/-r and --continue/-c, codex's --model/-m and resume [--last] [<id>], or agy's
+--model, --continue/-c and --conversation/-r. It needs a terminal on
+stdin and stdout and is refused in a Claude Code session (CLAUDECODE set).
+run hands it one task, its words after -- or, with - alone, stdin, and prints the answer on stdout
+and one trailer line on stderr: khemoo run: <account> exit=<n> duration=<s>s. It runs claude -p,
+codex exec - or agy with stream-json, in --cwd (within the current folder's git work tree unless
+--allow-any-cwd), stopped with all it started at --timeout or an interrupt. First it asks the usage
+gate the ticks ask and refuses an account that is limited, unread, signed out, ended or cooling. It
+passes no permission-bypass flag and no flag but a checked --model, and claude only the account's
+own settings (--setting-sources user --strict-mcp-config --disable-slash-commands), none of the
+folder's. Both mark the account busy while they last,
+refuse a signed-out account, and refuse an honest tick (HARNESS_TICK set): no boundary, since a
+tick runs as the same user and could run an agent CLI itself.
+
 With no subcommand, lists every account, agent@name (a claude account with the email its CLI
 names, asked live and never kept, shown only while the output is a terminal; a warning names two
 accounts signed in to one email), worst
 first, with its state: signed-out,
 ended, ending (within 7 days), limited (a usage window at its ceiling, or every model the lists
-give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
+give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot, or the
+owner's own open session or run), ready, or
 unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
 else when it was last seen signed in (codex), the plan, the command that signs it in again where
 it needs one, and its usage reading; the account a default store holds reads (default) beside its
@@ -90,7 +118,8 @@ the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environm
 #[command(
     name = "khemoo",
     version,
-    about = "The owner's tools for the harness: enroll and manage coding-agent accounts"
+    about = "The owner's tools for the harness: enroll and manage coding-agent accounts, and see \
+what the harness runs"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -101,7 +130,47 @@ pub struct Cli {
 enum Command {
     /// List the Claude Code, Codex and agy accounts, or add, sign in or remove one.
     Accounts(AccountsArgs),
+    /// Write the khemoo-accounts skill this build carries into an agent's skills folder: claude's
+    /// is ~/.claude/skills.
+    InstallSkill {
+        /// claude; codex not yet.
+        agent: String,
+    },
+    /// Show what the harness runs now, each account's state and usage, and each project's queue.
+    #[command(after_help = STATUS_HELP)]
+    Status {
+        /// Print a JSON document instead of lines.
+        #[arg(long)]
+        json: bool,
+        /// Say on stderr where the settings came from and why a part could not be read, which may
+        /// name paths and settings.
+        #[arg(long)]
+        why: bool,
+    },
+    /// Serve the status to an agent session as a read-only MCP server on stdin and stdout.
+    #[command(after_help = MCP_HELP)]
+    Mcp,
 }
+
+const STATUS_HELP: &str = "\
+Read-only: it reads the state the harness keeps and runs no agent CLI, fetches nothing and changes
+nothing. Running now: each live tick and supervisor run with its project, slot, agent@account,
+model, how long it has run and the issue it claimed. Accounts: each one's state as khemoo accounts
+gives it, from its last kept sign-in check, its plan, its usage windows and its tick cap. Queue: per
+state folder, whether it is paused or held and the launcher's last claimable count. It shows names,
+numbers and times only: never an email, a token, a path, log text or an issue's title. With
+HARNESS_PROJECTS_DIR exported it covers every project of the folder.";
+
+const MCP_HELP: &str = "\
+JSON-RPC 2.0 over stdin and stdout, one message a line; no network listener. Its tools,
+harness_status, harness_running and harness_accounts, take no arguments and return what khemoo
+status --json gives, or its running or accounts part. Register it with
+  claude mcp add harness -- khemoo mcp
+or, for Codex, in ~/.codex/config.toml:
+  [mcp_servers.harness]
+  command = \"khemoo\"
+  args = [\"mcp\"]
+  env_vars = [\"HARNESS_INSTANCE_DIR\", \"HARNESS_PROJECTS_DIR\"]";
 
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true, after_help = ACCOUNTS_HELP)]
@@ -137,6 +206,42 @@ enum AccountsCommand {
         #[arg(long, value_name = "NAME")]
         adopt: Option<String>,
     },
+    /// Start the agent's interactive CLI on an account in this terminal, in khemoo's place.
+    Open {
+        /// agent@name, such as claude@work, or agy's one account.
+        account: String,
+        /// Passed to the agent's CLI as they are, after --.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Hand one task to an agent on an account and print its answer.
+    ///
+    /// Only once the usage gate the ticks use lets the account start work; no flag that skips the
+    /// agent's permission checks is passed.
+    Run {
+        /// agent@name, such as codex@work, or agy's one account.
+        account: String,
+        /// How long the agent may run, stopped with all it started at the end: 90s, 30m or 2h.
+        #[arg(long, default_value = "30m", value_parser = delegate::duration)]
+        timeout: std::time::Duration,
+        /// The folder the agent runs in, within the current folder's git work tree; the current
+        /// one unless given.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Let --cwd lie outside the current folder's git work tree.
+        #[arg(long)]
+        allow_any_cwd: bool,
+        /// Pass this variable of khemoo's environment on to the agent too; repeatable. It gets
+        /// only what a CLI needs to run otherwise.
+        #[arg(long, value_name = "NAME")]
+        pass_env: Vec<String>,
+        /// The model, as the agent names it: claude-opus-5-5 or opus, gpt-5.5, gemini-3-pro.
+        #[arg(long)]
+        model: Option<String>,
+        /// The task, after --; - alone reads it from stdin.
+        #[arg(last = true, required = true)]
+        task: Vec<String>,
+    },
     /// Sign an account out and move its folder to the Trash, never deleting it.
     Remove {
         /// agent@name, such as claude@work.
@@ -152,11 +257,59 @@ enum AccountsCommand {
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    match cli.command {
+        Command::Accounts(args) => accounts_command(&args),
+        Command::Status { json, why } => status_command(json, why),
+        Command::Mcp => mcp_command(),
+        Command::InstallSkill { agent } => skill::install(&agent),
+    }
+}
+
+fn status_command(json: bool, show_why: bool) -> ExitCode {
+    let settings = Settings::load();
+    let env = |key: &str| settings.get(key);
+    let (status, why) = status::read(&env, !settings.accounts_off(), now_s());
+    let origin = settings.origin().describe();
+    for line in status::notes(&status, &why, show_why.then_some(origin.as_str())) {
+        eprintln!("{line}");
+    }
+    if json {
+        match serde_json::to_string(&status) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("khemoo status: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", status::text(&status));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Serves until the session closes stdin. The settings are read again for each call, so a change
+/// to harness.env shows without a restart. Why a part cannot be read is not written even to
+/// stderr, which the client may keep in its logs: it may name a path.
+fn mcp_command() -> ExitCode {
+    let read = || {
+        let settings = Settings::load();
+        let env = |key: &str| settings.get(key);
+        status::read(&env, !settings.accounts_off(), now_s()).0
+    };
+    match mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &read) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("khemoo mcp: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn accounts_command(args: &AccountsArgs) -> ExitCode {
     let settings = Settings::load();
     let env = |key: &str| settings.get(key);
     let origin = settings.origin();
     eprintln!("khemoo: {}", origin.describe());
-    let Command::Accounts(args) = cli.command;
     if settings.accounts_off() {
         if args.json && args.command.is_none() {
             println!(r#"{{"accounts_off": true, "accounts": []}}"#);
@@ -171,8 +324,36 @@ pub fn run() -> ExitCode {
     }
     let result = match &args.command {
         None => list(&env, args.json),
-        Some(AccountsCommand::Add { agent, name }) => add(&env, &origin, agent, name),
-        Some(AccountsCommand::Login { account }) => login(&env, account),
+        Some(AccountsCommand::Add { agent, name }) => owners_terminal("khemoo accounts add", false)
+            .and_then(|()| add(&env, &origin, agent, name)),
+        Some(AccountsCommand::Login { account }) => {
+            owners_terminal("khemoo accounts login", false).and_then(|()| login(&env, account))
+        }
+        Some(AccountsCommand::Open { account, args }) => {
+            return delegate::open(&env, account, args);
+        }
+        Some(AccountsCommand::Run {
+            account,
+            timeout,
+            cwd,
+            allow_any_cwd,
+            pass_env,
+            model,
+            task,
+        }) => {
+            return delegate::run(
+                &env,
+                &delegate::Task {
+                    account,
+                    timeout: *timeout,
+                    cwd: cwd.as_deref(),
+                    any_cwd: *allow_any_cwd,
+                    pass_env,
+                    model: model.as_deref(),
+                    words: task,
+                },
+            );
+        }
         Some(AccountsCommand::Use { account, adopt }) => {
             use_account(&env, &origin, account, adopt.as_deref())
         }
@@ -180,7 +361,8 @@ pub fn run() -> ExitCode {
             account,
             yes,
             keep_signed_in,
-        }) => remove(&env, &origin, account, *yes, *keep_signed_in),
+        }) => owners_terminal("khemoo accounts remove", false)
+            .and_then(|()| remove(&env, &origin, account, *yes, *keep_signed_in)),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -560,6 +742,60 @@ fn target(text: &str) -> Result<Target, String> {
     }
 }
 
+/// Refuses `what`, one of the owner's own commands, unless the owner runs it at a terminal: never
+/// in a Claude Code session, whose shells carry `CLAUDECODE`, nor under a tick, the supervisor or
+/// a fleet session (`HARNESS_TICK`, `HARNESS_SUPERVISOR`, `FLEET_SESSION`), and only with a
+/// terminal on stdin, and on stdout too with `stdout`. An agent session must not run these on the
+/// owner's behalf: they sign accounts in and out, move their folders and sign-ins, and start an
+/// agent interactively. It guards against a mistake, not a determined caller, which can make a
+/// terminal of its own.
+fn owners_terminal(what: &str, stdout: bool) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let terminal = test_terminal()
+        || (std::io::stdin().is_terminal() && (!stdout || std::io::stdout().is_terminal()));
+    let agent = [
+        "CLAUDECODE",
+        "HARNESS_TICK",
+        "HARNESS_SUPERVISOR",
+        "FLEET_SESSION",
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    terminal_rule(what, agent, terminal)
+}
+
+fn terminal_rule(what: &str, agent: Option<&str>, terminal: bool) -> Result<(), String> {
+    if agent == Some("CLAUDECODE") {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused in a Claude Code session \
+(CLAUDECODE is set)"
+        ));
+    }
+    if let Some(name) = agent {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused under an agent ({name} is set)"
+        ));
+    }
+    if !terminal {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused without one"
+        ));
+    }
+    Ok(())
+}
+
+/// A debug build, which the shell suite runs, takes `KHEMOO_TEST_TERMINAL` for a terminal; a
+/// release build has no such door.
+#[cfg(debug_assertions)]
+fn test_terminal() -> bool {
+    crate::config::env_nonempty("KHEMOO_TEST_TERMINAL").is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn test_terminal() -> bool {
+    false
+}
+
 /// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix, and on
 /// Windows a protected DACL set on each as soon as it is made ([`crate::os::set_owner_only`]). One
 /// that was there already is left as it is, for the caller's checks to judge.
@@ -637,7 +873,7 @@ fn add_agy(env: Lookup, origin: &Origin, name: &str) -> Result<bool, String> {
     if accounts::agy_name(env)?.is_some() {
         let key = format!("agy@{name}");
         known_state(origin, &key)?;
-        owners_terminal("add agy for a second account")?;
+        owners_terminal("khemoo accounts add agy for a second account", true)?;
         if !confirmed_move(
             &key,
             "This saves agy's sign-in in its account's folder, empties agy's store and starts agy \
@@ -1036,7 +1272,7 @@ fn use_account(
         );
     }
     known_state(origin, text)?;
-    owners_terminal("use")?;
+    owners_terminal("khemoo accounts use", true)?;
     let key = format!("{agent}@{name}");
     if !confirmed_move(
         &key,
@@ -1254,52 +1490,6 @@ fn confirmed_move(key: &str, what: &str) -> bool {
     typed(std::io::stdin().lock(), key)
 }
 
-/// Refuses `what`, which moves the sign-in the owner's own CLI uses, unless the owner runs it at a
-/// terminal: never under a tick, the supervisor, a fleet session or a Claude Code session, which
-/// carry `HARNESS_TICK`, `HARNESS_SUPERVISOR`, `FLEET_SESSION` and `CLAUDECODE`, and only with a
-/// terminal on stdin and stdout. An agent must not switch the owner's sign-in on its own. This is
-/// the check `khemoo open` gets in #115, under the same names.
-fn owners_terminal(what: &str) -> Result<(), String> {
-    use std::io::IsTerminal;
-    let terminal =
-        test_terminal() || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
-    let agent = [
-        "CLAUDECODE",
-        "HARNESS_TICK",
-        "HARNESS_SUPERVISOR",
-        "FLEET_SESSION",
-    ]
-    .into_iter()
-    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    terminal_rule(what, agent, terminal)
-}
-
-fn terminal_rule(what: &str, agent: Option<&str>, terminal: bool) -> Result<(), String> {
-    if let Some(name) = agent {
-        return Err(format!(
-            "{what} is the owner's, at a terminal: it is refused under an agent ({name} is set)"
-        ));
-    }
-    if !terminal {
-        return Err(format!(
-            "{what} is the owner's, at a terminal: it is refused without one on stdin and stdout"
-        ));
-    }
-    Ok(())
-}
-
-/// A debug build, which the shell suite runs, takes `KHEMOO_TEST_TERMINAL` for a terminal; a
-/// release build has no such door.
-#[cfg(debug_assertions)]
-fn test_terminal() -> bool {
-    crate::config::env_nonempty("KHEMOO_TEST_TERMINAL").is_some()
-}
-
-#[cfg(not(debug_assertions))]
-fn test_terminal() -> bool {
-    false
-}
-
 fn typed(mut input: impl BufRead, key: &str) -> bool {
     let mut line = String::new();
     input.read_line(&mut line).is_ok() && line.trim() == key
@@ -1373,6 +1563,15 @@ mod tests {
             )),
             env: Box::new(raw),
         }
+    }
+
+    #[test]
+    fn the_owners_commands_need_a_terminal_and_no_claude_code_session() {
+        assert_eq!(terminal_rule("khemoo accounts open", None, true), Ok(()));
+        let error = terminal_rule("khemoo accounts open", Some("CLAUDECODE"), true).unwrap_err();
+        assert!(error.contains("CLAUDECODE is set"), "{error}");
+        let error = terminal_rule("khemoo accounts remove", None, false).unwrap_err();
+        assert!(error.contains("refused without one"), "{error}");
     }
 
     #[test]
@@ -1482,7 +1681,9 @@ mod tests {
     fn the_commands_parse() {
         let args = |words: &[&str]| {
             Cli::try_parse_from(words).map(|cli| {
-                let Command::Accounts(args) = cli.command;
+                let Command::Accounts(args) = cli.command else {
+                    panic!("not accounts: {words:?}");
+                };
                 (args.json, args.command)
             })
         };
@@ -1539,8 +1740,75 @@ mod tests {
                 })
             )
         );
+        assert_eq!(
+            args(&[
+                "khemoo",
+                "accounts",
+                "open",
+                "claude@work",
+                "--",
+                "--resume",
+                "-x"
+            ])
+            .unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Open {
+                    account: "claude@work".to_owned(),
+                    args: vec!["--resume".to_owned(), "-x".to_owned()],
+                })
+            )
+        );
+        assert_eq!(
+            args(&[
+                "khemoo",
+                "accounts",
+                "run",
+                "codex@work",
+                "--model",
+                "gpt-5.5",
+                "--",
+                "fix",
+                "-it"
+            ])
+            .unwrap(),
+            (
+                false,
+                Some(AccountsCommand::Run {
+                    account: "codex@work".to_owned(),
+                    timeout: std::time::Duration::from_secs(1800),
+                    cwd: None,
+                    allow_any_cwd: false,
+                    pass_env: Vec::new(),
+                    model: Some("gpt-5.5".to_owned()),
+                    task: vec!["fix".to_owned(), "-it".to_owned()],
+                })
+            )
+        );
         for bad in [
             &["khemoo"][..],
+            &["khemoo", "accounts", "run", "claude@work"],
+            &["khemoo", "accounts", "run", "claude@work", "do", "it"],
+            &[
+                "khemoo",
+                "accounts",
+                "run",
+                "claude@work",
+                "--yolo",
+                "--",
+                "x",
+            ],
+            &[
+                "khemoo",
+                "accounts",
+                "run",
+                "claude@work",
+                "--timeout",
+                "0",
+                "--",
+                "x",
+            ],
+            &["khemoo", "accounts", "open", "claude@work", "--resume"],
             &["khemoo", "accounts", "remove"],
             &["khemoo", "accounts", "remove", "claude@work", "--force"],
             &["khemoo", "accounts", "--bogus"],
@@ -2637,6 +2905,33 @@ mod logic_tests {
         ] {
             let error = terminal_rule("use", Some(name), true).unwrap_err();
             assert!(error.contains(&format!("{name} is set")), "{error}");
+        }
+    }
+
+    #[test]
+    fn status_and_mcp_parse() {
+        let parsed = |words: &[&str]| Cli::try_parse_from(words).map(|cli| cli.command);
+        assert!(matches!(
+            parsed(&["khemoo", "status"]),
+            Ok(Command::Status {
+                json: false,
+                why: false
+            })
+        ));
+        assert!(matches!(
+            parsed(&["khemoo", "status", "--json", "--why"]),
+            Ok(Command::Status {
+                json: true,
+                why: true
+            })
+        ));
+        assert!(matches!(parsed(&["khemoo", "mcp"]), Ok(Command::Mcp)));
+        for bad in [
+            &["khemoo", "mcp", "--json"][..],
+            &["khemoo", "mcp", "/etc/passwd"],
+            &["khemoo", "status", "claude@work"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
         }
     }
 

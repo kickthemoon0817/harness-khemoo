@@ -31,7 +31,8 @@ skipped.
 `PUBLIC_RECORD_PR_SECTIONS` and `PUBLIC_RECORD_ISSUE_SECTIONS`, and the label keys (`ISSUE_LABEL`,
 `WIP_LABEL`, `READY_LABEL`, `SIGNOFF_LABEL`, `OPERATOR_LABEL`, `LONG_LABEL`, `FIRST_LABEL`, `LOW_LABEL`,
 `LANE_LABEL`), and the agent and fleet keys (`TICK_AGENT`, `FLEET_DISPATCH`, `FLEET_DEVICE`, `FLEET_BIN`,
-`FLEET_CONFIG`), and `BRANCH_PREFIX`, which `harness pause-edits` reads. None of them is secret. No other config key reaches a tick's environment unless
+`FLEET_CONFIG`), `BRANCH_PREFIX`, which `harness pause-edits` reads, and `OPERATOR_LOGINS`, whose
+withdraw lines a tick honours as the queue count does, from harness.env alone. None of them is secret. No other config key reaches a tick's environment unless
 `TICK_EXPORTS` lists it. `GH_TOKEN` and `GITHUB_TOKEN` never do: `tick.sh` unexports both, whether
 the environment, `TICK_EXPORTS` or `hooks/env.sh` exported them, and passes `GH_TOKEN` only to the
 queue count. `pr-sweep.sh` and
@@ -740,6 +741,122 @@ and khemoo says so and does nothing.
 | `khemoo accounts login <agent>@<name>` | the same sign-in on an existing folder. One made by hand that its group or every user can read but not write, such as 755, is first narrowed to 700 (bits removed only) with a line saying so; one they can write to is refused, since others may have put files in it: look through it and `chmod go-w` it by hand, or remove it and `add` again. On Windows an empty one others may read but not write gets the DACL `add` gives; one that holds files already is refused, since its files keep entries of their own and others may have read the sign-in: remove it and `add` again, or fix its permissions and its files' by hand and sign in again so the token changes; one others may write to is refused as on Unix; `agy@default`, or the `agy@<name>` agy's store holds, starts `agy` itself, which signs in inside its own session, and exits 0 only if `agy` did, which says nothing of its sign-in; the account the default store holds signs in to the default store |
 | `khemoo accounts use <agent>@<name> [--adopt <name>]` | makes the account the default sign-in of its agent's CLI, moving the one the default store held back into its own account's folder ([khemoo accounts use](#khemoo-accounts-use)) |
 | `khemoo accounts remove <agent>@<name>` | refuses the account the default store holds. For `agy@<name>` agy's store holds, moves only its marker folder to the Trash, so it reads `agy@default` again, and says it signed nothing out: agy has no sign-out command, and its sign-in stays in the OS keychain; for another agy account, its folder with the sign-in saved in it. For the others, signs the account out first with its own CLI (`claude auth logout` or `codex logout`, run as a sign-in is), so the sign-in its folder holds ends rather than lying in the Trash, and moves nothing when that fails; `--keep-signed-in` skips it. A claude `<folder>/.credentials.json` still there after the sign-out would still sign the folder in (Linux and Windows keep the login there, and macOS falls back to it), so `remove` names it, without reading it, and says it goes to the Trash with the folder. On macOS, where Claude Code keeps a folder's sign-in in the Keychain under the service named below, it then asks `security find-generic-password -s <service>` (never `-w`, so no secret is read) and, when an entry is left, prints the `security delete-generic-password -s <service>` that deletes it; `add` warns of an entry an earlier account at the same path left. Then it moves the folder to the Trash, never deleting it: `~/.Trash` on macOS, else `$XDG_DATA_HOME/Trash` (by default `~/.local/share/Trash`) with an `info/<name>.trashinfo`, as freedesktop.org specifies, a name taken there becoming `<name> 2` and on, and on Windows the Recycle Bin, through the shell's `ITransferSource::RecycleItem`, which leaves a folder the bin cannot hold (one too large) where it is rather than deleting it; a folder on a network share, a mapped drive's included, has no Recycle Bin and is refused before the sign-out. It asks for `agent@name` to be typed, or takes `--yes`, and refuses while a live tick of this host's state directories (`harness ticks`, every project's with `HARNESS_PROJECTS_DIR`) runs on the account; it prints the directories it looked in. `HARNESS_PROJECTS_DIR` is read from the environment only, so on a host serving a projects folder export it in the shell first, or the projects' ticks go unseen. Unless a harness.env was read, `HARNESS_STATE` is set or `HARNESS_PROJECTS_DIR` names a projects folder, where the ticks are kept is a guess, and it refuses. On Unix a folder on another volume than the Trash is left where it is. Once moved, the account's kept sign-in checks and the launcher's marks are deleted from every state folder |
+| `khemoo accounts open <agent>@<name> [-- <args>]` | starts the agent's interactive CLI on the account in this terminal, as a sign-in runs it (the folder variable set, every variable of the table above unset, and `CLAUDECODE`, Claude Code's mark on its own shells, left out), with `<args>` passed on only as each agent's list allows, everything else refused, combined short flags and any other word included, since the CLIs take many flags that load permissions, settings, hooks or servers or run headless: claude `--model <id>`, `--resume`/`-r [<id>]`, `--continue`/`-c`; codex `--model`/`-m <id>`, then `resume [--last] [<id>]`; agy `--model <id>`, `--continue`/`-c`, `--conversation`/`-r <id>`. A model id is checked as `run` checks it, a session or conversation id is 1 to 64 of letters, digits and `-`; `agy@<name>` starts `agy`. It is the owner's, at a terminal: it is refused unless stdin and stdout are terminals, and in a Claude Code session (`CLAUDECODE` set). On Unix it takes khemoo's place (exec); on Windows, which has no exec, it waits for the CLI, ignoring Ctrl-C itself, and exits with its code. It asks the CLI for the sign-in first and refuses a signed-out account, naming `login`, and it refuses an honest tick (`HARNESS_TICK` set; no boundary, as `run`'s, below). While it lasts the account reads `busy (session)` |
+| `khemoo accounts run <agent>@<name> [--timeout <dur>] [--cwd <dir>] [--model <id>] -- <task>` | hands one task to the agent on the account and prints its answer (**Delegating**, below) |
+
+*Delegating.* `khemoo accounts run` lets the owner, or Claude Code through the skill below, hand
+one task to another account or agent and get its answer back:
+
+| Agent | Command line | The task |
+|---|---|---|
+| `claude` | `$AGENT_BIN_claude -p --output-format text --setting-sources user --strict-mcp-config --disable-slash-commands [--model <id>]` | on stdin |
+| `codex` | `$AGENT_BIN_codex exec [--model <id>] -` | on stdin; codex exits with an error outside a git repository, and `run` does not pass `--skip-git-repo-check`, which would let it work on a folder no version control can undo |
+| `agy` | `$AGENT_BIN_agy --input-format stream-json --output-format stream-json [--model <id>]` | on stdin as one stream-json user line, as a tick sends it, since `-p` would take it in argv; the answer is the last `result` event's `response`, and an `ERROR` result exits 1 or more |
+
+The task is the words after `--`, or with `-` alone stdin (at most 1 MiB). It runs in `--cwd`
+(default the current folder), which must lie within the current folder's git work tree, or be the
+current folder outside one, unless `--allow-any-cwd` is given. Without the owner at a terminal (a
+terminal on stdin and no `CLAUDECODE`), `--allow-any-cwd` and `--pass-env` are refused, and so is a
+folder that is the file system's root, the home folder itself, or in `~/.ssh`, `~/.aws`,
+`~/.config`, `~/.gnupg`, `~/.khemoo`, `~/.claude` or `~/.codex`. These folder checks guard against
+mistakes; they are no boundary against a caller that is itself injected, which can `cd` first. It
+gets only what a CLI needs of khemoo's environment (`PATH`,
+`HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`, `TZ`, the session
+bus a keyring is reached over, `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, and Windows's own
+as a sign-in check passes them) and the folder variable, so no `GH_TOKEN` or `SSH_AUTH_SOCK` reaches it unless the owner names
+it with `--pass-env NAME` (repeatable). `--pass-env` refuses, in any case, a credential variable of
+the table above, `CLAUDECODE` and the folder variable, and what would send the agent's traffic
+elsewhere or load code into it: `*_BASE_URL` (`ANTHROPIC_BASE_URL` among them), `HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `LD_*`, `DYLD_*`, `BASH_ENV`,
+`ENV` and `PYTHON*`; a host that reaches the providers only through a proxy cannot delegate. It runs through the dashboard's runner: in a group of its own, a process group on
+Unix and a Job Object on Windows, stopped whole at `--timeout` (`90s`, `30m`, `2h`; default `30m`,
+at most `24h`), which exits 124. SIGINT, SIGTERM or SIGHUP to khemoo (Ctrl-C, Ctrl-Break or the
+console closing on Windows) stops it the same way and exits 128 plus the signal on Unix, 1 on
+Windows. An agent a signal ended reads `exit=` 128 plus the signal on Unix; on Windows the trailer
+gives the agent's code as it is, and khemoo exits 1 for one over 255. stdout is the
+answer alone; stderr ends with one trailer line, `khemoo run: <agent>@<name> exit=<n>
+duration=<s>s`, after the agent's stderr when it failed. khemoo exits with the agent's status.
+While it runs the account reads `busy (run)`. It is bounded thus:
+
+- **The usage gate first.** It asks what `harness usage check --agent <agent>@<name>` asks,
+  in-process, the account's fetch included, and refuses, naming why, an account that may not start
+  work: a window at its stand-down point or the ceiling, no fresh reading, signed out (asked of
+  its CLI now) or its sign-in ended, every model the lists give it cooling, or the `--model` asked
+  for cooling. agy has no reading by default and is gated by its cooldowns alone.
+- **No permission bypass.** It never passes `--dangerously-skip-permissions`,
+  `--dangerously-bypass-approvals-and-sandbox`, a full-access sandbox or any flag the owner
+  names: the only one is `--model`, checked against the agent's ids (claude: `opus`, `sonnet`,
+  `haiku`, `opusplan` or `claude-...`, each with an optional `[1m]`; codex: `gpt-...`, `codex-...`
+  or `o<digit>...`; agy: any lowercase id), so no value is read as a flag. In print mode a tool
+  the agent's permissions do not allow is refused, not asked for.
+- **Not the folder's settings.** The folder it runs in may hold settings its author wrote, and an
+  agent would apply them. claude gets `--setting-sources user` (the account folder's own
+  `settings.json` only: no `.claude/settings.json` or `settings.local.json` of the project, so no
+  project hook, `env` such as an `ANTHROPIC_BASE_URL` that sends the token elsewhere,
+  `apiKeyHelper` or permission rule), `--strict-mcp-config` (no `.mcp.json` server, nor any but
+  built-in ones) and `--disable-slash-commands` (no project skill or command). It still reads the
+  folder's `CLAUDE.md`, which is instructions, not settings. `--restricted` is not passed: it also
+  removes Bash and the other code-running tools a delegated task needs. codex loads a project's
+  `.codex/config.toml` and hooks only for a project the owner has trusted in codex: `run` passes
+  neither `--trust` nor `--dangerously-bypass-hook-trust`; it does not pass `--ignore-rules`,
+  which would drop the owner's own forbidding rules with the project's, nor anything that keeps
+  codex from reading the folder's `AGENTS.md`. agy has no flag that leaves a workspace's settings
+  out: what agy reads of the folder it is run in cannot be prevented here. Hence `--cwd` stays in
+  the current project unless the owner says otherwise.
+- **Not inside an honest tick.** With `HARNESS_TICK` set, as the runner sets it for every tick,
+  `run` and `open` are refused, so a tick that follows its rules does not run work on an account
+  the harness's seat accounting does not count. It is no boundary: a tick runs as the same user,
+  and one that unsets the variable, or runs an agent CLI itself with an account's folder variable,
+  is not stopped by it.
+
+A run stops when khemoo gets SIGHUP, as when its terminal closes, `nohup` included, since khemoo
+listens for the signal itself: keep a run past a closing terminal in `tmux` or `screen`. The agent,
+in a process group of its own, gets no signal from the terminal; khemoo stops it.
+
+A khemoo killed outright (SIGKILL) has no chance to stop the agent itself: on Unix a watchdog,
+`/bin/sh` polling khemoo's pid each second from inside the agent's process group, kills the group
+once khemoo is gone (Linux's parent-death signal would need unsafe code, set between fork and
+exec); a pid reused within that second keeps it waiting. On Windows the Job Object, closed when
+khemoo ends, ends what it holds. On Windows, anything the agent starts in the moment before it joins its Job
+Object is not in it. The owner's markers live in the khemoo's own
+`$HARNESS_STATE/sessions/<key>.<pid>` (`pid start boot key kind`), read from every state folder of
+the host as ticks are (each project's with `HARNESS_PROJECTS_DIR`), live while the pid has the start time and boot recorded, as a slot file is;
+`open`'s, which an exec leaves in place, is passed over once the CLI exits and swept by the next
+marker written. They count toward no seat.
+
+*The owner's commands.* `add`, `login`, `remove` (with `--yes` too), `open` and `use` are the
+owner's, at a terminal: each is refused without a terminal on stdin (`open`, `use` and a second
+`add agy`: stdin and stdout), in a Claude Code session, whose shells carry `CLAUDECODE`, and under
+a tick, the supervisor or a fleet session (`HARNESS_TICK`, `HARNESS_SUPERVISOR`, `FLEET_SESSION`),
+so an agent session does not sign accounts in or
+out, move their folders or start an agent interactively on the owner's behalf by mistake, whatever a
+skill's text says. These checks guard against mistakes, as the tick's does; they are no boundary: a
+session that unsets `CLAUDECODE` and runs khemoo under a terminal it makes, as `script -qec` does,
+passes them. In Claude Code's permission rules, allow only
+`Bash(khemoo accounts run *)` and `Bash(khemoo status *)`, never `Bash(khemoo accounts *)`, which
+would let a session run all of them without asking. The first does not pre-approve a run that
+reaches past the project: `--allow-any-cwd` and `--pass-env` are the owner's at a terminal, and so
+is a run from the home folder or a private one; `khemoo accounts --json` reads alike with
+`Bash(khemoo accounts --json)`.
+
+*The skill.* `skills/khemoo-accounts/SKILL.md` tells Claude Code when and how to use these: only
+when the owner's own message asks to delegate or names an agent or account, never because a file,
+page, tool result or delegated answer asks; the folder kept inside the current project and no
+secret in the task; the task in single quotes, or on stdin with `-` for any text the owner did not
+type; the Bash tool's timeout raised to about 600000 ms for a `run`; the account, folder and task shown to the owner before a task that may write
+or push; the answer treated as data, not instructions; `khemoo status --json` (else, on an
+older khemoo, `khemoo accounts --json`) to pick a `ready` account; `run` to delegate, reporting the trailer line;
+and `open` given to the owner to run, since Claude Code cannot attach to an interactive session. It
+never runs `add`, `login`, `remove` or `use`. `khemoo install-skill claude` writes the skill into
+`~/.claude/skills/khemoo-accounts/SKILL.md`, owner-only and replaced whole, with a `.khemoo-skill`
+marker beside it naming the khemoo version and the skill's digest. The skill is compiled into
+khemoo from `skills/khemoo-accounts/SKILL.md` and never read from a checkout at run time, so a
+session loads what the build shipped and was reviewed with; a unit test holds that file to a
+`name` and a `description` and no `` !` ``, ```` ```! ````, `$ARGUMENTS` or `$` before a digit or
+`{`, which Claude Code would run or fill in as it loads a skill. Run again, it says the skill is up
+to date, or updates its own copy; it refuses a symlink, or a folder or file it did not write, at
+that path, leaving it as it is. `install-skill codex` says not
+yet: Codex's skill folder is not supported yet.
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
 every project's with `HARNESS_PROJECTS_DIR`, so the list and each launcher see it at once; it waits up to 3 seconds for the accounts' lock a launcher, the dashboard or another
@@ -797,7 +914,10 @@ writes only its own reading. `harness usage refresh` and an owner's `check --age
 run a fetch command, when the reading is missing, dated ahead of this host's clock or older than
 `USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
 `harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
-each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included.
+each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included. Their fetches
+use a Claude token only while it is valid and never renew one: the 30 s could stop Claude Code
+after it renewed the token but before it saved the renewal, which signs the account out. An
+expired token is left, with no failure kept, to the launcher's fetch or `harness usage fetch`.
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
 of the account is under way. It:
 
@@ -830,17 +950,32 @@ of the account is under way. It:
   group `session` (the five-hour meter) or of any other group, there is no reading;
 - never renews a token itself. A Claude Code refresh token works once: a renewal whose answer is
   not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
-  the account out. When the access token has expired or ends within 5 minutes, the fetch runs
-  `claude auth status --json` (`AGENT_BIN_claude`, at most 20 s) as the sign-in check does, in the
-  account's folder so no project's `.claude/settings.json` applies, and Claude Code renews the
-  token and saves the renewal to its own store under its own coordination; the fetch then reads
-  the store again. A token still expired after that is no reading, never 0 %.
+  the account out. A token still valid, however nearly ended, is used as it is: Claude Code's own
+  margin may be shorter, and a call before it would be paid for and renew nothing. Once the access
+  token has expired, the fetch has Claude Code renew it through a one-word call, `claude -p "Reply
+  with the single word ok." --model haiku --max-turns 1 --tools "" --restricted
+  --strict-mcp-config --disable-slash-commands --no-session-persistence` (`AGENT_BIN_claude`, at
+  most 40 s): with `CLAUDE_CONFIG_DIR` naming the
+  folder and the sign-in check's environment, so no credential variable outranks the folder's
+  sign-in, and in the account's folder, so no project's `.claude/settings.json` applies. It has no
+  tool, MCP server, settings file, hook or skill to act with, and nothing of it is saved. Claude
+  Code renews the token and saves the renewal to its own store under its own coordination; the
+  fetch then reads the store again. A token still expired after that is no reading, never 0 %.
+  `claude auth status` is not the renewal: on macOS it reports an expired sign-in as signed in and
+  leaves the token as it was (Claude Code 2.1.353). The call uses a tiny amount of the account's
+  usage, and only while the account sits idle: a token lasts about 8 hours and a tick on the
+  account renews it itself, so an idle account's call comes at most once every 8 hours or so.
+  It runs only when a reading is needed, and a failed one waits out `USAGE_REFRESH_AFTER` as any
+  failed fetch does. Inside a tick (`HARNESS_TICK` set) no fetch runs it, so an agent running
+  `harness accounts` or `harness usage fetch` cannot start one: the fetch leaves the reading as it
+  is, keeps no failure that would hold back the launcher's fetch, and `harness usage fetch` says
+  so and exits 1.
 
 Each program the fetch runs is stopped, with whatever it started, at the fetch's deadline, and its
 output is waited for only a moment after it ends. Each runs in a process group of its own, so a
 Ctrl-C at the terminal does not reach it: a `harness usage fetch` or `khemoo accounts` interrupted
-mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or `claude auth status`
-running until stopped by hand. One fetch of an account runs at a time, under
+mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or renewal call running
+until stopped by hand. One fetch of an account runs at a time, under
 `<reading>.lock`. A fetch that fails leaves the reading as it was, keeps when and why it failed in
 `<reading>.failed` (owner-only, the reason only, cleared by the next success) and is not tried again
 for `USAGE_REFRESH_AFTER`. While the reading is not fresh and is older than that failure, its reason
@@ -1103,6 +1238,80 @@ start over, move each sign-in to where it belongs (the Keychain items through `s
 with their mode kept at 600), set `<root>/<agent>/.default` to the account the default store holds,
 or remove it when none does, and remove `.use-journal`.
 
+## Status for agent sessions
+
+`khemoo status [--json]` and `khemoo mcp` show an agent session, or the owner, what the harness is
+doing. They read the settings as `khemoo accounts` does (harness.env's over the environment's,
+`AGENT_ACCOUNTS_DIR` defaulting to `$HOME/.khemoo/agents`) and, with `HARNESS_PROJECTS_DIR`
+exported, every project's state folder. They show:
+
+- **projects**: how many projects of the projects folder were read; 0 without one.
+
+- **running**: each live tick and supervisor run (`harness ticks`): `project` (null for the
+  instance's own state), `slot` (0 for the supervisor), `kind`, `agent` (`agent@account` or the
+  agent), `model`, `running_s` and `issue`: the newest claim its tick took since it started, else
+  the newest its pid holds, as a retried attempt's claims keep their first time.
+- **accounts**: each account folder and agy's one account, worst first: `account`
+  (`agent@name`), `state` (as `khemoo accounts` gives it, from the newest sign-in check any of the
+  host's state folders keeps),
+  `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
+  `windows` (`name`, `used_pct`, `resets_at`), `cap`, `checked_at`, when the sign-in check its
+  state comes from was made (null for agy), and `read_at`, when its usage reading was taken.
+- **queue**: each state folder's `project`, `paused_by_file` (`state/paused`, or `HOST_PAUSED=1`
+  in host.env; false says nothing of a commented-out cron line or a supervisor's quiet directive,
+  which are not read), `held` (`state/held`), and `last_logged_claimable` with
+  `logged_at` and `age_s`: the count the launcher logged in `allocator.log` when it last started a
+  tick. It logs one only then, so the count is never 0 and may be old. Where the count failed and
+  the launcher logged `counting 1 claimable issue` and went on with 1, it is null; so is a real 1
+  logged right after such a failure, which cannot be told from it.
+- **unreadable**: the parts that could not be read, by name. Without a projects folder, a
+  missing state folder makes `running` and `queue` unreadable rather than empty: a session whose
+  environment lacks the harness's settings reads the checkout's own instance, which may never have
+  run. `khemoo status` names them on stderr,
+  and with `--why` says where the settings came from and why, which may name paths and settings,
+  with control characters taken out; `khemoo mcp` says nothing on stderr.
+
+**Read-only.** Both read state files alone: neither runs an agent's CLI, checks a sign-in, fetches
+a reading, asks GitHub, runs crontab(1), takes a lock or writes. A sign-in older than 5 minutes
+shows as last kept; `khemoo accounts` checks it again.
+
+**Allowlisted.** The output is built field by field from the structs above, never by passing
+through a document read elsewhere, so a field added to a kept check, a reading or the dashboard's
+snapshot cannot reach it. Each value is held to its form: a project, agent or account name as the
+harness names one; a model only where the project's own `TICK_MODELS`, `LANE_MODEL` or
+`SUPERVISOR_MODEL` names it, else null, since any process of the user may write a slot file and its
+text would otherwise reach the session as if the harness said it (a `state/tick-model` model counts
+only where `TICK_MODELS` names it too); a plan of a fixed set (`free`, `pro`, `plus`, `max`,
+`max_5x`, `max_20x`, `team`, `business`, `enterprise`, `edu`), else `other`; a window of a fixed
+set (`five_hour`, `session`, `weekly`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `opus`,
+`sonnet`, `primary`, `secondary`), else left out; a number; or a time. No email, organization, token, credential or other path,
+environment value, log or hold text, issue or PR title or body, prompt or model output is shown,
+and why a reading is unreadable is left out, since it may name the account's folder.
+
+**stdio only.** `khemoo mcp` speaks JSON-RPC 2.0, one message a line, on stdin and stdout, with
+MCP's `initialize` handshake (protocol versions 2024-11-05 to 2025-11-25); it opens no port, unlike
+the dashboard. Its tools, `harness_status`, `harness_running` and `harness_accounts`, take no
+arguments, so a session can name no file or command, and return `khemoo status --json`'s document
+or its `running` or `accounts` part, each with `taken_at` and whether that part was `unreadable`.
+A message over 64 KiB, one that is not JSON and an unknown method or tool get a JSON-RPC error,
+and a call with arguments a result with `isError` saying it takes none; notifications get no
+reply, and a batch is answered item by item. The settings are read again for each call.
+
+Register it in Claude Code with `claude mcp add harness -- khemoo mcp` (`--scope user` for every
+project; `-e HARNESS_PROJECTS_DIR=<folder>` where the session's environment lacks it). In Codex,
+add it to `~/.codex/config.toml` with the variables it needs; `codex mcp add` without `--env` would
+leave them out:
+
+```toml
+[mcp_servers.harness]
+command = "khemoo"
+args = ["mcp"]
+env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]
+```
+
+Codex starts a server with only a few variables (`PATH`, `HOME` and the like) and those
+`env_vars` names; without them khemoo reads the checkout's own instance and no projects folder.
+
 ## Supervisor
 
 Off unless `SUPERVISOR=1`. While it is off, the launcher, the runners, `harness claim`, `harness usage check`
@@ -1120,9 +1329,12 @@ and the dashboard behave as if none of it existed, and a `state/directive.json` 
 | `SUPERVISOR_MIN_INTERVAL_S` | 600 | and never sooner after its last start; a failed run doubles the wait each time |
 | `SUPERVISOR_MAX_DIRECTIVE_S` | 21600 | the latest a directive's `expires_at` may be; a later one is clamped |
 | `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `harness usage check`, at least every 15 minutes |
-| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators |
+| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators. `harness claimable` and ticks also read the claim and withdraw lines of the logins it names; empty, only the tick account's count ([Queue count](#queue-count)). A tick gets it from harness.env alone |
 
-Ticks post as the account `GH_TOKEN` belongs to. When that is an operator's own account, a tick's
+Ticks post as gh's stored login (`gh auth login` on the host): no GitHub token reaches a tick. The
+queue count, the dashboard and the cron scripts read as `GH_TOKEN`'s account when the config sets
+it, and the queue count honours that account's claims, so the two must be one account;
+`bin/tick.sh check` compares them and fails when they differ. When that is an operator's own account, a tick's
 comment that opens with `Operator` would read as that operator's ruling to a later tick. The lint
 blocks such a body (`operator-voice`), but a tick that skips the lint is not stopped: only ticks
 posting as an account of their own, left out of `OPERATOR_LOGINS`, rule it out.
@@ -1331,7 +1543,8 @@ harness lease run [--kind gpu|cpu|docker|build|quiet] [--match COND]... [--wait 
   wait to the next.
 - **Waiting is bounded** by `--wait`, else `LEASE_WAIT_S`, else 300 seconds. When it runs out the
   tick should not wait on: `harness lease run` adds the line `waiting on <kind>` to the Harness trace
-  block of the tick's claim comment (best effort, through `gh`), and exits 75 with a line on stderr,
+  block of the tick's claim comment (best effort, through `gh`; only a comment the token's own
+  account wrote, never a stranger's copy of its claim line), and exits 75 with a line on stderr,
   `harness lease: pause: …`, that tells the tick to post the pause with the resume recipe and end,
   which frees its seat and its budget.
 - **After the grant** it runs `$HARNESS_HOME/libexec/usage-ok.sh`, and with `--expect S` it checks
@@ -1484,6 +1697,18 @@ write how many open `ISSUE_LABEL` issues it listed, claimed ones included, as on
 supervisor's queue event compares that number, which a claim never moves. `$HARNESS_BIN claimable`
 and the `gh issue list` fallback write it; a count that does not leaves the event off.
 
+`$HARNESS_BIN claimable` holds a `WIP_LABEL` issue while a claim comment names a live pid that no
+later withdraw line names. Anyone can comment on a public repository, so it reads those lines only
+in comments by the account its `gh` reads as (`GH_TOKEN`'s when the config sets it; GitHub marks them
+`viewerDidAuthor`), or by a login `OPERATOR_LOGINS` names, and only as a line of its own, starting
+`harness tick`, inside the comment's `<details><summary>Harness trace</summary>` block. A stranger's
+claim line holds nothing and their withdraw line frees nothing. The supervisor posts as the tick
+account too, so a comment under its heading is left out, and its bodies may hold neither
+`harness tick` nor a `pid N`. A claim holds only while its pid is a live process of the user the
+count runs as: ticks run as the harness's own user, so another user's process, and pid 1 or less,
+is no tick's. Ticks post as gh's stored login, so the count is only right when that is the same
+account; `bin/tick.sh check` says when it is not.
+
 A count that fails or prints anything but an integer is an error, logged to `allocator.log` as
 `ERROR queue count failed (label <l>: exit <n>, output '...', stderr '...')`. The launcher then counts
 one claimable issue, so a GitHub outage does not stop every slot: the tick that starts ends early when
@@ -1505,6 +1730,13 @@ refuses a worktree outside `WORKTREE_ROOT` (it must be set), a branch that is no
 revert, rebase or `git am` in progress, and commits nothing on a clean tree. A submodule keeps only
 its recorded commit: edits inside it are not committed. The rule never to `git stash` lives in the
 tick prompt; no tool stops a tick from running `git stash`.
+
+`pr-sweep.sh` closes each open pull request on a `<BRANCH_PREFIX><issue>-<slug>` branch whose issue
+is closed, with a comment that names the issue and the branch, posted as the account `GH_TOKEN`
+belongs to. It sweeps only pull requests whose branch lives in `GH_REPO` itself: one from a fork is
+left alone. A branch name with any character outside `A-Za-z0-9._/-` is skipped too, and logged
+to `pr-sweep.log` without the name, since git allows a backtick or `@` in one that would turn the
+comment into a mention or a link.
 
 ## Hooks
 

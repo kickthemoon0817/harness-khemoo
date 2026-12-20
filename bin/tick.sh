@@ -121,6 +121,9 @@ if [ -n "$host" ] && [ -z "${HARNESS_INSTANCE_DIR:-}" ]; then
     exit 0
 fi
 
+# A rail, harness.env's alone, as the queue count reads it: a tick honours the same operators' claim
+# lines, whatever the launching shell exported.
+unset OPERATOR_LOGINS
 harness_load
 : "${ISSUE_LABEL:=ai}"
 : "${WIP_LABEL:=ai:wip}"
@@ -655,7 +658,7 @@ FLEET_TICK_NEEDS="procfs"
 # reaches a tick, whoever exported it: the config's is for the cron scripts and the dashboard.
 export TARGET_REPO WORKTREE_ROOT GH_REPO PUBLIC_RECORD_RULES PUBLIC_RECORD_PR_SECTIONS PUBLIC_RECORD_ISSUE_SECTIONS \
     ISSUE_LABEL WIP_LABEL READY_LABEL SIGNOFF_LABEL OPERATOR_LABEL LONG_LABEL FIRST_LABEL LOW_LABEL LANE_LABEL \
-    TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN BRANCH_PREFIX
+    TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN BRANCH_PREFIX OPERATOR_LOGINS
 export -n GH_TOKEN GITHUB_TOKEN
 # What `harness claim` needs to keep claims.log, the supervisor's loop signal; a tick sees it only
 # while the supervisor is on.
@@ -1233,6 +1236,17 @@ if [ "${1:-}" = check ]; then
     elif ! cron_active; then echo "paused:        yes, no active crontab line runs bin/tick.sh"
     else echo "paused:        no"; fi
     missing=$(instance_missing)
+    # No GitHub token reaches a tick, so ticks post as gh's stored login, while the queue count reads
+    # as GH_TOKEN's account and counts that account's claims alone: two accounts would leave every
+    # claim ignored and start a tick for each claimed issue.
+    if [ -n "${GH_TOKEN:-}" ] && type -P gh >/dev/null; then
+        as_token=$( export GH_TOKEN; with_timeout 20 gh api user --jq .login 2>/dev/null )
+        as_ticks=$( unset GH_TOKEN GITHUB_TOKEN; with_timeout 20 gh api user --jq .login 2>/dev/null )
+        echo "github:        ticks post as ${as_ticks:-(unknown)}, the queue count reads as ${as_token:-(unknown)}"
+        if [ -n "$as_token" ] && [ -n "$as_ticks" ] && [ "${as_token,,}" != "${as_ticks,,}" ]; then
+            missing+="${missing:+$'\n'}one GitHub account for ticks and the queue count: gh's stored login is $as_ticks, GH_TOKEN is $as_token's, so the count ignores every tick's claim"
+        fi
+    fi
     if type -P -- "$HARNESS_BIN" >/dev/null; then
         err=$(mktemp)
         if out=$(harness_usage 2>"$err"); then
