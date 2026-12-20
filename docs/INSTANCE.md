@@ -1496,8 +1496,9 @@ all, so the launcher, which refreshes only the seats of its lists, is not needed
 the page shows a sign-out, an end or any account's usage without waiting for a tick. Its age, and
 why a check or a fetch could not be made, show as the `accounts` source.
 
-The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage, and
-under the seats a compact row per agent of every account and agy's sign-in the seats leave out) and
+The page opens on an overview: the headline figures (ticks live, claimable, the pool, the account
+whose sign-in ends soonest, each seat's usage, and under the seats a row per agent of every account
+and agy's sign-in the seats leave out, each with its fullest window and when its sign-in ends) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick
 exited non-zero within the history window, the harness's pause, a `hooks/hold` hold (the launcher
 keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, an account signed out, whose

@@ -602,7 +602,8 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
-    let (pool, mut agents) = usage_block(&snapshot["usage"]);
+    let (mut pool, mut agents) = usage_block(&snapshot["usage"]);
+    pool.push_str(&soonest_end(&snapshot["accounts"]));
     if truthy(&snapshot["usage"]["available"]) {
         agents.push_str(&others_block(&snapshot["usage"], &snapshot["accounts"]));
     }
@@ -772,9 +773,9 @@ pub(super) fn compact_uses(windows: &[Value]) -> String {
     format!(r#"<div class="uses compact">{rows}</div>"#)
 }
 
-/// Each account and agent the seats leave out (`accounts`, as the Accounts view lists them), its
-/// windows compact: a row of figures per agent, under the seats'. agy's one sign-in is its seat
-/// whatever name it carries.
+/// Each account and agent the seats leave out (`accounts`, as the Accounts view lists them), with its
+/// fullest window and when its sign-in ends: a row of figures per agent, under the seats'. agy's
+/// one sign-in is its seat whatever name it carries. The Accounts view gives every window.
 fn others_block(usage: &Value, accounts: &Value) -> String {
     let seats = list(&usage["agents"]);
     let seated = |account: &Value| {
@@ -797,17 +798,22 @@ fn others_block(usage: &Value, accounts: &Value) -> String {
                 groups.len() - 1
             });
         let name = escape(&format!("{agent}@{}", s(&account["account"])));
-        let windows = list(&account["windows"]);
-        let uses = if windows.is_empty() {
-            String::new()
-        } else {
-            compact_uses(windows)
-        };
+        let fullest = list(&account["windows"]).iter().max_by(|a, b| {
+            let used = |window: &Value| window["used_pct"].as_f64().unwrap_or(0.0);
+            used(a).total_cmp(&used(b))
+        });
+        let uses = fullest.map_or_else(String::new, |window| {
+            compact_uses(std::slice::from_ref(window))
+        });
         write!(
             groups[at].1,
             r#"<div class="figure usage"><span class="k">{}{name}</span>{uses}<span class="note num">{}</span></div>"#,
             agent_mark(agent),
-            lines([format!("cap {}", t(&account["cap"])), freshness_pill(account)])
+            lines(
+                [format!("cap {}", t(&account["cap"])), freshness_pill(account)]
+                    .into_iter()
+                    .chain(sign_in_ends(account))
+            )
         )
         .ok();
     }
@@ -815,6 +821,33 @@ fn others_block(usage: &Value, accounts: &Value) -> String {
         .iter()
         .map(|(_, figures)| format!(r#"<div class="figures others">{figures}</div>"#))
         .collect()
+}
+
+/// The account whose sign-in ends soonest, as a figure: how long it has left, and which it is.
+fn soonest_end(accounts: &Value) -> String {
+    let Some((account, days)) = list(&accounts["accounts"])
+        .iter()
+        .filter_map(|account| Some((account, account["days_left"].as_i64()?)))
+        .min_by_key(|(_, days)| *days)
+    else {
+        return String::new();
+    };
+    let left = match days {
+        ..0 => "ended".to_owned(),
+        0 => "< 1 day".to_owned(),
+        1 => "1 day".to_owned(),
+        days => format!("{days} days"),
+    };
+    let detail = format!(
+        r#"<span class="note">{}, {}</span>"#,
+        escape(&format!(
+            "{}@{}",
+            s(&account["agent"]),
+            s(&account["account"])
+        )),
+        escape(&clock(&account["sign_in"]["expires_at"], false))
+    );
+    figure("Next sign-in end", &left, &detail)
 }
 
 /// The pool's cap as a figure, and each agent's usage windows as meters marked at their steps with
@@ -3118,10 +3151,12 @@ mod tests {
                  "reading": {"state": "fresh"}, "age_s": 30}]},
             "accounts": {"error": null, "accounts": [
                 {"agent": "claude", "account": "work", "state": "ready", "cap": 4, "plan": "max",
-                 "sign_in": {"state": "signed_in"}, "reading": {"state": "fresh"}, "age_s": 30,
+                 "days_left": 20, "sign_in": {"state": "signed_in", "expires_at": "2026-01-09T10:40:00Z"},
+                 "reading": {"state": "fresh"}, "age_s": 30,
                  "windows": claude_windows},
-                {"agent": "claude", "account": "home", "state": "ready", "cap": 2, "plan": "pro",
-                 "sign_in": {"state": "signed_in"}, "reading": {"state": "fresh"}, "age_s": 90,
+                {"agent": "claude", "account": "home", "state": "ending", "cap": 2, "plan": "pro",
+                 "days_left": 3, "sign_in": {"state": "signed_in", "expires_at": "2025-12-23T10:40:00Z"},
+                 "reading": {"state": "fresh"}, "age_s": 90,
                  "windows": [window("weekly", 72.0, 10_080, Value::Null)]},
                 {"agent": "codex", "account": "work", "state": "ready", "cap": 0, "plan": null,
                  "sign_in": {"state": "signed_in"}, "windows": [], "age_s": null,
@@ -3194,8 +3229,31 @@ mod tests {
             "a row per agent"
         );
         assert!(!others.contains("claude@work"), "a seat shows once, above");
-        assert!(head.contains(r#"<div class="uses compact">"#));
         assert!(others.contains(r#"<span class="pill idle"><i></i>no reading yet</span>"#));
+        // Each with its fullest window alone, and when its sign-in ends.
+        let agy = &others[at("agy@default")..];
+        assert!(
+            agy.contains(r#"<span class="w">Gemini 5-hour</span>"#),
+            "{agy}"
+        );
+        assert!(
+            !agy.contains("Gemini weekly") && !agy.contains("Other"),
+            "{agy}"
+        );
+        let codex = &others[at("codex@home")..at("agy@default")];
+        assert!(
+            codex.contains("Limit reached") && !codex.contains(">Weekly<"),
+            "{codex}"
+        );
+        assert!(
+            others[at("claude@home")..].contains("ends in 3 days"),
+            "{others}"
+        );
+        // The soonest end of every account, a seat's included.
+        assert!(
+            head.contains(r#"<span class="k">Next sign-in end</span><span class="v num">3 days</span><span class="note">claude@home, 12-23 10:40Z</span>"#),
+            "{head}"
+        );
         // agy's seat in the lists stands for its one sign-in, whatever name it carries.
         let mut seated = snapshot.clone();
         seated["usage"]["agents"]
