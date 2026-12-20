@@ -746,6 +746,23 @@ fn ordered(windows: &[Value]) -> Vec<&Value> {
     ordered
 }
 
+/// How full a usage window reads, as a meter's class: a warning from its first step, where it
+/// allows fewer ticks, critical from its last or once it allows none (its ceiling).
+pub(super) fn usage_level(window: &Value) -> &'static str {
+    let used = window["used_pct"].as_f64().unwrap_or(0.0);
+    let steps: Vec<f64> = list(&window["steps"])
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    if window["cap"].as_u64() == Some(0) || steps.last().is_some_and(|last| used >= *last) {
+        " critical"
+    } else if steps.first().is_some_and(|first| used >= *first) {
+        " warning"
+    } else {
+        ""
+    }
+}
+
 /// A window's reset, as a span, when the reading gives one.
 fn resets_span(window: &Value) -> String {
     reset_text(&window["resets_at"])
@@ -761,10 +778,11 @@ pub(super) fn compact_uses(windows: &[Value]) -> String {
             format!(
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter"><b style="width:{width:.0}%"></b></span>"#,
+                    r#"<span class="meter{level}"><b style="width:{width:.0}%"></b></span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num">{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
+                level = usage_level(window),
                 width = used.clamp(0.0, 100.0),
                 percent = percent(&window["used_pct"]),
                 resets = resets_span(window),
@@ -915,10 +933,11 @@ fn usage_block(usage: &Value) -> (String, String) {
                 uses,
                 concat!(
                     r#"<div><span class="w">{label}</span>"#,
-                    r#"<span class="meter" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
+                    r#"<span class="meter{level}" title="steps {steps} %"><b style="width:{width:.0}%"></b>{ticks}</span>"#,
                     r#"<span class="v num">{percent}</span><span class="note num"><span>cap {cap}</span>{resets}</span></div>"#
                 ),
                 label = escape(&window_label(window)),
+                level = usage_level(window),
                 steps = step_text.join(", "),
                 width = used.clamp(0.0, 100.0),
                 ticks = ticks,
@@ -3177,14 +3196,36 @@ mod tests {
     }
 
     #[test]
+    fn a_usage_meter_warns_from_its_first_step_and_is_critical_from_its_last_or_its_ceiling() {
+        let window = |used: f64, cap: u64| json!({"name": "five_hour", "used_pct": used, "steps": [60, 70, 80], "cap": cap});
+        assert_eq!(usage_level(&window(59.0, 4)), "");
+        assert_eq!(usage_level(&window(60.0, 2)), " warning");
+        assert_eq!(usage_level(&window(79.0, 1)), " warning");
+        assert_eq!(usage_level(&window(80.0, 0)), " critical");
+        assert_eq!(
+            usage_level(&window(75.0, 0)),
+            " critical",
+            "a ceiling under the last step"
+        );
+        assert_eq!(usage_level(&json!({"used_pct": 99.0})), "", "no steps");
+        let block = usage_block(&json!({"available": true, "agents": [
+            {"agent": "claude", "cap": 0, "reading": {"state": "fresh"}, "windows": [window(85.0, 0)]}]}))
+        .1;
+        assert!(
+            block.contains(r#"<span class="meter critical" title="steps 60, 70, 80 %">"#),
+            "{block}"
+        );
+    }
+
+    #[test]
     fn every_account_shows_its_windows_in_the_accounts_view() {
         let panel = accounts_panel(&every_agent_snapshot("other_five_hour"));
         for text in [
             r#"<span class="w">5-hour</span><span class="meter"><b style="width:20%"></b></span><span class="v num">20 %</span>"#,
-            r#"<span class="w">Weekly</span><span class="meter"><b style="width:72%"></b></span><span class="v num">72 %</span><span class="note num"></span>"#,
-            r#"<span class="w">Limit reached</span><span class="meter"><b style="width:100%"></b></span>"#,
+            r#"<span class="w">Weekly</span><span class="meter warning"><b style="width:72%"></b></span><span class="v num">72 %</span><span class="note num"></span>"#,
+            r#"<span class="w">Limit reached</span><span class="meter critical"><b style="width:100%"></b></span>"#,
             // Each of agy's groups together, shortest first.
-            r#"<span class="w">Gemini 5-hour</span><span class="meter"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
+            r#"<span class="w">Gemini 5-hour</span><span class="meter warning"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
             r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0 %</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
             "</svg>agy@default</td>",
             r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,

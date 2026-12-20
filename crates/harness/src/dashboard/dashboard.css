@@ -200,6 +200,7 @@ border:1px solid var(--hair);box-shadow:0 0 0 8px var(--under,var(--bg));cursor:
 .meter{display:block;height:4px;position:relative;border-radius:2px;background:var(--track)}
 .meter b{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--ink)}
 .meter b.none{width:0}
+.meter.warning b{background:var(--warning)}.meter.critical b{background:var(--critical)}
 .meter .tick{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--under,var(--bg))}
 .meters em{font-style:normal;font-size:13px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .spark{display:grid;grid-template-columns:96px minmax(0,1fr) 72px;gap:12px;align-items:center;margin-top:12px}
