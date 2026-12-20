@@ -194,22 +194,33 @@ pub struct Options<'a> {
 /// closed, and ends what it holds, when this process ends.
 #[cfg(unix)]
 fn watch(caller: u32, child: &Child) {
-    use std::os::unix::process::CommandExt;
     const WATCH: &str =
         "while kill -0 \"$1\" 2>/dev/null; do sleep 1; done; kill -s KILL -- \"-$2\"";
     let Ok(leader) = i32::try_from(child.id()) else {
         return;
     };
     // A leader that has ended takes its group with it: then there is nothing to join or watch.
-    let _ = std::process::Command::new("/bin/sh")
-        .args(["-c", WATCH, "watchdog"])
+    let _ = watchdog(WATCH, caller, leader).spawn();
+}
+
+/// `script` run by `/bin/sh` in the group `leader` leads, with `caller` and `leader` for `$1` and
+/// `$2`. It runs with no variable but a fixed `PATH`: the caller's environment, which may set
+/// `ENV`, `BASH_ENV` or a `PATH` of its choosing, is no shell's to read.
+#[cfg(unix)]
+fn watchdog(script: &str, caller: u32, leader: i32) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", script, "watchdog"])
         .arg(caller.to_string())
         .arg(leader.to_string())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(leader)
-        .spawn();
+        .process_group(leader);
+    command
 }
 
 /// [`run`] with [`Options`].
@@ -561,6 +572,34 @@ mod tests {
             !crate::process::alive(pid)
         });
         assert!(gone, "the group's other process {pid} was stopped too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_watchdog_runs_with_a_fixed_path_and_nothing_else() {
+        use std::os::unix::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("command-watch-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut leader = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let seen = dir.join("env");
+        let script = format!("env > '{}'", seen.display());
+        let status = watchdog(&script, 1, i32::try_from(leader.id()).unwrap())
+            .status()
+            .unwrap();
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert!(status.success());
+        let env = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            env.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+            "{env}"
+        );
+        assert!(!env.lines().any(|line| line.starts_with("HOME=")), "{env}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
