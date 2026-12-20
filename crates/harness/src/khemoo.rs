@@ -196,6 +196,10 @@ enum AccountsCommand {
         /// Let --cwd lie outside the current folder's git work tree.
         #[arg(long)]
         allow_any_cwd: bool,
+        /// Pass this variable of khemoo's environment on to the agent too; repeatable. It gets
+        /// only what a CLI needs to run otherwise.
+        #[arg(long, value_name = "NAME")]
+        pass_env: Vec<String>,
         /// The model, as the agent names it: claude-opus-5-5 or opus, gpt-5.5, gemini-3-pro.
         #[arg(long)]
         model: Option<String>,
@@ -299,6 +303,7 @@ fn accounts_command(args: &AccountsArgs) -> ExitCode {
             timeout,
             cwd,
             allow_any_cwd,
+            pass_env,
             model,
             task,
         }) => {
@@ -309,6 +314,7 @@ fn accounts_command(args: &AccountsArgs) -> ExitCode {
                     timeout: *timeout,
                     cwd: cwd.as_deref(),
                     any_cwd: *allow_any_cwd,
+                    pass_env,
                     model: model.as_deref(),
                     words: task,
                 },
@@ -1504,6 +1510,7 @@ mod tests {
                     timeout: std::time::Duration::from_secs(1800),
                     cwd: None,
                     allow_any_cwd: false,
+                    pass_env: Vec::new(),
                     model: Some("gpt-5.5".to_owned()),
                     task: vec!["fix".to_owned(), "-it".to_owned()],
                 })

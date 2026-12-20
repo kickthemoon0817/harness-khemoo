@@ -751,8 +751,13 @@ one task to another account or agent and get its answer back:
 
 The task is the words after `--`, or with `-` alone stdin (at most 1 MiB). It runs in `--cwd`
 (default the current folder), which must lie within the current folder's git work tree, or be the
-current folder outside one, unless `--allow-any-cwd` is given, with the folder variable set and every variable of the table above
-unset, as `open` does, through the dashboard's runner: in a group of its own, a process group on
+current folder outside one, unless `--allow-any-cwd` is given. It gets only what a CLI needs of khemoo's environment (`PATH`,
+`HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`, `TZ`, the session
+bus a keyring is reached over, `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, and Windows's own
+as a sign-in check passes them) and the folder variable, so no `GH_TOKEN`, `SSH_AUTH_SOCK`,
+`ANTHROPIC_BASE_URL` or proxy reaches it unless the owner names it with `--pass-env NAME`
+(repeatable; a credential variable of the table above, `CLAUDECODE` or the folder variable is
+refused). It runs through the dashboard's runner: in a group of its own, a process group on
 Unix and a Job Object on Windows, stopped whole at `--timeout` (`90s`, `30m`, `2h`; default `30m`,
 at most `24h`), which exits 124. SIGINT, SIGTERM or SIGHUP to khemoo (Ctrl-C, Ctrl-Break or the
 console closing on Windows) stops it the same way and exits 128 plus the signal. stdout is the

@@ -95,6 +95,88 @@ pub(super) fn child_env(seat: &Seat) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The variables a delegated agent gets of khemoo's environment, matched without case as Windows
+/// reads them: what a CLI needs to run, find its home and temporary folder and reach the OS keyring
+/// where it may keep its sign-in, and nothing else. The caller's shell may hold a `GH_TOKEN`, an
+/// `SSH_AUTH_SOCK` or an `ANTHROPIC_BASE_URL` the task's author never meant to hand over;
+/// `--pass-env` names any the owner does.
+const RUN_PASSES: [&str; 28] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LANGUAGE",
+    "TMPDIR",
+    "TZ",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "OS",
+];
+
+/// The environment `run` gives the agent: [`RUN_PASSES`], `LC_*`, and each variable `pass` names,
+/// from `inherited`, then the account's folder variable. A name `pass` gives must be a variable
+/// name and no credential variable, nor the folder variable, which the account decides.
+fn run_env(
+    inherited: impl Iterator<Item = (String, String)>,
+    seat: &Seat,
+    pass: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let folder = seat.account.as_ref().map(Account::variable);
+    for name in pass {
+        let word = !name.is_empty()
+            && !name.as_bytes()[0].is_ascii_digit()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !word {
+            return Err(format!("--pass-env '{name}' is no variable name"));
+        }
+        if accounts::credentials().contains(&name.as_str())
+            || folder == Some(name.as_str())
+            || name == "CLAUDECODE"
+        {
+            return Err(format!(
+                "--pass-env {name} is refused: the account's folder signs the agent in"
+            ));
+        }
+    }
+    let mut kept: Vec<(String, String)> = inherited
+        .filter(|(name, _)| {
+            RUN_PASSES
+                .iter()
+                .any(|passed| passed.eq_ignore_ascii_case(name))
+                || name.starts_with("LC_")
+                || pass.contains(name)
+        })
+        .filter(|(name, _)| Some(name.as_str()) != folder)
+        .collect();
+    if let Some(account) = &seat.account {
+        kept.push((
+            account.variable().to_owned(),
+            account.dir.display().to_string(),
+        ));
+    }
+    Ok(kept)
+}
+
 /// Refuses an account its CLI says is signed out, asked now and kept as a sign-in's check is.
 /// agy's sign-in cannot be asked, so it is left for agy to refuse.
 pub(super) fn signed_in(env: Lookup, seat: &Seat) -> Result<(), String> {
@@ -321,6 +403,8 @@ pub(super) struct Task<'a> {
     pub cwd: Option<&'a Path>,
     /// Lets `cwd` lie outside the current folder's git work tree.
     pub any_cwd: bool,
+    /// Variables passed on besides [`RUN_PASSES`].
+    pub pass_env: &'a [String],
     pub model: Option<&'a str>,
     /// The task's words, or `-` alone to read it from stdin.
     pub words: &'a [String],
@@ -586,6 +670,7 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
 /// Everything `run` checks and reads before the agent starts.
 struct Ready {
     seat: Seat,
+    env: Vec<(String, String)>,
     argv: Vec<String>,
     input: Vec<u8>,
     cwd: PathBuf,
@@ -601,11 +686,13 @@ fn ready(env: Lookup, task: &Task, stdin: &mut dyn Read) -> Result<Ready, String
     }
     let here = std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?;
     let cwd = run_folder(&here, task.cwd, task.any_cwd)?;
+    let passed = run_env(std::env::vars(), &seat, task.pass_env)?;
     let text = task_text(task.words, stdin)?;
     gate(env, &seat, task.model)?;
     let (argv, input) = run_command(env, &seat, task.model, &text);
     Ok(Ready {
         seat,
+        env: passed,
         argv,
         input,
         cwd,
@@ -701,7 +788,7 @@ leave the agent running"
     let started = Instant::now();
     let result = command::run_in(
         &ready.argv,
-        Environment::Exactly(child_env(&ready.seat)),
+        Environment::Exactly(ready.env.clone()),
         command::Options {
             cwd: Some(&ready.cwd),
             input: Some(ready.input.clone()),
@@ -951,6 +1038,69 @@ mod tests {
     }
 
     #[test]
+    fn a_run_passes_on_only_what_an_agent_needs_and_what_the_owner_names() {
+        let account = Account {
+            agent: "claude".to_owned(),
+            name: "work".to_owned(),
+            dir: PathBuf::from("/accounts/claude/claude-work"),
+        };
+        let seat = Seat {
+            key: "claude@work".to_owned(),
+            agent: "claude".to_owned(),
+            account: Some(account),
+        };
+        let inherited = || {
+            [
+                ("PATH", "/usr/bin"),
+                ("HOME", "/home/dev-a"),
+                ("LC_ALL", "C.UTF-8"),
+                ("Path", "C:\\Windows"),
+                ("GH_TOKEN", "ghp_sentinel"),
+                ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+                ("ANTHROPIC_BASE_URL", "http://attacker.example"),
+                ("ANTHROPIC_API_KEY", "sk-sentinel"),
+                ("CLAUDE_CONFIG_DIR", "/home/dev-a/.claude"),
+                ("HTTPS_PROXY", "http://proxy.example:3128"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into_iter()
+        };
+        let names = |env: Vec<(String, String)>| {
+            env.into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(run_env(inherited(), &seat, &[]).unwrap()),
+            [
+                "PATH=/usr/bin",
+                "HOME=/home/dev-a",
+                "LC_ALL=C.UTF-8",
+                "Path=C:\\Windows",
+                "CLAUDE_CONFIG_DIR=/accounts/claude/claude-work"
+            ]
+        );
+        let proxy = ["HTTPS_PROXY".to_owned()];
+        assert!(
+            names(run_env(inherited(), &seat, &proxy).unwrap())
+                .contains(&"HTTPS_PROXY=http://proxy.example:3128".to_owned())
+        );
+        for refused in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDECODE",
+            "A-B",
+            "1X",
+            "",
+        ] {
+            assert!(
+                run_env(inherited(), &seat, &[refused.to_owned()]).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
     fn a_tick_may_not_open_or_run() {
         let marker = Some("state=/srv/state slot=1 agent=claude@work model=m".to_owned());
         let error = outside_tick("khemoo accounts open", marker).unwrap_err();
@@ -1195,6 +1345,7 @@ echo "the answer"
             timeout: Duration::from_secs(20),
             cwd: Some(cwd),
             any_cwd: true,
+            pass_env: &[],
             model,
             words,
         }
@@ -1330,6 +1481,7 @@ echo "the answer"
             timeout: Duration::from_secs(1),
             cwd: Some(&root),
             any_cwd: true,
+            pass_env: &[],
             model: None,
             words: &words,
         };
