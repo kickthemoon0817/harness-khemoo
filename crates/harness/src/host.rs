@@ -45,8 +45,8 @@ pub fn projects_dir(env: Lookup) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// Refuses `HARNESS_INSTANCE_DIR` naming the projects folder itself: the folder holds no
-/// harness.env, so that instance would name no repository, and its state would be the host's.
+/// Refuses `HARNESS_INSTANCE_DIR` naming the projects folder itself: an instance keeps its state
+/// in its own `state/`, which in the folder is the host's.
 pub fn refuse_folder_as_instance(env: Lookup) -> Result<(), String> {
     let (Some(dir), Some(instance)) = (env("HARNESS_PROJECTS_DIR"), env("HARNESS_INSTANCE_DIR"))
     else {
@@ -58,8 +58,8 @@ pub fn refuse_folder_as_instance(env: Lookup) -> Result<(), String> {
     };
     if real(&dir) == real(&instance) {
         return Err(format!(
-            "HARNESS_INSTANCE_DIR names the projects folder {dir} itself: name one project's folder, \
-             such as {}",
+            "HARNESS_INSTANCE_DIR names the projects folder {dir} itself, whose state/ is the \
+             host's: name one project's folder, such as {}",
             Path::new(&dir).join("<project>").display()
         ));
     }
@@ -994,7 +994,7 @@ mod tests {
         ] {
             let refused = refuse_folder_as_instance(&with(Some(same.clone()))).unwrap_err();
             assert!(
-                refused.contains("name one project's folder"),
+                refused.contains("whose state/ is the host's: name one project's folder"),
                 "{same}: {refused}"
             );
         }
