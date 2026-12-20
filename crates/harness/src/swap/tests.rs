@@ -114,6 +114,7 @@ else echo "(@ao [], @ao [])"; fi
             codex_home: None,
             credman: false,
             agy_file_only: false,
+            codex_managed: vec![self.root.join("etc/codex/requirements.toml")],
             session_bus: true,
         }
     }
@@ -1388,5 +1389,33 @@ fn an_add_agy_that_left_only_an_empty_folder_goes_on() {
     assert_eq!(
         read(&scratch.agents().join("agy/.default")).as_deref(),
         Some("two\n")
+    );
+}
+
+#[test]
+fn a_codex_store_an_administrator_or_a_symlink_moves_elsewhere_is_refused() {
+    let scratch = Scratch::new("codex-managed");
+    let host = scratch.host(Os::Linux);
+    let codex = scratch.root.join("home/.codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::create_dir_all(scratch.root.join("etc/codex")).unwrap();
+    assert!(default_store(&host, "codex").is_ok());
+    std::fs::write(
+        scratch.root.join("etc/codex/requirements.toml"),
+        "cli_auth_credentials_store = \"keyring\"\n",
+    )
+    .unwrap();
+    assert!(
+        default_store(&host, "codex")
+            .unwrap_err()
+            .contains("requirements.toml")
+    );
+    std::fs::remove_file(scratch.root.join("etc/codex/requirements.toml")).unwrap();
+    std::os::unix::fs::symlink(scratch.root.join("elsewhere.json"), codex.join("auth.json"))
+        .unwrap();
+    assert!(
+        default_store(&host, "codex")
+            .unwrap_err()
+            .contains("is a symlink")
     );
 }

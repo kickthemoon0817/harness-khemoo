@@ -92,6 +92,10 @@ pub struct Host {
     pub codex_home: Option<String>,
     pub credman: bool,
     pub agy_file_only: bool,
+    /// The configs an administrator may set Codex's store in, which outrank the user's:
+    /// `/etc/codex/{requirements,managed_config,config}.toml`, or `requirements.toml` and
+    /// `config.toml` under `%ProgramData%\OpenAI\Codex`.
+    pub codex_managed: Vec<PathBuf>,
     /// Whether a session bus is there to reach Linux's Secret Service over.
     pub session_bus: bool,
 }
@@ -132,6 +136,17 @@ impl Host {
             credman: var("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN").is_some_and(|v| !v.is_empty()),
             agy_file_only: var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                 .is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no")),
+            codex_managed: if cfg!(windows) {
+                let data = PathBuf::from(
+                    var("ProgramData").unwrap_or_else(|| r"C:\ProgramData".to_owned()),
+                )
+                .join(r"OpenAI\Codex");
+                vec![data.join("requirements.toml"), data.join("config.toml")]
+            } else {
+                ["requirements.toml", "managed_config.toml", "config.toml"]
+                    .map(|name| Path::new("/etc/codex").join(name))
+                    .to_vec()
+            },
             session_bus: var("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
                 || var("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists()),
         })
@@ -890,12 +905,29 @@ fn codex_dir_locks(dir: &Path) -> Vec<LockSpec> {
     ]
 }
 
-/// Refuses a Codex folder whose config.toml keeps the sign-in in the OS keyring: then `auth.json`
-/// is not its store. Any line that sets `cli_auth_credentials_store` to other than `file`, in
-/// any table, is refused.
-fn codex_file_store(dir: &Path) -> Result<(), String> {
-    let config = dir.join("config.toml");
-    let text = match crate::regular::open(&config) {
+/// Refuses a Codex folder whose `auth.json` is not its store: one its config.toml or a managed
+/// config ([`Host::codex_managed`]) keeps in the OS keyring, and one that is a symlink, beside
+/// whose target Codex takes its lock.
+fn codex_file_store(host: &Host, dir: &Path) -> Result<(), String> {
+    let auth = dir.join("auth.json");
+    if std::fs::symlink_metadata(&auth).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "{} is a symlink, and Codex locks the file it names: khemoo moves only a file",
+            auth.display()
+        ));
+    }
+    for config in std::iter::once(dir.join("config.toml")).chain(host.codex_managed.iter().cloned())
+    {
+        codex_file_config(&config)?;
+    }
+    Ok(())
+}
+
+/// Refuses a Codex config that keeps the sign-in in the OS keyring: then `auth.json` is not its
+/// store. Any line that sets `cli_auth_credentials_store` to other than `file`, in any table, is
+/// refused.
+fn codex_file_config(config: &Path) -> Result<(), String> {
+    let text = match crate::regular::open(config) {
         Ok(file) => {
             let mut text = String::new();
             file.take(SIGN_IN_LIMIT)
@@ -989,7 +1021,7 @@ not the one khemoo moves: unset it and run this again"
 moves: unset it and run this again"
                 ));
             }
-            codex_file_store(&dir)?;
+            codex_file_store(host, &dir)?;
             Ok(Store {
                 places: vec![Place::File(dir.join("auth.json"))],
                 write_to: 0,
@@ -1084,7 +1116,7 @@ Credential Manager, which khemoo does not move"
             })
         }
         "codex" => {
-            codex_file_store(dir)?;
+            codex_file_store(host, dir)?;
             Ok(Store {
                 places: vec![Place::File(dir.join("auth.json"))],
                 write_to: 0,
@@ -2552,6 +2584,7 @@ mod logic_tests {
             codex_home: None,
             credman: false,
             agy_file_only: false,
+            codex_managed: Vec::new(),
             session_bus: true,
         }
     }
