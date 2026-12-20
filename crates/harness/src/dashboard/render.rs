@@ -1290,6 +1290,9 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         )
         .ok();
     }
+    if !details.is_empty() {
+        details = format!(r#"<ul class="list">{details}</ul>"#);
+    }
     let error = if truthy(&machine["probe_error"]) {
         format!(
             r#"<div class="err">live read: {}</div>"#,
@@ -1320,7 +1323,7 @@ fn machine_card(machine: &Value, snapshot: &Value) -> String {
         concat!(
             r#"<article class="panel"><div class="card-head"><b title="{name}">{name}</b><span class="pills">{pills}</span></div>"#,
             r#"<div class="note">{facts}</div>{meters}{link}{sparks}{slots}"#,
-            r#"<ul class="list">{details}</ul>{error}{sampled}</article>"#
+            r#"{details}{error}{sampled}</article>"#
         ),
         name = e(&machine["name"]),
         pills = pills.concat(),
@@ -2606,29 +2609,39 @@ fn supervisor_panel(snapshot: &Value) -> String {
             )
         })
         .collect();
+    // A table only with rows to hold: an empty one reads as a table of nothing.
+    let table = |head: &[&str], rows: String, none: &str| -> String {
+        if rows.is_empty() {
+            format!(r#"<div class="empty">{none}</div>"#)
+        } else {
+            format!("<table>{}{rows}</table>", unseen_head(head))
+        }
+    };
     let lines = |key: &str| -> String {
         list(&view[key])
             .iter()
             .map(|line| format!("<tr><td>{}</td></tr>", e(line)))
             .collect()
     };
+    let stops = if stops.is_empty() {
+        String::new()
+    } else {
+        table(&["Due", "Process", "Stop"], stops, "")
+    };
     format!(
         concat!(
             r#"<article class="panel"><h2 id="supervisor-h">Supervisor <span class="sub">{state}</span></h2>"#,
-            r#"<p>{pill} {detail}</p><div class="scroll" role="region" aria-labelledby="supervisor-h"><table>{stops_head}{stops}</table>"#,
-            r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3><table>{runs_head}{runs}</table>"#,
-            r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3><table>{log_head}{log}</table></div></article>"#
+            r#"<p>{pill} {detail}</p><div class="scroll" role="region" aria-labelledby="supervisor-h">{stops}"#,
+            r#"<h3>Last runs <span class="sub">{failures} failed in a row</span></h3>{runs}"#,
+            r#"<h3>Directive log <span class="sub">state/logs/directive.log, newest first</span></h3>{log}</div></article>"#
         ),
         state = state,
         pill = pill(level, if status.is_empty() { "none" } else { status }),
         detail = detail,
-        stops_head = unseen_head(&["Due", "Process", "Stop"]),
         stops = stops,
         failures = t(&view["failures"]),
-        runs_head = unseen_head(&["Run"]),
-        runs = lines("runs"),
-        log_head = unseen_head(&["Entry"]),
-        log = lines("directive_log"),
+        runs = table(&["Run"], lines("runs"), "no run yet"),
+        log = table(&["Entry"], lines("directive_log"), "nothing logged yet"),
     )
 }
 
@@ -3196,14 +3209,20 @@ fn sources_footer(snapshot: &Value, token_query: &str) -> String {
         )
         .ok();
     }
+    let table = if rows.is_empty() {
+        r#"<div class="empty">no source read yet</div>"#.to_owned()
+    } else {
+        format!(
+            concat!(
+                r#"<div class="hscroll" role="region" aria-label="Sources"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
+                r#"<col style="width:90px"><col style="width:70px"><col></colgroup>"#,
+                "<tr><th scope=\"col\">Source</th><th scope=\"col\">Age</th><th scope=\"col\">Cadence</th><th scope=\"col\">Took</th><th scope=\"col\">Last error</th></tr>{}</table></div>"
+            ),
+            rows
+        )
+    };
     format!(
-        concat!(
-            r#"<footer class="panel"><div class="hscroll" role="region" aria-label="Sources"><table><colgroup><col style="width:120px"><col style="width:70px">"#,
-            r#"<col style="width:90px"><col style="width:70px"><col></colgroup>"#,
-            "<tr><th scope=\"col\">Source</th><th scope=\"col\">Age</th><th scope=\"col\">Cadence</th><th scope=\"col\">Took</th><th scope=\"col\">Last error</th></tr>{}</table></div>",
-            r#"<div class="json">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#
-        ),
-        rows,
+        r#"<footer class="panel">{table}<div class="json">JSON: <a href="/api/state{}">/api/state</a></div></footer>"#,
         escape(token_query)
     )
 }
@@ -3455,6 +3474,25 @@ mod tests {
             row.contains(r#"aria-label="Memory, last 6 h: now 62%, peak 62%, 2 samples""#),
             "{row}"
         );
+    }
+
+    #[test]
+    fn no_list_or_table_is_left_empty() {
+        let page = render(
+            &json!({"supervisor": {"directive": {"status": "none"}, "next_due": {}},
+                    "machines": [{"key": "local", "name": "box", "kind": "local", "status": "ok"}]}),
+            30,
+            "",
+        );
+        for empty in ["<ul></ul>", "<table></table>", "<ul class=\"list\"></ul>"] {
+            assert!(!page.contains(empty), "{empty}");
+        }
+        for table in page.split("<table").skip(1) {
+            let table = table.split("</table>").next().unwrap_or_default();
+            assert!(table.contains("<td"), "a table with no row: {table}");
+        }
+        assert!(page.contains(r#"<div class="empty">no run yet</div>"#));
+        assert!(page.contains(r#"<div class="empty">no source read yet</div>"#));
     }
 
     #[test]
