@@ -829,10 +829,12 @@ of the account is under way. It:
   group `session` (the five-hour meter) or of any other group, there is no reading;
 - never renews a token itself. A Claude Code refresh token works once: a renewal whose answer is
   not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
-  the account out. When the access token has expired or ends within 5 minutes, the fetch has
-  Claude Code renew it through a one-word call, `claude -p "Reply with the single word ok." --model
-  haiku --max-turns 1 --tools "" --restricted --strict-mcp-config --disable-slash-commands
-  --no-session-persistence` (`AGENT_BIN_claude`, at most 40 s): with `CLAUDE_CONFIG_DIR` naming the
+  the account out. A token still valid, however nearly ended, is used as it is: Claude Code's own
+  margin may be shorter, and a call before it would be paid for and renew nothing. Once the access
+  token has expired, the fetch has Claude Code renew it through a one-word call, `claude -p "Reply
+  with the single word ok." --model haiku --max-turns 1 --tools "" --restricted
+  --strict-mcp-config --disable-slash-commands --no-session-persistence` (`AGENT_BIN_claude`, at
+  most 40 s): with `CLAUDE_CONFIG_DIR` naming the
   folder and the sign-in check's environment, so no credential variable outranks the folder's
   sign-in, and in the account's folder, so no project's `.claude/settings.json` applies. It has no
   tool, MCP server, settings file, hook or skill to act with, and nothing of it is saved. Claude

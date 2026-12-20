@@ -29,8 +29,6 @@ use crate::dashboard::files;
 use crate::usage::Lookup;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-/// A token this close to its end is renewed first, so it cannot expire on its way to the API.
-const RENEW_MARGIN_MS: u64 = 5 * 60 * 1000;
 const SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Leaves the usage request its own time within the fetch's minute.
 const RENEW_TIMEOUT: Duration = Duration::from_secs(40);
@@ -379,7 +377,10 @@ fn fetch_with(
         return Ok(Fetched::Busy);
     };
     let mut sign_in = read_sign_in(tools, stores, deadline)?;
-    if sign_in.ends_before(now_ms.saturating_add(RENEW_MARGIN_MS)) {
+    // Renewed only once it has expired: a token still valid, however nearly ended, is used as it
+    // is, since Claude Code's own margin may be shorter, and a call before it would be paid for
+    // and renew nothing. One that ends on its way to the API is a failed fetch, tried again later.
+    if sign_in.ends_before(now_ms) {
         if renew()? == Renewal::Refused {
             return Ok(Fetched::Expired);
         }
@@ -1149,7 +1150,7 @@ mod tests {
         let account = account_in(&scratch);
         let claude = renewing_claude(&scratch);
         let renewal = || renew(&claude, &account, outside_a_tick(), later());
-        for expires_at in [Some(NOW + RENEW_MARGIN_MS + 1), None] {
+        for expires_at in [Some(NOW + 1), None] {
             let mut store = serde_json::from_str::<Value>(&stored(FRESH, 0)).unwrap();
             store["claudeAiOauth"]["expiresAt"] = json!(expires_at);
             std::fs::write(scratch.path(".credentials.json"), store.to_string()).unwrap();
@@ -1379,30 +1380,33 @@ mod tests {
     }
 
     #[test]
-    fn a_token_about_to_end_is_renewed_first_and_used_if_still_valid() {
+    fn a_token_about_to_end_is_used_as_it_is_and_renewed_only_once_ended() {
         let scratch = Scratch::new();
         let api = api(200, USAGE);
-        std::fs::write(
-            scratch.path(".credentials.json"),
-            stored(FRESH, NOW + 60_000),
-        )
-        .unwrap();
         let renewals = std::cell::Cell::new(0);
         let renew = || {
             renewals.set(renewals.get() + 1);
             Ok(Renewal::Ran)
         };
-        fetch_with(
-            &scratch.tools(&api),
-            &[scratch.store()],
-            &scratch.cache(),
-            &renew,
-            NOW,
-            later(),
-        )
-        .unwrap();
-        assert_eq!(renewals.get(), 1);
-        assert_eq!(api.seen.lock().unwrap().len(), 1);
+        for (expires_at, renewed) in [(NOW + 60_000, 0), (NOW + 1, 0), (NOW, 1)] {
+            std::fs::write(scratch.path(".credentials.json"), stored(FRESH, expires_at)).unwrap();
+            renewals.set(0);
+            let fetched = fetch_with(
+                &scratch.tools(&api),
+                &[scratch.store()],
+                &scratch.cache(),
+                &renew,
+                NOW,
+                later(),
+            );
+            assert_eq!(renewals.get(), renewed, "{expires_at}");
+            if renewed == 0 {
+                assert_eq!(fetched, Ok(Fetched::Written), "{expires_at}");
+            }
+        }
+        let seen = api.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|request| request.contains(FRESH)));
     }
 
     #[test]
