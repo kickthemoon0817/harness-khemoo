@@ -1334,6 +1334,9 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
             Freshness::Fresh => String::new(),
             Freshness::Holding => ": the reading is old, so one tick refreshes it".to_owned(),
             Freshness::Stale => ": the reading is stale".to_owned(),
+            Freshness::Unreadable(message) if message == sources::NO_READING_YET => {
+                ": no reading yet".to_owned()
+            }
             Freshness::Unreadable(message) => format!(": no reading ({message})"),
             Freshness::Unmetered => ": no windows".to_owned(),
         };

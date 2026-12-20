@@ -1117,20 +1117,30 @@ pub fn describe(sign_in: Option<&SignIn>, now: u64) -> String {
 
 /// Every account folder found, as [`usages`] gives them, each sign-in older than [`STATUS_TTL_S`]
 /// checked again first when there is a state directory to keep the answer in, and each account
-/// with no reading, or one past `USAGE_MAX_AGE`, fetched again ([`usage::refresh_unread`]). A
-/// check that cannot be made there is said on stderr, and the list shows the checks kept.
-pub fn listed(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
+/// with no reading, or one past `USAGE_MAX_AGE`, fetched again ([`usage::refresh_unread`]), with
+/// `agy` agy's one sign-in among them. A check that cannot be made there is said on stderr, and the
+/// list shows the checks kept.
+pub fn listed(env: Lookup, now: u64, agy: bool) -> Result<Vec<AgentUsage>, String> {
     if let Some(state) = usage::state_dir(env)
         && let Err(why) = refresh_found(env, &state, now, usize::MAX)
     {
         eprintln!("sign-ins not checked again: {why}");
     }
-    let found: Vec<(String, Option<String>)> = found(env)?
+    usage::refresh_unread(env, &seats(env, agy)?)?;
+    usages(env)
+}
+
+/// Each account folder found as a seat, `(agent, Some(name))`, and with `agy` agy's one sign-in,
+/// whose seat is its bare name.
+pub fn seats(env: Lookup, agy: bool) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut seats: Vec<(String, Option<String>)> = found(env)?
         .into_iter()
         .map(|(agent, name)| (agent, Some(name)))
         .collect();
-    usage::refresh_unread(env, &found)?;
-    usages(env)
+    if agy {
+        seats.push(("agy".to_owned(), None));
+    }
+    Ok(seats)
 }
 
 /// How many sign-ins the dashboard checks again a round: each may take a CLI's whole timeout, and
@@ -1176,6 +1186,9 @@ pub fn line(usage: &AgentUsage, now: u64) -> String {
 /// An account's cap, its reading where it has none to trust, and each window's use.
 pub fn usage_text(usage: &AgentUsage) -> String {
     let reading = match &usage.reading {
+        usage::Freshness::Unreadable(message) if message == usage::sources::NO_READING_YET => {
+            ", no reading yet".to_owned()
+        }
         usage::Freshness::Unreadable(message) => format!(", no reading ({message})"),
         usage::Freshness::Stale => ", the reading is stale".to_owned(),
         _ => String::new(),
@@ -1197,7 +1210,7 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let now = now_s();
-    let usages = listed(env, now)?;
+    let usages = listed(env, now, false)?;
     if json {
         println!(
             "{}",
