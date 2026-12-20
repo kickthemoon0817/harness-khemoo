@@ -715,9 +715,30 @@ fn touch(dir: &Path) {
 /// How often a held lock directory is dated again: proper-lockfile's holders do so every 5 s.
 const TOUCH_EVERY: Duration = Duration::from_secs(2);
 
+/// Whether a lock directory left by a process that died may be taken over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    Wait,
+    /// As Claude Code takes one over: when it is older than a minute, its holder's dating of it
+    /// every few seconds having stopped. Only completing an interrupted swap does, since a swap
+    /// that died mid-way may have left its own.
+    TakeOver,
+}
+
+/// Claude Code's credential locks are stale past a minute (proper-lockfile's `stale: 60000`).
+const STALE_AFTER: Duration = Duration::from_secs(60);
+
+fn left_by_the_dead(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age > STALE_AFTER)
+}
+
 /// Takes `specs` in order, waiting at most [`LOCK_WAIT`] for all of them. A lock left by a process
 /// that died is never taken over: Claude Code takes its own over after a minute.
-fn take_locks(specs: &[LockSpec]) -> Result<Held, String> {
+fn take_locks(specs: &[LockSpec], stale: Stale) -> Result<Held, String> {
     let deadline = Instant::now() + LOCK_WAIT;
     let mut held = Held {
         dirs: Vec::new(),
@@ -736,6 +757,11 @@ fn take_locks(specs: &[LockSpec]) -> Result<Held, String> {
                     match std::fs::create_dir(path) {
                         Ok(()) => break,
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if stale == Stale::TakeOver && left_by_the_dead(path) {
+                                // Removed only while empty, as an empty directory is the lock.
+                                let _ = std::fs::remove_dir(path);
+                                continue;
+                            }
                             if Instant::now() >= deadline {
                                 return Err(format!(
                                     "{} is held: Claude Code is renewing or saving a sign-in; \
@@ -1645,6 +1671,7 @@ pub fn use_account(
         agent.folder(target)?;
     }
     let _swap = swap_lock(&agent)?;
+    shield();
     recover(&agent, checks)?;
     let from = match adopt {
         Some(name) => {
@@ -1791,6 +1818,23 @@ fn swap_lock_file(agent_dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Catches SIGINT and SIGTERM for the rest of the process, once the swap lock is held: a swap
+/// stopped between two steps waits for the next `use`, where one left to run ends now. agy, which
+/// `add agy` starts, gets the signals' defaults back when it starts.
+fn shield() {
+    #[cfg(all(unix, not(test)))]
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let _entered = runtime.enter();
+        // The streams may drop: the handlers stay installed for the life of the process.
+        let _interrupt = signal(SignalKind::interrupt());
+        let _terminate = signal(SignalKind::terminate());
+    }
+}
+
 /// The swap lock, waited for briefly: another `khemoo accounts use` of the agent holds it.
 fn swap_lock(agent: &Agent) -> Result<File, String> {
     let file = swap_lock_file(&agent.dir)?;
@@ -1816,7 +1860,7 @@ fn swap_lock(agent: &Agent) -> Result<File, String> {
 
 /// The locks of the stores, outer ones first: Claude Code holds its renewal locks around its write
 /// lock, and gives a write lock up after a few seconds, so that one is held the shortest.
-fn lock_stores(stores: &[&Store]) -> Result<Held, String> {
+fn lock_stores(stores: &[&Store], stale: Stale) -> Result<Held, String> {
     let mut specs: Vec<LockSpec> = Vec::new();
     for store in stores {
         for spec in &store.outer {
@@ -1832,7 +1876,7 @@ fn lock_stores(stores: &[&Store]) -> Result<Held, String> {
             }
         }
     }
-    take_locks(&specs)
+    take_locks(&specs, stale)
 }
 
 /// What a store holds: the place it was found in, the account's own part, which moves, and what
@@ -1906,7 +1950,7 @@ fn swap(agent: &Agent, from: Option<&str>, target: &str) -> Result<bool, String>
     let back = from.map(|from| agent.store_of(from)).transpose()?;
     let mut stores = vec![&default, &to];
     stores.extend(back.as_ref());
-    let _held = lock_stores(&stores)?;
+    let _held = lock_stores(&stores, Stale::Wait)?;
     let held = look(agent, &default)?;
     let source = look(agent, &to)?;
     let Some(moving) = source.as_ref().and_then(|found| found.own.clone()) else {
@@ -2101,7 +2145,7 @@ fn switch_account_config(agent: &Agent, journal: &Journal) {
         };
         let mut specs = vec![lock(&default)];
         specs.extend(back.as_deref().map(lock));
-        let _held = take_locks(&specs)?;
+        let _held = take_locks(&specs, Stale::Wait)?;
         let Some(account) =
             read_config(&target)?.and_then(|config| config.get("oauthAccount").cloned())
         else {
@@ -2214,7 +2258,7 @@ fn recover(agent: &Agent, checks: &Checks) -> Result<(), String> {
         .transpose()?;
     let mut stores = vec![&default, &to];
     stores.extend(back.as_ref());
-    let _held = lock_stores(&stores)?;
+    let _held = lock_stores(&stores, Stale::TakeOver)?;
     // An agy sign-in moves nothing in: it ends as one does when agy exits.
     if journal.moving.is_none() {
         if agent.name != "agy" {
@@ -2271,7 +2315,7 @@ fn adopted_dir(agent: &Agent, name: &str) -> Result<PathBuf, String> {
 fn adopt_default(agent: &Agent, name: &str) -> Result<(), String> {
     let default = default_store(agent.host, &agent.name)?;
     {
-        let _held = lock_stores(&[&default])?;
+        let _held = lock_stores(&[&default], Stale::Wait)?;
         if look(agent, &default)?.and_then(|found| found.own).is_none() {
             return Err(format!(
                 "the default store, {}, holds no sign-in to adopt",
@@ -2316,6 +2360,7 @@ pub fn add_agy(
     };
     let default = default_store(host, "agy")?;
     let _swap = swap_lock(&agent)?;
+    shield();
     recover(&agent, checks)?;
     let from = agent.occupant()?;
     let back = from

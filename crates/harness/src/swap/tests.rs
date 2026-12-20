@@ -1208,3 +1208,29 @@ fn a_saved_swap_whose_target_changed_since_is_undone() {
     ));
     assert_eq!(read(&default), Some(claude("work-again")));
 }
+
+#[test]
+fn completing_a_swap_takes_over_a_claude_lock_its_dead_run_left() {
+    let (scratch, default, work, home) = interrupted("stale", Phase::Saved);
+    std::fs::write(&default, claude("default")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    let lock = scratch.root.join("home/.claude/.oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::open(&lock)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(
+        run(&scratch, &scratch.host(Os::Linux), "claude", "work", None),
+        Ok(Done::Already)
+    );
+    assert_eq!(read(&default), Some(claude("work")));
+    std::fs::create_dir(&lock).unwrap();
+    let error = run(&scratch, &scratch.host(Os::Linux), "claude", "home", None).unwrap_err();
+    assert!(
+        error.contains("is held"),
+        "a fresh one is waited for, never taken: {error}"
+    );
+}
