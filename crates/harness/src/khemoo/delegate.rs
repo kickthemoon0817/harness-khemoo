@@ -9,6 +9,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::accounts::{self, Account, SignState, State};
@@ -461,17 +463,87 @@ pub(super) fn run(env: Lookup, task: &Task) -> ExitCode {
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
 }
 
+/// How a run was interrupted: SIGINT, SIGTERM or SIGHUP on Unix, Ctrl-C, Ctrl-Break or the
+/// console closing on Windows, each as the signal number a shell adds 128 to.
+#[derive(Default)]
+struct Interrupt {
+    flag: AtomicBool,
+    signal: AtomicI32,
+}
+
+/// Listens, from now until the process ends, for what interrupts a run, and records it in
+/// `interrupt` for the runner to stop the agent and its group. Without it an interrupted khemoo
+/// would leave the agent, in a group of its own, running on the account past every cap. A khemoo
+/// killed outright still leaves it: Linux's parent-death signal is set only between fork and exec,
+/// which this crate, forbidding unsafe code, cannot reach.
+fn listen(interrupt: Arc<Interrupt>) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    // Registered here, before the agent starts, not once the thread runs.
+    let waiting = {
+        let _entered = runtime.enter();
+        signals()?
+    };
+    std::thread::spawn(move || {
+        let signal = runtime.block_on(waiting);
+        interrupt.signal.store(signal, Ordering::SeqCst);
+        interrupt.flag.store(true, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+fn signals() -> std::io::Result<impl std::future::Future<Output = i32>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => 2,
+            _ = terminate.recv() => 15,
+            _ = hangup.recv() => 1,
+        }
+    })
+}
+
+#[cfg(windows)]
+fn signals() -> std::io::Result<impl std::future::Future<Output = i32>> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let mut c = ctrl_c()?;
+    let mut brk = ctrl_break()?;
+    let mut close = ctrl_close()?;
+    Ok(async move {
+        tokio::select! {
+            _ = c.recv() => 2,
+            _ = brk.recv() => 3,
+            _ = close.recv() => 1,
+        }
+    })
+}
+
 /// Runs the agent through the runner, in a group of its own (a process group on Unix, a Job Object
-/// on Windows) stopped whole at the timeout, and gives its answer and exit status, having said on
-/// stderr what went wrong and the trailer.
+/// on Windows) stopped whole at the timeout or an interrupt, and gives its answer and exit status,
+/// having said on stderr what went wrong and the trailer.
 fn execute(env: Lookup, ready: &Ready, timeout: Duration) -> (String, i32) {
+    let interrupt = Arc::new(Interrupt::default());
+    if let Err(error) = listen(Arc::clone(&interrupt)) {
+        eprintln!(
+            "khemoo accounts: cannot listen for an interrupt ({error}): interrupting khemoo would \
+leave the agent running"
+        );
+    }
     let marker = mark(env, &ready.seat, Kind::Run);
     let started = Instant::now();
     let result = command::run_in(
         &ready.argv,
         Environment::Exactly(child_env(&ready.seat)),
-        Some(&ready.cwd),
-        Some(ready.input.clone()),
+        command::Options {
+            cwd: Some(&ready.cwd),
+            input: Some(ready.input.clone()),
+            cancel: Some(&interrupt.flag),
+        },
         timeout,
         command::MAX_OUTPUT_BYTES,
     );
@@ -518,6 +590,14 @@ fn execute(env: Lookup, ready: &Ready, timeout: Duration) -> (String, i32) {
                 126
             };
             (String::new(), exit)
+        }
+        Err(RunError::Cancelled) => {
+            let signal = interrupt.signal.load(Ordering::SeqCst);
+            eprintln!(
+                "khemoo accounts: interrupted (signal {signal}); the agent and what it started \
+were stopped"
+            );
+            (String::new(), 128 + signal)
         }
         Err(error @ RunError::TooLarge(_)) => {
             eprintln!("khemoo accounts: {error}; it was stopped");

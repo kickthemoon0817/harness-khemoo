@@ -2,9 +2,9 @@
 //! fed a given input, with a timeout and a bound on the output kept.
 //!
 //! Each command runs in a group of its own, a process group on Unix and a Job Object on Windows,
-//! so a timeout or an output past its bound stops whatever it started too, and a grandchild
-//! holding its pipes open cannot hang the read. On Windows closing the job ends what is left in it
-//! once the command has ended, too.
+//! so a timeout, an output past its bound or the caller's cancelling stops whatever it started too,
+//! and a grandchild holding its pipes open cannot hang the read. On Windows closing the job ends
+//! what is left in it once the command has ended, too.
 
 use std::io::{self, Read, Write as _};
 use std::path::Path;
@@ -47,6 +47,8 @@ pub enum RunError {
     Timeout { program: String, timeout: Duration },
     /// Its stdout passed the bound.
     TooLarge(usize),
+    /// The caller cancelled it.
+    Cancelled,
 }
 
 impl std::fmt::Display for RunError {
@@ -66,6 +68,7 @@ impl std::fmt::Display for RunError {
                 float_repr(timeout.as_secs_f64())
             ),
             Self::TooLarge(bound) => write!(formatter, "RuntimeError: output passed {bound} bytes"),
+            Self::Cancelled => write!(formatter, "Cancelled"),
         }
     }
 }
@@ -164,19 +167,29 @@ pub fn run(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Output, RunError> {
-    run_in(argv, environment, None, None, timeout, max_stdout)
+    run_in(argv, environment, Options::default(), timeout, max_stdout)
 }
 
-/// [`run`] in `cwd` when one is given, with `input` written to its stdin and then closed when one
-/// is given, else stdin closed.
+/// What [`run_in`] runs besides the argv and its environment.
+#[derive(Default)]
+pub struct Options<'a> {
+    /// The folder it runs in; the caller's unless given.
+    pub cwd: Option<&'a Path>,
+    /// Written to its stdin, which is then closed; stdin is closed at once unless given.
+    pub input: Option<Vec<u8>>,
+    /// Once set, the command and its group are stopped and [`RunError::Cancelled`] returned.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// [`run`] with [`Options`].
 pub fn run_in(
     argv: &[String],
     environment: Environment,
-    cwd: Option<&Path>,
-    input: Option<Vec<u8>>,
+    options: Options,
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Output, RunError> {
+    let Options { cwd, input, cancel } = options;
     let program = argv.first().map(String::as_str).unwrap_or_default();
     let name = basename(program).to_owned();
     if program.is_empty() {
@@ -250,6 +263,10 @@ pub fn run_in(
         if overflowed.load(Ordering::SeqCst) {
             group.stop(&mut child);
             return Err(RunError::TooLarge(max_stdout));
+        }
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+            group.stop(&mut child);
+            return Err(RunError::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -372,14 +389,56 @@ mod tests {
         let output = run_in(
             &argv(&["sh", "-c", "pwd; cat"]),
             Environment::Inherit(vec![]),
-            Some(&dir),
-            Some(b"the task\n".to_vec()),
+            Options {
+                cwd: Some(&dir),
+                input: Some(b"the task\n".to_vec()),
+                cancel: None,
+            },
             Duration::from_secs(10),
             1024,
         )
         .expect("runs");
         let here = dir.canonicalize().unwrap();
         assert_eq!(output.stdout, format!("{}\nthe task\n", here.display()));
+    }
+
+    #[test]
+    fn cancelling_stops_the_command_and_what_it_started() {
+        let dir = std::env::temp_dir().join(format!("command-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child");
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            run_in(
+                &argv(&["sh", "-c", "sleep 60 & echo $! > child; wait"]),
+                Environment::Inherit(vec![]),
+                Options {
+                    cwd: Some(&dir),
+                    input: None,
+                    cancel: Some(&cancel),
+                },
+                Duration::from_secs(60),
+                1024,
+            )
+        });
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !crate::process::alive(pid)
+        });
+        assert!(gone, "the command's own child {pid} was stopped with it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -417,8 +476,11 @@ mod windows_tests {
         let result = run_in(
             &argv,
             Environment::Inherit(vec![]),
-            Some(&dir),
-            None,
+            Options {
+                cwd: Some(&dir),
+                input: None,
+                cancel: None,
+            },
             Duration::from_secs(3),
             1024,
         );

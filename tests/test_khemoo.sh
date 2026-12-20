@@ -43,6 +43,8 @@ case "$*" in
         # A task handed over: its arguments, folder, credentials and stdin, then an answer.
         log "$@"
         { pwd; cat; } > "$FAKE_SEEN/claude-task"
+        # A task that hangs, with a child of its own, until something stops it.
+        if grep -qx hang "$FAKE_SEEN/claude-task"; then sleep 60 & echo $! > "$FAKE_SEEN/hang-child"; wait; fi
         echo "claude's answer" ;;
     "--open-probe "*)
         # An interactive session: what it sees of its own marker, then its exit status.
@@ -317,6 +319,18 @@ check "claude -p ran on the folder, every credential unset, no permission bypass
     '[ "$(tail -1 "$S/claude")" = "-p --output-format text dir=$A/claude/claude-home keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
 check "the task came on stdin, in the folder given" '[ "$(cat "$S/claude-task")" = "$(cd "$T/work" && pwd -P)
 the task" ]'
+echo hang > "$T/hang"
+env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" HARNESS_HOME="$T/harness-home" HARNESS_STATE="$T/state" FAKE_SEEN="$S" \
+    USAGE_SOURCE_claude_home="json:$T/reading.json" "$KHEMOO_BIN" accounts run claude@home -- - <"$T/hang" >"$T/hang.out" 2>"$T/hang.err" &
+khemoo_pid=$!
+for _ in $(seq 100); do [ -s "$S/hang-child" ] && break; sleep 0.1; done
+kill -INT "$khemoo_pid"; wait "$khemoo_pid"; rc=$? out=$(cat "$T/hang.err")
+hang_child=$(cat "$S/hang-child")
+for _ in $(seq 50); do kill -0 "$hang_child" 2>/dev/null || break; sleep 0.1; done
+check "an interrupted run exits 128 plus the signal, with its trailer" \
+    '[ "$rc" -eq 130 ] && grep -q "^khemoo run: claude@home exit=130 duration=[0-9]*s$" <<<"$out"'
+check "it stops the agent and what it started" '! kill -0 "$hang_child" 2>/dev/null'
+check "and leaves no marker" '[ -z "$(ls -A "$T/state/sessions")" ]'
 reading 95
 kr /dev/null USAGE_SOURCE_claude_home="json:$T/reading.json" -- run claude@home -- "a task"
 check "the usage gate refuses a limited account, saying why" \
@@ -325,7 +339,7 @@ kr /dev/null HARNESS_TICK="state=$T/state slot=1 agent=claude@home model=m" USAG
 check "run is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$err"'
 kr /dev/null -- run claude@home --model=--dangerously-skip-permissions -- "a task"
 check "a --model that is no model id is refused" '[ "$rc" -ne 0 ] && grep -q "is no claude model id" <<<"$err"'
-check "and no refused run started claude" '[ "$(grep -c "^-p " "$S/claude")" -eq 1 ]'
+check "and no refused run started claude" '[ "$(grep -c "^-p " "$S/claude")" -eq 2 ]'
 
 k -- add codex run
 kr /dev/null -- run codex@run -- "a task"
