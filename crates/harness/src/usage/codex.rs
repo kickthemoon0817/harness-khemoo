@@ -4,7 +4,8 @@
 //! same figures, but only once a run has happened on that home; the app server answers before any.
 //!
 //! The CLI reads its own sign-in: the harness never opens `auth.json`, and runs the server without
-//! any credential variable of its own. Of the answer only the windows' percentages, lengths and
+//! any credential variable of its own. The server may refresh its `ChatGPT` token and save it there,
+//! as any codex run does: Codex's own renewal, through its own store. Of the answer only the windows' percentages, lengths and
 //! reset times are kept: not the account id, the plan or the credits beside them.
 
 use std::io::{BufRead, BufReader, Read, Write as _};

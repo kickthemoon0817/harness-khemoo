@@ -644,7 +644,8 @@ the variables a sign-in check passes on (**Sign-in**, below), so no credential v
 caller's reaches it, in a private empty folder of its own under the OS's temporary folder (one
 inside a repository is refused), so no project's `.codex/`, instructions or skills apply, and stops it, with whatever it started, at the
 fetch's deadline. The CLI reads its own sign-in: the harness never opens Codex's `auth.json` or asks
-the keyring for agy's. The reading keeps the windows' percentages, lengths and reset times alone,
+the keyring for agy's. `codex app-server`, as any run of codex does, may refresh its own ChatGPT
+token and save it to the home's `auth.json`; that is Codex's own renewal, through its own store. The reading keeps the windows' percentages, lengths and reset times alone,
 at `<state>/usage/<seat>.json`, the host's state under a projects folder (`codex.json`, else the
 instance's own when `CODEX_HOME` is set; `codex@<name>.json`; `agy.json`).
 
@@ -839,8 +840,9 @@ run a fetch command, when the reading is missing, dated ahead of this host's clo
 `USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
 `harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
 each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included; `khemoo accounts`
-runs agy's with them, and so does the dashboard's collector each minute. Their fetches
-use a Claude token only while it is valid and never renew one: the 30 s could stop Claude Code
+runs agy's with them, and so does the dashboard's collector each minute. Their Claude fetches
+use a Claude token only while it is valid and never renew one (a codex account's app server may
+still refresh its own ChatGPT token, as above): the 30 s could stop Claude Code
 after it renewed the token but before it saved the renewal, which signs the account out. An
 expired token is left, with no failure kept, to the launcher's fetch or `harness usage fetch`.
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
