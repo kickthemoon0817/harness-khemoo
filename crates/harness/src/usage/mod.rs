@@ -667,8 +667,9 @@ impl BareDir {
                     .to_owned(),
             );
         };
+        sweep(base);
         let path = base.join(format!(
-            "harness-usage-{}-{}-{}",
+            "{BARE_PREFIX}{}-{}-{}",
             std::process::id(),
             now_ms(),
             MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -689,6 +690,32 @@ impl BareDir {
 
     pub(super) fn path(&self) -> &Path {
         &self.0
+    }
+}
+
+const BARE_PREFIX: &str = "harness-usage-";
+/// A folder of an earlier fetch this old is no running fetch's: none outlives its deadline.
+const BARE_LEFT_AFTER: Duration = Duration::from_secs(600);
+
+/// Removes the folders earlier fetches left in `base`: on Windows a folder something a CLI
+/// started still holds open cannot be removed when its fetch ends, so the next one does it.
+fn sweep(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.take(1000).flatten() {
+        let left = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(BARE_PREFIX))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > BARE_LEFT_AFTER));
+        if left {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -2357,6 +2384,23 @@ mod tests {
                 .err()
                 .is_some_and(|why| why.contains("inside a repository"))
         );
+
+        // One an earlier fetch could not remove goes at the next; a running fetch's stays.
+        let (left, running) = (
+            outside.join(format!("{BARE_PREFIX}1-1-1")),
+            outside.join(format!("{BARE_PREFIX}2-2-2")),
+        );
+        std::fs::create_dir_all(left.join("held")).unwrap();
+        std::fs::create_dir_all(&running).unwrap();
+        #[cfg(unix)]
+        std::fs::File::open(&left)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(BareDir::in_first(std::slice::from_ref(&outside)).unwrap());
+        #[cfg(unix)]
+        assert!(!left.exists());
+        assert!(running.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
