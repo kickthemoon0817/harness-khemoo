@@ -59,8 +59,8 @@ state/locks/slot2.lock
 state/logs/allocator.log
 state/logs/tick-TS-slot1.log
 state/model-cooldown/claude:model-a
+state/usage/codex-home-HASH.lock
 state/usage/codex.json
-state/usage/codex.json.lock
 --- logs
 TS claude=2[five_hour:10%,weekly:20%] codex=2[weekly:30%] pool=2 room=2 busy=0 claimable=1 -> spawning 1
 TS slot1 claude:model-a hit its usage limit; cooling 1800s

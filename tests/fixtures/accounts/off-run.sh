@@ -87,7 +87,8 @@ settle() {
         sleep 0.05; n=$((n + 1))
     done
 }
-norm() { sed -E -e "s|$H|H|g" -e 's/[0-9]{8}T[0-9]{6}Z/TS/g' -e 's/"(taken_ms|age_s|generated_epoch|resets_at|remaining_s)":[0-9.]+/"\1":N/g'; }
+norm() { sed -E -e "s|$H|H|g" -e 's/[0-9]{8}T[0-9]{6}Z/TS/g' -e 's/"(taken_ms|age_s|generated_epoch|resets_at|remaining_s)":[0-9.]+/"\1":N/g' \
+    -e 's/codex-home-[0-9a-f]{12}\.lock/codex-home-HASH.lock/'; }
 touch "$H/limit"
 "$H/bin/tick.sh"; settle
 for f in claude codex fetch; do echo "--- $f"; cat "$H/seen/$f" 2>/dev/null; done
