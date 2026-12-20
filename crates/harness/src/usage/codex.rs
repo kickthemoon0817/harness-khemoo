@@ -137,9 +137,12 @@ fn converse(
     timeout: Duration,
 ) -> Result<Value, String> {
     let mut stdin = child.stdin.take().ok_or("codex app-server has no stdin")?;
-    stdin
-        .write_all(REQUESTS.as_bytes())
-        .map_err(|error| format!("codex app-server: {error}"))?;
+    // A server that has already ended closed its stdin; whether it answered first, its output says.
+    if let Err(error) = stdin.write_all(REQUESTS.as_bytes())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("codex app-server: {error}"));
+    }
     let start = Instant::now();
     loop {
         let left = timeout.saturating_sub(start.elapsed());
@@ -532,6 +535,30 @@ printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"prim
         assert!(started.elapsed() < Duration::from_secs(8));
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         assert!(gone(pid.trim()), "a hung server's child outlived the fetch");
+    }
+
+    #[test]
+    fn a_server_that_answered_and_ended_before_the_requests_is_still_heard() {
+        let answer = SERVER.lines().last().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &format!("exec 0<&-\n{answer}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
+        // Gone before the requests are written: they meet a closed pipe.
+        while child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = converse(&mut child, &receiver, Duration::from_secs(5)).unwrap();
+        assert_eq!(result["ordinaryUsageAllowed"], true);
     }
 
     #[test]
