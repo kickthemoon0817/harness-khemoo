@@ -60,7 +60,8 @@ impl Fetcher {
             Some(dir),
             true,
         )
-        .map_err(|why| format!("agy usage could not run: {why}"))?;
+        // Why names the program's path, which is no part of the reason kept and shown.
+        .map_err(|_| "agy usage could not run".to_owned())?;
         match status {
             Some(0) => {}
             Some(code) => return Err(format!("agy usage exited {code}")),
@@ -80,7 +81,8 @@ impl Fetcher {
 /// each bucket's group from its `id` before the last `-` (`gemini`, and `3p`, the Claude and GPT
 /// models, as `other`), its length from `window` (`weekly` or `5h`), and its use as 100 less
 /// `remaining_fraction` in percent; `reset_time` is read as Unix seconds. A missing or odd part
-/// is no reading.
+/// is no reading, and its reason names only a group and length it has checked: agy's text is no
+/// part of it.
 pub fn windows_of(answer: &Value) -> Result<Vec<Window>, String> {
     if let Some(status) = answer.get("status")
         && status != "SUCCESS"
@@ -115,31 +117,31 @@ pub fn windows_of(answer: &Value) -> Result<Vec<Window>, String> {
                 {
                     group
                 }
-                _ => {
-                    return Err(format!(
-                        "agy usage gave a limit of no group it names: {id:?}"
-                    ));
-                }
+                _ => return Err("agy usage gave a limit of no group it names".to_owned()),
             };
             let (length, minutes) = match field("window") {
                 Some("weekly") => ("weekly", 10_080),
                 Some("5h") => ("five_hour", 300),
-                _ => return Err(format!("agy usage's {id} is of no window length it names")),
+                _ => {
+                    return Err(format!(
+                        "agy usage gave a {group} limit of no length it names"
+                    ));
+                }
             };
+            let name = format!("{group}_{length}");
             let left = bucket
                 .get("remaining_fraction")
                 .and_then(Value::as_f64)
                 .filter(|left| (0.0..=1.0).contains(left))
-                .ok_or_else(|| format!("agy usage's {id} has no remaining fraction"))?;
+                .ok_or_else(|| format!("agy usage's {name} has no remaining fraction"))?;
             let resets = match bucket.get("reset_time") {
                 None | Some(Value::Null) => None,
                 Some(at) => Some(
                     at.as_str()
                         .and_then(epoch_of)
-                        .ok_or_else(|| format!("agy usage's {id} resets at no time"))?,
+                        .ok_or_else(|| format!("agy usage's {name} resets at no time"))?,
                 ),
             };
-            let name = format!("{group}_{length}");
             if windows.iter().any(|window| window.name == name) {
                 return Err(format!("agy usage gave {name} twice"));
             }
@@ -242,6 +244,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_names_no_text_of_agys() {
+        let planted = "Planted /home/dev-a/secret";
+        for field in ["id", "window"] {
+            let edited = answer(|value| {
+                value["command"]["data"]["groups"][0]["buckets"][0][field] = planted.into();
+            });
+            let why = windows_of(&edited).unwrap_err();
+            assert!(!why.contains("Planted") && !why.contains('/'), "{why}");
+        }
+        let edited = answer(|value| {
+            value["command"]["data"]["groups"][0]["buckets"][0]["window"] = "daily".into();
+        });
+        assert_eq!(
+            windows_of(&edited).unwrap_err(),
+            "agy usage gave a gemini limit of no length it names"
+        );
+    }
+
+    #[test]
     fn a_new_group_keeps_its_own_name() {
         let windows = windows_of(&answer(|value| {
             value["command"]["data"]["groups"][0]["buckets"][0]["id"] = "flash2-weekly".into();
@@ -296,6 +317,11 @@ mod command_tests {
         assert_eq!(std::fs::read_to_string(&reading).unwrap(), kept);
         std::fs::write(&agy, "#!/bin/sh\nexit 2\n").unwrap();
         assert_eq!(fetcher.run(later).unwrap_err(), "agy usage exited 2");
+        let missing = Fetcher {
+            program: dir.join("no-agy").display().to_string(),
+            ..fetcher
+        };
+        assert_eq!(missing.run(later).unwrap_err(), "agy usage could not run");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
