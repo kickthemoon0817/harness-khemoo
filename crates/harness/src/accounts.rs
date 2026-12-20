@@ -150,8 +150,8 @@ pub fn credentials() -> &'static [&'static str] {
 /// sign-in of its own, so its CLI is pointed at the default store.
 pub const DEFAULT_MARKER: &str = ".default";
 
-/// The name `<agent_dir>/.default` gives, a regular file in the private agent folder. A marker
-/// that cannot be read names none: the account then runs on its own folder, which holds no sign-in, and reads
+/// The name `<agent_dir>/.default` gives, a regular file in the private agent folder, its newline
+/// optional. A marker that cannot be read names none: the account then runs on its own folder, which holds no sign-in, and reads
 /// signed out rather than run on another's.
 pub fn default_name(agent_dir: &Path) -> Option<String> {
     use std::io::Read as _;
@@ -161,8 +161,27 @@ pub fn default_name(agent_dir: &Path) -> Option<String> {
         .take(64)
         .read_to_string(&mut text)
         .ok()?;
-    let name = text.strip_suffix('\n')?;
-    valid_name(name).then(|| name.to_owned())
+    let name = text.strip_suffix('\n').unwrap_or(&text);
+    if !valid_name(name) {
+        return None;
+    }
+    // A marker naming an account whose folder holds its own sign-in is not one a swap wrote: the
+    // folder of the account the default store holds holds none.
+    let agent = agent_dir.file_name()?.to_str()?;
+    let folder = agent_dir.join(format!("{agent}-{name}"));
+    let own = match agent {
+        "claude" => crate::regular::open(&folder.join(".credentials.json"))
+            .ok()
+            .and_then(|file| {
+                let mut text = String::new();
+                file.take(1 << 20).read_to_string(&mut text).ok()?;
+                serde_json::from_str::<Value>(&text).ok()
+            })
+            .is_some_and(|value| value.get("claudeAiOauth").is_some()),
+        "codex" => std::fs::symlink_metadata(folder.join("auth.json")).is_ok(),
+        _ => std::fs::symlink_metadata(folder.join("oauth-token")).is_ok(),
+    };
+    (!own).then(|| name.to_owned())
 }
 
 /// The folder an agent's CLI keeps its default sign-in under, as the owner's own CLI finds it with
@@ -1765,12 +1784,26 @@ pub(crate) mod tests {
         let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
         assert!(!claude.is_default());
         assert_eq!(claude.sign_in_env(), [pair("CLAUDE_CONFIG_DIR", &dir)]);
-        for unmarked in ["Work\n", "work", "home\n"] {
+        for unmarked in ["Work\n", "home\n", "work\n\n"] {
             std::fs::write(root.join("claude/.default"), unmarked).unwrap();
             assert!(!claude.is_default(), "{unmarked:?}");
         }
+        std::fs::write(root.join("claude/.default"), "work").unwrap();
+        assert!(claude.is_default(), "with no newline too");
         std::fs::write(root.join("claude/.default"), "work\n").unwrap();
         assert!(claude.is_default());
+        let own = claude.dir.join(".credentials.json");
+        std::fs::write(&own, r#"{"claudeAiOauth": {"refreshToken": "r"}}"#).unwrap();
+        assert!(
+            !claude.is_default(),
+            "a folder holding its own sign-in is no default's"
+        );
+        std::fs::write(&own, r#"{"mcpOAuth": {}}"#).unwrap();
+        assert!(
+            claude.is_default(),
+            "what stays with the folder's store is no sign-in"
+        );
+        std::fs::remove_file(&own).unwrap();
         let pinned = [
             pair("CLAUDE_CONFIG_DIR", &dir),
             pair("CLAUDE_SECURESTORAGE_CONFIG_DIR", ""),

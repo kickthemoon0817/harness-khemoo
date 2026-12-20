@@ -2193,6 +2193,13 @@ fn recover(agent: &Agent, checks: &Checks) -> Result<(), String> {
     let _held = lock_stores(&stores)?;
     // An agy sign-in moves nothing in: it ends as one does when agy exits.
     if journal.moving.is_none() {
+        if agent.name != "agy" {
+            return Err(stuck(
+                agent,
+                &journal,
+                "its journal names nothing that moved",
+            ));
+        }
         return finish_sign_in(
             agent,
             &default,
