@@ -1,7 +1,8 @@
 //! `khemoo`, the owner's command line, apart from the `harness` the ticks run. `khemoo accounts`
 //! enrolls and manages the coding-agent accounts of [`crate::accounts`]: it lists them, makes an
-//! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
-//! credential is never copied or printed: the agent's CLI signs in to the folder it is pointed at.
+//! account's folder and runs the agent's own sign-in in it, moves a folder to the Trash, and makes
+//! an account the default sign-in ([`crate::swap`]). A credential is never copied or printed: the
+//! agent's CLI signs in to the folder it is pointed at, and `use` moves a sign-in between stores.
 //! The list's usage fetch reads a Claude account's access token only to ask for its usage
 //! ([`crate::usage::claude`]).
 
@@ -21,18 +22,35 @@ use crate::usage::{self, AgentUsage, Lookup};
 const ACCOUNTS_HELP: &str = "\
 An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
 CLAUDE_CONFIG_DIR, <root>/codex/codex-<name> as CODEX_HOME. The root is AGENT_ACCOUNTS_DIR, else
-$HOME/.khemoo/agents; assigned empty, accounts are off and nothing is done. agy keeps its one
-sign-in in the OS keychain, so it has one account: agy@default, or agy@<name> once add agy <name>
-has made the empty folder <root>/agy/agy-<name> that names it. That folder signs nothing in and no
-tick runs with it: ticks still name agy plainly. add agy <name> is refused while one is named.
+$HOME/.khemoo/agents; assigned empty, accounts are off and nothing is done. agy keeps one sign-in,
+in the OS keychain: agy@default, or agy@<name> once add agy <name> has made the empty folder
+<root>/agy/agy-<name> that names it. No tick runs with that folder: ticks still name agy plainly.
+Once one is named, add agy <name> signs agy in to another account: it saves the sign-in agy holds
+in its account's folder, empties agy's store and starts agy to sign in, and puts the saved one
+back if agy ends signed in to none.
+
+use <agent>@<name> makes an account the default sign-in of its agent's CLI, the one the owner's
+own claude, codex and agy read, sessions already running included: it moves the account's sign-in
+into the default store (macOS: the Keychain item Claude Code-credentials; elsewhere
+~/.claude/.credentials.json; ~/.codex/auth.json; agy's keyring item), and moves the one the
+default store held back into its own account's folder. A sign-in lives in one store at a time, so
+no refresh token is ever held twice. <root>/<agent>/.default names the account the default store
+holds; that account's ticks then run on the default store. The first time, the default store
+holds a sign-in no account is named for, and use refuses: --adopt <name> first names it,
+making the empty folder of <agent>@<name>. use refuses while a tick runs on either account, while
+codex runs on a sign-in it moves, and while agy or Antigravity runs; claude sessions take the new
+sign-in up within about 30 s. An interrupted use is completed or undone by the next one.
 
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
-default account never signs in in its place. Nothing here copies or prints a credential.
+default account never signs in in its place; the account the default store holds signs in to
+the default store. Nothing here prints a credential, and only use moves one, never copying it.
 login agy@<name> exits 0 only if agy did: khemoo cannot check agy's sign-in.
 
-remove agy@<name> moves only its empty folder to the Trash and signs nothing out: agy has no
-sign-out command, so its sign-in stays in the OS keychain, listed as agy@default again.
+remove agy@<name> of the account agy's store holds, refused while there is another, moves only
+its empty folder to the Trash and signs nothing out: agy has no sign-out command, so its sign-in
+stays in the OS keychain, listed as agy@default again. Of another agy account, it moves its folder
+with the sign-in saved in it. remove refuses the account a default store holds.
 
 remove first signs the account out with its own CLI (claude auth logout, codex logout), so the
 sign-in it holds ends rather than lying in the Trash, and stops if that fails; --keep-signed-in
@@ -53,7 +71,8 @@ ended, ending (within 7 days), limited (a usage window at its ceiling, or every 
 give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
 unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
 else when it was last seen signed in (codex), the plan, the command that signs it in again where
-it needs one, and its usage reading. --json gives each its state, days_left and plan too. A
+it needs one, and its usage reading; the account a default store holds reads (default) beside its
+name. --json gives each its state, days_left, plan and default too. A
 sign-in checked more than five minutes ago is checked again first, and an account with no reading,
 or one past USAGE_MAX_AGE, fetched again, at most 30 s in all: a claude account without its own
 USAGE_FETCH_claude_<name> reads its folder's access token, only to ask Anthropic for its usage;
@@ -103,6 +122,16 @@ enum AccountsCommand {
         /// agent@name, such as claude@work.
         account: String,
     },
+    /// Make an account the default sign-in of its agent's CLI, moving the sign-in the default store
+    /// held back into its own account's folder.
+    Use {
+        /// agent@name, such as claude@work.
+        account: String,
+        /// First name the sign-in the default store holds, which no account is named for yet:
+        /// make <agent>@<NAME>'s empty folder and mark it the default.
+        #[arg(long, value_name = "NAME")]
+        adopt: Option<String>,
+    },
     /// Sign an account out and move its folder to the Trash, never deleting it.
     Remove {
         /// agent@name, such as claude@work.
@@ -137,8 +166,11 @@ pub fn run() -> ExitCode {
     }
     let result = match &args.command {
         None => list(&env, args.json),
-        Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
+        Some(AccountsCommand::Add { agent, name }) => add(&env, &origin, agent, name),
         Some(AccountsCommand::Login { account }) => login(&env, account),
+        Some(AccountsCommand::Use { account, adopt }) => {
+            use_account(&env, &origin, account, adopt.as_deref())
+        }
         Some(AccountsCommand::Remove {
             account,
             yes,
@@ -257,13 +289,51 @@ fn default_of(key: &str, home: Option<String>) -> Option<String> {
         .flatten()
 }
 
-/// agy's one account, by the name its folder gives it.
-fn agy(env: Lookup, now: u64) -> Result<AgentUsage, String> {
-    let name = accounts::agy_name(env).unwrap_or_else(|why| {
+/// agy's accounts, by the names their folders give them, or agy@default while none does. Only the
+/// one agy's own store holds is agy's now; the others' sign-ins wait in their folders.
+fn agy(env: Lookup, now: u64) -> Result<Vec<AgentUsage>, String> {
+    let names = accounts::agy_names(env).unwrap_or_else(|why| {
         eprintln!("khemoo accounts: {why}; agy is listed as agy@default");
+        Vec::new()
+    });
+    if names.is_empty() {
+        return Ok(vec![accounts::agy_usage(env, DEFAULT, now)?]);
+    }
+    let holder = accounts::agy_name(env).unwrap_or_else(|why| {
+        eprintln!("khemoo accounts: {why}");
         None
     });
-    accounts::agy_usage(env, name.as_deref().unwrap_or(DEFAULT), now)
+    names
+        .iter()
+        .map(|name| {
+            let mut usage = accounts::agy_usage(env, name, now)?;
+            if holder.as_ref() != Some(name)
+                && let Some(sign_in) = usage.sign_in.as_mut()
+            {
+                sign_in.reason = Some(format!(
+                    "kept in its folder until khemoo accounts use agy@{name}"
+                ));
+            }
+            Ok(usage)
+        })
+        .collect()
+}
+
+/// The accounts each agent's default store holds, as agent@name.
+fn defaults(env: Lookup) -> Vec<String> {
+    let Ok(root) = accounts::root(env) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = ["claude", "codex"]
+        .iter()
+        .filter_map(|agent| {
+            accounts::default_name(&root.join(agent)).map(|name| format!("{agent}@{name}"))
+        })
+        .collect();
+    if let Ok(Some(name)) = accounts::agy_name(env) {
+        keys.push(format!("agy@{name}"));
+    }
+    keys
 }
 
 /// agy's account's name while no folder names it.
@@ -287,7 +357,7 @@ fn rated(
     Ok(rated)
 }
 
-fn document(rated: &[(AgentUsage, Status)]) -> Value {
+fn document(rated: &[(AgentUsage, Status)], defaults: &[String]) -> Value {
     let accounts: Vec<Value> = rated
         .iter()
         .map(|(usage, status)| {
@@ -297,6 +367,10 @@ fn document(rated: &[(AgentUsage, Status)]) -> Value {
                 serde_json::to_value(status).unwrap_or(Value::Null),
             ) {
                 account.extend(status);
+                account.insert(
+                    "default".to_owned(),
+                    Value::Bool(defaults.contains(&usage.key())),
+                );
             }
             account
         })
@@ -363,45 +437,71 @@ fn list(env: Lookup, json: bool) -> Result<bool, String> {
             env("AGENT_ACCOUNTS_DIR").unwrap_or_default()
         );
     }
-    usages.push(agy(env, now)?);
+    usages.extend(agy(env, now)?);
     let rated = rated(env, usages, now)?;
+    let defaults = defaults(env);
     if json {
-        println!("{}", document(&rated));
+        println!("{}", document(&rated, &defaults));
     } else {
         use std::io::IsTerminal;
         let shown = std::io::stdout().is_terminal();
-        for text in terminal(&rated, now, &|usage| live_email(env, usage), shown) {
+        for text in terminal(
+            &rated,
+            now,
+            &|usage| live_email(env, usage),
+            shown,
+            &defaults,
+        ) {
             println!("{text}");
+        }
+        if let Ok(root) = accounts::root(env) {
+            for agent in ["claude", "codex", "agy"] {
+                if let Some(why) = crate::swap::in_progress(agent, Some(&root.join(agent))) {
+                    println!("warning: {why}");
+                }
+            }
         }
     }
     Ok(true)
 }
 
-/// The list as lines: with `shown`, each claude account with the email its CLI names now beside
-/// it, then, either way, a warning for each email two accounts are signed in to, which would spend
-/// one account's usage as two. The email is asked for here and never kept or passed on; only a
-/// terminal is shown it, since output sent elsewhere may be kept.
+/// The list as lines, each account its agent's default store holds marked `default`: with
+/// `shown`, each claude account with the email its CLI names now beside it, then, either way, a
+/// warning for each email two accounts are signed in to, which would spend one account's usage as
+/// two. The email is asked for here and never kept or passed on; only a terminal is shown it,
+/// since output sent elsewhere may be kept.
 fn terminal(
     rated: &[(AgentUsage, Status)],
     now: u64,
     email_of: &dyn Fn(&AgentUsage) -> Option<String>,
     shown: bool,
+    defaults: &[String],
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let mut by_email: Vec<(String, Vec<String>)> = Vec::new();
     for (usage, status) in rated {
+        let key = usage.key();
         let email = email_of(usage);
+        let mut beside: Vec<&str> = Vec::new();
+        if defaults.contains(&key) {
+            beside.push("default");
+        }
+        if let Some(email) = email.as_deref().filter(|_| shown) {
+            beside.push(email);
+        }
         let text = line(usage, status, now);
+        lines.push(if beside.is_empty() {
+            text
+        } else {
+            text.replacen(
+                &format!("{key}: "),
+                &format!("{key} ({}): ", beside.join(", ")),
+                1,
+            )
+        });
         let Some(email) = email else {
-            lines.push(text);
             continue;
         };
-        let key = usage.key();
-        if shown {
-            lines.push(text.replacen(&format!("{key}: "), &format!("{key} ({email}): "), 1));
-        } else {
-            lines.push(text);
-        }
         let folded = email.to_ascii_lowercase();
         match by_email.iter_mut().find(|(known, _)| *known == folded) {
             Some((_, keys)) => keys.push(key),
@@ -458,7 +558,7 @@ fn target(text: &str) -> Result<Target, String> {
 /// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix, and on
 /// Windows a protected DACL set on each as soon as it is made ([`crate::os::set_owner_only`]). One
 /// that was there already is left as it is, for the caller's checks to judge.
-fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
+pub(crate) fn make_private_dir(path: &Path, parents: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let mut builder = std::fs::DirBuilder::new();
@@ -487,9 +587,9 @@ accounts for separate purposes, but not to get around one workload's rate limits
 provider's current terms first. Accounts for separate purposes (work, personal, a client) are the
 safe use.";
 
-fn add(env: Lookup, agent: &str, name: &str) -> Result<bool, String> {
+fn add(env: Lookup, origin: &Origin, agent: &str, name: &str) -> Result<bool, String> {
     let Target::Folder { agent, name } = target(&format!("{agent}@{name}"))? else {
-        return add_agy(env, name);
+        return add_agy(env, origin, name);
     };
     let root = accounts::root(env)?;
     make_private_dir(&root, true).map_err(|error| format!("{}: {error}", root.display()))?;
@@ -519,19 +619,25 @@ Code may take up; delete it first with: security delete-generic-password -s '{se
     sign_in(env, &account)
 }
 
-/// Names agy's one account: makes `<root>/agy/agy-<name>`, owner-only and empty, and signs nothing
-/// in, since agy's sign-in is already the OS keychain's.
-fn add_agy(env: Lookup, name: &str) -> Result<bool, String> {
+/// Names agy's account: makes `<root>/agy/agy-<name>`, owner-only and empty, and signs nothing
+/// in, since agy's sign-in is already the OS keychain's. Once one is named, signs agy in to a new
+/// account `name` instead ([`crate::swap::add_agy`]).
+fn add_agy(env: Lookup, origin: &Origin, name: &str) -> Result<bool, String> {
     if name == DEFAULT {
         return Err(
             "agy@default is agy's one account unnamed, in the OS keychain: name it otherwise"
                 .to_owned(),
         );
     }
-    if let Some(named) = accounts::agy_name(env)? {
-        return Err(format!(
-            "agy's account is already named agy@{named}: agy holds one sign-in, in the OS keychain"
-        ));
+    if accounts::agy_name(env)?.is_some() {
+        known_state(origin, &format!("agy@{name}"))?;
+        let host = crate::swap::Host::of_this()?;
+        let idle = |keys: &[String]| idle(env, keys);
+        let checks = crate::swap::Checks {
+            idle: &idle,
+            processes: &crate::swap::processes,
+        };
+        return crate::swap::add_agy(env, &host, name, &checks, &|| sign_in_agy(env));
     }
     let root = accounts::root(env)?;
     make_private_dir(&root, true).map_err(|error| format!("{}: {error}", root.display()))?;
@@ -548,14 +654,20 @@ signed in; khemoo accounts login agy@{name} starts agy to sign in. Ticks still n
     Ok(true)
 }
 
-/// Whether `name` is agy's account as it is named now: its folder's name, else `default`.
+/// Whether `name` is the agy account agy's own store holds now: its folder's name, else
+/// `default`.
 fn agy_is(env: Lookup, name: &str) -> Result<(), String> {
     let named = accounts::agy_name(env)?.unwrap_or_else(|| DEFAULT.to_owned());
     if name == named {
         Ok(())
+    } else if accounts::agy_names(env)?.iter().any(|known| known == name) {
+        Err(format!(
+            "agy@{name}'s sign-in is kept in its folder while agy holds agy@{named}'s: khemoo \
+accounts use agy@{name} first"
+        ))
     } else {
         Err(format!(
-            "agy@{name} is no account: agy holds one sign-in, in the OS keychain, listed as agy@{named}"
+            "agy@{name} is no account: agy's sign-in, in the OS keychain, is listed as agy@{named}"
         ))
     }
 }
@@ -563,14 +675,26 @@ fn agy_is(env: Lookup, name: &str) -> Result<(), String> {
 fn login(env: Lookup, text: &str) -> Result<bool, String> {
     match target(text)? {
         Target::Agy(name) => {
+            let _held = hold(env, "agy")?;
             agy_is(env, &name)?;
             sign_in_agy(env)
         }
         Target::Folder { agent, name } => {
             narrow(&Account::locate(env, &agent, &name)?.dir)?;
+            // The default store's account signs in there: no `use` may move it meanwhile.
+            let _held = hold(env, &agent)?;
             sign_in(env, &Account::resolve(env, &agent, &name)?)
         }
     }
+}
+
+/// The agent's swap lock held shared ([`crate::swap::hold`]), where its folder exists.
+fn hold(env: Lookup, agent: &str) -> Result<Option<std::fs::File>, String> {
+    let dir = accounts::root(env)?.join(agent);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    crate::swap::hold(agent, &dir).map(Some)
 }
 
 /// Narrows a folder made by hand, which a umask of 022 leaves readable by the group and every user,
@@ -766,17 +890,17 @@ fn remove(
         Target::Folder { agent, name } => (agent, name),
         Target::Agy(name) => return remove_agy(env, &name, yes),
     };
-    // Without one of them, the state folder is a guess, and a tick running elsewhere would go
-    // unseen. A projects folder names every project's state, wherever its own harness.env is.
-    if origin.harness_env.is_none() && !origin.state_in_env && origin.projects.is_none() {
-        return Err(format!(
-            "no harness.env was read and neither HARNESS_STATE nor HARNESS_PROJECTS_DIR is set, so \
-where live ticks are kept is unknown: export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects \
-host, first; {text} was not moved"
-        ));
-    }
+    known_state(origin, text)?;
     let account = Account::resolve(env, &agent, &name)?;
     let key = account.key();
+    // Held to the end, so no `use` makes it the default meanwhile.
+    let _held = hold(env, &agent)?;
+    if account.is_default() {
+        return Err(format!(
+            "{key} is {agent}'s default sign-in, which the owner's own {agent} uses: make another \
+account the default first (khemoo accounts use), so its sign-in is back in its folder"
+        ));
+    }
     let idle = || -> Result<(), String> {
         let live = live_ticks(env, &key)?;
         if live.is_empty() {
@@ -846,6 +970,80 @@ security delete-generic-password -s '{service}'"
         account.dir.display(),
         to
     );
+    Ok(true)
+}
+
+/// Refuses while where live ticks are kept is a guess: a tick running elsewhere would go unseen.
+fn known_state(origin: &Origin, text: &str) -> Result<(), String> {
+    // A projects folder names every project's state, wherever its own harness.env is.
+    if origin.harness_env.is_none() && !origin.state_in_env && origin.projects.is_none() {
+        return Err(format!(
+            "no harness.env was read and neither HARNESS_STATE nor HARNESS_PROJECTS_DIR is set, so \
+where live ticks are kept is unknown: export HARNESS_STATE, or HARNESS_PROJECTS_DIR on a projects \
+host, first; {text} was not touched"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses while a live tick of this host's harness runs on any of `keys`.
+fn idle(env: Lookup, keys: &[String]) -> Result<(), String> {
+    for key in keys {
+        let live = live_ticks(env, key)?;
+        if !live.is_empty() {
+            let pids: Vec<String> = live.iter().map(u32::to_string).collect();
+            return Err(format!(
+                "{key} runs {} live tick(s), pid {}: retry once they end",
+                live.len(),
+                pids.join(" ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn use_account(
+    env: Lookup,
+    origin: &Origin,
+    text: &str,
+    adopt: Option<&str>,
+) -> Result<bool, String> {
+    let (agent, name) = match target(text)? {
+        Target::Folder { agent, name } => (agent, name),
+        Target::Agy(name) => ("agy".to_owned(), name),
+    };
+    if let Some(adopt) = adopt {
+        target(&format!("{agent}@{adopt}"))?;
+    }
+    if agent == "agy" && [Some(name.as_str()), adopt].contains(&Some(DEFAULT)) {
+        return Err(
+            "agy@default is agy's sign-in unnamed: name an agy account otherwise".to_owned(),
+        );
+    }
+    known_state(origin, text)?;
+    let host = crate::swap::Host::of_this()?;
+    let idle = |keys: &[String]| idle(env, keys);
+    let checks = crate::swap::Checks {
+        idle: &idle,
+        processes: &crate::swap::processes,
+    };
+    if let crate::swap::Done::Swapped { from } =
+        crate::swap::use_account(env, &host, &agent, &name, adopt, &checks)?
+        && agent != "agy"
+    {
+        // Each sign-in is checked where it is now, so neither the list nor any launcher goes on
+        // showing the answer from before.
+        for name in std::iter::once(name).chain(from) {
+            if let Ok(account) = Account::resolve(env, &agent, &name) {
+                let found = check_now(env, &account);
+                println!(
+                    "{}: {}",
+                    account.key(),
+                    accounts::describe(Some(&found), now_s())
+                );
+            }
+        }
+    }
     Ok(true)
 }
 
@@ -962,9 +1160,18 @@ sign out inside agy"
                 .to_owned(),
         );
     }
-    agy_is(env, name)?;
+    let _held = hold(env, "agy")?;
+    let holds = agy_is(env, name).is_ok();
+    if !holds && !accounts::agy_names(env)?.iter().any(|known| known == name) {
+        agy_is(env, name)?;
+    }
     let key = format!("agy@{name}");
     let marker = accounts::agy_marker(env, name)?;
+    if holds && accounts::agy_names(env)?.len() > 1 {
+        return Err(format!(
+            "{key} is agy's sign-in now: make another agy account agy's first (khemoo accounts use)"
+        ));
+    }
     let trash = crate::trash::Trash::of_host(env)?;
     if !yes && !confirmed(&key, &marker)? {
         eprintln!("khemoo accounts: {key} was not typed; nothing was moved");
@@ -972,14 +1179,28 @@ sign out inside agy"
     }
     trash.ready(&marker)?;
     // Checked again as it is now: the prompt left time for it to be swapped.
-    agy_is(env, name)?;
+    if agy_is(env, name).is_ok() != holds {
+        return Err(format!(
+            "{key} changed while the prompt waited; nothing was moved"
+        ));
+    }
     let to = trash.take(&marker, now_s())?;
-    println!(
-        "moved {} to {}; agy was not signed out, since agy has no sign-out command: its sign-in \
-stays in the OS keychain, listed as agy@default; sign out inside agy to end it",
-        marker.display(),
-        to
-    );
+    if holds {
+        let root = accounts::root(env)?;
+        let _ = std::fs::remove_file(root.join("agy").join(accounts::DEFAULT_MARKER));
+        println!(
+            "moved {} to {}; agy was not signed out, since agy has no sign-out command: its \
+sign-in stays in the OS keychain, listed as agy@default; sign out inside agy to end it",
+            marker.display(),
+            to
+        );
+    } else {
+        println!(
+            "moved {} to {}, with the sign-in kept in it: delete it from there to end that sign-in",
+            marker.display(),
+            to
+        );
+    }
     Ok(true)
 }
 
@@ -1335,8 +1556,8 @@ esac
             ("AGENT_BIN_codex", codex.to_str().unwrap()),
             ("HARNESS_STATE", root.join("state").to_str().unwrap()),
         ]);
-        assert_eq!(add(&env, "claude", "work"), Ok(true));
-        assert_eq!(add(&env, "codex", "work"), Ok(true));
+        assert_eq!(add(&env, &state_known(), "claude", "work"), Ok(true));
+        assert_eq!(add(&env, &state_known(), "codex", "work"), Ok(true));
         let work = agents.join("claude/claude-work");
         for dir in [
             &agents,
@@ -1361,14 +1582,14 @@ esac
             SignState::SignedIn,
             "the check after the sign-in is kept for the list and the launcher"
         );
-        let again = add(&env, "claude", "work").unwrap_err();
+        let again = add(&env, &state_known(), "claude", "work").unwrap_err();
         assert!(again.contains("already exists"), "{again}");
         assert!(
             again.contains("khemoo accounts login claude@work"),
             "{again}"
         );
         std::fs::write(root.join("refuse"), "").unwrap();
-        assert_eq!(add(&env, "claude", "home"), Ok(false));
+        assert_eq!(add(&env, &state_known(), "claude", "home"), Ok(false));
         assert!(
             agents.join("claude/claude-home").is_dir(),
             "a failed sign-in leaves the folder for login"
@@ -1426,14 +1647,14 @@ esac
             ("claude", "-a", "is not 1 to 32"),
             ("claude", &"x".repeat(33), "is not 1 to 32"),
         ] {
-            let error = add(&env, agent, name).unwrap_err();
+            let error = add(&env, &state_known(), agent, name).unwrap_err();
             assert!(error.contains(why), "{agent} {name}: {error}");
         }
         assert!(!agents.exists(), "a refused add makes nothing");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::set_permissions(&agents, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .unwrap();
-        let error = add(&env, "claude", "work").unwrap_err();
+        let error = add(&env, &state_known(), "claude", "work").unwrap_err();
         assert!(
             error.contains("writable by its group or every user"),
             "{error}"
@@ -1447,7 +1668,7 @@ esac
         std::fs::create_dir(agents.join("claude")).unwrap();
         let error = login(&env, "claude@absent").unwrap_err();
         assert!(error.contains("claude-absent"), "{error}");
-        let error = add(&env_of(&[]), "claude", "work").unwrap_err();
+        let error = add(&env_of(&[]), &state_known(), "claude", "work").unwrap_err();
         assert!(error.contains("AGENT_ACCOUNTS_DIR is not set"), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1463,9 +1684,9 @@ esac
             ("HARNESS_STATE", state.to_str().unwrap()),
         ]);
         let mut usages = accounts::listed(&env, 1_000).unwrap();
-        usages.push(agy(&env, 1_000).unwrap());
+        usages.extend(agy(&env, 1_000).unwrap());
         let rated = rated(&env, usages, 1_000).unwrap();
-        let doc = document(&rated);
+        let doc = document(&rated, &[]);
         let listed = doc["accounts"].as_array().unwrap();
         let keys: Vec<(&str, &str, &str)> = listed
             .iter()
@@ -2010,7 +2231,7 @@ echo "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"$email\"}
         let now = now_s();
         let usages = accounts::listed(&env, now).unwrap();
         let rated = rated(&env, usages, now).unwrap();
-        let lines = terminal(&rated, now, &|usage| live_email(&env, usage), true);
+        let lines = terminal(&rated, now, &|usage| live_email(&env, usage), true, &[]);
         let starts: Vec<&str> = lines
             .iter()
             .map(|line| line.split(": ").next().unwrap_or_default())
@@ -2030,7 +2251,7 @@ echo "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"$email\"}
             "warning: claude@home and claude@work are signed in to the same email, so their ticks \
 share one account's usage limits"
         );
-        let json = document(&rated).to_string();
+        let json = document(&rated, &[]).to_string();
         assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
         for entry in std::fs::read_dir(state.join("accounts")).unwrap() {
             let kept = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
@@ -2040,7 +2261,7 @@ share one account's usage limits"
     }
 
     #[test]
-    fn agys_one_account_is_named_by_an_empty_folder_and_unnamed_by_its_removal() {
+    fn agys_first_account_is_named_by_an_empty_folder_and_unnamed_by_its_removal() {
         let root = scratch("agy");
         let home = root.join("home");
         let agents = root.join("agents");
@@ -2055,11 +2276,11 @@ share one account's usage limits"
             ("AGENT_BIN_agy", agy_bin.to_str().unwrap()),
         ]);
         assert_eq!(
-            agy(&env, 1_000).unwrap().key(),
+            agy(&env, 1_000).unwrap()[0].key(),
             "agy@default",
             "unnamed, it is agy@default"
         );
-        assert_eq!(add(&env, "agy", "studio"), Ok(true));
+        assert_eq!(add(&env, &state_known(), "agy", "studio"), Ok(true));
         let marker = agents.join("agy/agy-studio");
         assert_eq!(mode_of(&marker), 0o700);
         assert_eq!(
@@ -2068,10 +2289,7 @@ share one account's usage limits"
             "it holds nothing"
         );
         assert!(!root.join("ran").exists(), "naming it signs nothing in");
-        assert_eq!(agy(&env, 1_000).unwrap().key(), "agy@studio");
-        let error = add(&env, "agy", "other").unwrap_err();
-        assert!(error.contains("agy holds one sign-in"), "{error}");
-        assert!(!agents.join("agy/agy-other").exists());
+        assert_eq!(agy(&env, 1_000).unwrap()[0].key(), "agy@studio");
         let error = login(&env, "agy@default").unwrap_err();
         assert!(error.contains("listed as agy@studio"), "{error}");
         assert_eq!(login(&env, "agy@studio"), Ok(true));
@@ -2084,15 +2302,15 @@ share one account's usage limits"
         );
         assert!(!marker.exists());
         assert!(trashed(&home, "agy-studio").is_dir(), "moved, not deleted");
-        assert_eq!(agy(&env, 1_000).unwrap().key(), "agy@default");
+        assert_eq!(agy(&env, 1_000).unwrap()[0].key(), "agy@default");
         let error = remove(&env, &state_known(), "agy@default", true, false).unwrap_err();
         assert!(error.contains("no folder to remove"), "{error}");
         assert!(
-            add(&env, "agy", "Bad")
+            add(&env, &state_known(), "agy", "Bad")
                 .unwrap_err()
                 .contains("is not 1 to 32")
         );
-        let error = add(&env, "agy", "default").unwrap_err();
+        let error = add(&env, &state_known(), "agy", "default").unwrap_err();
         assert!(error.contains("name it otherwise"), "{error}");
         assert!(!agents.join("agy/agy-default").exists());
         std::fs::set_permissions(
@@ -2100,7 +2318,7 @@ share one account's usage limits"
             std::os::unix::fs::PermissionsExt::from_mode(0o777),
         )
         .unwrap();
-        let error = add(&env, "agy", "studio").unwrap_err();
+        let error = add(&env, &state_known(), "agy", "studio").unwrap_err();
         assert!(error.contains("writable by its group"), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2251,7 +2469,7 @@ mod logic_tests {
                 "claude@new: unknown; sign-in not checked yet; cap 1",
             ]
         );
-        let doc = document(&rated);
+        let doc = document(&rated, &[]);
         let fields: Vec<(Value, Value, Value)> = doc["accounts"]
             .as_array()
             .unwrap()
@@ -2297,7 +2515,7 @@ mod logic_tests {
             "claude@home" | "claude@work" => Some("Shared@Example.com".to_owned()),
             _ => None,
         };
-        let lines = terminal(&rated, now, &email_of, true);
+        let lines = terminal(&rated, now, &email_of, true, &[]);
         let starts: Vec<&str> = lines
             .iter()
             .map(|line| line.split(": ").next().unwrap_or_default())
@@ -2313,13 +2531,13 @@ mod logic_tests {
             ]
         );
         assert!(lines[4].starts_with("warning: claude@home and claude@work are signed in"));
-        let piped = terminal(&rated, now, &email_of, false);
+        let piped = terminal(&rated, now, &email_of, false, &[]);
         assert!(
             piped.iter().all(|line| !line.contains("xample.com")),
             "{piped:?}"
         );
         assert_eq!(piped[4], lines[4], "the warning names no email, and stays");
-        let json = document(&rated).to_string();
+        let json = document(&rated, &[]).to_string();
         assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
     }
 
@@ -2331,7 +2549,17 @@ mod logic_tests {
         );
         assert!(target("agy@Studio").unwrap_err().contains("is not 1 to 32"));
         let env = no_state();
-        let error = add(&env, "agy", "default").unwrap_err();
+        let error = add(
+            &env,
+            &Origin {
+                harness_env: None,
+                state_in_env: true,
+                projects: None,
+            },
+            "agy",
+            "default",
+        )
+        .unwrap_err();
         assert!(error.contains("name it otherwise"), "{error}");
         let now = 1_000;
         let agy = AgentUsage {
@@ -2344,7 +2572,7 @@ mod logic_tests {
         };
         let rated = rated(&env, vec![agy], now).unwrap();
         assert!(line(&rated[0].0, &rated[0].1, now).starts_with("agy@studio: unknown; "));
-        assert_eq!(document(&rated)["accounts"][0]["account"], "studio");
+        assert_eq!(document(&rated, &[])["accounts"][0]["account"], "studio");
     }
 }
 

@@ -1,0 +1,808 @@
+//! The swap against fake stores: files in a scratch home, a fake security(1) keeping each Keychain
+//! item as a file named for its service, and a fake secret-tool(1) keeping agy's one item. Each
+//! fake records its arguments, never its stdin, so a test can see no sign-in reached a command
+//! line.
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+use crate::accounts::tests::write_executable;
+
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("swap-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "agents", "keychain"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        write_executable(
+            &root.join("security"),
+            &format!(
+                r#"#!/usr/bin/env bash
+k='{keychain}'
+echo "$*" >> '{argv}'
+if [ "$1" = -i ]; then
+    read -r line
+    eval "set -- $line"
+fi
+cmd=$1; shift
+while [ $# -gt 0 ]; do
+    case $1 in -s) service=$2; shift ;; -X) data=$2; shift ;; -a) shift ;; esac
+    shift
+done
+case $cmd in
+    find-generic-password)
+        [ -e "$k/$service" ] || exit 44
+        cat "$k/$service"; echo ;;
+    add-generic-password)
+        [ -e "$k/../refuse-add" ] && exit 1
+        printf "$(sed 's/../\\x&/g' <<<"$data")" > "$k/$service" ;;
+    delete-generic-password)
+        [ -e "$k/$service" ] || exit 44
+        rm "$k/$service" ;;
+esac
+"#,
+                keychain = root.join("keychain").display(),
+                argv = root.join("argv").display(),
+            ),
+        );
+        write_executable(
+            &root.join("secret-tool"),
+            &format!(
+                r#"#!/usr/bin/env bash
+item='{keychain}/agy'
+echo "$*" >> '{argv}'
+case $1 in
+    lookup) [ -e "$item" ] || exit 1; cat "$item" ;;
+    store) cat > "$item" ;;
+    clear) rm -f "$item" ;;
+esac
+"#,
+                keychain = root.join("keychain").display(),
+                argv = root.join("argv").display(),
+            ),
+        );
+        Self { root }
+    }
+
+    fn host(&self, os: Os) -> Host {
+        Host {
+            os,
+            home: self.root.join("home"),
+            user: "dev-a".to_owned(),
+            security: self.root.join("security").display().to_string(),
+            secret_tool: self.root.join("secret-tool").display().to_string(),
+            claude_config_dir: None,
+            secure_storage: None,
+            codex_home: None,
+            credman: false,
+            agy_file_only: false,
+        }
+    }
+
+    fn env(&self) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: HashMap<String, String> = HashMap::from([(
+            "AGENT_ACCOUNTS_DIR".to_owned(),
+            self.agents().display().to_string(),
+        )]);
+        move |name| map.get(name).cloned()
+    }
+
+    fn agents(&self) -> PathBuf {
+        self.root.join("agents")
+    }
+
+    fn folder(&self, agent: &str, name: &str) -> PathBuf {
+        let dir = self.agents().join(agent).join(format!("{agent}-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for made in [self.agents(), self.agents().join(agent), dir.clone()] {
+            std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    fn keychain(&self, service: &str) -> PathBuf {
+        self.root.join("keychain").join(service)
+    }
+
+    fn argv(&self) -> String {
+        std::fs::read_to_string(self.root.join("argv")).unwrap_or_default()
+    }
+}
+
+fn claude(refresh: &str) -> String {
+    format!(
+        r#"{{"claudeAiOauth": {{"accessToken": "sk-ant-oat01-{refresh}", "refreshToken": "sk-ant-ort01-{refresh}", "expiresAt": 1}}, "mcpOAuth": {{"server": {{"accessToken": "mcp-{refresh}"}}}}}}"#
+    )
+}
+
+fn read(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn assert_swapped(result: Result<Done, String>) {
+    match result {
+        Ok(Done::Swapped { .. }) => {}
+        other => panic!("not swapped: {other:?}"),
+    }
+}
+
+/// No tick runs on any account.
+const IDLE: &dyn Fn(&[String]) -> Result<(), String> = &|_| Ok(());
+
+/// No process runs.
+fn none_running() -> Vec<Proc> {
+    Vec::new()
+}
+
+fn run(
+    scratch: &Scratch,
+    host: &Host,
+    agent: &str,
+    target: &str,
+    adopt: Option<&str>,
+) -> Result<Done, String> {
+    let checks = Checks {
+        idle: IDLE,
+        processes: &none_running,
+    };
+    use_account(&scratch.env(), host, agent, target, adopt, &checks)
+}
+
+#[test]
+fn claude_swaps_into_the_default_file_and_back_and_marks_the_default() {
+    let scratch = Scratch::new("claude-files");
+    let host = scratch.host(Os::Linux);
+    let default = scratch.root.join("home/.claude/.credentials.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, claude("default")).unwrap();
+    let work = scratch.folder("claude", "work");
+    let home = scratch.folder("claude", "home");
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+
+    let error = run(&scratch, &host, "claude", "work", None).unwrap_err();
+    assert!(error.contains("--adopt <name> claude@work"), "{error}");
+    assert_eq!(read(&default), Some(claude("default")), "nothing moved");
+
+    let error = run(&scratch, &host, "claude", "work", Some("home")).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    std::fs::remove_dir(&home).unwrap();
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("home")));
+    assert_eq!(read(&default), Some(claude("work")));
+    assert_eq!(
+        read(&home.join(".credentials.json")),
+        Some(claude("default"))
+    );
+    assert_eq!(read(&work.join(".credentials.json")), None);
+    let marker = scratch.agents().join("claude/.default");
+    assert_eq!(read(&marker).as_deref(), Some("work\n"));
+    for file in [&marker, &default, &home.join(".credentials.json")] {
+        assert_eq!(mode(file), 0o600, "{}", file.display());
+    }
+    assert_eq!(mode(&home), 0o700);
+    assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
+    for lock in [
+        scratch.root.join("home/.claude/.oauth_refresh.lock"),
+        scratch.root.join("home/.claude.lock"),
+        scratch.root.join("home/.claude/.storage-write.lock"),
+        work.join(".oauth_refresh.lock"),
+        PathBuf::from(format!("{}.lock", work.display())),
+    ] {
+        assert!(!lock.exists(), "{} is given back", lock.display());
+    }
+
+    assert_eq!(
+        run(&scratch, &host, "claude", "work", None),
+        Ok(Done::Already)
+    );
+    assert_swapped(run(&scratch, &host, "claude", "home", None));
+    assert_eq!(read(&default), Some(claude("default")));
+    assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
+    assert_eq!(read(&home.join(".credentials.json")), None);
+    assert_eq!(read(&marker).as_deref(), Some("home\n"));
+}
+
+#[test]
+fn a_held_claude_lock_stops_the_swap_before_anything_moves() {
+    let scratch = Scratch::new("claude-lock");
+    let host = scratch.host(Os::Linux);
+    let default = scratch.root.join("home/.claude/.credentials.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, claude("default")).unwrap();
+    let work = scratch.folder("claude", "work");
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    std::fs::create_dir(scratch.root.join("home/.claude/.oauth_refresh.lock")).unwrap();
+    let error = run(&scratch, &host, "claude", "work", Some("home")).unwrap_err();
+    assert!(error.contains(".oauth_refresh.lock is held"), "{error}");
+    assert_eq!(read(&default), Some(claude("default")));
+    assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
+    assert!(
+        scratch
+            .root
+            .join("home/.claude/.oauth_refresh.lock")
+            .is_dir(),
+        "another's lock is never taken over"
+    );
+}
+
+#[test]
+fn on_macos_the_keychain_is_written_through_stdin_and_a_folder_gets_its_file() {
+    let scratch = Scratch::new("claude-keychain");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    let home_dir = scratch.agents().join("claude/claude-home");
+    let work_item = scratch.keychain(&crate::khemoo::keychain_service(&work));
+    std::fs::write(
+        scratch.keychain("Claude Code-credentials"),
+        claude("default"),
+    )
+    .unwrap();
+    std::fs::write(&work_item, claude("work")).unwrap();
+
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("home")));
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(claude("work"))
+    );
+    assert!(!work_item.exists(), "the folder's own item is deleted");
+    assert_eq!(
+        read(&home_dir.join(".credentials.json")),
+        Some(claude("default")),
+        "a sign-in moved into a folder goes to its file"
+    );
+    assert_swapped(run(&scratch, &host, "claude", "home", None));
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(claude("default"))
+    );
+    assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
+    assert!(!home_dir.join(".credentials.json").exists());
+
+    let argv = scratch.argv();
+    assert!(argv.contains("-i"), "{argv}");
+    for secret in ["sk-ant", "default\"", &hex(claude("work").as_bytes())[..40]] {
+        assert!(
+            !argv.contains(secret),
+            "{secret} reached a command line: {argv}"
+        );
+    }
+}
+
+#[test]
+fn a_store_whose_two_places_both_hold_one_is_left_alone() {
+    let scratch = Scratch::new("claude-both");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    std::fs::write(
+        scratch.keychain(&crate::khemoo::keychain_service(&work)),
+        claude("work"),
+    )
+    .unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("older")).unwrap();
+    let error = run(&scratch, &host, "claude", "work", None).unwrap_err();
+    assert!(error.contains("both the Keychain item"), "{error}");
+    assert!(!error.contains("sk-ant"), "{error}");
+    let hexed = scratch.keychain("Claude Code-credentials");
+    std::fs::remove_file(work.join(".credentials.json")).unwrap();
+    std::fs::write(&hexed, "7b22636c61756465416922").unwrap();
+    let error = run(&scratch, &host, "claude", "work", None).unwrap_err();
+    assert!(error.contains("does not hold claude's JSON"), "{error}");
+    assert_eq!(read(&hexed).as_deref(), Some("7b22636c61756465416922"));
+}
+
+#[test]
+fn a_busy_account_or_a_codex_on_a_moved_store_is_refused() {
+    let scratch = Scratch::new("busy");
+    let host = scratch.host(Os::Linux);
+    let default = scratch.root.join("home/.codex/auth.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, r#"{"tokens": {"refresh_token": "rt-default"}}"#).unwrap();
+    let work = scratch.folder("codex", "work");
+    std::fs::write(
+        work.join("auth.json"),
+        r#"{"tokens": {"refresh_token": "rt-work"}}"#,
+    )
+    .unwrap();
+    let busy = |keys: &[String]| {
+        if keys.contains(&"codex@work".to_owned()) {
+            Err("codex@work runs 1 live tick(s), pid 7".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let none = Vec::new;
+    let checks = Checks {
+        idle: &busy,
+        processes: &none,
+    };
+    let error = use_account(
+        &scratch.env(),
+        &host,
+        "codex",
+        "work",
+        Some("home"),
+        &checks,
+    )
+    .unwrap_err();
+    assert!(error.contains("live tick"), "{error}");
+    let running = || {
+        vec![Proc {
+            pid: 9,
+            name: "codex".to_owned(),
+            env: Some(Vec::new()),
+        }]
+    };
+    let checks = Checks {
+        idle: IDLE,
+        processes: &running,
+    };
+    let error = use_account(
+        &scratch.env(),
+        &host,
+        "codex",
+        "work",
+        Some("home"),
+        &checks,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("codex (pid 9) runs on a sign-in this moves"),
+        "{error}"
+    );
+    assert_eq!(
+        read(&default).as_deref(),
+        Some(r#"{"tokens": {"refresh_token": "rt-default"}}"#)
+    );
+    assert!(work.join("auth.json").exists());
+    assert!(
+        !scratch.agents().join("codex/codex-home").exists(),
+        "a refused use adopts nothing"
+    );
+    assert_swapped(run(&scratch, &host, "codex", "work", Some("home")));
+    assert_eq!(
+        read(&scratch.agents().join("codex/codex-home/auth.json")).as_deref(),
+        Some(r#"{"tokens": {"refresh_token": "rt-default"}}"#)
+    );
+    assert_eq!(
+        read(&default).as_deref(),
+        Some(r#"{"tokens": {"refresh_token": "rt-work"}}"#)
+    );
+    for lock in ["auth.lock", "auth.json.lock"] {
+        assert!(
+            scratch.root.join("home/.codex").join(lock).is_file(),
+            "{lock}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_keeping_its_sign_in_in_the_keyring_is_refused() {
+    let scratch = Scratch::new("codex-keyring");
+    let host = scratch.host(Os::Linux);
+    let codex = scratch.root.join("home/.codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(codex.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
+    scratch.folder("codex", "work");
+    for (line, refused) in [
+        ("cli_auth_credentials_store = \"keyring\"", true),
+        (
+            "[profiles.x]\ncli_auth_credentials_store = 'auto' # comment",
+            true,
+        ),
+        ("cli_auth_credentials_store = \"file\"", false),
+    ] {
+        std::fs::write(codex.join("config.toml"), line).unwrap();
+        let result = default_store(&host, "codex");
+        assert_eq!(result.is_err(), refused, "{line}");
+    }
+}
+
+/// The stores as an interrupted swap of claude@home to claude@work left them.
+fn interrupted(name: &str, phase: Phase) -> (Scratch, PathBuf, PathBuf, PathBuf) {
+    let scratch = Scratch::new(name);
+    let default = scratch.root.join("home/.claude/.credentials.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    let work = scratch.folder("claude", "work");
+    let home = scratch.folder("claude", "home");
+    std::fs::write(scratch.agents().join("claude/.default"), "home\n").unwrap();
+    let (d, w) = (Secret(claude("default")), Secret(claude("work")));
+    let journal = Journal {
+        from: Some("home".to_owned()),
+        to: "work".to_owned(),
+        phase,
+        before: Some(d.digest()),
+        moving: Some(w.digest()),
+    };
+    std::fs::write(
+        scratch.agents().join("claude").join(JOURNAL),
+        serde_json::to_string(&journal).unwrap(),
+    )
+    .unwrap();
+    (scratch, default, work, home)
+}
+
+#[test]
+fn an_interrupted_swap_is_completed_from_its_journal() {
+    let (scratch, default, work, home) = interrupted("saved", Phase::Saved);
+    let host = scratch.host(Os::Linux);
+    std::fs::write(&default, claude("default")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    let dir = scratch.agents().join("claude");
+    assert!(
+        in_progress("claude", Some(&dir)).is_some_and(|why| why.contains("interrupted")),
+        "no tick starts on a claude account meanwhile"
+    );
+    assert_eq!(
+        run(&scratch, &host, "claude", "work", None),
+        Ok(Done::Already)
+    );
+    assert_eq!(read(&default), Some(claude("work")));
+    assert_eq!(
+        read(&home.join(".credentials.json")),
+        Some(claude("default"))
+    );
+    assert!(!work.join(".credentials.json").exists());
+    assert_eq!(read(&dir.join(".default")).as_deref(), Some("work\n"));
+    assert!(in_progress("claude", Some(&dir)).is_none());
+
+    let (scratch, default, work, home) = interrupted("moved", Phase::Moved);
+    std::fs::write(&default, claude("work")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    assert_eq!(
+        run(&scratch, &scratch.host(Os::Linux), "claude", "work", None),
+        Ok(Done::Already)
+    );
+    assert!(!work.join(".credentials.json").exists());
+
+    let (scratch, default, work, _home) = interrupted("written", Phase::Saved);
+    // The default store was written and the journal was not.
+    std::fs::write(&default, claude("work")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    assert_eq!(
+        run(&scratch, &scratch.host(Os::Linux), "claude", "work", None),
+        Ok(Done::Already)
+    );
+    assert_eq!(read(&default), Some(claude("work")));
+}
+
+#[test]
+fn an_interrupted_swap_that_had_moved_nothing_is_undone_and_the_next_one_runs() {
+    let (scratch, default, work, home) = interrupted("begun", Phase::Begun);
+    std::fs::write(&default, claude("default")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    let host = scratch.host(Os::Linux);
+    assert_swapped(run(&scratch, &host, "claude", "work", None));
+    assert_eq!(read(&default), Some(claude("work")));
+    assert_eq!(
+        read(&home.join(".credentials.json")),
+        Some(claude("default"))
+    );
+}
+
+#[test]
+fn an_interrupted_swap_whose_stores_changed_since_is_left_for_the_owner() {
+    let (scratch, default, work, home) = interrupted("changed", Phase::Saved);
+    std::fs::write(&default, claude("renewed")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    let error = run(&scratch, &scratch.host(Os::Linux), "claude", "work", None).unwrap_err();
+    assert!(error.contains("cannot be completed"), "{error}");
+    assert!(!error.contains("sk-ant"), "{error}");
+    assert_eq!(
+        read(&default),
+        Some(claude("renewed")),
+        "nothing more moved"
+    );
+    assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
+    assert!(scratch.agents().join("claude").join(JOURNAL).exists());
+}
+
+fn agy_token(name: &str) -> String {
+    format!("go-keyring-base64:{name}")
+}
+
+#[test]
+fn agy_signs_in_a_new_account_and_puts_the_saved_one_back_when_none_is_made() {
+    let scratch = Scratch::new("agy");
+    let host = scratch.host(Os::Mac);
+    let item = scratch.keychain("gemini");
+    std::fs::write(&item, agy_token("one")).unwrap();
+    let one = scratch.agents().join("agy/agy-one");
+    std::fs::create_dir_all(&one).unwrap();
+    for dir in [scratch.agents(), scratch.agents().join("agy"), one.clone()] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let checks = Checks {
+        idle: IDLE,
+        processes: &none_running,
+    };
+    let env = scratch.env();
+    let signs_in = || {
+        assert!(!item.exists(), "agy starts with its store empty");
+        std::fs::write(&item, agy_token("two")).unwrap();
+        Ok(true)
+    };
+    assert_eq!(add_agy(&env, &host, "two", &checks, &signs_in), Ok(true));
+    assert_eq!(read(&item), Some(agy_token("two")));
+    assert_eq!(read(&one.join(AGY_SAVED)), Some(agy_token("one")));
+    assert_eq!(mode(&one.join(AGY_SAVED)), 0o600);
+    assert_eq!(accounts::agy_name(&env).unwrap().as_deref(), Some("two"));
+
+    assert_swapped(run(&scratch, &host, "agy", "one", None));
+    assert_eq!(read(&item), Some(agy_token("one")));
+    assert_eq!(
+        read(&scratch.agents().join("agy/agy-two").join(AGY_SAVED)),
+        Some(agy_token("two"))
+    );
+
+    let gives_up = || Ok(false);
+    assert_eq!(add_agy(&env, &host, "three", &checks, &gives_up), Ok(false));
+    assert_eq!(
+        read(&item),
+        Some(agy_token("one")),
+        "the saved one is put back"
+    );
+    assert!(!one.join(AGY_SAVED).exists());
+    assert_eq!(accounts::agy_name(&env).unwrap().as_deref(), Some("one"));
+
+    let desktop = || {
+        vec![Proc {
+            pid: 5,
+            name: "antigravity".to_owned(),
+            env: None,
+        }]
+    };
+    let checks = Checks {
+        idle: IDLE,
+        processes: &desktop,
+    };
+    let error = use_account(&env, &host, "agy", "two", None, &checks).unwrap_err();
+    assert!(error.contains("antigravity (pid 5) runs"), "{error}");
+    assert_eq!(read(&item), Some(agy_token("one")));
+}
+
+#[test]
+fn agy_on_linux_goes_through_secret_tool_with_the_sign_in_on_stdin() {
+    let scratch = Scratch::new("agy-linux");
+    let host = scratch.host(Os::Linux);
+    std::fs::write(scratch.keychain("agy"), agy_token("one")).unwrap();
+    let one = scratch.agents().join("agy/agy-one");
+    let two = scratch.agents().join("agy/agy-two");
+    for dir in [&one, &two] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [
+        scratch.agents(),
+        scratch.agents().join("agy"),
+        one.clone(),
+        two.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(scratch.agents().join("agy/.default"), "one\n").unwrap();
+    std::fs::write(two.join(AGY_SAVED), agy_token("two")).unwrap();
+    assert_swapped(run(&scratch, &host, "agy", "two", None));
+    assert_eq!(read(&scratch.keychain("agy")), Some(agy_token("two")));
+    assert_eq!(read(&one.join(AGY_SAVED)), Some(agy_token("one")));
+    assert!(!scratch.argv().contains("go-keyring"), "{}", scratch.argv());
+}
+
+#[test]
+fn a_claude_accounts_fetch_reads_the_default_store_while_it_holds_its_sign_in() {
+    let scratch = Scratch::new("fetch");
+    let work = scratch.folder("claude", "work");
+    assert_eq!(claude_default_stores(&work), None);
+    std::fs::write(scratch.agents().join("claude/.default"), "work\n").unwrap();
+    let stores = claude_default_stores(&work).unwrap();
+    let file = crate::usage::claude::Store::File(
+        accounts::default_dir("claude")
+            .unwrap()
+            .join(".credentials.json"),
+    );
+    assert_eq!(stores.last(), Some(&file));
+    assert_eq!(stores.len(), if Os::HOST == Os::Mac { 2 } else { 1 });
+    assert_eq!(
+        claude_default_stores(&scratch.folder("claude", "home")),
+        None,
+        "another account reads its own"
+    );
+}
+
+#[test]
+fn no_tick_is_handed_an_account_while_a_swap_holds_its_agents_lock() {
+    let scratch = Scratch::new("in-progress");
+    let host = scratch.host(Os::Linux);
+    scratch.folder("claude", "work");
+    let dir = scratch.agents().join("claude");
+    let env = scratch.env();
+    let agent = Agent {
+        host: &host,
+        env: &env,
+        name: "claude".to_owned(),
+        dir: dir.clone(),
+    };
+    assert_eq!(in_progress("claude", Some(&dir)), None);
+    let held = swap_lock(&agent).unwrap();
+    assert!(
+        in_progress("claude", Some(&dir)).is_some_and(|why| why.contains("is moving")),
+        "{:?}",
+        in_progress("claude", Some(&dir))
+    );
+    drop(held);
+    assert_eq!(in_progress("claude", Some(&dir)), None);
+}
+
+#[test]
+fn a_running_codex_is_found_with_the_codex_home_it_runs_on() {
+    let scratch = Scratch::new("procs");
+    let codex = scratch.root.join("codex");
+    std::fs::copy("/bin/sleep", &codex).unwrap();
+    let mut child = std::process::Command::new(&codex)
+        .arg("30")
+        .env("CODEX_HOME", "/srv/agents/codex/codex-work")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut found = None;
+    for _ in 0..50 {
+        found = processes().into_iter().find(|proc| proc.pid == pid);
+        if found.as_ref().is_some_and(|proc| proc.env.is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let found = found.expect("the codex process is listed");
+    assert_eq!(found.name, "codex");
+    assert_eq!(
+        found.var("CODEX_HOME"),
+        Some("/srv/agents/codex/codex-work")
+    );
+}
+
+#[test]
+fn a_sign_in_too_long_for_securitys_stdin_moves_nothing() {
+    let scratch = Scratch::new("too-long");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    let item = scratch.keychain(&crate::khemoo::keychain_service(&work));
+    let long = format!(
+        r#"{{"claudeAiOauth": {{"refreshToken": "r"}}, "mcpOAuth": {{"x": "{}"}}}}"#,
+        "m".repeat(2100)
+    );
+    std::fs::write(&item, &long).unwrap();
+    std::fs::write(
+        scratch.keychain("Claude Code-credentials"),
+        claude("default"),
+    )
+    .unwrap();
+    let error = run(&scratch, &host, "claude", "work", Some("home")).unwrap_err();
+    assert!(error.contains("too long to hand security(1)"), "{error}");
+    assert_eq!(read(&item), Some(long));
+    assert!(
+        !scratch
+            .agents()
+            .join("claude/claude-home/.credentials.json")
+            .exists()
+    );
+    assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
+}
+
+#[test]
+fn a_write_into_the_default_store_that_fails_is_undone() {
+    let scratch = Scratch::new("undo");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    let item = scratch.keychain(&crate::khemoo::keychain_service(&work));
+    std::fs::write(&item, claude("work")).unwrap();
+    std::fs::write(
+        scratch.keychain("Claude Code-credentials"),
+        claude("default"),
+    )
+    .unwrap();
+    std::fs::write(scratch.root.join("refuse-add"), "").unwrap();
+    let error = run(&scratch, &host, "claude", "work", Some("home")).unwrap_err();
+    assert!(error.ends_with("nothing was moved"), "{error}");
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(claude("default"))
+    );
+    assert_eq!(read(&item), Some(claude("work")));
+    assert!(
+        !scratch
+            .agents()
+            .join("claude/claude-home/.credentials.json")
+            .exists(),
+        "the copy kept of the default's sign-in is removed"
+    );
+    assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
+    std::fs::remove_file(scratch.root.join("refuse-add")).unwrap();
+    assert_swapped(run(&scratch, &host, "claude", "work", None));
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(claude("work"))
+    );
+}
+
+#[test]
+fn a_bare_codex_tick_stops_a_codex_swap() {
+    let scratch = Scratch::new("bare");
+    let host = scratch.host(Os::Linux);
+    let default = scratch.root.join("home/.codex/auth.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, r#"{"tokens": {}}"#).unwrap();
+    let work = scratch.folder("codex", "work");
+    std::fs::write(work.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
+    let busy = |keys: &[String]| {
+        if keys.contains(&"codex".to_owned()) {
+            Err("codex runs 1 live tick(s)".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let checks = Checks {
+        idle: &busy,
+        processes: &none_running,
+    };
+    let error = use_account(
+        &scratch.env(),
+        &host,
+        "codex",
+        "work",
+        Some("home"),
+        &checks,
+    )
+    .unwrap_err();
+    assert!(error.contains("codex runs 1 live tick"), "{error}");
+}
+
+#[test]
+fn login_and_remove_hold_off_a_use_and_are_held_off_by_one() {
+    let scratch = Scratch::new("hold");
+    let host = scratch.host(Os::Linux);
+    scratch.folder("claude", "work");
+    let dir = scratch.agents().join("claude");
+    let env = scratch.env();
+    let agent = Agent {
+        host: &host,
+        env: &env,
+        name: "claude".to_owned(),
+        dir: dir.clone(),
+    };
+    let shared = hold("claude", &dir).unwrap();
+    assert!(hold("claude", &dir).is_ok(), "two of them may run at once");
+    assert!(
+        in_progress("claude", Some(&dir)).is_none(),
+        "ticks still start"
+    );
+    assert!(
+        swap_lock(&agent)
+            .unwrap_err()
+            .contains("another khemoo accounts use")
+    );
+    drop(shared);
+    let swapping = swap_lock(&agent).unwrap();
+    assert!(hold("claude", &dir).unwrap_err().contains("is moving"));
+    drop(swapping);
+    std::fs::write(dir.join(JOURNAL), "{}").unwrap();
+    assert!(hold("claude", &dir).unwrap_err().contains("interrupted"));
+}

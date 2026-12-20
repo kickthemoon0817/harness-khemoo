@@ -34,6 +34,7 @@ pub mod release;
 #[cfg(unix)]
 pub mod session;
 pub mod supervisor;
+pub mod swap;
 pub mod ticks;
 #[cfg(unix)]
 pub mod timeout;

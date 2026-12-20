@@ -1346,18 +1346,22 @@ if [ "${1:-}" = "runner" ]; then
             [ -n "$seat_fd" ] && record_tick "$$" "$seat" "$model" "$kind"
             seat_unlock
             # A tick on an account runs with the agent's variable naming its folder; an entry whose
-            # folder is refused is passed over, as one on its usage limit is.
-            account_args=()
+            # folder is refused is passed over, as one on its usage limit is. A bare codex or agy
+            # tick runs on the default store, which `khemoo accounts use` may be moving: it is
+            # passed over meanwhile too, since either CLI would keep the sign-in it read in memory.
+            account_args=() why=""
             if [ "$seat" != "$agent" ]; then
                 if [ -n "$fleet" ]; then why="a FLEET_DISPATCH=1 tick runs on the device's own account"
-                elif out=$(account_env "$seat" 2>&1); then why=""; mapfile -t account_args <<<"$out"
+                elif out=$(account_env "$seat" 2>&1); then mapfile -t account_args <<<"$out"
                 else why=$out; fi
-                if [ -n "$why" ]; then
-                    log_changed "$entry not run: $why"
-                    [ -n "$host" ] && [ -z "$net_claims" ] && rm -f "$slot_file"
-                    tried="$tried $entry"
-                    continue
-                fi
+            elif [ -z "$fleet" ] && [ -n "${AGENT_ACCOUNTS_DIR:-}" ] && [ "$agent" != claude ]; then
+                out=$(account_env "$agent" 2>&1) || why=$out
+            fi
+            if [ -n "$why" ]; then
+                log_changed "$entry not run: $why"
+                [ -n "$host" ] && [ -z "$net_claims" ] && rm -f "$slot_file"
+                tried="$tried $entry"
+                continue
             fi
             # The tick's own description, for its tool shells (`harness usage check` reads its agent).
             marker="state=$HARNESS_STATE slot=$slot agent=$seat model=$model kind=$kind"

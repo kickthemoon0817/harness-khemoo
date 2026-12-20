@@ -450,7 +450,12 @@ impl AgentSource {
     pub fn for_account(env: Lookup, account: Account) -> Result<Self, String> {
         let agent = account.agent.clone();
         let own = format!("{agent}_{}", crate::accounts::key_name(&account.name));
-        let sessions = account.dir.join("sessions");
+        // A codex account the default store holds runs on the default folder, and its sessions
+        // land there.
+        let sessions = account
+            .store_dir()
+            .unwrap_or_else(|| account.dir.clone())
+            .join("sessions");
         let own_key = format!("USAGE_SOURCE_{own}");
         let fetch_key = format!("USAGE_FETCH_{own}");
         let mut refusal = None;
@@ -501,19 +506,17 @@ impl AgentSource {
         })
     }
 
-    /// What the fetch command runs with for an account: the agent's variable set to its folder,
-    /// `USAGE_CACHE` naming the account's own source file (unset when its source is no file) and
-    /// `USAGE_CREDENTIALS_FILE` the folder's `.credentials.json` when there is one. Nothing of the
+    /// What the fetch command runs with for an account: its [`Account::sign_in_env`], which sets
+    /// the agent's variable to its folder, `USAGE_CACHE` naming the account's own source file
+    /// (unset when its source is no file) and `USAGE_CREDENTIALS_FILE` the `.credentials.json` of
+    /// the folder its sign-in is kept under, when there is one. Nothing of the
     /// default account's reaches it: not its cache, its credentials file or its agent's credential
     /// variables.
     pub fn fetch_env(&self) -> (Vec<(String, String)>, Vec<&'static str>) {
         let Some(account) = &self.account else {
             return (Vec::new(), Vec::new());
         };
-        let mut set = vec![(
-            account.variable().to_owned(),
-            account.dir.display().to_string(),
-        )];
+        let mut set = account.sign_in_env();
         let mut remove = crate::accounts::credentials().to_vec();
         match &self.source {
             Source::ClaudeCache(path) | Source::ClaudeCacheWeekly(path) | Source::Json(path) => {
@@ -521,8 +524,12 @@ impl AgentSource {
             }
             _ => remove.push("USAGE_CACHE"),
         }
-        // Set after the removals, so the folder's own file stands in for the default account's.
-        let credentials = account.dir.join(".credentials.json");
+        // Set after the removals, so the folder's own file stands in for the default account's,
+        // unless the default store holds the account's sign-in.
+        let credentials = account
+            .store_dir()
+            .unwrap_or_else(|| account.dir.clone())
+            .join(".credentials.json");
         if credentials.is_file() {
             set.push((
                 "USAGE_CREDENTIALS_FILE".to_owned(),
