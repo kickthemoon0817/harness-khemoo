@@ -132,10 +132,22 @@ esac
     }
 }
 
+/// A Claude Code sign-in, as compact JSON with its keys in order, as khemoo writes it back.
 fn claude(refresh: &str) -> String {
-    format!(
-        r#"{{"claudeAiOauth": {{"accessToken": "sk-ant-oat01-{refresh}", "refreshToken": "sk-ant-ort01-{refresh}", "expiresAt": 1}}, "mcpOAuth": {{"server": {{"accessToken": "mcp-{refresh}"}}}}}}"#
-    )
+    with_mcp(refresh, None)
+}
+
+/// A sign-in beside the machine's MCP sign-ins of `mcp`.
+fn with_mcp(refresh: &str, mcp: Option<&str>) -> String {
+    let mut value = serde_json::json!({"claudeAiOauth": {
+        "accessToken": format!("sk-ant-oat01-{refresh}"),
+        "refreshToken": format!("sk-ant-ort01-{refresh}"),
+        "expiresAt": 1,
+    }});
+    if let Some(mcp) = mcp {
+        value["mcpOAuth"] = serde_json::json!({"server": {"accessToken": format!("mcp-{mcp}")}});
+    }
+    value.to_string()
 }
 
 fn read(path: &Path) -> Option<String> {
@@ -699,8 +711,8 @@ fn a_sign_in_too_long_for_securitys_stdin_moves_nothing() {
     let work = scratch.folder("claude", "work");
     let item = scratch.keychain(&crate::khemoo::keychain_service(&work));
     let long = format!(
-        r#"{{"claudeAiOauth": {{"refreshToken": "r"}}, "mcpOAuth": {{"x": "{}"}}}}"#,
-        "m".repeat(2100)
+        r#"{{"claudeAiOauth": {{"refreshToken": "{}"}}}}"#,
+        "r".repeat(4100)
     );
     std::fs::write(&item, &long).unwrap();
     std::fs::write(
@@ -818,4 +830,46 @@ fn login_and_remove_hold_off_a_use_and_are_held_off_by_one() {
     drop(swapping);
     std::fs::write(dir.join(JOURNAL), "{}").unwrap();
     assert!(hold("claude", &dir).unwrap_err().contains("interrupted"));
+}
+
+#[test]
+fn only_the_sign_in_moves_and_the_machines_mcp_sign_ins_stay() {
+    let scratch = Scratch::new("split");
+    let host = scratch.host(Os::Linux);
+    let default = scratch.root.join("home/.claude/.credentials.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, with_mcp("default", Some("machine"))).unwrap();
+    let work = scratch.folder("claude", "work");
+    std::fs::write(
+        work.join(".credentials.json"),
+        with_mcp("work", Some("folder")),
+    )
+    .unwrap();
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("home")));
+    assert_eq!(read(&default), Some(with_mcp("work", Some("machine"))));
+    let folder = serde_json::json!({"mcpOAuth": {"server": {"accessToken": "mcp-folder"}}});
+    assert_eq!(
+        read(&work.join(".credentials.json")),
+        Some(folder.to_string()),
+        "what stays with the folder's store stays"
+    );
+    assert_eq!(
+        read(
+            &scratch
+                .agents()
+                .join("claude/claude-home/.credentials.json")
+        ),
+        Some(claude("default"))
+    );
+    assert_swapped(run(&scratch, &host, "claude", "home", None));
+    assert_eq!(read(&default), Some(with_mcp("default", Some("machine"))));
+    assert_eq!(
+        read(&work.join(".credentials.json")),
+        Some(with_mcp("work", Some("folder")))
+    );
+    let overflow = r#"{"claudeAiOauth": {"refreshToken": "r"}, "keychainOverflow": {"slot": 1}}"#;
+    std::fs::write(&default, overflow).unwrap();
+    let error = run(&scratch, &host, "claude", "work", None).unwrap_err();
+    assert!(error.contains("keychainOverflow"), "{error}");
+    assert_eq!(read(&default).as_deref(), Some(overflow));
 }

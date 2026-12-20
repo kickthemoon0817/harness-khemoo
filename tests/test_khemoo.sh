@@ -283,7 +283,8 @@ check "the list no longer holds it" '! grep -q "^claude@work" <<<"$out"'
 
 # use: a sign-in moves between its account's store and the default store, and is never copied.
 SECRET=sentinel-signin-0123456789
-signin() { printf '{"claudeAiOauth": {"refreshToken": "%s-%s", "accessToken": "a"}}' "$SECRET" "$1"; }
+# Compact, keys in order, as khemoo writes a sign-in back.
+signin() { printf '{"claudeAiOauth":{"accessToken":"a","refreshToken":"%s-%s"}}' "$SECRET" "$1"; }
 mkdir -p "$A/claude/claude-alpha" "$H/.claude"; chmod 700 "$A/claude/claude-alpha"
 if [ "$(uname -s)" = Darwin ]; then
     default_store="$S/keychain/Claude Code-credentials"

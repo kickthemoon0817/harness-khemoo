@@ -748,10 +748,6 @@ the second aside, keeping it, and run this again",
         Ok(found)
     }
 
-    fn write(&self, host: &Host, at: Option<usize>, secret: &Secret) -> Result<(), String> {
-        self.places[at.unwrap_or(self.write_to)].write(host, secret, self.timeout)
-    }
-
     fn describe(&self) -> String {
         self.places
             .iter()
@@ -1022,6 +1018,66 @@ fn signed_in(agent: &str, secret: &Secret) -> Result<bool, String> {
     }
 }
 
+/// Claude Code's keys beside a sign-in that belong to the machine, not the account, and stay with
+/// the store they are in: MCP servers' and plugins' sign-ins. claude-swap keeps the same ones
+/// (`SHARED_CREDENTIAL_KEYS`); every other key, `trustedDeviceToken` and any unknown one included,
+/// moves with the account.
+const CLAUDE_KEPT: [&str; 6] = [
+    "mcpOAuth",
+    "mcpOAuthClientConfig",
+    "mcpXaaIdp",
+    "mcpXaaIdpConfig",
+    "pluginSecrets",
+    "keychainOverflow",
+];
+
+/// A stored value as the account's own part, which moves, and what stays with the store. Only
+/// Claude Code's value has a part that stays. One holding `keychainOverflow`, which points at a
+/// second Keychain item, is refused: what that item holds is not moved.
+fn split(agent: &str, value: &Secret) -> Result<(Option<Secret>, Option<Secret>), String> {
+    if agent != "claude" {
+        return Ok((Some(value.clone()), None));
+    }
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&value.0) else {
+        return Err("it does not hold claude's JSON".to_owned());
+    };
+    if object.contains_key("keychainOverflow") {
+        return Err(
+            "it points at a second Keychain item (keychainOverflow), which khemoo does not move"
+                .to_owned(),
+        );
+    }
+    let (kept, own): (
+        serde_json::Map<String, Value>,
+        serde_json::Map<String, Value>,
+    ) = object
+        .into_iter()
+        .partition(|(key, _)| CLAUDE_KEPT.contains(&key.as_str()));
+    let text = |part: serde_json::Map<String, Value>| {
+        (!part.is_empty()).then(|| Secret(Value::Object(part).to_string()))
+    };
+    Ok((text(own), text(kept)))
+}
+
+/// The value a store holds with `own` beside `kept`; none when both are.
+fn join(
+    agent: &str,
+    own: Option<&Secret>,
+    kept: Option<&Secret>,
+) -> Result<Option<Secret>, String> {
+    if agent != "claude" {
+        return Ok(own.cloned());
+    }
+    let mut joined = serde_json::Map::new();
+    for part in [kept, own].into_iter().flatten() {
+        let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&part.0) else {
+            return Err("a part of claude's sign-in is not its JSON".to_owned());
+        };
+        joined.extend(object);
+    }
+    Ok((!joined.is_empty()).then(|| Secret(Value::Object(joined).to_string())))
+}
+
 /// What the journal keeps of a swap under way, never a sign-in itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Journal {
@@ -1031,7 +1087,8 @@ struct Journal {
     /// signed in.
     to: String,
     phase: Phase,
-    /// The SHA-256 of what the default store held, and of what moves into it.
+    /// The SHA-256 of the account's own part of what the default store held, and of what moves
+    /// into it.
     before: Option<String>,
     moving: Option<String>,
 }
@@ -1514,7 +1571,11 @@ named for",
         None => agent.occupant()?,
     };
     // Read once more under the CLIs' locks before anything moves; refused here, nothing waits.
-    if from.is_none() && read_checked(&agent, &default_store(host, &agent.name)?)?.is_some() {
+    if from.is_none()
+        && look(&agent, &default_store(host, &agent.name)?)?
+            .and_then(|found| found.own)
+            .is_some()
+    {
         return Err(unowned(&agent, target));
     }
     if from.as_deref() == Some(target) {
@@ -1665,14 +1726,67 @@ fn lock_stores(stores: &[&Store]) -> Result<Held, String> {
     take_locks(&specs)
 }
 
-/// Reads a store, refusing what is not its agent's.
-fn read_checked(agent: &Agent, store: &Store) -> Result<Option<(usize, Secret)>, String> {
-    let found = store.read(agent.host)?;
-    if let Some((at, secret)) = &found {
-        signed_in(&agent.name, secret)
-            .map_err(|why| format!("{}: {why}, so khemoo leaves it as it is", store.places[*at]))?;
+/// What a store holds: the place it was found in, the account's own part, which moves, and what
+/// stays with the store.
+#[derive(Debug)]
+struct Found {
+    at: usize,
+    own: Option<Secret>,
+    kept: Option<Secret>,
+}
+
+impl Found {
+    fn digest(found: Option<&Self>) -> Option<String> {
+        found
+            .and_then(|found| found.own.as_ref())
+            .map(Secret::digest)
     }
-    Ok(found)
+}
+
+/// Reads a store, refusing what is not its agent's.
+fn look(agent: &Agent, store: &Store) -> Result<Option<Found>, String> {
+    let Some((at, value)) = store.read(agent.host)? else {
+        return Ok(None);
+    };
+    let leave = |why: String| format!("{}: {why}, so khemoo leaves it as it is", store.places[at]);
+    let (own, kept) = split(&agent.name, &value).map_err(leave)?;
+    if let Some(own) = &own {
+        signed_in(&agent.name, own).map_err(leave)?;
+    }
+    Ok(Some(Found { at, own, kept }))
+}
+
+/// Puts `own` into a store beside what stays there, in the place it was found in: the store
+/// emptied of it when `own` is none and nothing stays.
+fn put(
+    agent: &Agent,
+    store: &Store,
+    found: Option<&Found>,
+    own: Option<&Secret>,
+) -> Result<(), String> {
+    let at = found.map_or(store.write_to, |found| found.at);
+    match join(
+        &agent.name,
+        own,
+        found.and_then(|found| found.kept.as_ref()),
+    )? {
+        Some(value) => store.places[at].write(agent.host, &value, store.timeout),
+        None if found.is_some() => store.places[at].delete(agent.host, store.timeout),
+        None => Ok(()),
+    }
+}
+
+/// Refuses `own` that the place [`put`] would put it in cannot take beside what stays there.
+fn fits(agent: &Agent, store: &Store, found: Option<&Found>, own: &Secret) -> Result<(), String> {
+    let at = found.map_or(store.write_to, |found| found.at);
+    match join(
+        &agent.name,
+        Some(own),
+        found.and_then(|found| found.kept.as_ref()),
+    )? {
+        Some(value) => store.places[at].fits(&value),
+        None => Ok(()),
+    }
 }
 
 /// Moves `target`'s sign-in into the default store and the default's into `from`'s folder, each
@@ -1684,8 +1798,9 @@ fn swap(agent: &Agent, from: Option<&str>, target: &str) -> Result<bool, String>
     let mut stores = vec![&default, &to];
     stores.extend(back.as_ref());
     let _held = lock_stores(&stores)?;
-    let held = read_checked(agent, &default)?;
-    let Some((source, moving)) = read_checked(agent, &to)? else {
+    let held = look(agent, &default)?;
+    let source = look(agent, &to)?;
+    let Some(moving) = source.as_ref().and_then(|found| found.own.clone()) else {
         return Err(format!(
             "{} holds no sign-in in {} to make the default: khemoo accounts login {0} signs it in",
             agent.key(target),
@@ -1696,49 +1811,47 @@ fn swap(agent: &Agent, from: Option<&str>, target: &str) -> Result<bool, String>
         return Err(format!(
             "{} holds no sign-in in {}: khemoo accounts login {0} signs it in",
             agent.key(target),
-            to.places[source]
+            to.describe()
         ));
     }
-    if let (None, Some(_)) = (from, &held) {
+    let outgoing = held.as_ref().and_then(|found| found.own.clone());
+    if let (None, Some(_)) = (from, &outgoing) {
         return Err(unowned(agent, target));
     }
-    if let Some(back) = &back
-        && let Some((at, _)) = back.read(agent.host)?
+    let resting = match &back {
+        Some(back) => look(agent, back)?,
+        None => None,
+    };
+    if let (Some(back), Some(found)) = (&back, &resting)
+        && found.own.is_some()
     {
         return Err(format!(
             "{} holds a sign-in in {} while the default store holds its sign-in: move one of them \
 aside, keeping it, and run this again",
             agent.key(from.unwrap_or_default()),
-            back.places[at]
+            back.places[found.at]
         ));
     }
-    let default_at = held.as_ref().map_or(default.write_to, |(at, _)| *at);
-    default.places[default_at].fits(&moving)?;
-    if let (Some((_, secret)), Some(back)) = (&held, &back) {
-        back.places[back.write_to].fits(secret)?;
+    // Each value is checked against the place it goes to before anything moves.
+    fits(agent, &default, held.as_ref(), &moving)?;
+    if let (Some(outgoing), Some(back)) = (&outgoing, &back) {
+        fits(agent, back, resting.as_ref(), outgoing)?;
     }
     let mut journal = Journal {
         from: from.map(str::to_owned),
         to: target.to_owned(),
         phase: Phase::Begun,
-        before: held.as_ref().map(|(_, secret)| secret.digest()),
+        before: outgoing.as_ref().map(Secret::digest),
         moving: Some(moving.digest()),
     };
     agent.keep(&journal)?;
-    if let (Some((_, secret)), Some(back)) = (&held, &back) {
-        back.write(agent.host, None, secret)?;
+    if let (Some(outgoing), Some(back)) = (&outgoing, &back) {
+        put(agent, back, resting.as_ref(), Some(outgoing))?;
     }
     journal.phase = Phase::Saved;
     agent.keep(&journal)?;
-    forward(
-        agent,
-        &mut journal,
-        &default,
-        &to,
-        back.as_ref(),
-        Some(default_at),
-    )?;
-    Ok(held.is_some())
+    forward(agent, &mut journal, &default, &to, back.as_ref())?;
+    Ok(outgoing.is_some())
 }
 
 fn unowned(agent: &Agent, target: &str) -> String {
@@ -1758,30 +1871,27 @@ fn forward(
     default: &Store,
     to: &Store,
     back: Option<&Store>,
-    default_at: Option<usize>,
 ) -> Result<(), String> {
-    let digest =
-        |found: &Option<(usize, Secret)>| found.as_ref().map(|(_, secret)| secret.digest());
     loop {
         match journal.phase {
             Phase::Saved => {
-                let now = default.read(agent.host)?;
-                let source = to.read(agent.host)?;
-                let at = now.as_ref().map(|(at, _)| *at).or(default_at);
-                if digest(&now) == journal.moving {
+                let now = look(agent, default)?;
+                let now_digest = Found::digest(now.as_ref());
+                if now_digest == journal.moving {
                     // The write landed and its journal entry did not.
-                } else if now.is_none() || digest(&now) == journal.before {
-                    let Some((_, secret)) = source.filter(|_| journal.moving.is_some()) else {
-                        return Err(stuck(agent, journal, "its own store no longer holds it"));
-                    };
-                    if Some(secret.digest()) != journal.moving {
+                } else if now_digest.is_none() || now_digest == journal.before {
+                    let source = look(agent, to)?;
+                    let Some(moving) = source
+                        .and_then(|found| found.own)
+                        .filter(|own| Some(own.digest()) == journal.moving)
+                    else {
                         return Err(stuck(
                             agent,
                             journal,
-                            "its own store holds another sign-in now",
+                            "its own store no longer holds the sign-in that was moving",
                         ));
-                    }
-                    if let Err(why) = default.write(agent.host, at, &secret) {
+                    };
+                    if let Err(why) = put(agent, default, now.as_ref(), Some(&moving)) {
                         return Err(undo_saved(agent, journal, default, back, &why));
                     }
                 } else {
@@ -1791,15 +1901,18 @@ fn forward(
                 agent.keep(journal)?;
             }
             Phase::Moved => {
-                if let Some((at, secret)) = to.read(agent.host)? {
-                    if Some(secret.digest()) != journal.moving {
+                let source = look(agent, to)?;
+                if let Some(found) = &source
+                    && found.own.is_some()
+                {
+                    if Found::digest(Some(found)) != journal.moving {
                         return Err(stuck(
                             agent,
                             journal,
                             "its own store holds another sign-in now",
                         ));
                     }
-                    to.places[at].delete(agent.host, to.timeout)?;
+                    put(agent, to, Some(found), None)?;
                 }
                 journal.phase = Phase::Cleared;
                 agent.keep(journal)?;
@@ -1822,21 +1935,18 @@ fn undo_saved(
     back: Option<&Store>,
     why: &str,
 ) -> String {
-    let digest = |found: Result<Option<(usize, Secret)>, String>| {
-        found.map(|found| found.map(|(at, secret)| (at, secret.digest())))
-    };
     let undone = (|| -> Result<(), String> {
-        let now = digest(default.read(agent.host))?;
-        if now.as_ref().map(|(_, digest)| digest) != journal.before.as_ref() {
+        if Found::digest(look(agent, default)?.as_ref()) != journal.before {
             return Err("the default store changed".to_owned());
         }
         if let Some(back) = back
-            && let Some((at, copy)) = digest(back.read(agent.host))?
+            && let Some(copy) = look(agent, back)?
+            && copy.own.is_some()
         {
-            if Some(&copy) != journal.before.as_ref() {
+            if Found::digest(Some(&copy)) != journal.before {
                 return Err("the copy changed".to_owned());
             }
-            back.places[at].delete(agent.host, back.timeout)?;
+            put(agent, back, Some(&copy), None)?;
         }
         agent.forget()
     })();
@@ -1904,22 +2014,23 @@ fn recover(agent: &Agent, checks: &Checks) -> Result<(), String> {
         );
     }
     if journal.phase != Phase::Begun {
-        forward(agent, &mut journal, &default, &to, back.as_ref(), None)?;
+        forward(agent, &mut journal, &default, &to, back.as_ref())?;
         println!("completed it");
         return Ok(());
     }
     // Before the copy was kept as done: the default store was never written, and any copy in
-    // `from`'s store is this swap's, written over an empty store.
-    let now = default.read(agent.host)?;
+    // `from`'s store is this swap's, written over a store that held no sign-in.
+    let now = look(agent, &default)?;
     if let Some(back) = &back
-        && let Some((at, copy)) = back.read(agent.host)?
+        && let Some(copy) = look(agent, back)?
+        && copy.own.is_some()
     {
-        if Some(copy.digest()) != journal.before
-            || now.as_ref().map(|(_, secret)| secret.digest()) != journal.before
+        if Found::digest(Some(&copy)) != journal.before
+            || Found::digest(now.as_ref()) != journal.before
         {
             return Err(stuck(agent, &journal, "the default store changed since"));
         }
-        back.places[at].delete(agent.host, back.timeout)?;
+        put(agent, back, Some(&copy), None)?;
     }
     agent.forget()?;
     println!("undid it: nothing had moved");
@@ -1941,7 +2052,7 @@ fn adopt_default(agent: &Agent, name: &str) -> Result<(), String> {
     let default = default_store(agent.host, &agent.name)?;
     {
         let _held = lock_stores(&[&default])?;
-        if read_checked(agent, &default)?.is_none() {
+        if look(agent, &default)?.and_then(|found| found.own).is_none() {
             return Err(format!(
                 "the default store, {}, holds no sign-in to adopt",
                 default.describe()
@@ -1992,18 +2103,20 @@ pub fn add_agy(
         .map(|from| agent.store_of(from))
         .transpose()?;
     quiet(&agent, &["agy".to_owned()], &[], checks)?;
-    let held = read_checked(&agent, &default)?;
+    let held = look(&agent, &default)?;
     if from.is_none() && held.is_some() {
         return Err(unowned(&agent, name));
     }
-    if let Some(back) = &back
-        && let Some((at, _)) = back.read(host)?
-    {
+    let resting = match &back {
+        Some(back) => look(&agent, back)?,
+        None => None,
+    };
+    if let (Some(back), Some(found)) = (&back, &resting) {
         return Err(format!(
             "{} holds a sign-in in {} while agy's own store holds its sign-in: move one of them \
 aside, keeping it, and run this again",
             agent.key(from.as_deref().unwrap_or_default()),
-            back.places[at]
+            back.places[found.at]
         ));
     }
     let marker = accounts::agy_marker(env, name)?;
@@ -2014,19 +2127,20 @@ aside, keeping it, and run this again",
     agent.mark(from.as_deref())?;
     crate::khemoo::make_private_dir(&marker, false)
         .map_err(|error| format!("{}: {error}", marker.display()))?;
+    let outgoing = held.as_ref().and_then(|found| found.own.clone());
     let mut journal = Journal {
         from: from.clone(),
         to: name.to_owned(),
         phase: Phase::Begun,
-        before: held.as_ref().map(|(_, secret)| secret.digest()),
+        before: outgoing.as_ref().map(Secret::digest),
         moving: None,
     };
     agent.keep(&journal)?;
-    if let (Some((at, secret)), Some(back)) = (&held, &back) {
-        back.write(host, None, secret)?;
+    if let (Some(outgoing), Some(back), Some(found)) = (&outgoing, &back, &held) {
+        put(&agent, back, None, Some(outgoing))?;
         journal.phase = Phase::Saved;
         agent.keep(&journal)?;
-        default.places[*at].delete(host, default.timeout)?;
+        put(&agent, &default, Some(found), None)?;
     }
     journal.phase = Phase::Emptied;
     agent.keep(&journal)?;
@@ -2057,43 +2171,41 @@ fn finish_sign_in(
     before: Option<&str>,
 ) -> Result<(), String> {
     let saved = match back {
-        Some(back) => back.read(agent.host)?,
+        Some(back) => look(agent, back)?,
         None => None,
     };
-    match read_checked(agent, default)? {
-        Some((_, now)) if Some(now.digest().as_str()) != before => {
-            agent.mark(Some(name))?;
-            println!("agy's own store holds a new sign-in: it is agy@{name}'s");
-        }
-        now => {
-            if let (Some(back), Some((at, copy))) = (back, saved) {
-                if Some(copy.digest().as_str()) != before {
-                    return Err(format!(
-                        "{} holds a sign-in other than the one saved there: look through it, then \
-remove {}",
-                        back.places[at],
-                        agent.journal_path().display()
-                    ));
-                }
-                if now.is_none() {
-                    default.write(agent.host, None, &copy)?;
-                }
-                back.places[at].delete(agent.host, back.timeout)?;
-            }
-            agent.mark(from)?;
-            // Left only while empty, so no sign-in of any kind is lost.
-            if let Ok(made) = accounts::agy_marker(agent.env, name) {
-                let _ = std::fs::remove_dir(made);
-            }
-            println!(
-                "agy was not signed in to a new account: {}",
-                from.map_or_else(
-                    || "agy's own store stays empty".to_owned(),
-                    |from| format!("agy@{from}'s sign-in is agy's again")
-                )
-            );
-        }
+    let now = look(agent, default)?;
+    let now_digest = Found::digest(now.as_ref());
+    if now_digest.is_some() && now_digest.as_deref() != before {
+        agent.mark(Some(name))?;
+        println!("agy's own store holds a new sign-in: it is agy@{name}'s");
+        return agent.forget();
     }
+    if let (Some(back), Some(copy)) = (back, saved) {
+        if Found::digest(Some(&copy)).as_deref() != before {
+            return Err(format!(
+                "{} holds a sign-in other than the one saved there: look through it, then remove {}",
+                back.places[copy.at],
+                agent.journal_path().display()
+            ));
+        }
+        if now.is_none() {
+            put(agent, default, None, copy.own.as_ref())?;
+        }
+        put(agent, back, Some(&copy), None)?;
+    }
+    agent.mark(from)?;
+    // Left only while empty, so no sign-in of any kind is lost.
+    if let Ok(made) = accounts::agy_marker(agent.env, name) {
+        let _ = std::fs::remove_dir(made);
+    }
+    println!(
+        "agy was not signed in to a new account: {}",
+        from.map_or_else(
+            || "agy's own store stays empty".to_owned(),
+            |from| format!("agy@{from}'s sign-in is agy's again")
+        )
+    );
     agent.forget()
 }
 
