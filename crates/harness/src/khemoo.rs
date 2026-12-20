@@ -88,6 +88,10 @@ enum Command {
         /// Print a JSON document instead of lines.
         #[arg(long)]
         json: bool,
+        /// Say on stderr where the settings came from and why a part could not be read, which may
+        /// name paths and settings.
+        #[arg(long)]
+        why: bool,
     },
     /// Serve the status to an agent session as a read-only MCP server on stdin and stdout.
     #[command(after_help = MCP_HELP)]
@@ -155,18 +159,18 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Accounts(args) => accounts_command(&args),
-        Command::Status { json } => status_command(json),
+        Command::Status { json, why } => status_command(json, why),
         Command::Mcp => mcp_command(),
     }
 }
 
-fn status_command(json: bool) -> ExitCode {
+fn status_command(json: bool, show_why: bool) -> ExitCode {
     let settings = Settings::load();
     let env = |key: &str| settings.get(key);
-    eprintln!("khemoo: {}", settings.origin().describe());
     let (status, why) = status::read(&env, !settings.accounts_off(), now_s());
-    for why in why {
-        eprintln!("khemoo status: cannot read {why}");
+    let origin = settings.origin().describe();
+    for line in status::notes(&status, &why, show_why.then_some(origin.as_str())) {
+        eprintln!("{line}");
     }
     if json {
         match serde_json::to_string(&status) {
@@ -2412,11 +2416,17 @@ mod logic_tests {
         let parsed = |words: &[&str]| Cli::try_parse_from(words).map(|cli| cli.command);
         assert!(matches!(
             parsed(&["khemoo", "status"]),
-            Ok(Command::Status { json: false })
+            Ok(Command::Status {
+                json: false,
+                why: false
+            })
         ));
         assert!(matches!(
-            parsed(&["khemoo", "status", "--json"]),
-            Ok(Command::Status { json: true })
+            parsed(&["khemoo", "status", "--json", "--why"]),
+            Ok(Command::Status {
+                json: true,
+                why: true
+            })
         ));
         assert!(matches!(parsed(&["khemoo", "mcp"]), Ok(Command::Mcp)));
         for bad in [

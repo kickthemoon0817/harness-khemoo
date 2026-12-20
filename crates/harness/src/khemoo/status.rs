@@ -507,6 +507,30 @@ fn account_view(usage: &AgentUsage, status: &accounts::Status) -> Option<Account
     })
 }
 
+/// What `khemoo status` says on stderr. By default only which parts could not be read, since a
+/// reason may name a path or a setting's value and stderr may be kept where the output is; with
+/// `origin`, as `--why` asks, where the settings came from and each reason too, with any control
+/// character taken out so a name in one cannot rewrite the terminal.
+pub fn notes(status: &Status, why: &[String], origin: Option<&str>) -> Vec<String> {
+    let Some(origin) = origin else {
+        return if status.unreadable.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "khemoo status: could not read the {}; --why says why",
+                status.unreadable.join(", the ")
+            )]
+        };
+    };
+    let clean = |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>();
+    std::iter::once(format!("khemoo: {}", clean(origin)))
+        .chain(
+            why.iter()
+                .map(|why| format!("khemoo status: cannot read {}", clean(why))),
+        )
+        .collect()
+}
+
 /// The status as lines for a terminal.
 pub fn text(status: &Status) -> String {
     let mut text = String::from("running now\n");
@@ -1100,6 +1124,31 @@ stderr 'HTTP 401'); counting 1 claimable issue\n\
         assert_eq!(status.accounts[0].state, "ready", "{status:?}");
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains(&dir.path().display().to_string()), "{json}");
+    }
+
+    #[test]
+    fn stderr_names_no_path_unless_asked_and_no_control_character_ever() {
+        let dir = TempDir::new();
+        let state = dir.path().join("missing\u{1b}[2J").display().to_string();
+        let env = move |key: &str| (key == "HARNESS_STATE").then(|| state.clone());
+        let (status, why) = read(&env, true, 1_000);
+        let plain = notes(&status, &why, None);
+        assert_eq!(
+            plain,
+            ["khemoo status: could not read the running, the queue, the accounts; --why says why"]
+        );
+        let told = notes(&status, &why, Some("settings from /srv/harness.env\r"));
+        assert_eq!(told[0], "khemoo: settings from /srv/harness.env");
+        assert!(
+            told[1].contains("missing[2J is no state folder"),
+            "{told:?}"
+        );
+        assert!(told.iter().all(|line| !line.chars().any(char::is_control)));
+        let fine = Status {
+            unreadable: Vec::new(),
+            ..status
+        };
+        assert!(notes(&fine, &[], None).is_empty());
     }
 
     #[test]

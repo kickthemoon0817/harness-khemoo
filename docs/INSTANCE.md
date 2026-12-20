@@ -940,8 +940,9 @@ exported, every project's state folder. They show:
 - **unreadable**: the parts that could not be read, by name. Without a projects folder, a
   missing state folder makes `running` and `queue` unreadable rather than empty: a session whose
   environment lacks the harness's settings reads the checkout's own instance, which may never have
-  run. `khemoo status` says why on stderr;
-  `khemoo mcp` says nothing, since why may name a path.
+  run. `khemoo status` names them on stderr,
+  and with `--why` says where the settings came from and why, which may name paths and settings,
+  with control characters taken out; `khemoo mcp` says nothing on stderr.
 
 **Read-only.** Both read state files alone: neither runs an agent's CLI, checks a sign-in, fetches
 a reading, asks GitHub, runs crontab(1), takes a lock or writes. A sign-in older than 5 minutes

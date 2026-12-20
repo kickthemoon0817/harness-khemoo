@@ -226,6 +226,14 @@ fn status_json_shows_the_projects_runs_accounts_and_queues_and_nothing_else() {
     let status: Value = serde_json::from_str(&stdout).unwrap();
     check_status(&status);
     assert_clean(&stdout, &host.0);
+    assert!(
+        output.stderr.is_empty(),
+        "no path on stderr unless --why asks: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let told = host.khemoo(&["status", "--why"]).output().unwrap();
+    let stderr = String::from_utf8(told.stderr).unwrap();
+    assert!(stderr.starts_with("khemoo: "), "{stderr}");
     let lines = host.khemoo(&["status"]).output().unwrap();
     let text = String::from_utf8(lines.stdout).unwrap();
     assert!(
