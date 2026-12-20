@@ -1,10 +1,11 @@
-//! Runs the dashboard's external commands: always an argv, never through a shell, stdin closed,
-//! with a timeout and a bound on the output kept.
+//! Runs the dashboard's external commands: always an argv, never through a shell, stdin closed or
+//! fed a given input, with a timeout and a bound on the output kept.
 //!
 //! Each command runs in a process group of its own, so a timeout or an output past its bound
 //! stops whatever it started too, and a grandchild holding its pipes open cannot hang the read.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
+use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,6 +135,19 @@ pub fn run(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Output, RunError> {
+    run_in(argv, environment, None, None, timeout, max_stdout)
+}
+
+/// [`run`] in `cwd` when one is given, with `input` written to its stdin and then closed when one
+/// is given, else stdin closed.
+pub fn run_in(
+    argv: &[String],
+    environment: Environment,
+    cwd: Option<&Path>,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<Output, RunError> {
     let program = argv.first().map(String::as_str).unwrap_or_default();
     let name = basename(program).to_owned();
     if program.is_empty() {
@@ -145,9 +159,16 @@ pub fn run(
     let mut command = std::process::Command::new(program);
     command
         .args(&argv[1..])
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     match environment {
@@ -163,6 +184,12 @@ pub fn run(
         program: name.clone(),
         error,
     })?;
+    // Written from a thread of its own: a command that prints before it reads would otherwise fill
+    // its stdout pipe while this waits on its stdin. Once the command ends, the write fails and the
+    // thread ends with it.
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        thread::spawn(move || stdin.write_all(&input).ok());
+    }
     let overflowed = Arc::new(AtomicBool::new(false));
     let (stdout_sender, stdout_receiver) = mpsc::channel();
     let (stderr_sender, stderr_receiver) = mpsc::channel();
@@ -295,6 +322,22 @@ mod tests {
         );
         assert!(matches!(result, Err(RunError::TooLarge(100_000))));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_input_reaches_stdin_in_the_directory_given() {
+        let dir = std::env::temp_dir();
+        let output = run_in(
+            &argv(&["sh", "-c", "pwd; cat"]),
+            Environment::Inherit(vec![]),
+            Some(&dir),
+            Some(b"the task\n".to_vec()),
+            Duration::from_secs(10),
+            1024,
+        )
+        .expect("runs");
+        let here = dir.canonicalize().unwrap();
+        assert_eq!(output.stdout, format!("{}\nthe task\n", here.display()));
     }
 
     #[test]
