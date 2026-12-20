@@ -157,7 +157,8 @@
      "state": "fresh"
     },
     "sign_in": {
-     "state": "unknown"
+     "state": "unknown",
+     "reason": "agy keeps it in the OS keychain"
     },
     "state": "unknown",
     "account": "default",

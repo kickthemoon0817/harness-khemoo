@@ -124,7 +124,7 @@ header>.figures+.figures{margin-top:16px}
 .figure .note{font-size:13px}
 /* An account's windows at a glance, in the overview's strip and the Accounts table: smaller type and
    bars, the same columns. */
-.uses.compact{display:grid;grid-template-columns:minmax(92px,auto) 96px minmax(36px,auto) auto;gap:4px 10px;align-items:center;margin-top:2px}
+.uses.compact{display:grid;grid-template-columns:minmax(92px,auto) 96px minmax(36px,auto) auto;gap:4px 10px;align-items:center;justify-content:start;margin-top:2px}
 .uses.compact>div{display:contents}
 .uses.compact .w,.uses.compact .note{font-size:12px;color:var(--ink2);white-space:nowrap}
 .uses.compact .meter{width:100%;margin:0}

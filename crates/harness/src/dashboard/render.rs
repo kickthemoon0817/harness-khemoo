@@ -2619,7 +2619,7 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:14%"><col style="width:112px"><col style="width:17%">"#,
+            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:14%"><col style="width:128px"><col style="width:17%">"#,
             r#"<col style="width:72px"><col><col style="width:48px"><col style="width:170px"></colgroup>"#,
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th>"#,
             r#"<th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table></div></article>"#
