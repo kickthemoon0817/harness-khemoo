@@ -1377,7 +1377,11 @@ fn spark_row(
         None if reading.is_some() => "no history yet".to_owned(),
         None => "no data".to_owned(),
     };
-    let svg = sparkline(points, now, hours, fixed_max, reference, unit, down);
+    let name = escape(&format!(
+        "{label}, last {} h: now {current}, {peak}",
+        float_g(hours)
+    ));
+    let svg = sparkline(&name, points, now, hours, fixed_max, reference, unit, down);
     format!(
         r#"<div class="spark"><span class="k">{label}<br>{window_text}</span>{svg}<span class="v"><b>{current}</b><br>{peak}</span></div>"#
     )
@@ -1385,8 +1389,11 @@ fn spark_row(
 
 /// A time-scaled sparkline: area, line, optional reference line, down marks and hover targets.
 /// A gap longer than three times the typical sample spacing breaks the line, so a missing
-/// stretch of probes reads as missing rather than as a straight ramp.
+/// stretch of probes reads as missing rather than as a straight ramp. `name`, escaped, says what
+/// it shows and its values to a screen reader.
+#[allow(clippy::too_many_arguments)]
 fn sparkline(
+    name: &str,
     points: &[(f64, f64)],
     now: f64,
     hours: f64,
@@ -1521,7 +1528,7 @@ fn sparkline(
         .ok();
     }
     format!(
-        r#"<svg viewBox="0 0 {} {height_text}" preserveAspectRatio="none" role="img" aria-label="{} samples">{parts}</svg>"#,
+        r#"<svg viewBox="0 0 {} {height_text}" preserveAspectRatio="none" role="img" aria-label="{name}, {} samples">{parts}</svg>"#,
         float_g(width),
         visible.len()
     )
@@ -3428,6 +3435,26 @@ mod tests {
         );
         assert_eq!(account_key("<b>", Some("<i>")), "&lt;b&gt;@<wbr>&lt;i&gt;");
         assert_eq!(account_key("codex", None), "codex");
+    }
+
+    #[test]
+    fn a_sparkline_names_its_values_to_a_screen_reader() {
+        let row = spark_row(
+            "Memory",
+            "32 GB<br>6 h",
+            &[(3600.0, 40.0), (7200.0, 62.5)],
+            7200.0,
+            6.0,
+            Some(100.0),
+            None,
+            "%",
+            &[],
+            None,
+        );
+        assert!(
+            row.contains(r#"aria-label="Memory, last 6 h: now 62%, peak 62%, 2 samples""#),
+            "{row}"
+        );
     }
 
     #[test]
