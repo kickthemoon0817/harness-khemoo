@@ -467,4 +467,7 @@
     if (!document.hidden) timer = setTimeout(poll, interval);
     runEach(() => showView(false), markScrollers, markNavEnds, updateAges, fillPicker, fillPin, convertClocks,
         foldAlerts, fillFilter);
+    // Every view starts where the masthead ends, so one opened by its own link shows from the page's
+    // top, masthead and all, rather than where the browser scrolled its anchor to.
+    if (current && location.hash === "#" + current.id) scrollTo(0, 0);
 })();

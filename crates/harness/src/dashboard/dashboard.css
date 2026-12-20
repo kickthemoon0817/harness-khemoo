@@ -91,6 +91,8 @@ transition:none}}
 .masthead,.view:not(#flow){max-width:1160px}
 .view+.view{margin-top:72px}
 html.views .view:not(.current){display:none}
+/* A view's anchor lands at the page's top, as its link does once the page script shows it. */
+html.views .view{scroll-margin-top:100vh}
 html.views .view+.view{margin-top:0}
 header{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 /* The title leads every view, the harness's state beside it; when the page was read sits at the far end. */
