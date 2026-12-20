@@ -3710,6 +3710,101 @@ fn the_collector_checks_each_sign_in_again_once_its_check_is_five_minutes_old() 
     assert_eq!(snapshot["sources"]["accounts"]["error"], Value::Null);
 }
 
+/// The account of `snapshot`'s Accounts view named `key`.
+fn account_of<'a>(snapshot: &'a Value, key: &str) -> &'a Value {
+    snapshot["accounts"]["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|account| {
+            format!(
+                "{}@{}",
+                account["agent"].as_str().unwrap_or_default(),
+                account["account"].as_str().unwrap_or_default()
+            ) == key
+        })
+        .unwrap_or_else(|| panic!("{key} is not listed: {}", snapshot["accounts"]))
+}
+
+const CODEX_LIMITS: &str = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1797760395},"secondary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":1798347195}},"accountId":"acct-SECRET"}}"#;
+const AGY_QUOTA: &str = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"2026-12-27T04:58:56Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.4}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#;
+
+#[test]
+fn the_collector_fetches_each_accounts_and_agys_reading_and_a_page_only_reads_them() {
+    let harness = FixtureHarness::new();
+    let root = harness.home.join("agent-accounts");
+    std::fs::create_dir_all(root.join("codex/codex-work")).ok();
+    let ran = harness.home.join("ran");
+    let codex = harness.home.join("fake-codex");
+    crate::accounts::tests::write_executable(
+        &codex,
+        &format!(
+            "#!/bin/sh\necho \"codex $1\" >> '{}'\nif [ \"$1\" = app-server ]; then read -r a; read -r b; read -r c; echo '{CODEX_LIMITS}'; exec sleep 30; fi\necho 'Logged in using ChatGPT'\n",
+            ran.display()
+        ),
+    );
+    let agy = harness.home.join("fake-agy");
+    crate::accounts::tests::write_executable(
+        &agy,
+        &format!(
+            "#!/bin/sh\necho \"agy $1\" >> '{}'\necho '{AGY_QUOTA}'\n",
+            ran.display()
+        ),
+    );
+    let mut config = harness.config();
+    config.usage_settings = vec![
+        ("AGENT_ACCOUNTS_DIR".to_owned(), root.display().to_string()),
+        ("AGENT_BIN_codex".to_owned(), codex.display().to_string()),
+        ("AGENT_BIN_agy".to_owned(), agy.display().to_string()),
+    ];
+    let collector = harness.collector_with(config, pinned());
+    let snapshot = collector.snapshot();
+    assert!(!ran.exists(), "a page never asks a CLI");
+    for key in ["codex@work", "agy@default"] {
+        let reading = &account_of(&snapshot, key)["reading"];
+        assert_eq!(
+            (&reading["state"], &reading["detail"]),
+            (&json!("unreadable"), &json!("no reading yet")),
+            "{key}"
+        );
+    }
+    collector.refresh_accounts_in_place();
+    let asked = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(
+        asked.contains("codex app-server") && asked.contains("agy usage"),
+        "{asked}"
+    );
+    let snapshot = collector.snapshot();
+    let used = |key: &str| -> Vec<(String, f64)> {
+        account_of(&snapshot, key)["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|window| {
+                (
+                    window["name"].as_str().unwrap_or_default().to_owned(),
+                    window["used_pct"].as_f64().unwrap_or(-1.0),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        used("codex@work"),
+        [("five_hour".to_owned(), 20.0), ("weekly".to_owned(), 35.0)]
+    );
+    assert_eq!(
+        used("agy@default"),
+        [
+            ("gemini_weekly".to_owned(), 10.0),
+            ("gemini_five_hour".to_owned(), 60.0),
+            ("other_weekly".to_owned(), 0.0),
+            ("other_five_hour".to_owned(), 0.0)
+        ]
+    );
+    assert!(!snapshot.to_string().contains("acct-SECRET"));
+    assert_eq!(snapshot["sources"]["accounts"]["error"], Value::Null);
+}
+
 #[test]
 fn a_sign_in_check_that_cannot_take_the_lock_shows_why_in_the_sources() {
     let harness = FixtureHarness::new();

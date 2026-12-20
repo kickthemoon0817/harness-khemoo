@@ -1595,19 +1595,25 @@ impl Collector {
 
     /// Asks the agents' CLIs again, one at a time, for each account whose sign-in check is older
     /// than [`crate::accounts::STATUS_TTL_S`], as `harness accounts` does: cleared of every
-    /// credential variable, under the accounts' lock and each probe's timeout. The page then shows
-    /// a sign-out or an end without waiting for a tick to check it; it reads only the kept checks.
+    /// credential variable, under the accounts' lock and each probe's timeout. Then fetches, as
+    /// `khemoo accounts` does, the reading of each account and of agy that has none or one past
+    /// `USAGE_MAX_AGE`: the launcher refreshes only the seats its lists name. The page then shows
+    /// a sign-out, an end or every account's usage without waiting for a tick or the owner; it
+    /// reads only the kept checks and readings.
     pub fn refresh_accounts_in_place(&self) {
         let started = self.now();
         let lookup = |key: &str| self.usage_setting(key);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let now = started.max(0.0) as u64;
-        match crate::accounts::refresh_found(
+        let checked = crate::accounts::refresh_found(
             &lookup,
             &self.config.state_dir(),
             now,
             crate::accounts::CHECKS_PER_ROUND,
-        ) {
+        );
+        let fetched = crate::accounts::seats(&lookup, true)
+            .and_then(|seats| crate::usage::refresh_unread(&lookup, &seats));
+        match checked.and(fetched) {
             Ok(()) => {
                 let duration = self.now() - started;
                 lock(&self.results).accounts = Some(Slot::fresh((), started, Some(duration)));

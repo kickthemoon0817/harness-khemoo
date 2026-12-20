@@ -375,6 +375,9 @@ pub fn agy_name(env: Lookup) -> Result<Option<String>, String> {
     }
 }
 
+/// agy's one account's name while no folder names it.
+pub const AGY_DEFAULT: &str = "default";
+
 /// agy's one account, `agy@<name>` once a folder names it, else `agy@default`, with its usage.
 /// Its sign-in reads unknown: agy keeps it in the OS keychain, where nothing here asks for it.
 pub fn agy_usage(env: Lookup, name: &str, now: u64) -> Result<AgentUsage, String> {
