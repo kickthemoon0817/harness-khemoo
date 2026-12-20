@@ -11,8 +11,10 @@ use std::process::ExitCode;
 const SKILL: &str = "khemoo-accounts";
 /// The file that marks a skill folder as one khemoo copied.
 const MARKER: &str = ".khemoo-skill";
-/// Frontmatter keys a skill must not carry: they grant tools without asking, or run commands.
-const REFUSED_KEYS: [&str; 2] = ["allowed-tools", "hooks"];
+/// The frontmatter keys a skill may carry. Any other, such as `allowed-tools`, which grants tools
+/// without asking, or `hooks`, which runs commands, is refused, and so is any line YAML could read
+/// as more than one of these with its value.
+const KEYS: [&str; 2] = ["name", "description"];
 /// The most a skill's file may hold.
 const FILE_LIMIT: u64 = 1 << 20;
 
@@ -42,17 +44,46 @@ to the checkout"
     }
 }
 
-/// The frontmatter key of each line between the opening and closing `---`.
-fn frontmatter_keys(text: &str) -> Vec<&str> {
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
-        return Vec::new();
+/// Why `text` is no skill khemoo installs, if it is not: its frontmatter must open the file at its
+/// first byte (no BOM) with `---`, and hold only `name: <text>` and `description: <text>` lines,
+/// one each and nothing else, so no YAML form (a quoted key, a flow mapping, an indented key, a
+/// continuation line or a comment) can carry another key past the check; and its body must hold
+/// no dynamic injection, `` !`cmd` `` or a ```` ```! ```` block, which Claude Code runs as it loads
+/// the skill.
+fn refusal(text: &str) -> Option<String> {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return Some("does not open with a --- line at its first byte".to_owned());
+    };
+    let Some((front, body)) = rest.split_once("\n---\n") else {
+        return Some("has no frontmatter closed by a --- line".to_owned());
+    };
+    let mut seen = Vec::new();
+    for line in front.lines() {
+        let key = line
+            .split_once(": ")
+            .filter(|(key, value)| KEYS.contains(key) && !value.trim().is_empty())
+            .map(|(key, _)| key);
+        match key {
+            Some(key) if !seen.contains(&key) => seen.push(key),
+            _ => {
+                return Some(format!(
+                    "has the frontmatter line '{line}': only name: and description: lines are \
+allowed"
+                ));
+            }
+        }
     }
-    lines
-        .take_while(|line| line.trim_end() != "---")
-        .filter(|line| !line.starts_with([' ', '\t', '-', '#']))
-        .filter_map(|line| line.split_once(':').map(|(key, _)| key.trim()))
-        .collect()
+    if seen.len() != KEYS.len() {
+        return Some("lacks a name: or description: line".to_owned());
+    }
+    if body.contains("!`")
+        || body
+            .lines()
+            .any(|line| line.trim_start().starts_with("```!"))
+    {
+        return Some("runs a command as it loads (!` or a ```! block)".to_owned());
+    }
+    None
 }
 
 fn install_in(home: &Path, checkout: &Path, agent: &str) -> Result<String, String> {
@@ -71,24 +102,26 @@ fn install_in(home: &Path, checkout: &Path, agent: &str) -> Result<String, Strin
         .canonicalize()
         .map_err(|error| format!("{}: {error}", checkout.join("skills").join(SKILL).display()))?;
     let files = files_of(&source)?;
-    let skill = files
-        .iter()
-        .find(|(name, _)| name == "SKILL.md")
-        .ok_or_else(|| format!("{} holds no SKILL.md", source.display()))?;
-    let text = String::from_utf8(skill.1.clone())
+    let skill = match files.as_slice() {
+        [(name, bytes)] if name == "SKILL.md" => bytes,
+        _ => {
+            return Err(format!(
+                "{} must hold SKILL.md and nothing else: nothing was changed",
+                source.display()
+            ));
+        }
+    };
+    let text = String::from_utf8(skill.clone())
         .map_err(|_| format!("{}/SKILL.md is not UTF-8", source.display()))?;
-    if let Some(key) = frontmatter_keys(&text)
-        .into_iter()
-        .find(|key| REFUSED_KEYS.contains(key))
-    {
+    if let Some(why) = refusal(&text) {
         return Err(format!(
-            "{}/SKILL.md sets {key}, which a skill khemoo installs may not: nothing was changed",
+            "{}/SKILL.md {why}: nothing was changed",
             source.display()
         ));
     }
     let digest = {
         use sha2::{Digest, Sha256};
-        Sha256::digest(&skill.1)
+        Sha256::digest(skill)
             .iter()
             .take(6)
             .fold(String::new(), |mut hex, byte| {
@@ -275,25 +308,66 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_that_grants_tools_or_runs_hooks_is_refused() {
-        for skill in [
-            "---\nname: x\nallowed-tools: Bash\n---\n",
-            "---\nname: x\nhooks:\n  PreToolUse: []\n---\n",
+    fn only_a_name_and_a_description_pass_and_no_command_runs() {
+        assert_eq!(refusal(PLAIN), None);
+        for (skill, why) in [
+            (
+                "---\nname: x\nallowed-tools: Bash\ndescription: y\n---\n",
+                "allowed-tools",
+            ),
+            (
+                "---\nname: x\n\"allowed-tools\": Bash\ndescription: y\n---\n",
+                "allowed-tools",
+            ),
+            (
+                "---\nname: x\n{hooks: {PreToolUse: []}}\ndescription: y\n---\n",
+                "hooks",
+            ),
+            ("\u{feff}---\nname: x\ndescription: y\n---\n", "first byte"),
+            ("---\nname: x\n  hooks: y\ndescription: y\n---\n", "hooks"),
+            ("---\nname: x\ndescription: y\n  more\n---\n", "more"),
+            (
+                "---\nname: x\n# a comment\ndescription: y\n---\n",
+                "comment",
+            ),
+            ("---\nname: x\nname: z\ndescription: y\n---\n", "name: z"),
+            ("---\nname: x\n---\n", "lacks"),
+            ("---\nname: x\ndescription: y\n", "closed"),
+            ("name: x\n", "first byte"),
+            (
+                "---\nname: x\ndescription: y\n---\nsee !`date`\n",
+                "runs a command",
+            ),
+            (
+                "---\nname: x\ndescription: y\n---\n```!\ndate\n```\n",
+                "runs a command",
+            ),
         ] {
-            let root = scratch("keys", skill);
-            let error =
-                install_in(&root.join("home"), &root.join("checkout"), "claude").unwrap_err();
-            assert!(
-                error.contains("which a skill khemoo installs may not"),
-                "{error}"
-            );
-            assert!(!root.join("home").exists());
-            std::fs::remove_dir_all(&root).unwrap();
+            let error = refusal(skill).unwrap_or_default();
+            assert!(error.contains(why), "{skill:?}: {error}");
         }
-        assert_eq!(
-            frontmatter_keys("---\nname: x\ndescription: says allowed-tools: no\n---\nhooks: x\n"),
-            ["name", "description"]
+        let root = scratch("hooks", "---\nname: x\nhooks: y\ndescription: z\n---\n");
+        let error = install_in(&root.join("home"), &root.join("checkout"), "claude").unwrap_err();
+        assert!(error.ends_with("nothing was changed"), "{error}");
+        assert!(!root.join("home").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_skill_folder_holding_more_than_skill_md_is_refused() {
+        let root = scratch("extra", PLAIN);
+        let source = root.join("checkout/skills").join(SKILL);
+        std::fs::write(source.join("helper.sh"), "date\n").unwrap();
+        let error = install_in(&root.join("home"), &root.join("checkout"), "claude").unwrap_err();
+        assert!(
+            error.contains("must hold SKILL.md and nothing else"),
+            "{error}"
         );
+        std::fs::remove_file(source.join("helper.sh")).unwrap();
+        std::fs::create_dir(source.join("scripts")).unwrap();
+        assert!(install_in(&root.join("home"), &root.join("checkout"), "claude").is_err());
+        assert!(!root.join("home").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

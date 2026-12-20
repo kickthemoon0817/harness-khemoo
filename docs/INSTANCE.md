@@ -824,8 +824,11 @@ never runs `add`, `login`, `remove` or `use`. `khemoo install-skill claude` copi
 session loads what was installed, not whatever the checkout holds later, with a `.khemoo-skill`
 marker naming the khemoo version, the SKILL.md digest and the canonical source, and prints what it
 did. Run again, it changes nothing at the same version and replaces its own copy at another; it
-refuses anything else already at that path, leaving it as it is, and a skill whose frontmatter
-sets `allowed-tools` or `hooks`, which would grant tools without asking or run commands. `install-skill codex` says not
+refuses anything else already at that path, leaving it as it is. It installs only a skill folder
+holding `SKILL.md` alone, whose frontmatter opens the file at its first byte with `---` and holds
+exactly a `name: <text>` and a `description: <text>` line, so no `allowed-tools` (tools granted
+without asking) or `hooks` (commands run) can be slipped in by any YAML form, and whose body holds
+no `` !`cmd` `` or ```` ```! ```` block, which Claude Code runs as it loads a skill. `install-skill codex` says not
 yet: Codex's skill folder is not supported yet.
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
