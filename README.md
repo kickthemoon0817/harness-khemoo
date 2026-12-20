@@ -71,6 +71,9 @@ khemoo accounts                      # each account, agent@name: signed in or ou
 khemoo accounts add claude work      # make the folder, owner-only, and run claude auth login in it
 khemoo accounts login codex@work     # sign an account in again; agy@default starts agy to sign in
 khemoo accounts remove claude@work   # sign it out, then move its folder to the Trash; nothing is deleted
+khemoo accounts open codex@work      # that account's interactive CLI, in this terminal
+khemoo accounts run codex@work -- "review the diff"   # one task; its answer on stdout
+khemoo install-skill claude          # teach Claude Code when and how to use run and open
 ```
 
 An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`, else
@@ -79,6 +82,14 @@ An account is a folder the agent's CLI is pointed at, under `AGENT_ACCOUNTS_DIR`
 unset: nothing is copied into `~/.claude`, `~/.codex` or `~/.gemini`, and no credential is read or
 printed. Read the providers' terms first: several accounts for separate purposes, not to get around
 one workload's rate limits. `khemoo accounts --help` gives the rest.
+
+`run` hands one task to an agent on an account and prints the answer, so Claude Code can delegate to
+Codex, agy or another Claude account through the `khemoo-accounts` skill in `skills/`, which
+`install-skill` links into `~/.claude/skills`. It asks the usage gate ticks use first and refuses a
+limited, unread, signed-out or cooling account; it passes no permission-bypass flag, so the agent's
+own settings govern what it may do; it stops the agent with all it started at its timeout or when
+interrupted; and a tick may not use `run` or `open`, since ticks run only on the accounts the
+harness counts ([Accounts](docs/INSTANCE.md#accounts)).
 
 ## Core and instance
 

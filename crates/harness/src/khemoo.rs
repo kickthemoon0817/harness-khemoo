@@ -48,12 +48,23 @@ unless --yes is given, and refuses while a live tick of this host's harness runs
 a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or the projects' ticks
 go unseen. It prints the state directories it looked in.
 
+open starts the agent's interactive CLI on the account in this terminal, as a sign-in runs it,
+in khemoo's place (Windows: waited for, its exit code passed on); what follows -- is passed to it.
+run hands it one task, its words after -- or, with - alone, stdin, and prints the answer on stdout
+and one trailer line on stderr: khemoo run: <account> exit=<n> duration=<s>s. It runs claude -p,
+codex exec - or agy with stream-json, in --cwd, stopped with all it started at --timeout or an
+interrupt. First it asks the usage gate the ticks ask and refuses an account that is limited,
+unread, signed out, ended or cooling. It passes no permission-bypass flag and no flag but a checked
+--model: the agent's own settings govern its tools. Both mark the account busy while they last,
+refuse a signed-out account, and are refused inside a tick (HARNESS_TICK set).
+
 With no subcommand, lists every account, agent@name (a claude account with the email its CLI
 names, asked live and never kept, shown only while the output is a terminal; a warning names two
 accounts signed in to one email), worst
 first, with its state: signed-out,
 ended, ending (within 7 days), limited (a usage window at its ceiling, or every model the lists
-give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot), ready, or
+give it cooling after a usage limit; some of them cooling only shows, until when), busy (a live tick or the supervisor runs on it, named by project and slot, or the
+owner's own open session or run), ready, or
 unknown. Then whether it is signed in and how, when the sign-in ends where the CLI says (claude),
 else when it was last seen signed in (codex), the plan, the command that signs it in again where
 it needs one, and its usage reading. --json gives each its state, days_left and plan too. A
@@ -120,8 +131,10 @@ enum AccountsCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Hand one task to an agent on an account and print its answer, once the usage gate the ticks
-    /// use lets the account start work. No flag that skips the agent's permission checks is passed.
+    /// Hand one task to an agent on an account and print its answer.
+    ///
+    /// Only once the usage gate the ticks use lets the account start work; no flag that skips the
+    /// agent's permission checks is passed.
     Run {
         /// agent@name, such as codex@work, or agy's one account.
         account: String,
