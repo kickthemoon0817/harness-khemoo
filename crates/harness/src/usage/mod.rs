@@ -880,6 +880,12 @@ fn fetch_command(env: Lookup, key: &str) -> Result<ExitCode, String> {
             eprintln!("{key}: another fetch of it is under way");
             Ok(ExitCode::from(1))
         }
+        Ok(claude::Fetched::Expired) => {
+            eprintln!(
+                "{key}: the sign-in has expired, and inside a tick (HARNESS_TICK set) no fetch renews it: the launcher's does"
+            );
+            Ok(ExitCode::from(1))
+        }
         Err(why) => {
             eprintln!("{key}: {why}");
             Ok(ExitCode::from(1))

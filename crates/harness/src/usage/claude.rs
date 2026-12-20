@@ -209,6 +209,8 @@ pub enum Fetched {
     Written,
     /// Another fetch of the account holds its lock, and writes the reading.
     Busy,
+    /// The token has expired, and this fetch leaves renewing it to the launcher's ([`renew`]).
+    Expired,
 }
 
 /// The built-in fetch of one account, with everything it reads from the settings taken up front,
@@ -253,7 +255,8 @@ impl Fetcher {
                 }
                 _ => {}
             },
-            Ok(Fetched::Busy) => {}
+            // Not a failure: kept as one, it would hold back the launcher's fetch, which renews.
+            Ok(Fetched::Busy | Fetched::Expired) => {}
             Err(why) => {
                 let failure = json!({"at_ms": super::now_ms(), "reason": why}).to_string();
                 files::write_replacing(&kept, &failure)
@@ -292,19 +295,35 @@ pub fn last_failure(reading: &Path) -> Option<Failure> {
     })
 }
 
+/// Whether a renewal ran.
+#[derive(Debug, PartialEq, Eq)]
+enum Renewal {
+    Ran,
+    /// It is not this fetch's to run.
+    Refused,
+}
+
 /// Has Claude Code renew the account's expired token through [`RENEW_ARGS`], on the folder with the
 /// environment the sign-in check gets of `inherited`, so no credential variable outranks the
 /// folder's sign-in, and in the folder, so no project's `.claude/settings.json` of the caller's
 /// working directory applies. Claude Code saves the renewal to its own store. Any exit will do: a
 /// call refused, at the account's limit say, may still have renewed it, and the store read again
-/// shows whether it did.
+/// shows whether it did. Inside a tick (`HARNESS_TICK` in `inherited`) it is refused: the call is
+/// paid, and an agent running `harness accounts` or `harness usage fetch` must not start one.
 fn renew(
     claude: &str,
     account: &Account,
     inherited: impl Iterator<Item = (String, String)>,
     deadline: Instant,
-) -> Result<(), String> {
-    let env = crate::accounts::check_env(inherited, account);
+) -> Result<Renewal, String> {
+    let inherited: Vec<(String, String)> = inherited.collect();
+    if inherited
+        .iter()
+        .any(|(name, value)| name == "HARNESS_TICK" && !value.is_empty())
+    {
+        return Ok(Renewal::Refused);
+    }
+    let env = crate::accounts::check_env(inherited.into_iter(), account);
     let (status, _) = run(
         claude,
         RENEW_ARGS,
@@ -316,7 +335,7 @@ fn renew(
     )
     .map_err(|why| format!("could not run Claude Code to renew the expired token: {why}"))?;
     match status {
-        Some(_) => Ok(()),
+        Some(_) => Ok(Renewal::Ran),
         None => Err("Claude Code was stopped before it renewed the expired token".to_owned()),
     }
 }
@@ -334,7 +353,7 @@ fn fetch_with(
     tools: &Tools,
     stores: &[Store],
     cache: &Path,
-    renew: &dyn Fn() -> Result<(), String>,
+    renew: &dyn Fn() -> Result<Renewal, String>,
     now_ms: u64,
     deadline: Instant,
 ) -> Result<Fetched, String> {
@@ -343,7 +362,9 @@ fn fetch_with(
     };
     let mut sign_in = read_sign_in(tools, stores, deadline)?;
     if sign_in.ends_before(now_ms.saturating_add(RENEW_MARGIN_MS)) {
-        renew()?;
+        if renew()? == Renewal::Refused {
+            return Ok(Fetched::Expired);
+        }
         sign_in = read_sign_in(tools, stores, deadline)?;
         if sign_in.ends_before(now_ms) {
             return Err(
@@ -869,8 +890,14 @@ mod tests {
 
     // A renewal's type, which may fail.
     #[allow(clippy::unnecessary_wraps)]
-    fn no_renewal() -> Result<(), String> {
-        Ok(())
+    fn no_renewal() -> Result<Renewal, String> {
+        Ok(Renewal::Ran)
+    }
+
+    /// The tests' environment less the marker a tick sets, so they renew as the launcher does
+    /// even when a tick runs them.
+    fn outside_a_tick() -> impl Iterator<Item = (String, String)> {
+        std::env::vars().filter(|(name, _)| name != "HARNESS_TICK")
     }
 
     fn later() -> Instant {
@@ -998,7 +1025,7 @@ mod tests {
         let renew = || {
             renewals.set(renewals.get() + 1);
             std::fs::write(&credentials, stored(RENEWED, NOW + 3_600_000)).unwrap();
-            Ok(())
+            Ok(Renewal::Ran)
         };
         fetch_with(
             &scratch.tools(&api),
@@ -1103,7 +1130,7 @@ mod tests {
         let api = api(200, USAGE);
         let account = account_in(&scratch);
         let claude = renewing_claude(&scratch);
-        let renewal = || renew(&claude, &account, std::env::vars(), later());
+        let renewal = || renew(&claude, &account, outside_a_tick(), later());
         for expires_at in [Some(NOW + RENEW_MARGIN_MS + 1), None] {
             let mut store = serde_json::from_str::<Value>(&stored(FRESH, 0)).unwrap();
             store["claudeAiOauth"]["expiresAt"] = json!(expires_at);
@@ -1126,6 +1153,38 @@ mod tests {
                 .iter()
                 .all(|seen| seen.contains(FRESH))
         );
+    }
+
+    #[test]
+    fn a_tick_never_runs_the_renewal_and_keeps_no_failure() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let before = stored(FRESH, NOW - 1);
+        std::fs::write(scratch.path(".credentials.json"), &before).unwrap();
+        std::fs::write(scratch.cache(), "old").unwrap();
+        let account = account_in(&scratch);
+        let claude = renewing_claude(&scratch);
+        let renewal = || {
+            let inherited =
+                outside_a_tick().chain([("HARNESS_TICK".to_owned(), "slot1".to_owned())]);
+            renew(&claude, &account, inherited, later())
+        };
+        let fetched = fetch_with(
+            &scratch.tools(&api),
+            &[scratch.store()],
+            &scratch.cache(),
+            &renewal,
+            NOW,
+            later(),
+        );
+        assert_eq!(fetched, Ok(Fetched::Expired));
+        assert!(!scratch.path("claude.args").exists());
+        assert_eq!(
+            std::fs::read_to_string(scratch.path(".credentials.json")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_to_string(scratch.cache()).unwrap(), "old");
+        assert!(api.seen.lock().unwrap().is_empty());
     }
 
     /// Whether `pid` is gone, waiting a moment for whoever inherited it to reap it.
@@ -1160,7 +1219,7 @@ mod tests {
         let error = renew(
             &claude.display().to_string(),
             &account,
-            std::env::vars(),
+            outside_a_tick(),
             start + Duration::from_secs(5),
         )
         .unwrap_err();
@@ -1254,7 +1313,7 @@ mod tests {
         let api = api(200, USAGE);
         std::fs::write(scratch.path(".credentials.json"), stored(FRESH, NOW - 1)).unwrap();
         let account = account_in(&scratch);
-        let renewal = || renew("/nonexistent/claude", &account, std::env::vars(), later());
+        let renewal = || renew("/nonexistent/claude", &account, outside_a_tick(), later());
         let error = fetch_with(
             &scratch.tools(&api),
             &[scratch.store()],
@@ -1285,7 +1344,7 @@ mod tests {
         let renewals = std::cell::Cell::new(0);
         let renew = || {
             renewals.set(renewals.get() + 1);
-            Ok(())
+            Ok(Renewal::Ran)
         };
         fetch_with(
             &scratch.tools(&api),

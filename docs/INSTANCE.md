@@ -840,7 +840,10 @@ of the account is under way. It:
   usage, and only while the account sits idle: a token lasts about 8 hours and a tick on the
   account renews it itself, so an idle account's call comes at most once every 8 hours or so.
   It runs only when a reading is needed, and a failed one waits out `USAGE_REFRESH_AFTER` as any
-  failed fetch does.
+  failed fetch does. Inside a tick (`HARNESS_TICK` set) no fetch runs it, so an agent running
+  `harness accounts` or `harness usage fetch` cannot start one: the fetch leaves the reading as it
+  is, keeps no failure that would hold back the launcher's fetch, and `harness usage fetch` says
+  so and exits 1.
 
 Each program the fetch runs is stopped, with whatever it started, at the fetch's deadline, and its
 output is waited for only a moment after it ends. Each runs in a process group of its own, so a

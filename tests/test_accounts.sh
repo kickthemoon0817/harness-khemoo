@@ -313,6 +313,10 @@ check "harness accounts shows its reading" \
 check "a token still valid is never renewed" '[ ! -e "$H/seen/claude.renew" ]' "$(cat "$H/seen/claude.renew" 2>/dev/null)"
 printf '{"claudeAiOauth": {"accessToken": "sk-ant-oat01-bare-sentinel", "expiresAt": 1000}}\n' > "$B/.credentials.json"
 rm -f "$R" "$H/seen/curl.stdin"
+out=$(PATH=/usr/bin:/bin HARNESS_TICK=slot1 HARNESS_STATE="$S" "$HARNESS_BIN" usage fetch claude@bare 2>&1); rc=$?
+check "inside a tick, harness usage fetch never renews an expired token, and keeps no failure that would hold back the launcher's" \
+    '[ "$rc" = 1 ] && grep -qF "inside a tick (HARNESS_TICK set) no fetch renews it" <<<"$out" && [ ! -e "$H/seen/claude.renew" ] && [ ! -e "$R" ] && [ ! -e "$R.failed" ]' \
+    "rc=$rc $out $(cat "$H/seen/claude.renew" 2>/dev/null)"
 out=$(PATH=/usr/bin:/bin ANTHROPIC_API_KEY=sk-ant-caller CLAUDE_CODE_OAUTH_TOKEN=caller-token HARNESS_STATE="$S" \
     "$HARNESS_BIN" usage check --agent claude@bare 2>&1)
 check "check --agent renews an expired token through a one-word call with harness.env's AGENT_BIN_claude, never one PATH names" \
