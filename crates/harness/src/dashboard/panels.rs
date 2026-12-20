@@ -458,11 +458,8 @@ pub fn seats_panel(snapshot: &Value) -> String {
             .iter()
             .map(|window| {
                 let used = window["used_pct"].as_f64().unwrap_or(0.0);
-                let resets = if window["resets_at"].is_null() {
-                    String::new()
-                } else {
-                    format!("resets {}", reset_text(&window["resets_at"]))
-                };
+                let resets = reset_text(&window["resets_at"])
+                    .map_or_else(String::new, |at| format!("resets {at}"));
                 format!(
                     r#"<div class="window">{}<span class="meter"><b style="width:{:.0}%"></b></span></div>"#,
                     lines([

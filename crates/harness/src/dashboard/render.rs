@@ -666,15 +666,16 @@ pub(super) fn model_order(harness: &Value) -> String {
 }
 
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.
-pub(super) fn reset_text(resets: &Value) -> String {
+/// `None` without one that reads as a time, such as the empty one a cache gives a plan without
+/// that window: no reset is said then, rather than `resets -`.
+pub(super) fn reset_text(resets: &Value) -> Option<String> {
+    #[allow(clippy::cast_precision_loss)]
     match resets {
-        #[allow(clippy::cast_precision_loss)]
-        Value::Number(seconds) => seconds.as_u64().map_or_else(
-            || "-".to_owned(),
-            |seconds| clock_epoch(seconds as f64, false),
-        ),
-        Value::String(_) => clock(resets, false),
-        _ => "-".to_owned(),
+        Value::Number(seconds) => seconds
+            .as_u64()
+            .map(|seconds| clock_epoch(seconds as f64, false)),
+        Value::String(text) => parse_iso(text).map(|epoch| clock_epoch(epoch, false)),
+        _ => None,
     }
 }
 
@@ -745,11 +746,8 @@ fn ordered(windows: &[Value]) -> Vec<&Value> {
 
 /// A window's reset, as a span, when the reading gives one.
 fn resets_span(window: &Value) -> String {
-    if window["resets_at"].is_null() {
-        String::new()
-    } else {
-        format!("<span>resets {}</span>", reset_text(&window["resets_at"]))
-    }
+    reset_text(&window["resets_at"])
+        .map_or_else(String::new, |at| format!("<span>resets {at}</span>"))
 }
 
 /// An account's windows, compact: a row each of its label, a bar of its use, the use and its reset.
@@ -3163,6 +3161,17 @@ mod tests {
         let hostile = accounts_panel(&every_agent_snapshot("<img src=x>_weekly"));
         assert!(!hostile.contains("<img"), "{hostile}");
         assert!(hostile.contains("&lt;img src=x&gt; weekly"), "{hostile}");
+    }
+
+    #[test]
+    fn a_window_without_a_reset_time_says_none() {
+        for resets in [Value::Null, json!(""), json!("soon"), json!(-1)] {
+            let window = json!({"name": "weekly", "used_pct": 3, "window_minutes": 10_080, "resets_at": resets});
+            let shown = compact_uses(&[window]);
+            assert!(!shown.contains("resets"), "{resets}: {shown}");
+        }
+        let at = json!({"name": "weekly", "used_pct": 3, "window_minutes": 10_080, "resets_at": "2025-12-05T10:40:00Z"});
+        assert!(compact_uses(&[at]).contains("<span>resets 12-05 10:40Z</span>"));
     }
 
     #[test]
