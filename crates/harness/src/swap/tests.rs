@@ -838,11 +838,16 @@ fn login_and_remove_hold_off_a_use_and_are_held_off_by_one() {
     assert!(
         swap_lock(&agent)
             .unwrap_err()
-            .contains("another khemoo accounts use")
+            .contains("a khemoo accounts login or remove")
     );
     drop(shared);
     let swapping = swap_lock(&agent).unwrap();
     assert!(hold("claude", &dir).unwrap_err().contains("is moving"));
+    assert!(
+        swap_lock(&agent)
+            .unwrap_err()
+            .contains("another khemoo accounts use")
+    );
     drop(swapping);
     std::fs::write(dir.join(JOURNAL), "{}").unwrap();
     assert!(hold("claude", &dir).unwrap_err().contains("interrupted"));

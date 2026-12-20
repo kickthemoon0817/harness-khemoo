@@ -1848,10 +1848,21 @@ fn swap_lock(agent: &Agent) -> Result<File, String> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "another khemoo accounts use is moving {}'s sign-ins",
-                    agent.name
-                ));
+                // Held shared, by those that only read a store or sign in to one, or by a use.
+                let shared =
+                    swap_lock_file(&agent.dir).is_ok_and(|probe| probe.try_lock_shared().is_ok());
+                return Err(if shared {
+                    format!(
+                        "a khemoo accounts login or remove, or a sign-in check or usage fetch, is \
+using {}'s sign-ins: retry once it ends",
+                        agent.name
+                    )
+                } else {
+                    format!(
+                        "another khemoo accounts use is moving {}'s sign-ins",
+                        agent.name
+                    )
+                });
             }
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(format!("{}: {error}", agent.dir.join(SWAP_LOCK).display()));
