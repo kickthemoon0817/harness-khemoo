@@ -193,17 +193,14 @@ border:1px solid var(--hair);box-shadow:0 0 0 8px var(--under,var(--bg));cursor:
 .card-head b{font-size:17px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pills{display:flex;gap:4px 12px;flex-wrap:wrap;justify-content:flex-end}
 .meters{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:10px 12px;align-items:baseline;margin:16px 0}
-.meters .meter{top:-1px}
+.meters .meter{top:-2px}
 .meters span.k{color:var(--ink2);font-size:13px}
-/* A meter is an axis: a hairline with marks at its ends and steps, the usage a bold line along it.
-   Both sit on whole pixels around row 3 of the 7, so no engine rounds one off the other's centre. */
-.meter{display:block;height:7px;position:relative;
-background:linear-gradient(var(--hair),var(--hair)) 0 3px/100% 1px no-repeat,
-linear-gradient(var(--hair),var(--hair)) 0 0/1px 100% no-repeat,
-linear-gradient(var(--hair),var(--hair)) 100% 0/1px 100% no-repeat}
-.meter b{position:absolute;left:0;top:2px;height:3px;background:var(--ink)}
+/* A meter is a filled track. Its steps cut it in the colour of what lies under it, so they read on the
+   track and on the fill alike. */
+.meter{display:block;height:4px;position:relative;border-radius:2px;background:var(--track)}
+.meter b{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--ink)}
 .meter b.none{width:0}
-.meter .tick{position:absolute;top:0;bottom:0;width:1px;background:var(--ink2);opacity:.6}
+.meter .tick{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--under,var(--bg))}
 .meters em{font-style:normal;font-size:13px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .spark{display:grid;grid-template-columns:96px minmax(0,1fr) 72px;gap:12px;align-items:center;margin-top:12px}
 .spark .k{color:var(--ink2);font-size:12px;line-height:1.3}
