@@ -11,7 +11,12 @@ use crate::accounts::tests::write_executable;
 
 struct Scratch {
     root: PathBuf,
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
+
+/// The tests that run fake tools run one at a time: a pipe one test makes can be copied into a
+/// process another forks at that moment, and a fake reading its stdin to its end would wait on it.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -21,6 +26,9 @@ impl Drop for Scratch {
 
 impl Scratch {
     fn new(name: &str) -> Self {
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("swap-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["home", "agents", "keychain"] {
@@ -73,7 +81,10 @@ esac
                 argv = root.join("argv").display(),
             ),
         );
-        Self { root }
+        Self {
+            root,
+            _serial: serial,
+        }
     }
 
     fn host(&self, os: Os) -> Host {
@@ -461,6 +472,7 @@ fn an_interrupted_swap_is_completed_from_its_journal() {
     assert_eq!(read(&dir.join(".default")).as_deref(), Some("work\n"));
     assert!(in_progress("claude", Some(&dir)).is_none());
 
+    drop(scratch);
     let (scratch, default, work, home) = interrupted("moved", Phase::Moved);
     std::fs::write(&default, claude("work")).unwrap();
     std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
@@ -471,6 +483,7 @@ fn an_interrupted_swap_is_completed_from_its_journal() {
     );
     assert!(!work.join(".credentials.json").exists());
 
+    drop(scratch);
     let (scratch, default, work, _home) = interrupted("written", Phase::Saved);
     // The default store was written and the journal was not.
     std::fs::write(&default, claude("work")).unwrap();

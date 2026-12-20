@@ -44,7 +44,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const SWAP_WAIT: Duration = Duration::from_secs(3);
 /// After the swap lock is taken, ticks that read `harness accounts env` just before are given this
 /// long to record themselves, so the second look for live ticks sees them.
-const SETTLE: Duration = Duration::from_secs(2);
+const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 /// `security -i` reads a line into a 4096-byte buffer, and a longer one is cut mid-argument.
 const SECURITY_LINE_LIMIT: usize = 4096 - 64;
 /// What `security find-generic-password` and `delete-generic-password` exit with when there is no
@@ -481,14 +481,24 @@ fn run_tool(
             let _ = stdin.write_all(&input);
         }
     });
+    // Each pipe is read on a thread of its own, chunk by chunk, so what the tool wrote is had
+    // once it ends even while a process forked elsewhere meanwhile keeps a copy of the pipe open.
     let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (sent, got) = std::sync::mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
-            let mut kept = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.take(SIGN_IN_LIMIT).read_to_end(&mut kept);
+            let Some(mut pipe) = pipe else {
+                return;
+            };
+            let mut chunk = vec![0u8; 8192];
+            let mut total = 0u64;
+            while let Ok(count @ 1..) = pipe.read(&mut chunk) {
+                total += count as u64;
+                if total > SIGN_IN_LIMIT || sent.send(chunk[..count].to_vec()).is_err() {
+                    return;
+                }
             }
-            kept
-        })
+        });
+        got
     };
     let stdout = reader(
         child
@@ -528,13 +538,26 @@ fn run_tool(
             Err(error) => return Err(format!("{name}: {error}")),
         }
     };
-    let _ = writer.join();
-    Ok(Ran {
+    let drained = Instant::now() + DRAIN_GRACE;
+    let drain = |got: std::sync::mpsc::Receiver<Vec<u8>>| {
+        let mut kept = Vec::new();
+        while let Ok(chunk) = got.recv_timeout(drained.saturating_duration_since(Instant::now())) {
+            kept.extend(chunk);
+        }
+        kept
+    };
+    let ran = Ran {
         status: status.code().unwrap_or(-1),
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
+        stdout: drain(stdout),
+        stderr: drain(stderr),
+    };
+    // The writer gives up once the tool has ended: its stdin's other end is closed then.
+    drop(writer);
+    Ok(ran)
 }
+
+/// How long a tool's output may stay open after it ended.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// A lock an agent's CLI takes around its own writes of a store.
 #[derive(Clone, Debug, PartialEq, Eq)]
