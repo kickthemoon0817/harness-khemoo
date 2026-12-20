@@ -2503,7 +2503,7 @@ pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
 }
 
 /// An account's state as a pill, critical once it can run nothing, a warning while it soon will
-/// not, with what decided it beneath.
+/// not or has no reading to run by.
 pub(super) fn account_state(account: &Value) -> String {
     let (level, word) = match s(&account["state"]) {
         "signed-out" => ("critical", "signed out"),
@@ -2515,12 +2515,18 @@ pub(super) fn account_state(account: &Value) -> String {
         "ready" => ("good", "ready"),
         _ => ("idle", "unknown"),
     };
-    let detail = if account["detail"].is_null() {
+    pill(level, word)
+}
+
+/// What decided an account's state, and its reading. A no-reading state's why is its reading's,
+/// which the reading's pill says once.
+fn account_detail(account: &Value) -> String {
+    let decided = if account["detail"].is_null() || account["state"] == "no-reading" {
         String::new()
     } else {
         format!(r#"<span class="sub">{}</span>"#, e(&account["detail"]))
     };
-    lines([pill(level, word), detail])
+    lines([decided, freshness_pill(account)])
 }
 
 /// Each account folder and agy's one sign-in, worst first: its state, its sign-in as last checked
@@ -2540,6 +2546,13 @@ fn accounts_panel(snapshot: &Value) -> String {
                 "signed_out" => "signed out".to_owned(),
                 "unknown" => "sign-in unknown".to_owned(),
                 _ => "not checked yet".to_owned(),
+            };
+            // Why it cannot be told, as agy's: kept in the OS keychain.
+            let reason = match sign_in["reason"].as_str() {
+                Some(reason) if sign_in["state"] == "unknown" => {
+                    format!(r#"<span class="sub">{}</span>"#, escape(reason))
+                }
+                _ => String::new(),
             };
             let ends = sign_in_ends(account).unwrap_or_else(|| {
                 if sign_in["state"] == "signed_in" {
@@ -2564,18 +2577,18 @@ fn accounts_panel(snapshot: &Value) -> String {
                 compact_uses(windows)
             };
             format!(
-                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td class="num">cap {}</td><td>{uses}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td>{uses}</td><td class="num">{}</td><td>{}</td></tr>"#,
                 agent_mark(s(&account["agent"])),
                 escape(&key),
                 account_state(account),
-                lines([signed, ends]),
+                lines([signed, reason, ends]),
                 t(&account["cap"]),
-                freshness_pill(account)
+                account_detail(account)
             )
         })
         .collect();
     if rows.is_empty() {
-        r#"<tr><td class="empty">no account folder</td></tr>"#.clone_into(&mut rows);
+        r#"<tr><td class="empty" colspan="7">no account folder</td></tr>"#.clone_into(&mut rows);
     }
     let error = if view["error"].is_null() {
         String::new()
@@ -2585,8 +2598,10 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:15%"><col style="width:13%"><col style="width:18%">"#,
-            r#"<col style="width:72px"><col style="width:56px"><col><col style="width:150px"></colgroup>{rows}</table></div></article>"#
+            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:14%"><col style="width:112px"><col style="width:17%">"#,
+            r#"<col style="width:72px"><col><col style="width:48px"><col style="width:170px"></colgroup>"#,
+            r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th>"#,
+            r#"<th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table></div></article>"#
         ),
         error = error,
         rows = rows,
@@ -3072,14 +3087,17 @@ mod tests {
     fn accounts_show_their_state_end_and_plan() {
         let panel = accounts_panel(&accounts_snapshot("max_20x"));
         for text in [
-            "claude@old</td><td><span class=\"lines\"><span><span class=\"pill critical\"><i></i>sign-in ended</span></span></span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>max</td>",
+            "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>max</td>",
+            r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th><th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead>"#,
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
             "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
             "<td>max_20x</td>",
-            "<span class=\"pill info\"><i></i>busy</span></span><span><span class=\"sub\">max_20x</span></span>",
+            "<span class=\"pill info\"><i></i>busy</span></td>",
+            "<td><span class=\"lines\"><span><span class=\"sub\">max_20x</span></span><span><span class=\"sub\">read 1m ago</span></span></span></td>",
             "<span>signed in (chatgpt)</span><span><span class=\"sub\">end not reported</span></span>",
             "<span class=\"pill critical\"><i></i>signed out</span>",
-            "<span class=\"pill warning\"><i></i>limited</span></span><span><span class=\"sub\">five_hour at 92 %</span></span>",
+            "<span class=\"pill warning\"><i></i>limited</span></td>",
+            "<span class=\"sub\">five_hour at 92 %</span>",
             "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
@@ -3126,7 +3144,7 @@ mod tests {
                              window("weekly", 35.0, 10_080, json!(1_798_347_195)),
                              window("limit_reached", 100.0, 300, Value::Null)]},
                 {"agent": "agy", "account": "default", "state": "unknown", "cap": 4, "plan": null,
-                 "sign_in": {"state": "unknown"}, "reading": {"state": "fresh"}, "age_s": 60,
+                 "sign_in": {"state": "unknown", "reason": "agy keeps it in the OS keychain"}, "reading": {"state": "fresh"}, "age_s": 60,
                  "windows": [window("gemini_weekly", 10.0, 10_080, json!(1_798_347_195)),
                              window("gemini_five_hour", 60.0, 300, Value::Null),
                              window("other_weekly", 0.0, 10_080, Value::Null),
@@ -3145,6 +3163,7 @@ mod tests {
             r#"<span class="w">Gemini 5-hour</span><span class="meter"><b style="width:60%"></b></span><span class="v num">60 %</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
             r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0 %</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
             "</svg>agy@default</td>",
+            r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,
             "</svg>codex@work</td>",
             r#"<span class="pill idle"><i></i>no reading yet</span>"#,
         ] {

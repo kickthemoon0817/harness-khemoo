@@ -1478,10 +1478,11 @@ never runs a `USAGE_FETCH` command or a built-in fetch: the seats' readings are 
 refresh. It cannot tell whether the
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
 `AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder, and agy's one sign-in
-(`agy@default`, or `agy@<name>` once a marker names it), worst first with its state as
-`khemoo accounts` gives it (`ending` a warning, `ended` and `signed-out` critical, with what made it
-limited or where it is busy), its sign-in as last checked, `ends in N days` where the CLI gives an
-end, its plan, its cap, its usage windows (each a compact meter with its use and its reset, agy's
+(`agy@default`, or `agy@<name>` once a marker names it), worst first, in one table whose columns
+are Account, State, Sign-in, Plan, Usage, Cap and Detail, with its state as
+`khemoo accounts` gives it (`ending` and `no-reading` warnings, `ended` and `signed-out` critical, with what made it
+limited or where it is busy), its sign-in as last checked (with why where it cannot be told, as agy's), `ends in N days`
+where the CLI gives an end, its plan, its cap, its usage windows (each a compact meter with its use and its reset, agy's
 by group: `Gemini 5-hour`, `Other weekly`) and its reading; a seat whose fetch has written nothing
 yet reads `no reading yet`. Each account of the snapshot's `accounts` carries `state`, `days_left`,
 `plan` and `windows`. The page never asks an agent's CLI; only the dashboard's background collector
