@@ -22,6 +22,8 @@ use crate::usage::Lookup;
 
 /// How long the server may take to start and answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the server's output may stay open after it was stopped.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// More output than this before the answer is not the server this expects.
 const OUTPUT_LIMIT: u64 = 1 << 20;
 const RATE_LIMITS_ID: u64 = 2;
@@ -102,20 +104,10 @@ fn ask(
     let mut child = command
         .spawn()
         .map_err(|error| format!("codex app-server could not start: {error}"))?;
-    let answer = converse(&mut child, timeout);
-    claude::stop(&mut child);
-    answer
-}
-
-fn converse(child: &mut Child, timeout: Duration) -> Result<Value, String> {
-    let mut stdin = child.stdin.take().ok_or("codex app-server has no stdin")?;
-    stdin
-        .write_all(REQUESTS.as_bytes())
-        .map_err(|error| format!("codex app-server: {error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("codex app-server has no stdout")?;
+    let Some(stdout) = child.stdout.take() else {
+        claude::stop(&mut child);
+        return Err("codex app-server has no stdout".to_owned());
+    };
     let (sender, receiver) = mpsc::channel();
     // Ends when the server's group is stopped and the pipe closes.
     std::thread::spawn(move || {
@@ -126,6 +118,28 @@ fn converse(child: &mut Child, timeout: Duration) -> Result<Value, String> {
             }
         }
     });
+    let answer = converse(&mut child, &receiver, timeout);
+    claude::stop(&mut child);
+    // The reader ends once the pipe closes; past a moment, something the group did not hold
+    // keeps it open, and the reader is left to end with it rather than hold the fetch.
+    let grace = Instant::now() + DRAIN_GRACE;
+    while let Some(left) = grace.checked_duration_since(Instant::now()) {
+        if let Err(RecvTimeoutError::Disconnected) = receiver.recv_timeout(left) {
+            break;
+        }
+    }
+    answer
+}
+
+fn converse(
+    child: &mut Child,
+    receiver: &mpsc::Receiver<String>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut stdin = child.stdin.take().ok_or("codex app-server has no stdin")?;
+    stdin
+        .write_all(REQUESTS.as_bytes())
+        .map_err(|error| format!("codex app-server: {error}"))?;
     let start = Instant::now();
     loop {
         let left = timeout.saturating_sub(start.elapsed());
@@ -518,6 +532,26 @@ printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"prim
         assert!(started.elapsed() < Duration::from_secs(8));
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         assert!(gone(pid.trim()), "a hung server's child outlived the fetch");
+    }
+
+    #[test]
+    fn output_held_open_past_the_server_holds_the_fetch_only_a_moment() {
+        let scratch = Scratch::new("held");
+        // A process of a group of its own, out of the server's, keeps the server's stdout open.
+        let body = format!(
+            "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 30 &\necho $! > {}\n{SERVER}\nexec sleep 60",
+            scratch.0.join("held.pid").display()
+        );
+        let fetcher = scratch.fetcher(scratch.codex(&body));
+        let started = Instant::now();
+        assert_eq!(fetcher.run(later()), Ok(Fetched::Written));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(scratch.0.join("held.pid")).unwrap();
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
     }
 
     fn gone(pid: &str) -> bool {
