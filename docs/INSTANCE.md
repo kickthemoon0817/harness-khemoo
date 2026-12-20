@@ -683,8 +683,11 @@ account.
 A window under a day long steps by `USAGE_STEPS_SHORT` (default `60 70 80`), a longer one by
 `USAGE_STEPS_LONG` (default `80 85 88`), and `USAGE_STEPS_<agent>_<name>` sets one window's steps:
 under the first point the window allows `TICK_WIDTH` (default `MAX_SLOTS`) ticks, under the second
-half of it, under the third one, and from there none. No window may reach `USAGE_CEILING_PCT`
-(default 90). An agent's cap is its tightest window's, `TICK_WIDTH` with the source `none`, and 0
+half of it, under the third one, and from there none. `harness usage`, and so `tick.sh check`, warns
+of a `USAGE_STEPS_<agent>_<name>` naming no window the agent's reading has: codex's default source,
+`codex-app`, names its windows `five_hour` and `weekly` where `codex-sessions` named them `primary`
+and `secondary`, so `USAGE_STEPS_codex_primary` and `_secondary` step nothing until renamed. No
+window may reach `USAGE_CEILING_PCT` (default 90). An agent's cap is its tightest window's, `TICK_WIDTH` with the source `none`, and 0
 with no fresh reading. The pool's cap is the agents' caps summed, at most `TICK_WIDTH`, leaving out
 an agent each of whose entries cools down, and an agent only the lane names while no lane tick is
 wanted. Its room is each such agent's cap less its live ticks, never below 0, summed and at most

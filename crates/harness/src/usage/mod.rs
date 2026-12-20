@@ -1496,7 +1496,54 @@ fn report(env: Lookup, json: bool) -> Result<ExitCode, String> {
         "pool: {} of {}, room for {} more",
         report.pool_cap, report.width, report.room
     );
+    let keys: Vec<String> = std::env::vars().map(|(key, _)| key).collect();
+    for line in unmatched_steps(&keys, &report.agents) {
+        println!("{line}");
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A warning for each `USAGE_STEPS_<agent>_<window>` of `keys` naming a window none of the agent's
+/// seats reads, where one of them has a reading to tell by: such a key steps nothing, as an old
+/// `USAGE_STEPS_codex_primary` once codex-app names its windows by their length.
+fn unmatched_steps(keys: &[String], agents: &[AgentUsage]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for key in keys {
+        let Some(rest) = key.strip_prefix("USAGE_STEPS_") else {
+            continue;
+        };
+        if rest == "SHORT" || rest == "LONG" {
+            continue;
+        }
+        let read = |agent: &str| {
+            agents
+                .iter()
+                .filter(|usage| usage.agent == agent)
+                .flat_map(|usage| usage.windows.iter().map(|window| window.name.as_str()))
+                .collect::<Vec<_>>()
+        };
+        let matched = agents.iter().any(|usage| {
+            rest.strip_prefix(usage.agent.as_str())
+                .and_then(|window| window.strip_prefix('_'))
+                .is_some_and(|window| read(&usage.agent).contains(&window))
+        });
+        let mut owners: Vec<&str> = agents
+            .iter()
+            .map(|usage| usage.agent.as_str())
+            .filter(|agent| rest.starts_with(&format!("{agent}_")) && !read(agent).is_empty())
+            .collect();
+        owners.dedup();
+        if let (false, Some(agent)) = (matched, owners.first()) {
+            let mut windows = read(agent);
+            windows.sort_unstable();
+            windows.dedup();
+            lines.push(format!(
+                "warning: {key} steps no window {agent} reads ({}): rename or remove it",
+                windows.join(", ")
+            ));
+        }
+    }
+    lines
 }
 
 /// What `check` decides.
@@ -2220,6 +2267,45 @@ mod tests {
         assert_eq!((starts.len(), ran.matches("done").count()), (2, 2), "{ran}");
         // One after another, the second would start once the first's two seconds were done.
         assert!((starts[0] - starts[1]).abs() < 1.0, "{ran}");
+    }
+
+    #[test]
+    fn a_step_key_naming_no_window_read_is_warned_of() {
+        let lookup = env_of(&[]);
+        let s = settings(&[]);
+        let seat = |agent: &str, windows: &[(&str, f64, u64)]| {
+            assess(
+                &lookup,
+                &s,
+                &json_source(agent),
+                Ok(reading(windows, NOW_MS)),
+                NOW_MS,
+            )
+            .unwrap()
+        };
+        let agents = [
+            seat("codex", &[("five_hour", 1.0, 300), ("weekly", 1.0, 10_080)]),
+            seat("claude", &[("five_hour", 1.0, 300)]),
+        ];
+        let keys: Vec<String> = [
+            "USAGE_STEPS_codex_primary",
+            "USAGE_STEPS_codex_weekly",
+            "USAGE_STEPS_SHORT",
+            "USAGE_STEPS_claude_five_hour",
+            "USAGE_STEPS_aider_x",
+            "USAGE_CACHE",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            unmatched_steps(&keys, &agents),
+            [
+                "warning: USAGE_STEPS_codex_primary steps no window codex reads (five_hour, weekly): rename or remove it"
+            ]
+        );
+        // With no reading, nothing tells which windows the agent has.
+        let unread = [seat("codex", &[])];
+        assert!(unmatched_steps(&keys, &unread).is_empty());
     }
 
     #[test]
