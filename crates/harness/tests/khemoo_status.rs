@@ -187,22 +187,26 @@ fn check_status(status: &Value) {
             "{work}"
         );
     }
+    let mut queue = status["queue"].clone();
+    let age = queue[0].as_object_mut().unwrap().remove("age_s").unwrap();
+    assert!(age.as_u64().unwrap() > 0, "{age}");
     assert_eq!(
-        status["queue"],
+        queue,
         json!([
             {
                 "project": "api",
                 "paused": false,
                 "held": true,
-                "claimable": 4,
-                "counted_at": "2026-12-01T00:00:00Z",
+                "last_logged_claimable": 4,
+                "logged_at": "2026-12-01T00:00:00Z",
             },
             {
                 "project": "web",
                 "paused": true,
                 "held": false,
-                "claimable": null,
-                "counted_at": null,
+                "last_logged_claimable": null,
+                "logged_at": null,
+                "age_s": null,
             },
         ])
     );
@@ -228,10 +232,10 @@ fn status_json_shows_the_projects_runs_accounts_and_queues_and_nothing_else() {
         "{text}"
     );
     assert!(
-        text.contains("api: 4 claimable at 2026-12-01T00:00:00Z, held"),
+        text.contains("api: 4 claimable at the last start, 2026-12-01T00:00:00Z ("),
         "{text}"
     );
-    assert!(text.contains("web: no count yet, paused"), "{text}");
+    assert!(text.contains("web: no start logged, paused"), "{text}");
     assert_clean(&text, &host.0);
 }
 

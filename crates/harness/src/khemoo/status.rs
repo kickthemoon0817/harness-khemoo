@@ -126,10 +126,13 @@ pub struct Queue {
     pub paused: bool,
     /// `<state>/held`, which the launcher keeps while the instance's hook holds it.
     pub held: bool,
-    /// The launcher's last count of claimable issues, from allocator.log, and when it took it:
-    /// the launcher writes a line only when it starts a tick.
-    pub claimable: Option<u64>,
-    pub counted_at: Option<String>,
+    /// The count of claimable issues the launcher logged in allocator.log when it last started a
+    /// tick. It logs one only then, so it is never 0 and may be old; null when the count failed and
+    /// the launcher went on with 1 in its place.
+    pub last_logged_claimable: Option<u64>,
+    /// When that line was logged, and how long ago.
+    pub logged_at: Option<String>,
+    pub age_s: Option<u64>,
 }
 
 /// The status as the settings `env` and the state folders say at `now`. With `accounts_on`
@@ -170,7 +173,7 @@ pub fn read(env: Lookup, accounts_on: bool, now: u64) -> (Status, Vec<String>) {
                     }
                 }
                 if state.is_dir() {
-                    status.queue.push(queue(project, &state, host_paused));
+                    status.queue.push(queue(project, &state, host_paused, now));
                 }
             }
         }
@@ -312,31 +315,48 @@ fn run(project: Option<&str>, tick: &Tick, claims: &[Claim], models: &[String], 
     }
 }
 
-fn queue(project: Option<String>, state: &Path, host_paused: bool) -> Queue {
-    let count = last_count(state);
+fn queue(project: Option<String>, state: &Path, host_paused: bool, now: u64) -> Queue {
+    let logged = last_logged(state);
     Queue {
         project,
         paused: host_paused || state.join("paused").exists(),
         held: state.join("held").exists(),
-        claimable: count.as_ref().map(|(count, _)| *count),
-        counted_at: count.map(|(_, at)| at),
+        last_logged_claimable: logged.and_then(|(count, _)| count),
+        logged_at: logged.map(|(_, at)| iso_of(at)),
+        age_s: logged.map(|(_, at)| now.saturating_sub(at)),
     }
 }
 
 /// The last `claimable=<n>` of `<state>/logs/allocator.log`, with its line's time. Only the
-/// number and the leading stamp are taken from the line.
-fn last_count(state: &Path) -> Option<(u64, String)> {
+/// number and the leading stamp are taken from a line. A count of 1 after the launcher logged
+/// `... counting 1 claimable issue`, as it does when the count fails, is no count: none. A real
+/// count of 1 after a failure that started nothing reads none too, which errs on unknown.
+fn last_logged(state: &Path) -> Option<(Option<u64>, u64)> {
     let tail = files::read_tail(&state.join("logs/allocator.log"), ALLOCATOR_TAIL);
-    tail.lines().rev().find_map(|line| {
+    let mut failed = false;
+    let mut last = None;
+    for line in tail.lines() {
         let mut words = line.split_whitespace();
-        let at = stamp(words.next()?)?;
-        let count = words.find_map(|word| word.strip_prefix("claimable="))?;
-        Some((digits(count)?, at))
-    })
+        let Some(at) = words.next().and_then(stamp) else {
+            continue;
+        };
+        if line.ends_with("counting 1 claimable issue") {
+            failed = true;
+            continue;
+        }
+        if let Some(count) = words
+            .find_map(|word| word.strip_prefix("claimable="))
+            .and_then(digits)
+        {
+            last = Some(((!failed || count != 1).then_some(count), at));
+            failed = false;
+        }
+    }
+    last
 }
 
-/// The launcher's `YYYYMMDDTHHMMSSZ` as an ISO time.
-fn stamp(text: &str) -> Option<String> {
+/// The launcher's `YYYYMMDDTHHMMSSZ` in seconds since the epoch.
+fn stamp(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
     let shaped = bytes.len() == 16
         && bytes[8] == b'T'
@@ -357,7 +377,7 @@ fn stamp(text: &str) -> Option<String> {
         &text[11..13],
         &text[13..15]
     );
-    epoch_of(&iso).map(iso_of)
+    epoch_of(&iso)
 }
 
 /// `agent@account` or `agent`, when each part is a name the harness gives one.
@@ -502,11 +522,22 @@ pub fn text(status: &Status) -> String {
     for queue in &status.queue {
         let name = queue.project.as_deref().unwrap_or("this instance");
         let _ = write!(text, "  {name}: ");
-        match (queue.claimable, &queue.counted_at) {
-            (Some(count), Some(at)) => {
-                let _ = write!(text, "{count} claimable at {at}");
+        match (queue.last_logged_claimable, &queue.logged_at, queue.age_s) {
+            (Some(count), Some(at), Some(age)) => {
+                let _ = write!(
+                    text,
+                    "{count} claimable at the last start, {at} ({} ago)",
+                    span(age)
+                );
             }
-            _ => text.push_str("no count yet"),
+            (None, Some(at), Some(age)) => {
+                let _ = write!(
+                    text,
+                    "count failed at the last start, {at} ({} ago)",
+                    span(age)
+                );
+            }
+            _ => text.push_str("no start logged"),
         }
         if queue.paused {
             text.push_str(", paused");
@@ -827,25 +858,50 @@ mod tests {
              not a stamp claimable=99\n",
         )
         .unwrap();
-        let queue = queue(Some("api".to_owned()), &state, false);
+        let now = epoch_of("2026-12-01T01:05:00Z").unwrap();
+        let queue = queue(Some("api".to_owned()), &state, false, now);
         assert_eq!(
             queue,
             Queue {
                 project: Some("api".to_owned()),
                 paused: false,
                 held: true,
-                claimable: Some(5),
-                counted_at: Some("2026-12-01T00:05:00Z".to_owned()),
+                last_logged_claimable: Some(5),
+                logged_at: Some("2026-12-01T00:05:00Z".to_owned()),
+                age_s: Some(3600),
             }
+        );
+        // The count failed and the launcher went on with 1 in its place: no count. A later real
+        // count shows again.
+        let failed = "20261201T000700Z ERROR queue count failed (label ai: exit 1, output '', \
+stderr 'HTTP 401'); counting 1 claimable issue\n\
+20261201T000700Z claude=1 pool=1 room=1 busy=0 claimable=1 -> spawning 1\n";
+        std::fs::write(state.join("logs/allocator.log"), failed).unwrap();
+        let unknown = super::queue(None, &state, false, now);
+        assert_eq!(unknown.last_logged_claimable, None);
+        assert_eq!(unknown.logged_at.as_deref(), Some("2026-12-01T00:07:00Z"));
+        std::fs::write(
+            state.join("logs/allocator.log"),
+            format!(
+                "{failed}20261201T000800Z claude=1 pool=1 room=1 busy=0 claimable=1 -> spawning 1\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::queue(None, &state, false, now).last_logged_claimable,
+            Some(1)
         );
         assert_clean(&serde_json::to_string(&queue).unwrap());
         std::fs::write(state.join("paused"), "").unwrap();
         std::fs::remove_file(state.join("held")).unwrap();
         std::fs::remove_file(state.join("logs/allocator.log")).unwrap();
-        let paused = super::queue(None, &state, false);
+        let paused = super::queue(None, &state, false, now);
         assert!(paused.paused && !paused.held);
-        assert_eq!((paused.claimable, paused.counted_at), (None, None));
-        assert!(super::queue(None, &dir.path().join("other"), true).paused);
+        assert_eq!(
+            (paused.last_logged_claimable, paused.logged_at, paused.age_s),
+            (None, None, None)
+        );
+        assert!(super::queue(None, &dir.path().join("other"), true, now).paused);
     }
 
     #[test]

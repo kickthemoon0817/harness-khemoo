@@ -929,8 +929,11 @@ exported, every project's state folder. They show:
   `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
   `windows` (`name`, `used_pct`, `resets_at`) and `cap`.
 - **queue**: each state folder's `project`, `paused` (`state/paused`, or `HOST_PAUSED=1`; a
-  commented-out cron line is not read), `held` (`state/held`), and `claimable` with `counted_at`,
-  the launcher's last count in `allocator.log`, written only when it starts a tick.
+  commented-out cron line is not read), `held` (`state/held`), and `last_logged_claimable` with
+  `logged_at` and `age_s`: the count the launcher logged in `allocator.log` when it last started a
+  tick. It logs one only then, so the count is never 0 and may be old. Where the count failed and
+  the launcher logged `counting 1 claimable issue` and went on with 1, it is null; so is a real 1
+  logged right after such a failure, which cannot be told from it.
 - **unreadable**: the parts that could not be read, by name. `khemoo status` says why on stderr;
   `khemoo mcp` says nothing, since why may name a path.
 

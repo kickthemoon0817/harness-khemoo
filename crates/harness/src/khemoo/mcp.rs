@@ -29,7 +29,8 @@ const TOOLS: [(&str, &str); 3] = [
     (
         "harness_status",
         "Everything, read-only: what the harness runs now, each account's state and usage, and \
-each project's queue.",
+each project's queue. A queue's last_logged_claimable is the count the launcher logged when it last \
+started a tick, at logged_at, age_s ago: never 0, possibly old, and null where that count failed.",
     ),
     (
         "harness_running",
