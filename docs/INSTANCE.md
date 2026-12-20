@@ -160,8 +160,8 @@ So run, the dashboard keeps its state where the project's ticks keep theirs, and
 project once, as its own: the folder's project whose directory is `HARNESS_INSTANCE_DIR`, else
 the first whose state is the dashboard's. A `HARNESS_STATE` in the dashboard's environment makes
 it read that state, while the ticks the host launcher starts keep the project's own. The
-dashboard and `harness host` refuse to start when `HARNESS_INSTANCE_DIR` names the projects
-folder itself, whose `state/` is the host's own: name one project's folder.
+dashboard, `harness host` and `tick.sh` refuse to start when `HARNESS_INSTANCE_DIR` names the
+projects folder itself, whose `state/` is the host's own: name one project's folder.
 
 `host.env` is read through the one loader, never sourced, and from nowhere else: no project's
 `harness.env` and no environment sets these, so no project can weigh itself up.

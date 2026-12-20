@@ -115,6 +115,14 @@ reset() {
 }
 usage 10
 
+# --- the folder itself as the instance ------------------------------------------------------------
+echo 1 > "$H/seen/work.a"
+HARNESS_INSTANCE_DIR="$P/" "$H/bin/tick.sh" > "$H/refused.txt" 2>&1; rc=$?
+settle
+check "tick.sh refuses the projects folder itself as the instance and starts nothing" \
+    '[ "$rc" -eq 1 ] && grep -q "whose state/ is the host.s: name one project.s folder" "$H/refused.txt" && [ ! -e "$P/state/logs/allocator.log" ] && [ "$(ran a)" -eq 0 ]' \
+    "rc=$rc $(cat "$H/refused.txt")"
+
 # --- the split ----------------------------------------------------------------------------------
 reset
 printf '%s\n' STAGGER_SECONDS=0 PROJECT_WEIGHT_a=1 PROJECT_WEIGHT_b=1 > "$P/host.env"
