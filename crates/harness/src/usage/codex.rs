@@ -68,7 +68,7 @@ impl Fetcher {
         let Some(_lock) = claude::single_flight(&self.reading)? else {
             return Ok(Fetched::Busy);
         };
-        let dir = super::BareDir::new()?;
+        let dir = super::BareDir::new(self.reading.parent().unwrap_or(Path::new(".")))?;
         let answer = ask(
             &self.program,
             &self.env,

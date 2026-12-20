@@ -643,8 +643,8 @@ under `<reading>.lock`, keeping why one failed in `<reading>.failed` and waiting
 rollout's, keeps its one tick past `USAGE_MAX_AGE` however the fetch has failed since: that tick's
 run writes the rollout the fetch could not, so a failing app server never locks codex out. Each runs its agent's CLI (`AGENT_BIN_<agent>`) with only
 the variables a sign-in check passes on (**Sign-in**, below), so no credential variable of the
-caller's reaches it, in a private empty folder of its own under the OS's temporary folder (one
-inside a repository is refused), so no project's `.codex/`, instructions or skills apply, and stops it, with whatever it started, at the
+caller's reaches it, in a private empty folder of its own under the OS's temporary folder, or where a repository holds
+that, under the reading's own folder (where one holds both, the fetch is refused: set `TMPDIR`), so no project's `.codex/`, instructions or skills apply, and stops it, with whatever it started, at the
 fetch's deadline. The CLI reads its own sign-in: the harness never opens Codex's `auth.json` or asks
 the keyring for agy's. `codex app-server`, as any run of codex does, may refresh its own ChatGPT
 token and save it to the home's `auth.json`; that is Codex's own renewal, through its own store. The reading keeps the windows' percentages, lengths and reset times alone,

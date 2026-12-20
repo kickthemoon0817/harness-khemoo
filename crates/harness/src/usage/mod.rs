@@ -650,15 +650,23 @@ fn fetch_bin(env: Lookup, agent: &str) -> String {
 pub(super) struct BareDir(PathBuf);
 
 impl BareDir {
-    pub(super) fn new() -> Result<Self, String> {
+    /// One under the OS's temporary folder, else under `fallback`, the harness's own folder of
+    /// readings, whichever no repository holds.
+    pub(super) fn new(fallback: &Path) -> Result<Self, String> {
+        Self::in_first(&[std::env::temp_dir(), fallback.to_owned()])
+    }
+
+    fn in_first(bases: &[PathBuf]) -> Result<Self, String> {
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        if base.ancestors().any(|dir| dir.join(".git").exists()) {
+        let Some(base) = bases
+            .iter()
+            .find(|base| !base.ancestors().any(|dir| dir.join(".git").exists()))
+        else {
             return Err(
-                "the temporary folder lies inside a repository, so the agent's CLI would read its project's settings"
+                "both the temporary folder and the state folder lie inside a repository, so the agent's CLI would read its project's settings: set TMPDIR to a folder outside one"
                     .to_owned(),
             );
-        }
+        };
         let path = base.join(format!(
             "harness-usage-{}-{}-{}",
             std::process::id(),
@@ -2313,7 +2321,11 @@ mod tests {
 
     #[test]
     fn an_agents_cli_runs_in_a_private_empty_folder_of_its_own() {
-        let (one, two) = (BareDir::new().unwrap(), BareDir::new().unwrap());
+        let fallback = std::env::temp_dir();
+        let (one, two) = (
+            BareDir::new(&fallback).unwrap(),
+            BareDir::new(&fallback).unwrap(),
+        );
         assert_ne!(one.path(), two.path());
         assert_eq!(std::fs::read_dir(one.path()).unwrap().count(), 0);
         assert!(!one.path().ancestors().any(|dir| dir.join(".git").exists()));
@@ -2328,6 +2340,24 @@ mod tests {
         let path = one.path().to_owned();
         drop(one);
         assert!(!path.exists());
+
+        // A folder a repository holds is passed over for the next, and with none left refused.
+        let root = std::env::temp_dir().join(format!("usage-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (in_repo, outside) = (root.join("repo/tmp"), root.join("outside"));
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(&in_repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let chosen = BareDir::in_first(&[in_repo.clone(), outside.clone()]).unwrap();
+        assert!(chosen.path().starts_with(&outside), "{:?}", chosen.path());
+        drop(chosen);
+        let refused = BareDir::in_first(&[in_repo.clone(), root.join("repo")]);
+        assert!(
+            refused
+                .err()
+                .is_some_and(|why| why.contains("inside a repository"))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
