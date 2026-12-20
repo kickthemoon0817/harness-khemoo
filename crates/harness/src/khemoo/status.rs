@@ -1,5 +1,5 @@
 //! `khemoo status`: what the harness runs now, each account's state and usage, and each project's
-//! queue, for the owner and the agent sessions they work in.
+//! queue, for the owner and the agent sessions they work in (`khemoo mcp`).
 //!
 //! Read-only and local: built from the settings and state files the harness keeps, never by
 //! running an agent's CLI, fetching, or taking a lock, so reading it changes nothing. What it shows
