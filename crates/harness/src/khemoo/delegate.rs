@@ -131,6 +131,27 @@ const RUN_PASSES: [&str; 28] = [
     "OS",
 ];
 
+/// Whether `name`, in any case, sends traffic elsewhere (an API base URL, a proxy, a CA) or loads
+/// code into the agent or its tools (Node's options, the dynamic loader, a shell's start file,
+/// Python's own variables): what `--pass-env` never passes, even for the owner at a terminal.
+fn redirects(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.ends_with("_BASE_URL")
+        || [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NODE_OPTIONS",
+            "NODE_EXTRA_CA_CERTS",
+            "BASH_ENV",
+            "ENV",
+        ]
+        .contains(&name.as_str())
+        || ["LD_", "DYLD_", "PYTHON"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// The environment `run` gives the agent: [`RUN_PASSES`], `LC_*`, and each variable `pass` names,
 /// from `inherited`, then the account's folder variable. A name `pass` gives must be a variable
 /// name and no credential variable, nor the folder variable, which the account decides.
@@ -155,6 +176,12 @@ fn run_env(
         {
             return Err(format!(
                 "--pass-env {name} is refused: the account's folder signs the agent in"
+            ));
+        }
+        if redirects(name) {
+            return Err(format!(
+                "--pass-env {name} is refused: it would send the agent's traffic elsewhere or run \
+code in it"
             ));
         }
     }
@@ -1185,6 +1212,7 @@ mod tests {
                 ("ANTHROPIC_API_KEY", "sk-sentinel"),
                 ("CLAUDE_CONFIG_DIR", "/home/dev-a/.claude"),
                 ("HTTPS_PROXY", "http://proxy.example:3128"),
+                ("NO_PROXY", "localhost"),
             ]
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .into_iter()
@@ -1204,10 +1232,10 @@ mod tests {
                 "CLAUDE_CONFIG_DIR=/accounts/claude/claude-work"
             ]
         );
-        let proxy = ["HTTPS_PROXY".to_owned()];
+        let named = ["NO_PROXY".to_owned()];
         assert!(
-            names(run_env(inherited(), &seat, &proxy).unwrap())
-                .contains(&"HTTPS_PROXY=http://proxy.example:3128".to_owned())
+            names(run_env(inherited(), &seat, &named).unwrap())
+                .contains(&"NO_PROXY=localhost".to_owned())
         );
         for refused in [
             "ANTHROPIC_API_KEY",
@@ -1216,6 +1244,19 @@ mod tests {
             "A-B",
             "1X",
             "",
+            "ANTHROPIC_BASE_URL",
+            "openai_base_url",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "All_Proxy",
+            "NODE_OPTIONS",
+            "NODE_EXTRA_CA_CERTS",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "env",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
         ] {
             assert!(
                 run_env(inherited(), &seat, &[refused.to_owned()]).is_err(),

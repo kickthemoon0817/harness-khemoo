@@ -759,10 +759,12 @@ mistakes; they are no boundary against a caller that is itself injected, which c
 gets only what a CLI needs of khemoo's environment (`PATH`,
 `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`, `TZ`, the session
 bus a keyring is reached over, `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, and Windows's own
-as a sign-in check passes them) and the folder variable, so no `GH_TOKEN`, `SSH_AUTH_SOCK`,
-`ANTHROPIC_BASE_URL` or proxy reaches it unless the owner names it with `--pass-env NAME`
-(repeatable; a credential variable of the table above, `CLAUDECODE` or the folder variable is
-refused). It runs through the dashboard's runner: in a group of its own, a process group on
+as a sign-in check passes them) and the folder variable, so no `GH_TOKEN` or `SSH_AUTH_SOCK` reaches it unless the owner names
+it with `--pass-env NAME` (repeatable). `--pass-env` refuses, in any case, a credential variable of
+the table above, `CLAUDECODE` and the folder variable, and what would send the agent's traffic
+elsewhere or load code into it: `*_BASE_URL` (`ANTHROPIC_BASE_URL` among them), `HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `LD_*`, `DYLD_*`, `BASH_ENV`,
+`ENV` and `PYTHON*`; a host that reaches the providers only through a proxy cannot delegate. It runs through the dashboard's runner: in a group of its own, a process group on
 Unix and a Job Object on Windows, stopped whole at `--timeout` (`90s`, `30m`, `2h`; default `30m`,
 at most `24h`), which exits 124. SIGINT, SIGTERM or SIGHUP to khemoo (Ctrl-C, Ctrl-Break or the
 console closing on Windows) stops it the same way and exits 128 plus the signal on Unix, 1 on
