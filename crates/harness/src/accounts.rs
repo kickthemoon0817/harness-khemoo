@@ -675,10 +675,11 @@ struct Kept {
     logged: Option<SignState>,
 }
 
-/// The kept check, its fields held to what a check would keep, as the file is read back from disk.
+/// The kept check, its fields held to what a check would keep, as the file is read back from disk,
+/// never through a symlink.
 fn kept(state: &Path, key: &str) -> Option<Kept> {
     let mut kept: Kept =
-        files::read_text_limited(&status_dir(state).join(format!("{key}.json")), STATUS_FILE)
+        crate::regular::read_text(&status_dir(state).join(format!("{key}.json")), STATUS_FILE)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())?;
     let sign_in = &mut kept.sign_in;

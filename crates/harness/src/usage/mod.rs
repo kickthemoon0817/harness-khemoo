@@ -895,6 +895,15 @@ impl Job {
         }
     }
 
+    /// The same job, leaving an expired Claude token to the launcher's fetch
+    /// ([`claude::Fetcher::without_renewal`]).
+    fn without_renewal(self) -> Self {
+        match self {
+            Self::Claude(fetcher) => Self::Claude(fetcher.without_renewal()),
+            other => other,
+        }
+    }
+
     /// Runs it, stopping it at `deadline`. A fetch command's failure shows only as the reading it
     /// failed to refresh.
     fn run(&self, deadline: Instant) -> Result<claude::Fetched, String> {
@@ -914,7 +923,7 @@ impl Job {
 /// none, or one past `USAGE_MAX_AGE` or dated ahead of this host's clock, as `harness accounts`,
 /// `khemoo accounts` and the dashboard's collector list them: a reading merely past
 /// `USAGE_REFRESH_AFTER` is the launcher's to refresh, and a listing waits at most
-/// [`LISTING_DEADLINE`] in all.
+/// [`LISTING_DEADLINE`] in all, so it renews no expired Claude token either.
 pub fn refresh_unread(env: Lookup, seats: &[(String, Option<String>)]) -> Result<(), String> {
     refresh_unread_by(env, seats, Instant::now() + LISTING_DEADLINE)
 }
@@ -941,7 +950,10 @@ fn refresh_unread_by(
             if !unread || source.refusal.is_some() || backing_off(&settings, &source, now) {
                 return None;
             }
-            Job::of(env, &source).ok().flatten()
+            Job::of(env, &source)
+                .ok()
+                .flatten()
+                .map(Job::without_renewal)
         })
         .collect();
     std::thread::scope(|scope| {
@@ -976,6 +988,12 @@ fn fetch_command(env: Lookup, key: &str) -> Result<ExitCode, String> {
         Ok(claude::Fetched::Written) => Ok(ExitCode::SUCCESS),
         Ok(claude::Fetched::Busy) => {
             eprintln!("{key}: another fetch of it is under way");
+            Ok(ExitCode::from(1))
+        }
+        Ok(claude::Fetched::Expired) => {
+            eprintln!(
+                "{key}: the sign-in has expired, and inside a tick (HARNESS_TICK set) no fetch renews it: the launcher's does"
+            );
             Ok(ExitCode::from(1))
         }
         Err(why) => {

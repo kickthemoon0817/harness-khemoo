@@ -827,7 +827,10 @@ run a fetch command, when the reading is missing, dated ahead of this host's clo
 `USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
 `harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
 each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included; `khemoo accounts`
-runs agy's with them, and so does the dashboard's collector each minute.
+runs agy's with them, and so does the dashboard's collector each minute. Their fetches
+use a Claude token only while it is valid and never renew one: the 30 s could stop Claude Code
+after it renewed the token but before it saved the renewal, which signs the account out. An
+expired token is left, with no failure kept, to the launcher's fetch or `harness usage fetch`.
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
 of the account is under way. It:
 
@@ -859,17 +862,32 @@ of the account is under way. It:
   group `session` (the five-hour meter) or of any other group, there is no reading;
 - never renews a token itself. A Claude Code refresh token works once: a renewal whose answer is
   not saved where Claude Code reads it leaves Claude Code holding a dead refresh token, which signs
-  the account out. When the access token has expired or ends within 5 minutes, the fetch runs
-  `claude auth status --json` (`AGENT_BIN_claude`, at most 20 s) as the sign-in check does, in the
-  account's folder so no project's `.claude/settings.json` applies, and Claude Code renews the
-  token and saves the renewal to its own store under its own coordination; the fetch then reads
-  the store again. A token still expired after that is no reading, never 0 %.
+  the account out. A token still valid, however nearly ended, is used as it is: Claude Code's own
+  margin may be shorter, and a call before it would be paid for and renew nothing. Once the access
+  token has expired, the fetch has Claude Code renew it through a one-word call, `claude -p "Reply
+  with the single word ok." --model haiku --max-turns 1 --tools "" --restricted
+  --strict-mcp-config --disable-slash-commands --no-session-persistence` (`AGENT_BIN_claude`, at
+  most 40 s): with `CLAUDE_CONFIG_DIR` naming the
+  folder and the sign-in check's environment, so no credential variable outranks the folder's
+  sign-in, and in the account's folder, so no project's `.claude/settings.json` applies. It has no
+  tool, MCP server, settings file, hook or skill to act with, and nothing of it is saved. Claude
+  Code renews the token and saves the renewal to its own store under its own coordination; the
+  fetch then reads the store again. A token still expired after that is no reading, never 0 %.
+  `claude auth status` is not the renewal: on macOS it reports an expired sign-in as signed in and
+  leaves the token as it was (Claude Code 2.1.353). The call uses a tiny amount of the account's
+  usage, and only while the account sits idle: a token lasts about 8 hours and a tick on the
+  account renews it itself, so an idle account's call comes at most once every 8 hours or so.
+  It runs only when a reading is needed, and a failed one waits out `USAGE_REFRESH_AFTER` as any
+  failed fetch does. Inside a tick (`HARNESS_TICK` set) no fetch runs it, so an agent running
+  `harness accounts` or `harness usage fetch` cannot start one: the fetch leaves the reading as it
+  is, keeps no failure that would hold back the launcher's fetch, and `harness usage fetch` says
+  so and exits 1.
 
 Each program the fetch runs is stopped, with whatever it started, at the fetch's deadline, and its
 output is waited for only a moment after it ends. Each runs in a process group of its own, so a
 Ctrl-C at the terminal does not reach it: a `harness usage fetch` or `khemoo accounts` interrupted
-mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or `claude auth status`
-running until stopped by hand. One fetch of an account runs at a time, under
+mid-fetch leaves its curl to end at its own 15 s, and a hung `security` or renewal call running
+until stopped by hand. One fetch of an account runs at a time, under
 `<reading>.lock`. A fetch that fails leaves the reading as it was, keeps when and why it failed in
 `<reading>.failed` (owner-only, the reason only, cleared by the next success) and is not tried again
 for `USAGE_REFRESH_AFTER`. While the reading is not fresh and is older than that failure, its reason
@@ -946,6 +964,80 @@ dashboard shows it ([Dashboard sources](#dashboard-sources)). The snapshot holds
 to its named fields too, with no path of its folder. `harness accounts env <agent@account>...`
 prints the env(1) arguments each tick on one runs with, one a line (an `--unset=<name>` for each
 variable of the table above, then `VARIABLE=folder`), or names each account refused and exits 1.
+
+## Status for agent sessions
+
+`khemoo status [--json]` and `khemoo mcp` show an agent session, or the owner, what the harness is
+doing. They read the settings as `khemoo accounts` does (harness.env's over the environment's,
+`AGENT_ACCOUNTS_DIR` defaulting to `$HOME/.khemoo/agents`) and, with `HARNESS_PROJECTS_DIR`
+exported, every project's state folder. They show:
+
+- **projects**: how many projects of the projects folder were read; 0 without one.
+
+- **running**: each live tick and supervisor run (`harness ticks`): `project` (null for the
+  instance's own state), `slot` (0 for the supervisor), `kind`, `agent` (`agent@account` or the
+  agent), `model`, `running_s` and `issue`: the newest claim its tick took since it started, else
+  the newest its pid holds, as a retried attempt's claims keep their first time.
+- **accounts**: each account folder and agy's one account, worst first: `account`
+  (`agent@name`), `state` (as `khemoo accounts` gives it, from the newest sign-in check any of the
+  host's state folders keeps),
+  `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
+  `windows` (`name`, `used_pct`, `resets_at`), `cap`, `checked_at`, when the sign-in check its
+  state comes from was made (null for agy), and `read_at`, when its usage reading was taken.
+- **queue**: each state folder's `project`, `paused_by_file` (`state/paused`, or `HOST_PAUSED=1`
+  in host.env; false says nothing of a commented-out cron line or a supervisor's quiet directive,
+  which are not read), `held` (`state/held`), and `last_logged_claimable` with
+  `logged_at` and `age_s`: the count the launcher logged in `allocator.log` when it last started a
+  tick. It logs one only then, so the count is never 0 and may be old. Where the count failed and
+  the launcher logged `counting 1 claimable issue` and went on with 1, it is null; so is a real 1
+  logged right after such a failure, which cannot be told from it.
+- **unreadable**: the parts that could not be read, by name. Without a projects folder, a
+  missing state folder makes `running` and `queue` unreadable rather than empty: a session whose
+  environment lacks the harness's settings reads the checkout's own instance, which may never have
+  run. `khemoo status` names them on stderr,
+  and with `--why` says where the settings came from and why, which may name paths and settings,
+  with control characters taken out; `khemoo mcp` says nothing on stderr.
+
+**Read-only.** Both read state files alone: neither runs an agent's CLI, checks a sign-in, fetches
+a reading, asks GitHub, runs crontab(1), takes a lock or writes. A sign-in older than 5 minutes
+shows as last kept; `khemoo accounts` checks it again.
+
+**Allowlisted.** The output is built field by field from the structs above, never by passing
+through a document read elsewhere, so a field added to a kept check, a reading or the dashboard's
+snapshot cannot reach it. Each value is held to its form: a project, agent or account name as the
+harness names one; a model only where the project's own `TICK_MODELS`, `LANE_MODEL` or
+`SUPERVISOR_MODEL` names it, else null, since any process of the user may write a slot file and its
+text would otherwise reach the session as if the harness said it (a `state/tick-model` model counts
+only where `TICK_MODELS` names it too); a plan of a fixed set (`free`, `pro`, `plus`, `max`,
+`max_5x`, `max_20x`, `team`, `business`, `enterprise`, `edu`), else `other`; a window of a fixed
+set (`five_hour`, `session`, `weekly`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `opus`,
+`sonnet`, `primary`, `secondary`), else left out; a number; or a time. No email, organization, token, credential or other path,
+environment value, log or hold text, issue or PR title or body, prompt or model output is shown,
+and why a reading is unreadable is left out, since it may name the account's folder.
+
+**stdio only.** `khemoo mcp` speaks JSON-RPC 2.0, one message a line, on stdin and stdout, with
+MCP's `initialize` handshake (protocol versions 2024-11-05 to 2025-11-25); it opens no port, unlike
+the dashboard. Its tools, `harness_status`, `harness_running` and `harness_accounts`, take no
+arguments, so a session can name no file or command, and return `khemoo status --json`'s document
+or its `running` or `accounts` part, each with `taken_at` and whether that part was `unreadable`.
+A message over 64 KiB, one that is not JSON and an unknown method or tool get a JSON-RPC error,
+and a call with arguments a result with `isError` saying it takes none; notifications get no
+reply, and a batch is answered item by item. The settings are read again for each call.
+
+Register it in Claude Code with `claude mcp add harness -- khemoo mcp` (`--scope user` for every
+project; `-e HARNESS_PROJECTS_DIR=<folder>` where the session's environment lacks it). In Codex,
+add it to `~/.codex/config.toml` with the variables it needs; `codex mcp add` without `--env` would
+leave them out:
+
+```toml
+[mcp_servers.harness]
+command = "khemoo"
+args = ["mcp"]
+env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]
+```
+
+Codex starts a server with only a few variables (`PATH`, `HOME` and the like) and those
+`env_vars` names; without them khemoo reads the checkout's own instance and no projects folder.
 
 ## Supervisor
 
