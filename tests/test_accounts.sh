@@ -317,6 +317,10 @@ out=$(PATH=/usr/bin:/bin HARNESS_TICK=slot1 HARNESS_STATE="$S" "$HARNESS_BIN" us
 check "inside a tick, harness usage fetch never renews an expired token, and keeps no failure that would hold back the launcher's" \
     '[ "$rc" = 1 ] && grep -qF "inside a tick (HARNESS_TICK set) no fetch renews it" <<<"$out" && [ ! -e "$H/seen/claude.renew" ] && [ ! -e "$R" ] && [ ! -e "$R.failed" ]' \
     "rc=$rc $out $(cat "$H/seen/claude.renew" 2>/dev/null)"
+out=$(AGENT_ACCOUNTS_DIR="$A" HARNESS_STATE="$S" AGENT_BIN_claude="$H/fakebin/claude" "$HARNESS_BIN" accounts)
+check "harness accounts never renews an expired token, under its short deadline, and keeps no failure" \
+    '[ ! -e "$H/seen/claude.renew" ] && [ ! -e "$R" ] && [ ! -e "$R.failed" ] && grep -q "^claude@bare: .*no reading" <<<"$out"' \
+    "$out $(cat "$H/seen/claude.renew" 2>/dev/null)"
 out=$(PATH=/usr/bin:/bin ANTHROPIC_API_KEY=sk-ant-caller CLAUDE_CODE_OAUTH_TOKEN=caller-token HARNESS_STATE="$S" \
     "$HARNESS_BIN" usage check --agent claude@bare 2>&1)
 check "check --agent renews an expired token through a one-word call with harness.env's AGENT_BIN_claude, never one PATH names" \

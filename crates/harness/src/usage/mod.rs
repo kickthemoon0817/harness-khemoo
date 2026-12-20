@@ -804,6 +804,15 @@ impl Job {
         }
     }
 
+    /// The same job, leaving an expired Claude token to the launcher's fetch
+    /// ([`claude::Fetcher::without_renewal`]).
+    fn without_renewal(self) -> Self {
+        match self {
+            Self::Claude(fetcher) => Self::Claude(fetcher.without_renewal()),
+            command @ Self::Command(..) => command,
+        }
+    }
+
     /// Runs it, stopping it at `deadline`. A fetch command's failure shows only as the reading it
     /// failed to refresh.
     fn run(&self, deadline: Instant) -> Result<claude::Fetched, String> {
@@ -820,7 +829,8 @@ impl Job {
 /// Refreshes, all at once, the reading of each account of `found` (as `(agent, name)`) that has
 /// none, or one past `USAGE_MAX_AGE` or dated ahead of this host's clock, as `harness accounts`
 /// and `khemoo accounts` list them: a reading merely past `USAGE_REFRESH_AFTER` is the launcher's
-/// to refresh, and a listing waits at most [`LISTING_DEADLINE`] in all.
+/// to refresh, and a listing waits at most [`LISTING_DEADLINE`] in all, so it renews no expired
+/// Claude token either.
 pub fn refresh_unread(env: Lookup, found: &[(String, String)]) -> Result<(), String> {
     refresh_unread_by(env, found, Instant::now() + LISTING_DEADLINE)
 }
@@ -843,7 +853,10 @@ fn refresh_unread_by(
             if !unread || source.refusal.is_some() || backing_off(&settings, &source, now) {
                 return None;
             }
-            Job::of(env, &source).ok().flatten()
+            Job::of(env, &source)
+                .ok()
+                .flatten()
+                .map(Job::without_renewal)
         })
         .collect();
     std::thread::scope(|scope| {

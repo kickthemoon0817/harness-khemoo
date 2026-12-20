@@ -221,6 +221,7 @@ pub struct Fetcher {
     claude: String,
     account: Account,
     reading: PathBuf,
+    renews: bool,
 }
 
 impl Fetcher {
@@ -232,13 +233,30 @@ impl Fetcher {
             claude: crate::accounts::bin(env, "claude"),
             account: account.clone(),
             reading: reading.to_owned(),
+            renews: true,
         })
+    }
+
+    /// The same fetch, using the token only while it is valid and leaving an expired one to the
+    /// launcher's fetch, as a listing's does: its short deadline could stop Claude Code after it
+    /// renewed the token but before it saved the renewal, and the refresh token it then holds is
+    /// spent, which signs the account out.
+    #[must_use]
+    pub fn without_renewal(mut self) -> Self {
+        self.renews = false;
+        self
     }
 
     /// Runs it, each step given at most what is left before `deadline`, and keeps when and why
     /// it failed beside the reading ([`last_failure`]), or clears that once it writes one.
     pub fn run(&self, deadline: Instant) -> Result<Fetched, String> {
-        let renew = || renew(&self.claude, &self.account, std::env::vars(), deadline);
+        let renew = || {
+            if self.renews {
+                renew(&self.claude, &self.account, std::env::vars(), deadline)
+            } else {
+                Ok(Renewal::Refused)
+            }
+        };
         let fetched = fetch_with(
             &self.tools,
             &self.stores,
@@ -1187,6 +1205,33 @@ mod tests {
         assert!(api.seen.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn a_fetch_without_renewal_leaves_an_expired_token_and_keeps_no_failure() {
+        let scratch = Scratch::new();
+        let api = api(200, USAGE);
+        let fetcher = Fetcher {
+            tools: scratch.tools(&api),
+            stores: vec![scratch.store()],
+            claude: renewing_claude(&scratch),
+            account: account_in(&scratch),
+            reading: scratch.cache(),
+            renews: true,
+        }
+        .without_renewal();
+        std::fs::write(scratch.path(".credentials.json"), stored(FRESH, 1)).unwrap();
+        assert_eq!(fetcher.run(later()), Ok(Fetched::Expired));
+        assert!(!scratch.path("claude.args").exists());
+        assert!(!scratch.cache().exists());
+        assert_eq!(last_failure(&scratch.cache()), None);
+        assert!(api.seen.lock().unwrap().is_empty());
+        std::fs::write(
+            scratch.path(".credentials.json"),
+            stored(FRESH, u64::MAX / 2),
+        )
+        .unwrap();
+        assert_eq!(fetcher.run(later()), Ok(Fetched::Written));
+    }
+
     /// Whether `pid` is gone, waiting a moment for whoever inherited it to reap it.
     fn gone(pid: &str) -> bool {
         (0..100).any(|_| {
@@ -1293,6 +1338,7 @@ mod tests {
                 dir: scratch.dir.clone(),
             },
             reading: scratch.cache(),
+            renews: true,
         };
         let why = fetcher.run(later()).unwrap_err();
         let failure = last_failure(&scratch.cache()).unwrap();

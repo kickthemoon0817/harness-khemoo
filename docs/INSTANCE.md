@@ -794,7 +794,10 @@ writes only its own reading. `harness usage refresh` and an owner's `check --age
 run a fetch command, when the reading is missing, dated ahead of this host's clock or older than
 `USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
 `harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
-each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included.
+each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included. Their fetches
+use a Claude token only while it is valid and never renew one: the 30 s could stop Claude Code
+after it renewed the token but before it saved the renewal, which signs the account out. An
+expired token is left, with no failure kept, to the launcher's fetch or `harness usage fetch`.
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
 of the account is under way. It:
 
