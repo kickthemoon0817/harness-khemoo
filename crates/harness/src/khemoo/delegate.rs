@@ -253,11 +253,16 @@ fn launch(mut command: Process, bin: &str, marker: Option<Marker>) -> ExitCode {
 }
 
 /// Windows has no exec: the CLI runs as a child, waited for, its exit code passed on. Ctrl-C
-/// reaches every process of the console: this one listens for it, so it outlives the CLI's own
-/// handling of it rather than leaving the CLI behind.
+/// reaches every process of the console: this one listens for it, and for Ctrl-Break, until the
+/// CLI has exited, so it outlives the CLI's own handling of them rather than leaving the CLI
+/// behind.
 #[cfg(windows)]
 fn launch(mut command: Process, bin: &str, marker: Option<Marker>) -> ExitCode {
-    let status = ignore_ctrl_c().and_then(|()| command.status());
+    let status = CtrlHeld::listen().and_then(|held| {
+        let status = command.status();
+        drop(held);
+        status
+    });
     drop(marker);
     match status {
         Ok(status) => ExitCode::from(
@@ -277,16 +282,36 @@ fn launch(mut command: Process, bin: &str, marker: Option<Marker>) -> ExitCode {
     }
 }
 
-/// Installs a handler for Ctrl-C and Ctrl-Break, which stays for the life of the process.
+/// Ctrl-C and Ctrl-Break listened for, so the console's default handler, which ends the process,
+/// is not run, for as long as this is held: dropping the listeners, or the runtime they belong to,
+/// hands them back to it.
 #[cfg(windows)]
-fn ignore_ctrl_c() -> std::io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()?;
-    let _entered = runtime.enter();
-    let _c = tokio::signal::windows::ctrl_c()?;
-    let _break = tokio::signal::windows::ctrl_break()?;
-    Ok(())
+#[must_use]
+struct CtrlHeld {
+    _c: tokio::signal::windows::CtrlC,
+    _break: tokio::signal::windows::CtrlBreak,
+    _runtime: tokio::runtime::Runtime,
+}
+
+#[cfg(windows)]
+impl CtrlHeld {
+    fn listen() -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let (c, brk) = {
+            let _entered = runtime.enter();
+            (
+                tokio::signal::windows::ctrl_c()?,
+                tokio::signal::windows::ctrl_break()?,
+            )
+        };
+        Ok(Self {
+            _c: c,
+            _break: brk,
+            _runtime: runtime,
+        })
+    }
 }
 
 /// What `khemoo accounts run` was asked.
@@ -1324,5 +1349,24 @@ echo "the answer"
         });
         assert!(gone, "the agent's own child {pid} was stopped with it");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn the_ctrl_c_listeners_are_held_while_the_cli_runs() {
+        let held = CtrlHeld::listen().unwrap();
+        // A second listener while the first is held: the handler stays installed through both.
+        let again = CtrlHeld::listen().unwrap();
+        drop(again);
+        let status = Process::new("cmd.exe")
+            .args(["/d", "/c", "exit 3"])
+            .status()
+            .unwrap();
+        drop(held);
+        assert_eq!(status.code(), Some(3));
     }
 }
