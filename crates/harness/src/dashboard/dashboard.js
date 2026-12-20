@@ -352,6 +352,17 @@
         }
     }
 
+    // On a narrow screen the views' links scroll sideways in a strip; a side with more links past it
+    // fades, so the strip reads as one that scrolls. Patching restores the markup's classes, so this
+    // reruns.
+    function markNavEnds() {
+        const strip = document.querySelector(".side ul");
+        if (!strip) return;
+        const past = strip.scrollWidth - strip.clientWidth;
+        strip.classList.toggle("more-start", strip.scrollLeft > 1);
+        strip.classList.toggle("more-end", strip.scrollLeft < past - 1);
+    }
+
     // One view shows at a time; the markup stacks them all, so the page reads whole without this
     // script. A link into a view shows that view, and any other anchor (the skip link) keeps it.
     function listed(view) {
@@ -437,7 +448,7 @@
         } finally {
             polling = false;
             if (!document.hidden) timer = setTimeout(poll, interval);
-            runEach(() => showView(false), markScrollers, convertClocks, foldAlerts, fillFilter);
+            runEach(() => showView(false), markScrollers, markNavEnds, convertClocks, foldAlerts, fillFilter);
             if (!document.hidden) runEach(updateAges);
         }
     }
@@ -446,10 +457,14 @@
         clearTimeout(timer);
         if (!document.hidden) poll();
     });
-    addEventListener("resize", markScrollers);
+    addEventListener("resize", () => runEach(markScrollers, markNavEnds));
+    // Scrolling does not bubble; the capture phase sees the strip's.
+    document.addEventListener("scroll", event => {
+        if (event.target.matches?.(".side ul")) markNavEnds();
+    }, {capture: true, passive: true});
     addEventListener("hashchange", () => showView(true));
     document.documentElement.classList.add("views");
     if (!document.hidden) timer = setTimeout(poll, interval);
-    runEach(() => showView(false), markScrollers, updateAges, fillPicker, fillPin, convertClocks, foldAlerts,
-        fillFilter);
+    runEach(() => showView(false), markScrollers, markNavEnds, updateAges, fillPicker, fillPin, convertClocks,
+        foldAlerts, fillFilter);
 })();

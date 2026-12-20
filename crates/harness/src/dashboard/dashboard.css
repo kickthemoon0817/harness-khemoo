@@ -148,6 +148,10 @@ header>.figures+.figures{margin-top:16px}
 .side{z-index:2;max-height:none;padding:8px var(--gut);background:var(--bg);border-bottom:1px solid var(--hair)}
 .side ul{display:flex;gap:2px;padding:2px;border-radius:12px;background:var(--fill);overflow-x:auto;scrollbar-width:none}
 .side ul::-webkit-scrollbar{display:none}
+/* The page script marks a side with more views past it, which then fades out. */
+.side ul.more-end{mask-image:linear-gradient(to right,#000 calc(100% - 40px),transparent)}
+.side ul.more-start{mask-image:linear-gradient(to left,#000 calc(100% - 40px),transparent)}
+.side ul.more-start.more-end{mask-image:linear-gradient(to right,transparent,#000 40px,#000 calc(100% - 40px),transparent)}
 .side a{min-height:44px;padding:0 14px;border-radius:10px;white-space:nowrap}
 .side a[aria-current]{background:var(--raised);color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 main{padding:24px var(--gut) 56px}}
