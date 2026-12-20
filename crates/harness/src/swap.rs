@@ -336,12 +336,20 @@ running and unlocked?"
 
 impl Place {
     /// Refuses a value this place cannot take whole without a command line: security(1) reads
-    /// one line of at most [`SECURITY_LINE_LIMIT`] bytes, the value hex-encoded in it.
+    /// one line of at most [`SECURITY_LINE_LIMIT`] bytes, the value quoted in it, and prints a
+    /// value back as it was stored only while every byte of it is printable ASCII (as hex
+    /// otherwise, Apple's `keychain_find.c`).
     fn fits(&self, secret: &Secret) -> Result<(), String> {
         match self {
-            // security(1) would cut a longer line mid-argument, and on its command line the
-            // sign-in would be every process's to read.
             Self::Keychain { service, account } => {
+                if !secret.0.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+                    return Err(format!(
+                        "the sign-in holds characters {self} would give back as hex: khemoo moves \
+only printable ASCII through security(1)"
+                    ));
+                }
+                // security(1) would cut a longer line mid-argument (`MAX_LINE_LEN` 4096), and on
+                // its command line the sign-in would be every process's to read.
                 if keychain_line(service, account, secret).len() > SECURITY_LINE_LIMIT {
                     return Err(format!(
                         "the sign-in is too long to hand security(1) on its stdin for {self}, and \
@@ -355,27 +363,20 @@ is never put on its command line"
     }
 }
 
-/// The line `security -i` reads to write `secret` into an item.
+/// The line `security -i` reads to write `secret` into an item: the value as `-w`'s quoted word,
+/// as go-keyring writes it, which takes half the room `-X`'s hex would.
 fn keychain_line(service: &str, account: &str, secret: &Secret) -> String {
     format!(
-        "add-generic-password -U -a {} -s {} -X {}\n",
+        "add-generic-password -U -a {} -s {} -w {}\n",
         quoted(account),
         quoted(service),
-        hex(secret.0.as_bytes())
+        quoted(&secret.0)
     )
 }
 
 /// A value for a line of `security -i`, which splits its words as a shell does.
 fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
 }
 
 fn read_file(path: &Path) -> Result<Option<Secret>, String> {
@@ -1832,10 +1833,18 @@ aside, keeping it, and run this again",
             back.places[found.at]
         ));
     }
-    // Each value is checked against the place it goes to before anything moves.
+    // Each value is checked against the place it goes to before anything moves, and the outgoing
+    // sign-in against the default store too, which a later `use` puts it back into.
     fits(agent, &default, held.as_ref(), &moving)?;
     if let (Some(outgoing), Some(back)) = (&outgoing, &back) {
         fits(agent, back, resting.as_ref(), outgoing)?;
+        fits(agent, &default, held.as_ref(), outgoing).map_err(|why| {
+            format!(
+                "{why}: {}'s sign-in could not be put back into the default store later, so \
+nothing moves",
+                agent.key(from.unwrap_or_default())
+            )
+        })?;
     }
     let mut journal = Journal {
         from: from.map(str::to_owned),
@@ -2405,9 +2414,8 @@ mod logic_tests {
     }
 
     #[test]
-    fn a_line_for_security_quotes_and_hexes_and_stays_within_its_buffer() {
+    fn a_line_for_security_quotes_its_words() {
         assert_eq!(quoted(r#"a "b" \c"#), r#""a \"b\" \\c""#);
-        assert_eq!(hex(b"{}"), "7b7d");
     }
 
     fn proc(pid: u32, name: &str, env: Option<&[(&str, &str)]>) -> Proc {

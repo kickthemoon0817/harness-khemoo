@@ -46,7 +46,7 @@ if [ "$1" = -i ]; then
 fi
 cmd=$1; shift
 while [ $# -gt 0 ]; do
-    case $1 in -s) service=$2; shift ;; -X) data=$2; shift ;; -a) shift ;; esac
+    case $1 in -s) service=$2; shift ;; -w) data=$2; shift ;; -a) shift ;; esac
     shift
 done
 case $cmd in
@@ -55,7 +55,7 @@ case $cmd in
         cat "$k/$service"; echo ;;
     add-generic-password)
         [ -e "$k/../refuse-add" ] && exit 1
-        printf "$(sed 's/../\\x&/g' <<<"$data")" > "$k/$service" ;;
+        printf %s "$data" > "$k/$service" ;;
     delete-generic-password)
         [ -e "$k/$service" ] || exit 44
         rm "$k/$service" ;;
@@ -298,7 +298,7 @@ fn on_macos_the_keychain_is_written_through_stdin_and_a_folder_gets_its_file() {
 
     let argv = scratch.argv();
     assert!(argv.contains("-i"), "{argv}");
-    for secret in ["sk-ant", "default\"", &hex(claude("work").as_bytes())[..40]] {
+    for secret in ["sk-ant", "sk-ant-ort01-work"] {
         assert!(
             !argv.contains(secret),
             "{secret} reached a command line: {argv}"
@@ -872,4 +872,72 @@ fn only_the_sign_in_moves_and_the_machines_mcp_sign_ins_stay() {
     let error = run(&scratch, &host, "claude", "work", None).unwrap_err();
     assert!(error.contains("keychainOverflow"), "{error}");
     assert_eq!(read(&default).as_deref(), Some(overflow));
+}
+
+#[test]
+fn a_default_sign_in_beside_large_mcp_sign_ins_goes_out_and_comes_back() {
+    let scratch = Scratch::new("owner-size");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    std::fs::write(
+        scratch.keychain(&crate::khemoo::keychain_service(&work)),
+        claude("work"),
+    )
+    .unwrap();
+    // The owner's own: a 700-byte sign-in beside 2,200 bytes of MCP sign-ins.
+    let mut owner: Value = serde_json::from_str(&claude(&"o".repeat(300))).unwrap();
+    owner["mcpOAuth"] = serde_json::json!({"server": {"accessToken": "m".repeat(2150)}});
+    let owner = owner.to_string();
+    assert!(owner.len() > 2800, "{}", owner.len());
+    std::fs::write(scratch.keychain("Claude Code-credentials"), &owner).unwrap();
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("me")));
+    assert_swapped(run(&scratch, &host, "claude", "me", None));
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(owner)
+    );
+}
+
+#[test]
+fn a_keychain_value_security_would_hand_back_as_hex_is_refused_before_anything_moves() {
+    let scratch = Scratch::new("hexed");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    let item = scratch.keychain(&crate::khemoo::keychain_service(&work));
+    std::fs::write(&item, claude("wörk")).unwrap();
+    std::fs::write(
+        scratch.keychain("Claude Code-credentials"),
+        claude("default"),
+    )
+    .unwrap();
+    let error = run(&scratch, &host, "claude", "work", Some("home")).unwrap_err();
+    assert!(error.contains("give back as hex"), "{error}");
+    assert_eq!(read(&item), Some(claude("wörk")));
+    assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
+}
+
+#[test]
+fn a_default_sign_in_that_could_not_come_back_does_not_leave() {
+    let scratch = Scratch::new("no-way-back");
+    let host = scratch.host(Os::Mac);
+    let work = scratch.folder("claude", "work");
+    std::fs::write(
+        scratch.keychain(&crate::khemoo::keychain_service(&work)),
+        claude("work"),
+    )
+    .unwrap();
+    let huge = claude(&"d".repeat(2100));
+    std::fs::write(scratch.keychain("Claude Code-credentials"), &huge).unwrap();
+    let error = run(&scratch, &host, "claude", "work", Some("me")).unwrap_err();
+    assert!(error.contains("could not be put back"), "{error}");
+    assert_eq!(
+        read(&scratch.keychain("Claude Code-credentials")),
+        Some(huge)
+    );
+    assert!(
+        !scratch
+            .agents()
+            .join("claude/claude-me/.credentials.json")
+            .exists()
+    );
 }

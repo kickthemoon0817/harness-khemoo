@@ -79,12 +79,12 @@ echo "$*" >> "$(dirname "$0")/seen/security"
 if [ "$1" = -i ]; then read -r line; eval "set -- $line"; fi
 cmd=$1; shift; w=""
 while [ $# -gt 0 ]; do
-    case $1 in -s) service=$2; shift ;; -X) data=$2; shift ;; -a) shift ;; -w) w=1 ;; esac
+    case $1 in -s) service=$2; shift ;; -a) shift ;; -w) w=1; [ "$cmd" = add-generic-password ] && { data=$2; shift; } ;; esac
     shift
 done
 case $cmd in
     find-generic-password) [ -e "$k/$service" ] || exit 44; [ -z "$w" ] || { cat "$k/$service"; echo; } ;;
-    add-generic-password) printf "$(sed 's/../\\x&/g' <<<"$data")" > "$k/$service" ;;
+    add-generic-password) printf %s "$data" > "$k/$service" ;;
     delete-generic-password) [ -e "$k/$service" ] || exit 44; rm "$k/$service" ;;
 esac
 EOF
