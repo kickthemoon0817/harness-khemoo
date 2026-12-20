@@ -145,6 +145,7 @@ fn assert_clean(text: &str, root: &Path) {
 /// What `khemoo status --json` gives of the host, checked against the folder's state.
 fn check_status(status: &Value) {
     assert_eq!(status["unreadable"], json!([]), "{status}");
+    assert_eq!(status["projects"], 2);
     let running = status["running"].as_array().unwrap();
     assert_eq!(running.len(), 1, "{status}");
     let run = &running[0];

@@ -260,6 +260,7 @@ mod tests {
     fn status() -> Status {
         Status {
             taken_at: "2026-12-01T00:00:00Z".to_owned(),
+            projects: 0,
             running: Vec::new(),
             accounts: Vec::new(),
             queue: Vec::new(),

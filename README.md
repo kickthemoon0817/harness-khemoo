@@ -87,15 +87,17 @@ plan, usage windows and tick cap, and each project's queue; `--json` gives it as
 and stdout, with no network listener:
 
 ```bash
-claude mcp add harness -- khemoo mcp                  # Claude Code
-codex mcp add harness -- khemoo mcp                   # Codex, or in ~/.codex/config.toml as below
+claude mcp add harness -- khemoo mcp    # Claude Code, which passes the session's environment
 ```
+
+For Codex, in `~/.codex/config.toml`: Codex starts a server with only a few variables, and those
+`env_vars` names, so without them khemoo reads no projects folder.
 
 ```toml
 [mcp_servers.harness]
 command = "khemoo"
 args = ["mcp"]
-env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]  # Codex passes a server few variables
+env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]
 ```
 
 Both read only the state the harness keeps: they run no agent CLI, fetch nothing and change nothing,

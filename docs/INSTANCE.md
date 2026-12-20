@@ -920,12 +920,15 @@ doing. They read the settings as `khemoo accounts` does (harness.env's over the 
 `AGENT_ACCOUNTS_DIR` defaulting to `$HOME/.khemoo/agents`) and, with `HARNESS_PROJECTS_DIR`
 exported, every project's state folder. They show:
 
+- **projects**: how many projects of the projects folder were read; 0 without one.
+
 - **running**: each live tick and supervisor run (`harness ticks`): `project` (null for the
   instance's own state), `slot` (0 for the supervisor), `kind`, `agent` (`agent@account` or the
   agent), `model`, `running_s` and `issue`: the newest claim its tick took since it started, else
   the newest its pid holds, as a retried attempt's claims keep their first time.
 - **accounts**: each account folder and agy's one account, worst first: `account`
-  (`agent@name`), `state` (as `khemoo accounts` gives it, from the last kept sign-in check),
+  (`agent@name`), `state` (as `khemoo accounts` gives it, from the newest sign-in check any of the
+  host's state folders keeps),
   `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
   `windows` (`name`, `used_pct`, `resets_at`) and `cap`.
 - **queue**: each state folder's `project`, `paused` (`state/paused`, or `HOST_PAUSED=1`; a
@@ -934,7 +937,10 @@ exported, every project's state folder. They show:
   tick. It logs one only then, so the count is never 0 and may be old. Where the count failed and
   the launcher logged `counting 1 claimable issue` and went on with 1, it is null; so is a real 1
   logged right after such a failure, which cannot be told from it.
-- **unreadable**: the parts that could not be read, by name. `khemoo status` says why on stderr;
+- **unreadable**: the parts that could not be read, by name. Without a projects folder, a
+  missing state folder makes `running` and `queue` unreadable rather than empty: a session whose
+  environment lacks the harness's settings reads the checkout's own instance, which may never have
+  run. `khemoo status` says why on stderr;
   `khemoo mcp` says nothing, since why may name a path.
 
 **Read-only.** Both read state files alone: neither runs an agent's CLI, checks a sign-in, fetches
@@ -964,7 +970,8 @@ notifications get no reply. The settings are read again for each call.
 
 Register it in Claude Code with `claude mcp add harness -- khemoo mcp` (`--scope user` for every
 project; `-e HARNESS_PROJECTS_DIR=<folder>` where the session's environment lacks it). In Codex,
-`codex mcp add harness -- khemoo mcp`, or in `~/.codex/config.toml`:
+add it to `~/.codex/config.toml` with the variables it needs; `codex mcp add` without `--env` would
+leave them out:
 
 ```toml
 [mcp_servers.harness]

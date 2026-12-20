@@ -66,6 +66,8 @@ const MODEL_KEYS: [&str; 4] = [
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Status {
     pub taken_at: String,
+    /// How many projects of the projects folder were read; 0 without one.
+    pub projects: usize,
     pub running: Vec<Run>,
     pub accounts: Vec<AccountView>,
     pub queue: Vec<Queue>,
@@ -141,22 +143,22 @@ pub struct Queue {
 pub fn read(env: Lookup, accounts_on: bool, now: u64) -> (Status, Vec<String>) {
     let mut status = Status {
         taken_at: iso_of(now),
+        projects: 0,
         running: Vec::new(),
         accounts: Vec::new(),
         queue: Vec::new(),
         unreadable: Vec::new(),
     };
     let mut why = Vec::new();
-    match states(env) {
-        Ok(states) => {
-            let host_paused = crate::host::projects_dir(env)
-                .ok()
-                .flatten()
-                .is_some_and(|dir| crate::host::paused(&dir));
+    let states = states(env);
+    match &states {
+        Ok((states, folder)) => {
+            let host_paused = folder.as_deref().is_some_and(crate::host::paused);
+            status.projects = states.iter().filter(|(name, _)| name.is_some()).count();
             for (project, state) in states {
                 match crate::ticks::scan(&state.to_string_lossy()) {
                     Ok(ticks) => {
-                        let claims = claims(&state);
+                        let claims = claims(state);
                         let models = match project.as_deref() {
                             Some(name) => project_models(env, name),
                             None => listed_models(env),
@@ -173,18 +175,21 @@ pub fn read(env: Lookup, accounts_on: bool, now: u64) -> (Status, Vec<String>) {
                     }
                 }
                 if state.is_dir() {
-                    status.queue.push(queue(project, &state, host_paused, now));
+                    status
+                        .queue
+                        .push(queue(project.clone(), state, host_paused, now));
                 }
             }
         }
         Err(error) => {
             mark(&mut status, "running");
             mark(&mut status, "queue");
-            why.push(error);
+            why.push(error.clone());
         }
     }
+    let states = states.map(|(states, _)| states).unwrap_or_default();
     if accounts_on {
-        match account_views(env, now) {
+        match account_views(env, &states, now) {
             Ok(views) => status.accounts = views,
             Err(error) => {
                 mark(&mut status, "accounts");
@@ -201,11 +206,24 @@ fn mark(status: &mut Status, part: &'static str) {
     }
 }
 
-/// The host's state folders with their projects' names, as the usage caps count them.
-fn states(env: Lookup) -> Result<Vec<(Option<String>, PathBuf)>, String> {
+/// The host's state folders with their projects' names, as the usage caps count them, and the
+/// projects folder. Without a projects folder, a missing state folder is an error rather than an
+/// empty harness: a session whose environment lacks the harness's settings reads the checkout's
+/// own instance, which may never have run.
+type States = (Vec<(Option<String>, PathBuf)>, Option<PathBuf>);
+
+fn states(env: Lookup) -> Result<States, String> {
     let own =
         usage::state_dir(env).ok_or("no harness state directory: set HARNESS_STATE".to_owned())?;
-    crate::host::named_states(env, &own)
+    let folder = crate::host::projects_dir(env)?;
+    if folder.is_none() && !own.is_dir() {
+        return Err(format!(
+            "{} is no state folder: set HARNESS_STATE or HARNESS_INSTANCE_DIR, or \
+HARNESS_PROJECTS_DIR on a projects host",
+            own.display()
+        ));
+    }
+    Ok((crate::host::named_states(env, &own)?, folder))
 }
 
 /// The models a project's lists name, `TICK_MODELS`, `LANE_MODEL` and `SUPERVISOR_MODEL`, as its
@@ -406,8 +424,15 @@ fn time(value: &Value) -> Option<String> {
 
 /// Every account folder found and agy's one account, worst first, as `khemoo accounts` lists them
 /// but from what is kept alone: no sign-in is checked and no reading fetched.
-fn account_views(env: Lookup, now: u64) -> Result<Vec<AccountView>, String> {
+fn account_views(
+    env: Lookup,
+    states: &[(Option<String>, PathBuf)],
+    now: u64,
+) -> Result<Vec<AccountView>, String> {
     let mut usages = accounts::usages(env)?;
+    for usage in &mut usages {
+        newest_check(usage, states);
+    }
     // Two folders naming agy's account are listed as `khemoo accounts` lists them: as its default.
     let agy = accounts::agy_name(env).ok().flatten();
     usages.push(accounts::agy_usage(
@@ -428,6 +453,28 @@ fn account_views(env: Lookup, now: u64) -> Result<Vec<AccountView>, String> {
         .iter()
         .filter_map(|(usage, status)| account_view(usage, status))
         .collect())
+}
+
+/// Takes the account's newest kept sign-in check across the host's state folders: under a
+/// projects folder each project's launcher keeps its own, and the instance khemoo reads may be
+/// the one that checked longest ago. One found signed out allows nothing, as its own would.
+fn newest_check(usage: &mut AgentUsage, states: &[(Option<String>, PathBuf)]) {
+    let Some(name) = usage.account.as_deref() else {
+        return;
+    };
+    let key = usage::key_of(&usage.agent, Some(name));
+    let newest = states
+        .iter()
+        .filter_map(|(_, state)| accounts::cached(state, &key))
+        .chain(usage.sign_in.clone())
+        .max_by_key(|check| check.checked_at);
+    if newest
+        .as_ref()
+        .is_some_and(|check| check.state == accounts::SignState::SignedOut)
+    {
+        usage.cap = 0;
+    }
+    usage.sign_in = newest;
 }
 
 fn account_view(usage: &AgentUsage, status: &accounts::Status) -> Option<AccountView> {
@@ -982,10 +1029,77 @@ stderr 'HTTP 401'); counting 1 claimable issue\n\
         let state = dir.path().join("missing").display().to_string();
         let env = move |key: &str| (key == "HARNESS_STATE").then(|| state.clone());
         let (status, why) = read(&env, true, 1_000);
-        assert!(status.unreadable.contains(&"accounts"), "{status:?}");
-        assert!(!why.is_empty());
+        assert_eq!(status.unreadable, ["running", "queue", "accounts"]);
+        assert!(why[0].contains("is no state folder"), "{why:?}");
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains("AGENT_ACCOUNTS_DIR"), "{json}");
+        assert!(!json.contains("missing"), "{json}");
+    }
+
+    /// A projects folder of `api` and `web`, `claude@work` under `agents`, and the settings a
+    /// session on that host reads: `api`'s state is the instance's own.
+    fn projects_host(root: &Path) -> impl Fn(&str) -> Option<String> + use<> {
+        let projects = root.join("projects");
+        for project in ["api", "web"] {
+            std::fs::create_dir_all(projects.join(project).join("state/accounts")).unwrap();
+            std::fs::write(projects.join(project).join("harness.env"), "").unwrap();
+        }
+        std::fs::create_dir_all(root.join("agents/claude/claude-work")).unwrap();
+        let pairs = [
+            ("HARNESS_PROJECTS_DIR", projects.display().to_string()),
+            ("HARNESS_HOME", root.join("checkout").display().to_string()),
+            (
+                "HARNESS_STATE",
+                projects.join("api/state").display().to_string(),
+            ),
+            (
+                "AGENT_ACCOUNTS_DIR",
+                root.join("agents").display().to_string(),
+            ),
+            ("HOME", root.display().to_string()),
+            ("USAGE_SOURCE_claude", "none".to_owned()),
+            ("USAGE_SOURCE_agy", "none".to_owned()),
+        ];
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn a_projects_host_reads_every_project_and_each_accounts_newest_check() {
+        let dir = TempDir::new();
+        let env = projects_host(dir.path());
+        let kept = |project: &str, state: &str, at: u64| {
+            std::fs::write(
+                dir.path()
+                    .join("projects")
+                    .join(project)
+                    .join("state/accounts/claude@work.json"),
+                format!(r#"{{"state": "{state}", "method": null, "expires_at": null, "checked_at": {at}}}"#),
+            )
+            .unwrap();
+        };
+        // The instance's own project checked it first; the other project found it signed out since.
+        kept("api", "signed_in", 1_000);
+        kept("web", "signed_out", 2_000);
+        let (status, why) = read(&env, true, 3_000);
+        assert!(why.is_empty(), "{why:?}");
+        assert_eq!(status.projects, 2);
+        assert_eq!(status.queue.len(), 2);
+        let work = &status.accounts[0];
+        assert_eq!(
+            (work.account.as_str(), work.state),
+            ("claude@work", "signed-out")
+        );
+        assert_eq!(work.cap, 0);
+        kept("api", "signed_in", 2_500);
+        let (status, _) = read(&env, true, 3_000);
+        assert_eq!(status.accounts[0].state, "ready", "{status:?}");
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains(&dir.path().display().to_string()), "{json}");
     }
 
     #[test]
