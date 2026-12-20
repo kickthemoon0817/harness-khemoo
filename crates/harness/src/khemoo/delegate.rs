@@ -133,9 +133,53 @@ fn open_command(env: Lookup, seat: &Seat, args: &[String]) -> Process {
     command
 }
 
+/// The first argument after `--` that would let the CLI skip its permission checks or run headless,
+/// where `open` is for the owner to work in it: `-p` and its kin, a `--dangerously-*` flag,
+/// `--yolo`, a bypassing permission mode or a `--settings` that could set one, codex's `exec`, its
+/// full-access sandbox and its `-c` overrides.
+fn refused_flag(agent: &str, args: &[String]) -> Option<String> {
+    let mut words = args.iter().map(String::as_str).peekable();
+    let mut first = true;
+    while let Some(word) = words.next() {
+        let (flag, value) = match word.split_once('=') {
+            Some((flag, value)) if flag.starts_with('-') => (flag, Some(value)),
+            _ => (word, None),
+        };
+        let next = |words: &mut std::iter::Peekable<_>| value.or_else(|| words.peek().copied());
+        let refused = match (agent, flag) {
+            (_, "-p" | "--print" | "--prompt" | "--yolo" | "--settings") => true,
+            (_, flag)
+                if flag.starts_with("--dangerously") || flag.starts_with("--allow-dangerously") =>
+            {
+                true
+            }
+            (_, "--permission-mode") => next(&mut words) == Some("bypassPermissions"),
+            ("codex", "exec" | "e") => first,
+            ("codex", "-c" | "--config") => true,
+            ("codex", "-s" | "--sandbox") => next(&mut words) == Some("danger-full-access"),
+            ("codex", flag) if flag.starts_with("-c") || flag.starts_with("-p") => true,
+            ("codex", flag) if flag.starts_with("-s") => flag == "-sdanger-full-access",
+            _ => false,
+        };
+        if refused {
+            return Some(word.to_owned());
+        }
+        first = false;
+    }
+    None
+}
+
 pub(super) fn open(env: Lookup, text: &str, args: &[String]) -> ExitCode {
     let prepared = outside_tick("khemoo accounts open", tick())
+        .and_then(|()| super::owners_terminal("khemoo accounts open", true))
         .and_then(|()| seat(env, text))
+        .and_then(|seat| match refused_flag(&seat.agent, args) {
+            Some(flag) => Err(format!(
+                "{flag} is refused after --: open is the agent's interactive session, with its \
+permission checks"
+            )),
+            None => Ok(seat),
+        })
         .and_then(|seat| signed_in(env, &seat).map(|()| seat));
     let seat = match prepared {
         Ok(seat) => seat,
@@ -751,6 +795,76 @@ mod tests {
         let error = super::seat(&env, "agy@studio").err().unwrap();
         assert!(error.contains("listed as agy@default"), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_passes_on_no_bypass_or_headless_flag() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for (agent, args) in [
+            ("claude", "--resume abc"),
+            ("claude", "--model opus --permission-mode plan"),
+            ("codex", "--model gpt-5.5 fix the build"),
+            ("codex", "--sandbox workspace-write explain exec"),
+            ("agy", "--model gemini-3-pro -c"),
+        ] {
+            assert_eq!(refused_flag(agent, &words(args)), None, "{agent} {args}");
+        }
+        for (agent, args, flag) in [
+            ("claude", "-p hi", "-p"),
+            ("claude", "--print", "--print"),
+            (
+                "claude",
+                "--dangerously-skip-permissions",
+                "--dangerously-skip-permissions",
+            ),
+            (
+                "claude",
+                "--allow-dangerously-skip-permissions",
+                "--allow-dangerously-skip-permissions",
+            ),
+            (
+                "claude",
+                "--permission-mode bypassPermissions",
+                "--permission-mode",
+            ),
+            (
+                "claude",
+                "--permission-mode=bypassPermissions",
+                "--permission-mode=bypassPermissions",
+            ),
+            ("claude", "--settings {}", "--settings"),
+            ("codex", "exec -", "exec"),
+            ("codex", "e -", "e"),
+            ("codex", "--yolo", "--yolo"),
+            (
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            ("codex", "-s danger-full-access", "-s"),
+            (
+                "codex",
+                "--sandbox=danger-full-access",
+                "--sandbox=danger-full-access",
+            ),
+            ("codex", "-sdanger-full-access", "-sdanger-full-access"),
+            ("codex", "-c sandbox_mode=danger-full-access", "-c"),
+            ("codex", "--config=x", "--config=x"),
+            ("codex", "-p profile", "-p"),
+            (
+                "agy",
+                "--dangerously-skip-permissions",
+                "--dangerously-skip-permissions",
+            ),
+            ("agy", "--prompt hi", "--prompt"),
+            ("agy", "-p hi", "-p"),
+        ] {
+            assert_eq!(
+                refused_flag(agent, &words(args)).as_deref(),
+                Some(flag),
+                "{agent} {args}"
+            );
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@ case "$*" in
     "--open-probe "*)
         # An interactive session: what it sees of its own marker, then its exit status.
         log "$@"
-        { echo "pid=$$ claudecode=${CLAUDECODE:-unset} cwd=$(pwd)"; cat "$HARNESS_STATE"/sessions/*; } > "$FAKE_SEEN/open"
+        { echo "pid=$$ cwd=$(pwd)"; cat "$HARNESS_STATE"/sessions/*; } > "$FAKE_SEEN/open"
         exit 7 ;;
     *)
         log "$@"
@@ -189,20 +189,25 @@ check "it says its exit status is agy's, not a sign-in check" 'grep -q "khemoo e
 check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = "args=0 keys=$(unset_keys 1 2 3 4)" ]'
 
 mv "$A/claude/claude-work/signed-in" "$T/signed-in"
-k -- open claude@work
+k KHEMOO_TEST_TERMINAL=1 -- open claude@work
 check "open refuses a signed-out account, naming login" \
     '[ "$rc" -ne 0 ] && grep -qF "claude@work is signed out: sign it in first with khemoo accounts login claude@work" <<<"$out" && [ ! -e "$S/open" ]'
 mv "$T/signed-in" "$A/claude/claude-work/signed-in"
 k -- login claude@work
 mkdir -p "$T/state"
-k CLAUDECODE=1 -- open claude@work -- --open-probe a
+k -- open claude@work -- --open-probe a
+check "open is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "refused without one" <<<"$out" && [ ! -e "$S/open" ]'
+k KHEMOO_TEST_TERMINAL=1 CLAUDECODE=1 -- open claude@work -- --open-probe a
+check "open is refused in a Claude Code session" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out" && [ ! -e "$S/open" ]'
+k KHEMOO_TEST_TERMINAL=1 -- open claude@work -- --dangerously-skip-permissions
+check "open refuses a permission bypass after --" '[ "$rc" -ne 0 ] && grep -q "^khemoo accounts: --dangerously-skip-permissions is refused after --" <<<"$out"'
+k KHEMOO_TEST_TERMINAL=1 -- open claude@work -- --open-probe a
 check "open passes on the CLI's exit status" '[ "$rc" -eq 7 ]'
 check "open runs the CLI on the folder with the arguments given, every credential unset" \
     '[ "$(tail -1 "$S/claude")" = "--open-probe a dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
 check "the CLI takes khemoo's place, and its marker names it as a session" \
     'pid=$(sed -n "1s/^pid=\([0-9]*\) .*/\1/p" "$S/open") && grep -q "^$pid [0-9]* [^ ]* claude@work session$" "$S/open"'
-check "Claude Code's own mark is not passed on" 'grep -q "claudecode=unset" "$S/open"'
-k HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --open-probe b
+k KHEMOO_TEST_TERMINAL=1 HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --open-probe b
 check "open is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$out" && ! grep -q "open-probe b" "$S/claude"'
 
 k --

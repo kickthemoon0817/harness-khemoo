@@ -54,7 +54,9 @@ a host serving a projects folder, export HARNESS_PROJECTS_DIR in the shell, or t
 go unseen. It prints the state directories it looked in.
 
 open starts the agent's interactive CLI on the account in this terminal, as a sign-in runs it,
-in khemoo's place (Windows: waited for, its exit code passed on); what follows -- is passed to it.
+in khemoo's place (Windows: waited for, its exit code passed on); what follows -- is passed to it,
+but for a flag that would skip its permission checks or run it headless. It needs a terminal on
+stdin and stdout and is refused in a Claude Code session (CLAUDECODE set).
 run hands it one task, its words after -- or, with - alone, stdin, and prints the answer on stdout
 and one trailer line on stderr: khemoo run: <account> exit=<n> duration=<s>s. It runs claude -p,
 codex exec - or agy with stream-json, in --cwd (within the current folder's git work tree unless
@@ -618,6 +620,46 @@ fn target(text: &str) -> Result<Target, String> {
             "'{text}' names no account: write agent@name, such as claude@work"
         )),
     }
+}
+
+/// Refuses `what`, one of the owner's own commands, unless the owner runs it at a terminal: never
+/// in a Claude Code session, whose shells carry `CLAUDECODE`, and only with a terminal on stdin,
+/// and on stdout too with `stdout`. An agent session must not run these on the owner's behalf:
+/// they sign accounts in and out, move their folders, and start an agent interactively.
+/// `khemoo accounts use` takes the same check.
+fn owners_terminal(what: &str, stdout: bool) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let terminal = test_terminal()
+        || (std::io::stdin().is_terminal() && (!stdout || std::io::stdout().is_terminal()));
+    let claude_code = std::env::var_os("CLAUDECODE").is_some_and(|value| !value.is_empty());
+    terminal_rule(what, claude_code, terminal)
+}
+
+fn terminal_rule(what: &str, claude_code: bool, terminal: bool) -> Result<(), String> {
+    if claude_code {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused in a Claude Code session \
+(CLAUDECODE is set)"
+        ));
+    }
+    if !terminal {
+        return Err(format!(
+            "{what} is the owner's, at a terminal: it is refused without one"
+        ));
+    }
+    Ok(())
+}
+
+/// A debug build, which the shell suite runs, takes `KHEMOO_TEST_TERMINAL` for a terminal; a
+/// release build has no such door.
+#[cfg(debug_assertions)]
+fn test_terminal() -> bool {
+    crate::config::env_nonempty("KHEMOO_TEST_TERMINAL").is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn test_terminal() -> bool {
+    false
 }
 
 /// Makes a directory owner-only, its missing parents too with `parents`: mode 0700 on Unix, and on
@@ -1237,6 +1279,15 @@ mod tests {
             )),
             env: Box::new(raw),
         }
+    }
+
+    #[test]
+    fn the_owners_commands_need_a_terminal_and_no_claude_code_session() {
+        assert_eq!(terminal_rule("khemoo accounts open", false, true), Ok(()));
+        let error = terminal_rule("khemoo accounts open", true, true).unwrap_err();
+        assert!(error.contains("CLAUDECODE is set"), "{error}");
+        let error = terminal_rule("khemoo accounts remove", false, false).unwrap_err();
+        assert!(error.contains("refused without one"), "{error}");
     }
 
     #[test]
