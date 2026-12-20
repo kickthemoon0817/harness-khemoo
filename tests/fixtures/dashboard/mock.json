@@ -515,6 +515,17 @@
   "error": null,
   "fetched_at": "2026-11-29T10:39:35Z"
  },
+ "failed_ticks": [
+  {
+   "agent": "codex",
+   "at": "2026-11-29T10:12:00Z",
+   "duration_s": 1312,
+   "exit": 1,
+   "log": "tick-20261129T101200Z-slot4.log",
+   "model": "gpt-5-3-codex",
+   "slot": "4"
+  }
+ ],
  "flow": {
   "cards": [
    {

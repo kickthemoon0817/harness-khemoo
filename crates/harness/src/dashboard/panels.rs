@@ -42,11 +42,19 @@ fn has(snapshot: &Value, key: &str) -> bool {
 fn alerts(snapshot: &Value) -> Vec<Alert> {
     let mut alerts = Vec::new();
     for tick in list(&snapshot["failed_ticks"]) {
+        let log = if truthy(&tick["log"]) {
+            format!(
+                r#"; its log is <span class="mono">{}</span>"#,
+                e(&tick["log"])
+            )
+        } else {
+            String::new()
+        };
         alerts.push(Alert {
             level: "critical",
             label: "tick failed".to_owned(),
             text: format!(
-                "slot {} exited {} after {} on {} {}, {}",
+                "slot {} exited {} after {} on {} {}, {}{log}",
                 e(&tick["slot"]),
                 e(&tick["exit"]),
                 duration(&tick["duration_s"]),
@@ -796,7 +804,7 @@ mod tests {
             "harness": {"paused": true, "paused_reason": "state/paused present"},
             "hold": "the build farm is down",
             "failed_ticks": [{"slot": "2", "exit": 1, "duration_s": 42, "agent": "claude", "model": "opus",
-                              "at": "2026-11-29T10:00:00Z"}],
+                              "at": "2026-11-29T10:00:00Z", "log": "tick-20261129T100000Z-slot2.log"}],
             "usage": {"available": true, "agents": [
                 {"agent": "claude", "account": "work", "sign_in": {"state": "signed_out"}, "windows": [], "cap": 0}]},
             "accounts": {"accounts": [
@@ -820,6 +828,7 @@ mod tests {
         let panel = attention_panel(&troubled());
         for text in [
             "tick failed</span><span class=\"what\">slot 2 exited 1 after 42s on claude opus",
+            r#"</time>; its log is <span class="mono">tick-20261129T100000Z-slot2.log</span></span>"#,
             "paused</span><span class=\"what\">state/paused present: resume with <span class=\"mono\">rm state/paused</span>",
             "held</span><span class=\"what\">the build farm is down",
             "signed out</span><span class=\"what\">claude@work allows no tick until it signs in again: <span class=\"mono\">khemoo accounts login claude@work</span>",
@@ -897,6 +906,7 @@ mod tests {
     fn every_attention_string_is_escaped() {
         let mut snapshot = troubled();
         snapshot["hold"] = json!(HOSTILE);
+        snapshot["failed_ticks"][0]["log"] = json!(HOSTILE);
         snapshot["fleet"]["devices"][0]["name"] = json!(HOSTILE);
         snapshot["release"]["held"][0]["reason"] = json!(HOSTILE);
         snapshot["queue"]["groups"]["operator"][0]["url"] = json!("javascript:alert(1)");
