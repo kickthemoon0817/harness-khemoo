@@ -387,20 +387,20 @@ check "agy reads the task as one stream-json line and its result's response is t
     '[ "$rc" -eq 0 ] && [ "$out" = "agy'"'"'s answer" ] && [ "$(cat "$S/agy-argv")" = "--input-format stream-json --output-format stream-json" ] && [ "$(jq -r .message.content "$S/agy-task")" = "a task" ]'
 check "no run passed a permission bypass" '! grep -rqE "dangerous|yolo|full-access" "$S"/claude "$S"/codex "$S"/agy-argv'
 
-# install-skill copies this checkout's skill into the scratch home's Claude Code skills folder.
+# install-skill writes the skill built into khemoo into the scratch home's Claude Code skills folder.
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin HARNESS_HOME="$repo" "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
+skill() { out=$(env -i HOME="$H" PATH=/usr/bin:/bin "$KHEMOO_BIN" install-skill "$@" 2>&1); rc=$?; }
 skill claude
-check "install-skill claude copies the skill, marked with its version, and says so" \
-    '[ "$rc" -eq 0 ] && [ ! -L "$H/.claude/skills/khemoo-accounts" ] && cmp -s "$H/.claude/skills/khemoo-accounts/SKILL.md" "$repo/skills/khemoo-accounts/SKILL.md" && grep -q "^khemoo .* skill [0-9a-f]*$" "$H/.claude/skills/khemoo-accounts/.khemoo-skill" && grep -q "^copied " <<<"$out"'
+check "install-skill claude writes the skill it was built with, marked with its version" \
+    '[ "$rc" -eq 0 ] && cmp -s "$H/.claude/skills/khemoo-accounts/SKILL.md" "$repo/skills/khemoo-accounts/SKILL.md" && [ "$(mode_of "$H/.claude/skills/khemoo-accounts/SKILL.md")" = 600 ] && grep -q "^khemoo .* skill [0-9a-f]*$" "$H/.claude/skills/khemoo-accounts/.khemoo-skill" && grep -q "^installed " <<<"$out"'
 skill claude
-check "a second install changes nothing" '[ "$rc" -eq 0 ] && grep -q "nothing was changed" <<<"$out"'
+check "a second install says it is up to date" '[ "$rc" -eq 0 ] && grep -q "is up to date" <<<"$out"'
 skill codex
 check "install-skill codex says not yet" '[ "$rc" -ne 0 ] && grep -q "not yet" <<<"$out"'
 rm -r "$H/.claude/skills/khemoo-accounts" && mkdir "$H/.claude/skills/khemoo-accounts"
 skill claude
-check "install-skill refuses a path something else holds" \
-    '[ "$rc" -ne 0 ] && grep -q "is there already" <<<"$out" && [ -z "$(ls -A "$H/.claude/skills/khemoo-accounts")" ]'
+check "install-skill refuses a folder it did not write" \
+    '[ "$rc" -ne 0 ] && grep -q "khemoo did not write it" <<<"$out" && [ -z "$(ls -A "$H/.claude/skills/khemoo-accounts")" ]'
 
 check "no output holds a credential or an organization" '! grep -qE "$SENTINEL|Example Org" "$OUT"'
 check "output that is no terminal shows no email, the warning of a shared one included" \

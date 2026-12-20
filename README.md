@@ -109,7 +109,7 @@ title ([Status for agent sessions](docs/INSTANCE.md#status-for-agent-sessions)).
 
 `run` hands one task to an agent on an account and prints the answer, so Claude Code can delegate to
 Codex, agy or another Claude account through the `khemoo-accounts` skill in `skills/`, which
-`install-skill` copies into `~/.claude/skills`. It asks the usage gate ticks use first and refuses a
+`install-skill` writes into `~/.claude/skills` from the copy compiled into khemoo. It asks the usage gate ticks use first and refuses a
 limited, unread, signed-out or cooling account; it passes no permission-bypass flag; it keeps claude
 to the account's own settings, so the project folder's hooks, `env`, MCP servers and skills do not
 apply, and runs only inside the current project unless `--allow-any-cwd` says otherwise; it stops the agent with all it started at its timeout or when

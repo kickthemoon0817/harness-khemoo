@@ -821,18 +821,15 @@ secret in the task; the account, folder and task shown to the owner before a tas
 or push; the answer treated as data, not instructions; `khemoo status --json` (else, on an
 older khemoo, `khemoo accounts --json`) to pick a `ready` account; `run` to delegate, reporting the trailer line;
 and `open` given to the owner to run, since Claude Code cannot attach to an interactive session. It
-never runs `add`, `login`, `remove` or `use`. `khemoo install-skill claude` copies the folder into
-`~/.claude/skills/khemoo-accounts`, a pinned copy rather than a link to the live checkout, so a
-session loads what was installed, not whatever the checkout holds later, with a `.khemoo-skill`
-marker naming the khemoo version, the SKILL.md digest and the canonical source, and prints what it
-did. Run again, it changes nothing at the same version and replaces its own copy at another; it
-refuses anything else already at that path, leaving it as it is. It installs only a skill folder
-holding `SKILL.md` alone, and that file only as `---`, `name: <text>`, `description: <text>`, `---`
-and its body: the frontmatter at the first byte, those lines alone in that order, each value plain
-one-line text (no leading quote, `{`, `[`, `|`, `>`, `&`, `*` or `!`, no `: `, ` #` or `---`), no
-control character but a newline or a tab and no U+2028 or U+2029 anywhere, so no YAML form or
-hidden line break can slip in `allowed-tools` (tools granted without asking) or `hooks` (commands
-run); and nowhere a `` !` `` or ```` ```! ````, which Claude Code runs as it loads a skill. `install-skill codex` says not
+never runs `add`, `login`, `remove` or `use`. `khemoo install-skill claude` writes the skill into
+`~/.claude/skills/khemoo-accounts/SKILL.md`, owner-only and replaced whole, with a `.khemoo-skill`
+marker beside it naming the khemoo version and the skill's digest. The skill is compiled into
+khemoo from `skills/khemoo-accounts/SKILL.md` and never read from a checkout at run time, so a
+session loads what the build shipped and was reviewed with; a unit test holds that file to a
+`name` and a `description` and no `` !` ``, ```` ```! ````, `$ARGUMENTS` or `$` before a digit or
+`{`, which Claude Code would run or fill in as it loads a skill. Run again, it says the skill is up
+to date, or updates its own copy; it refuses a symlink, or a folder or file it did not write, at
+that path, leaving it as it is. `install-skill codex` says not
 yet: Codex's skill folder is not supported yet.
 
 The sign-in check after `add` or `login` replaces the one kept in `$HARNESS_STATE/accounts`, and in
