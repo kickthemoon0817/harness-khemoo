@@ -907,6 +907,8 @@ pub enum State {
     Ending,
     /// A usage window at its ceiling, or cooling after a usage limit.
     Limited,
+    /// No reading it can be weighed by, unreadable or stale, so its cap is 0 whatever its sign-in.
+    NoReading,
     /// A live tick or the supervisor runs on it.
     Busy,
     Ready,
@@ -921,6 +923,7 @@ impl State {
             Self::Ended => "ended",
             Self::Ending => "ending",
             Self::Limited => "limited",
+            Self::NoReading => "no-reading",
             Self::Busy => "busy",
             Self::Ready => "ready",
             Self::Unknown => "unknown",
@@ -1024,8 +1027,9 @@ impl Activity {
 }
 
 /// The account's state: signed out, ended or ending as its last check says, else limited while a
-/// usage window is at its ceiling or every model the lists give it cools down, else busy while a
-/// tick runs on it, else ready once seen signed in and unknown otherwise. Some of its models
+/// usage window is at its ceiling or every model the lists give it cools down, else no-reading while
+/// its reading is unreadable or stale, so it can run nothing, else busy while a tick runs on it,
+/// else ready once seen signed in and unknown otherwise. Some of its models
 /// cooling leave it usable: the detail names them. An agent with no account folders, agy, runs
 /// on its one sign-in, so its ticks and cooldowns are its bare name's.
 pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
@@ -1067,6 +1071,11 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
         (Some(first), Some(cooling)) => Some(format!("{first}; {cooling}")),
         (first, cooling) => first.or(cooling),
     };
+    let no_reading = match &usage.reading {
+        usage::Freshness::Unreadable(why) => Some(why.clone()),
+        usage::Freshness::Stale => Some("the reading is stale".to_owned()),
+        _ => None,
+    };
     let ending_s = i64::try_from(ENDING_DAYS * 86_400).unwrap_or(i64::MAX);
     let (state, detail) = match (sign_in.map(|sign_in| sign_in.state), left_s) {
         (Some(SignState::SignedOut), _) => (State::SignedOut, None),
@@ -1077,6 +1086,7 @@ pub fn status(usage: &AgentUsage, activity: &Activity, now: u64) -> Status {
             full.map(|window| format!("{} at {:.0} %", window.name, window.used_pct)),
         ),
         _ if all_cooling => (State::Limited, cooling_text.clone()),
+        _ if no_reading.is_some() => (State::NoReading, with_cooling(no_reading)),
         _ if busy.is_some() => (State::Busy, with_cooling(busy.map(|at| at.join(", ")))),
         (Some(SignState::SignedIn), _) => (State::Ready, with_cooling(None)),
         _ => (State::Unknown, with_cooling(None)),
@@ -2123,6 +2133,42 @@ mod logic_tests {
             State::Limited,
             "agy's cooldowns are its bare name's"
         );
+        // Signed in, but with nothing to weigh it by: it runs nothing, so it is not ready.
+        let unread = |reading: usage::Freshness| AgentUsage {
+            reading,
+            cap: 0,
+            ..ends("2026-12-20T00:00:00Z")
+        };
+        let found = status(
+            &unread(usage::Freshness::Unreadable(
+                usage::sources::NO_READING_YET.to_owned(),
+            )),
+            &busy,
+            now,
+        );
+        assert_eq!(
+            (found.state, found.detail.as_deref()),
+            (State::NoReading, Some("no reading yet")),
+            "no reading outranks a live tick"
+        );
+        assert_eq!(
+            state(&unread(usage::Freshness::Stale), &calm),
+            State::NoReading
+        );
+        assert_eq!(
+            state(&unread(usage::Freshness::Unmetered), &calm),
+            State::Ready,
+            "a seat no window gates is ready"
+        );
+        let ending_unread = AgentUsage {
+            reading: usage::Freshness::Stale,
+            ..ends("2026-12-02T00:00:00Z")
+        };
+        assert_eq!(
+            state(&ending_unread, &calm),
+            State::Ending,
+            "an ending sign-in outranks no reading"
+        );
         let found = status(&ends("2026-12-04T12:00:00Z"), &calm, now);
         assert_eq!(
             (found.days_left, found.plan.as_deref()),
@@ -2140,6 +2186,7 @@ mod logic_tests {
             State::Unknown,
             State::Ready,
             State::Busy,
+            State::NoReading,
             State::Limited,
             State::Ending,
             State::Ended,
@@ -2154,6 +2201,7 @@ mod logic_tests {
                 "ended",
                 "ending",
                 "limited",
+                "no-reading",
                 "busy",
                 "ready",
                 "unknown"

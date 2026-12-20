@@ -3615,8 +3615,8 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
         [
             (json!("home"), json!("signed-out"), json!(null)),
             (json!("work"), json!("ending"), json!(2)),
-            (json!("bare"), json!("unknown"), json!(null)),
-            (json!("studio"), json!("unknown"), json!(null))
+            (json!("bare"), json!("no-reading"), json!(null)),
+            (json!("studio"), json!("no-reading"), json!(null))
         ],
         "worst first"
     );

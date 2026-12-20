@@ -2510,6 +2510,7 @@ pub(super) fn account_state(account: &Value) -> String {
         "ended" => ("critical", "sign-in ended"),
         "ending" => ("warning", "sign-in ending"),
         "limited" => ("warning", "limited"),
+        "no-reading" => ("warning", "no reading"),
         "busy" => ("info", "busy"),
         "ready" => ("good", "ready"),
         _ => ("idle", "unknown"),

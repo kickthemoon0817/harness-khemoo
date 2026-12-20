@@ -35,6 +35,26 @@
     ]
    },
    {
+    "account": "home",
+    "age_s": null,
+    "agent": "codex",
+    "cap": 0,
+    "days_left": null,
+    "detail": "no reading yet",
+    "plan": null,
+    "reading": {
+     "state": "unreadable",
+     "detail": "no reading yet"
+    },
+    "sign_in": {
+     "expires_at": null,
+     "method": "chatgpt",
+     "state": "signed_in"
+    },
+    "state": "no-reading",
+    "windows": []
+   },
+   {
     "age_s": 64,
     "agent": "codex",
     "cap": 4,
@@ -125,26 +145,6 @@
       "window_minutes": 10080
      }
     ]
-   },
-   {
-    "account": "home",
-    "age_s": null,
-    "agent": "codex",
-    "cap": 0,
-    "days_left": null,
-    "detail": null,
-    "plan": null,
-    "reading": {
-     "state": "unreadable",
-     "detail": "no reading yet"
-    },
-    "sign_in": {
-     "expires_at": null,
-     "method": "chatgpt",
-     "state": "signed_in"
-    },
-    "state": "ready",
-    "windows": []
    },
    {
     "age_s": 48,
