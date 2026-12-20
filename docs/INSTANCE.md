@@ -1025,7 +1025,10 @@ and the dashboard behave as if none of it existed, and a `state/directive.json` 
 | `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `harness usage check`, at least every 15 minutes |
 | `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators. `harness claimable` and ticks also read the claim and withdraw lines of the logins it names; empty, only the tick account's count ([Queue count](#queue-count)). A tick gets it from harness.env alone |
 
-Ticks post as the account `GH_TOKEN` belongs to. When that is an operator's own account, a tick's
+Ticks post as gh's stored login (`gh auth login` on the host): no GitHub token reaches a tick. The
+queue count, the dashboard and the cron scripts read as `GH_TOKEN`'s account when the config sets
+it, and the queue count honours that account's claims, so the two must be one account;
+`bin/tick.sh check` compares them and fails when they differ. When that is an operator's own account, a tick's
 comment that opens with `Operator` would read as that operator's ruling to a later tick. The lint
 blocks such a body (`operator-voice`), but a tick that skips the lint is not stopped: only ticks
 posting as an account of their own, left out of `OPERATOR_LOGINS`, rule it out.
@@ -1390,14 +1393,15 @@ and the `gh issue list` fallback write it; a count that does not leaves the even
 
 `$HARNESS_BIN claimable` holds a `WIP_LABEL` issue while a claim comment names a live pid that no
 later withdraw line names. Anyone can comment on a public repository, so it reads those lines only
-in comments by the account its `gh` posts as (`GH_TOKEN` when the config sets it; GitHub marks them
+in comments by the account its `gh` reads as (`GH_TOKEN`'s when the config sets it; GitHub marks them
 `viewerDidAuthor`), or by a login `OPERATOR_LOGINS` names, and only as a line of its own, starting
 `harness tick`, inside the comment's `<details><summary>Harness trace</summary>` block. A stranger's
 claim line holds nothing and their withdraw line frees nothing. The supervisor posts as the tick
 account too, so a comment under its heading is left out, and its bodies may hold neither
 `harness tick` nor a `pid N`. A claim holds only while its pid is a live process of the user the
 count runs as: ticks run as the harness's own user, so another user's process, and pid 1 or less,
-is no tick's. The count is only right when ticks post as that same account.
+is no tick's. Ticks post as gh's stored login, so the count is only right when that is the same
+account; `bin/tick.sh check` says when it is not.
 
 A count that fails or prints anything but an integer is an error, logged to `allocator.log` as
 `ERROR queue count failed (label <l>: exit <n>, output '...', stderr '...')`. The launcher then counts

@@ -223,6 +223,26 @@ check "check exits 0 on a complete instance" '[ "$rc" -eq 0 ] && grep -q "instan
 check_with() {  # extra harness.env lines; leaves the output in $H/check.txt and the status in rc
     write_env "$@"; "$H/bin/tick.sh" check >"$H/check.txt" 2>&1; rc=$?
 }
+# gh answers `api user` as the token's account with GH_TOKEN set, else as its stored login.
+mkdir -p "$I/bin"
+cat > "$I/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = "api user --jq .login" ] || exit 1
+if [ -n "${GH_TOKEN:-}" ]; then cat "$FAKE_TOKEN_LOGIN"; else echo tick-bot; fi
+EOF
+chmod +x "$I/bin/gh"; export FAKE_TOKEN_LOGIN="$H/token-login"
+echo other-bot > "$FAKE_TOKEN_LOGIN"
+check_with "GH_TOKEN=token-x"
+check "check fails when GH_TOKEN's account is not the one ticks post as" \
+    '[ "$rc" -eq 1 ] && grep -q "^missing: one GitHub account for ticks and the queue count: gh.s stored login is tick-bot, GH_TOKEN is other-bot.s" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
+echo Tick-Bot > "$FAKE_TOKEN_LOGIN"
+check_with "GH_TOKEN=token-x"
+check "one account for both, whatever its case, passes and is named" \
+    '[ "$rc" -eq 0 ] && grep -q "^github:        ticks post as tick-bot, the queue count reads as Tick-Bot" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
+check_with
+check "without GH_TOKEN both read as gh's login, and nothing is asked" '[ "$rc" -eq 0 ] && ! grep -q "^github:" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
+rm -f "$I/bin/gh"
+
 check_with "TARGET_REPO=$H"
 check "check fails when TARGET_REPO is not a git checkout" '[ "$rc" -eq 1 ] && grep -q "missing: a git checkout at TARGET_REPO ($H)" "$H/check.txt"' "rc=$rc $(cat "$H/check.txt")"
 : > "$H/plain-file"

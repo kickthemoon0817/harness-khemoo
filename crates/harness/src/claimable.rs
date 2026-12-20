@@ -9,9 +9,9 @@
 //! claimable anywhere. So low-priority work and lane work wait for the take-first queue.
 //!
 //! Anyone can comment on a public repository, so a claim or withdraw line counts only in a comment
-//! the account of this `gh`'s token wrote (the account ticks post as), or one a login
-//! `OPERATOR_LOGINS` names wrote, and only as a line of its own in the comment's Harness trace
-//! block. The supervisor posts as that account too, but under its own heading and with no HTML, so
+//! by the account this `gh` reads as (which must be gh's stored login, the one ticks post as:
+//! `bin/tick.sh check` compares them) or by a login `OPERATOR_LOGINS` names, and only as a line of
+//! its own in the comment's Harness trace block. The supervisor posts as that account too, but under its own heading and with no HTML, so
 //! nothing it is asked to write holds or frees a claim.
 
 use std::collections::HashSet;

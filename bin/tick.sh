@@ -1228,6 +1228,17 @@ if [ "${1:-}" = check ]; then
     elif ! cron_active; then echo "paused:        yes, no active crontab line runs bin/tick.sh"
     else echo "paused:        no"; fi
     missing=$(instance_missing)
+    # No GitHub token reaches a tick, so ticks post as gh's stored login, while the queue count reads
+    # as GH_TOKEN's account and counts that account's claims alone: two accounts would leave every
+    # claim ignored and start a tick for each claimed issue.
+    if [ -n "${GH_TOKEN:-}" ] && type -P gh >/dev/null; then
+        as_token=$( export GH_TOKEN; with_timeout 20 gh api user --jq .login 2>/dev/null )
+        as_ticks=$( unset GH_TOKEN GITHUB_TOKEN; with_timeout 20 gh api user --jq .login 2>/dev/null )
+        echo "github:        ticks post as ${as_ticks:-(unknown)}, the queue count reads as ${as_token:-(unknown)}"
+        if [ -n "$as_token" ] && [ -n "$as_ticks" ] && [ "${as_token,,}" != "${as_ticks,,}" ]; then
+            missing+="${missing:+$'\n'}one GitHub account for ticks and the queue count: gh's stored login is $as_ticks, GH_TOKEN is $as_token's, so the count ignores every tick's claim"
+        fi
+    fi
     if type -P -- "$HARNESS_BIN" >/dev/null; then
         err=$(mktemp)
         if out=$(harness_usage 2>"$err"); then
