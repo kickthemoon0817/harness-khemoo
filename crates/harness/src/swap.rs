@@ -1962,8 +1962,10 @@ nothing moves",
         moving: Some(moving.digest()),
     };
     agent.keep(&journal)?;
-    if let (Some(outgoing), Some(back)) = (&outgoing, &back) {
-        put(agent, back, resting.as_ref(), Some(outgoing))?;
+    if let (Some(outgoing), Some(back)) = (&outgoing, &back)
+        && let Err(why) = put(agent, back, resting.as_ref(), Some(outgoing))
+    {
+        return Err(undo_saved(agent, &journal, &default, Some(back), &why));
     }
     journal.phase = Phase::Saved;
     agent.keep(&journal)?;
@@ -2002,9 +2004,11 @@ fn forward(
                         .and_then(|found| found.own)
                         .filter(|own| Some(own.digest()) == journal.moving)
                     else {
-                        return Err(stuck(
+                        return Err(undo_saved(
                             agent,
                             journal,
+                            default,
+                            back,
                             "its own store no longer holds the sign-in that was moving",
                         ));
                     };

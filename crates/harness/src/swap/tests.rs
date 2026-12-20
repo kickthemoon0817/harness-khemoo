@@ -1183,3 +1183,28 @@ fn a_default_codex_accounts_usage_is_its_own_rollouts_only() {
         picked.source
     );
 }
+
+#[test]
+fn a_saved_swap_whose_target_changed_since_is_undone() {
+    let (scratch, default, work, home) = interrupted("saved-changed", Phase::Saved);
+    std::fs::write(&default, claude("default")).unwrap();
+    std::fs::write(home.join(".credentials.json"), claude("default")).unwrap();
+    std::fs::write(work.join(".credentials.json"), claude("work-again")).unwrap();
+    let error = run(&scratch, &scratch.host(Os::Linux), "claude", "work", None).unwrap_err();
+    assert!(error.ends_with("nothing was moved"), "{error}");
+    assert_eq!(read(&default), Some(claude("default")));
+    assert!(!home.join(".credentials.json").exists(), "the copy is gone");
+    assert_eq!(
+        read(&work.join(".credentials.json")),
+        Some(claude("work-again"))
+    );
+    assert!(!scratch.agents().join("claude").join(JOURNAL).exists());
+    assert_swapped(run(
+        &scratch,
+        &scratch.host(Os::Linux),
+        "claude",
+        "work",
+        None,
+    ));
+    assert_eq!(read(&default), Some(claude("work-again")));
+}
