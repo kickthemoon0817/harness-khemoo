@@ -95,6 +95,8 @@ TICK_MODELS=$models
 MAX_SLOTS=1
 USAGE_CACHE=$H/usage-cache.json
 USAGE_FETCH=$H/no-fetch
+# The fake agy runs ticks only; its quota, from agy usage, is test_usage.sh's.
+USAGE_SOURCE_agy=none
 CHAIN_MIN_TICK_S=100000
 NET_BACKOFF_S=1
 EOF

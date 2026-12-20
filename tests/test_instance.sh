@@ -158,6 +158,8 @@ MAX_SLOTS=1
 USAGE_CACHE=$H/usage-cache.json
 USAGE_FETCH=$H/no-fetch
 USAGE_SOURCE_codex=json:$H/codex-usage.json
+# The fake agy runs ticks only; its quota, from agy usage, is test_usage.sh's.
+USAGE_SOURCE_agy=none
 CLAIM_GRACE_S=0
 FROM_EXPORTS=exported
 TICK_EXPORTS="FROM_EXPORTS"
