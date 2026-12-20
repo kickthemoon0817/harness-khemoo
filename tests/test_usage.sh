@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exercises the usage windows (`harness usage`, libexec/usage-ok.sh) for each agent against scratch
 # readings: Claude's cache, codex's session rollouts, a normalized file refreshed by a fetch script,
-# and none. No real cache, rollout or fetch script is read, so no API call is made.
+# agy's quota from a fake `agy usage`, and none. No real cache, rollout or fetch script is read, so no API call is made.
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 H=$(mktemp -d)
@@ -81,11 +81,20 @@ rm -f "$H/fifo.json"
 rm -f "$H/sessions/2026/11/28/rollout-a.jsonl"
 check "no rollout: codex starts nothing" '[ "$(pool codex:gpt-5.5)" = "0 codex=0" ]' "$(pool codex:gpt-5.5)"
 check "an agent without a default source allows nothing" '[ "$(pool aider:model-x)" = "0 aider=0" ]' "$(pool aider:model-x)"
-check "agy's default source is none: it has the full width" '[ "$(pool agy:model-flash)" = "8 agy=8" ]' "$(pool agy:model-flash)"
+check "agy's default source is agy usage: before its first fetch it allows nothing" '[ "$(pool agy:model-flash)" = "0 agy=0" ]' "$(pool agy:model-flash)"
+cat > "$H/agy" <<'EOF'
+#!/bin/sh
+[ "$*" = "usage --json" ] || exit 64
+echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9},{"id":"gemini-5h","window":"5h","remaining_fraction":0.35}]}]}}}'
+EOF
+chmod +x "$H/agy"
+TICK_MODELS=agy:model-flash AGENT_BIN_agy="$H/agy" "$HARNESS_BIN" usage refresh
+check "usage refresh reads agy's quota, a window per group and length" '[ "$(pool agy:model-flash)" = "4 agy=4" ]' "$(pool agy:model-flash)"
+check "USAGE_SOURCE_agy=none gives agy the full width" '[ "$(USAGE_SOURCE_agy=none pool agy:model-flash)" = "8 agy=8" ]' "$(USAGE_SOURCE_agy=none pool agy:model-flash)"
 
 cache 75 10; rollout 86 3600 0
 check "the pool is the agents' caps summed" '[ "$(pool "claude:opus codex:gpt-5.5")" = "2 claude=1 codex=1" ]' "$(pool "claude:opus codex:gpt-5.5")"
-check "the pool never passes the width" '[ "$(pool "claude:opus agy:g")" = "8 claude=1 agy=8" ]' "$(pool "claude:opus agy:g")"
+check "the pool never passes the width" '[ "$(USAGE_SOURCE_agy=none pool "claude:opus agy:g")" = "8 claude=1 agy=8" ]' "$(USAGE_SOURCE_agy=none pool "claude:opus agy:g")"
 check "a bare model runs on TICK_AGENT" '[ "$(TICK_AGENT=codex pool gpt-5.5)" = "1 codex=1" ]' "$(TICK_AGENT=codex pool gpt-5.5)"
 
 cat > "$H/fetch" <<EOF
@@ -127,8 +136,10 @@ rollout 40 3600 86400; ok codex
 check "usage-ok.sh goes on with an old codex reading under it" '[ "$rc" -eq 0 ]' "rc=$rc $out"
 (ok aider; [ "$rc" -eq 2 ] && [[ "$out" == *"USAGE_SOURCE_aider is not set"* ]]); rc_unset=$?
 check "usage-ok.sh in a tick of an agent without a source starts nothing" '[ "$rc_unset" -eq 0 ]' "rc=$rc_unset"
-ok agy
+USAGE_SOURCE_agy=none ok agy
 check "usage-ok.sh in an agy tick, with no windows, goes on" '[ "$rc" -eq 0 ] && [[ "$out" == "agy: no windows "*": go on" ]]' "rc=$rc $out"
+ok agy
+check "usage-ok.sh in an agy tick reads agy's windows" '[ "$rc" -eq 0 ] && [[ "$out" == "agy: gemini_weekly=10% gemini_five_hour=65% "*": go on" ]]' "rc=$rc $out"
 rollout 89 3600 0
 out=$(FLEET_ADAPTER=codex "$H/libexec/usage-ok.sh"); rc=$?
 check "usage-ok.sh under fleetd reads the adapter's agent" '[ "$rc" -eq 1 ] && [[ "$out" == "codex: "* ]]' "rc=$rc $out"
