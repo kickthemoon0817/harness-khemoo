@@ -2599,7 +2599,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("codex-home")).unwrap();
         let codex = dir.join("codex");
         let log = dir.join("ran");
-        let codex_answer = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1797760395}}}}"#;
+        // Reset from now: a fixed time passes, and the window then reads as unused.
+        let codex_answer = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":RESET}}}}"#
+            .replace("RESET", &(now_ms() / 1000 + 3 * 3600).to_string());
         crate::accounts::tests::write_executable(
             &codex,
             &format!(

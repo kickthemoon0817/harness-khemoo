@@ -174,10 +174,10 @@ mod tests {
     use super::*;
 
     /// The owner's real answer, its descriptions cut.
-    pub(super) const ANSWER: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-27T04:58:56Z\n","command":{"name":"usage","data":{"description":"...","groups":[
+    pub(super) const ANSWER: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t100%\t2099-12-27T04:58:56Z\n","command":{"name":"usage","data":{"description":"...","groups":[
         {"name":"Gemini Models","description":"...","buckets":[
-            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-27T04:58:56Z"},
-            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"2026-12-20T09:58:56Z"}]},
+            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75,"reset_time":"2099-12-27T04:58:56Z"},
+            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"2099-12-20T09:58:56Z"}]},
         {"name":"Claude and GPT models","description":"...","buckets":[
             {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.1},
             {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0}]}]}}}"#;
@@ -204,7 +204,7 @@ mod tests {
                 ("other_five_hour", 100.0, 300),
             ]
         );
-        assert_eq!(windows[0].resets_at_s(), epoch_of("2026-12-27T04:58:56Z"));
+        assert_eq!(windows[0].resets_at_s(), epoch_of("2099-12-27T04:58:56Z"));
         assert_eq!(windows[2].resets_at, None);
     }
 
