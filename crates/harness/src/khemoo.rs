@@ -57,10 +57,12 @@ open starts the agent's interactive CLI on the account in this terminal, as a si
 in khemoo's place (Windows: waited for, its exit code passed on); what follows -- is passed to it.
 run hands it one task, its words after -- or, with - alone, stdin, and prints the answer on stdout
 and one trailer line on stderr: khemoo run: <account> exit=<n> duration=<s>s. It runs claude -p,
-codex exec - or agy with stream-json, in --cwd, stopped with all it started at --timeout or an
-interrupt. First it asks the usage gate the ticks ask and refuses an account that is limited,
-unread, signed out, ended or cooling. It passes no permission-bypass flag and no flag but a checked
---model: the agent's own settings govern its tools. Both mark the account busy while they last,
+codex exec - or agy with stream-json, in --cwd (within the current folder's git work tree unless
+--allow-any-cwd), stopped with all it started at --timeout or an interrupt. First it asks the usage
+gate the ticks ask and refuses an account that is limited, unread, signed out, ended or cooling. It
+passes no permission-bypass flag and no flag but a checked --model, and claude only the account's
+own settings (--setting-sources user --strict-mcp-config --disable-slash-commands), none of the
+folder's. Both mark the account busy while they last,
 refuse a signed-out account, and are refused inside a tick (HARNESS_TICK set).
 
 With no subcommand, lists every account, agent@name (a claude account with the email its CLI
@@ -181,9 +183,13 @@ enum AccountsCommand {
         /// How long the agent may run, stopped with all it started at the end: 90s, 30m or 2h.
         #[arg(long, default_value = "30m", value_parser = delegate::duration)]
         timeout: std::time::Duration,
-        /// The folder the agent runs in; the current one unless given.
+        /// The folder the agent runs in, within the current folder's git work tree; the current
+        /// one unless given.
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Let --cwd lie outside the current folder's git work tree.
+        #[arg(long)]
+        allow_any_cwd: bool,
         /// The model, as the agent names it: claude-opus-5-5 or opus, gpt-5.5, gemini-3-pro.
         #[arg(long)]
         model: Option<String>,
@@ -282,6 +288,7 @@ fn accounts_command(args: &AccountsArgs) -> ExitCode {
             account,
             timeout,
             cwd,
+            allow_any_cwd,
             model,
             task,
         }) => {
@@ -291,6 +298,7 @@ fn accounts_command(args: &AccountsArgs) -> ExitCode {
                     account,
                     timeout: *timeout,
                     cwd: cwd.as_deref(),
+                    any_cwd: *allow_any_cwd,
                     model: model.as_deref(),
                     words: task,
                 },
@@ -1435,6 +1443,7 @@ mod tests {
                     account: "codex@work".to_owned(),
                     timeout: std::time::Duration::from_secs(1800),
                     cwd: None,
+                    allow_any_cwd: false,
                     model: Some("gpt-5.5".to_owned()),
                     task: vec!["fix".to_owned(), "-it".to_owned()],
                 })

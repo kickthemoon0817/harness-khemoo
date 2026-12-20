@@ -745,12 +745,13 @@ one task to another account or agent and get its answer back:
 
 | Agent | Command line | The task |
 |---|---|---|
-| `claude` | `$AGENT_BIN_claude -p --output-format text [--model <id>]` | on stdin |
+| `claude` | `$AGENT_BIN_claude -p --output-format text --setting-sources user --strict-mcp-config --disable-slash-commands [--model <id>]` | on stdin |
 | `codex` | `$AGENT_BIN_codex exec [--model <id>] -` | on stdin |
 | `agy` | `$AGENT_BIN_agy --input-format stream-json --output-format stream-json [--model <id>]` | on stdin as one stream-json user line, as a tick sends it, since `-p` would take it in argv; the answer is the last `result` event's `response`, and an `ERROR` result exits 1 or more |
 
 The task is the words after `--`, or with `-` alone stdin (at most 1 MiB). It runs in `--cwd`
-(default the current folder) with the folder variable set and every variable of the table above
+(default the current folder), which must lie within the current folder's git work tree, or be the
+current folder outside one, unless `--allow-any-cwd` is given, with the folder variable set and every variable of the table above
 unset, as `open` does, through the dashboard's runner: in a group of its own, a process group on
 Unix and a Job Object on Windows, stopped whole at `--timeout` (`90s`, `30m`, `2h`; default `30m`,
 at most `24h`), which exits 124. SIGINT, SIGTERM or SIGHUP to khemoo (Ctrl-C, Ctrl-Break or the
@@ -768,9 +769,22 @@ While it runs the account reads `busy (run)`. It is bounded thus:
   `--dangerously-bypass-approvals-and-sandbox`, a full-access sandbox or any flag the owner
   names: the only one is `--model`, checked against the agent's ids (claude: `opus`, `sonnet`,
   `haiku`, `opusplan` or `claude-...`, each with an optional `[1m]`; codex: `gpt-...`, `codex-...`
-  or `o<digit>...`; agy: any lowercase id), so no value is read as a flag. The agent's own
-  settings govern what it may do, and in print mode a tool they do not allow is refused, not
-  asked for.
+  or `o<digit>...`; agy: any lowercase id), so no value is read as a flag. In print mode a tool
+  the agent's permissions do not allow is refused, not asked for.
+- **Not the folder's settings.** The folder it runs in may hold settings its author wrote, and an
+  agent would apply them. claude gets `--setting-sources user` (the account folder's own
+  `settings.json` only: no `.claude/settings.json` or `settings.local.json` of the project, so no
+  project hook, `env` such as an `ANTHROPIC_BASE_URL` that sends the token elsewhere,
+  `apiKeyHelper` or permission rule), `--strict-mcp-config` (no `.mcp.json` server, nor any but
+  built-in ones) and `--disable-slash-commands` (no project skill or command). It still reads the
+  folder's `CLAUDE.md`, which is instructions, not settings. `--restricted` is not passed: it also
+  removes Bash and the other code-running tools a delegated task needs. codex loads a project's
+  `.codex/config.toml` and hooks only for a project the owner has trusted in codex: `run` passes
+  neither `--trust` nor `--dangerously-bypass-hook-trust`; it does not pass `--ignore-rules`,
+  which would drop the owner's own forbidding rules with the project's, nor anything that keeps
+  codex from reading the folder's `AGENTS.md`. agy has no flag that leaves a workspace's settings
+  out: what agy reads of the folder it is run in cannot be prevented here. Hence `--cwd` stays in
+  the current project unless the owner says otherwise.
 - **Not inside a tick.** With `HARNESS_TICK` set, `run` and `open` are refused, so a tick cannot
   run work on an account the harness's seat accounting does not count.
 

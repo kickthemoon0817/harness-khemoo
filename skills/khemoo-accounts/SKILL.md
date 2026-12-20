@@ -38,8 +38,9 @@ khemoo accounts run <agent>@<name> -- "<task>"
   `khemoo run: <agent>@<name> exit=<n> duration=<s>s`.
 - A task may run for minutes: run it in the background, or keep `--timeout` under your own
   command timeout, so the agent is never left running without you.
-- The agent runs with its own permission settings; nothing is bypassed. A tool it may not use is
-  refused, not asked for. Tell it so in the task when the task needs edits it may not make.
+- Nothing is bypassed: a tool the agent's permissions do not allow is refused, not asked for.
+  Tell it so in the task when the task needs edits it may not make. claude runs on the account's
+  own settings only, never the project folder's.
 - A refusal (no trailer line) says why on stderr: limited, no fresh usage reading, cooling,
   signed out, or inside a tick. Report it; do not retry on another account unless the owner says
   so.

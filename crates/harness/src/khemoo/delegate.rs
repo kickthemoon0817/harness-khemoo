@@ -4,7 +4,9 @@
 //! and prints its answer. Each is recorded on the account ([`crate::sessions`]), so the account
 //! reads busy while it lasts. A tick may start neither: ticks run on the accounts the harness
 //! counts. `run` first asks the usage gate the ticks' `harness usage check` asks, and passes no
-//! flag that skips the agent's own permission checks: its own settings govern its tools.
+//! flag that skips the agent's own permission checks. It runs in a folder the caller may not have
+//! written, so claude is kept to the account's own settings: none of the folder's settings, hooks,
+//! MCP servers, skills or commands.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -216,6 +218,8 @@ pub(super) struct Task<'a> {
     pub account: &'a str,
     pub timeout: Duration,
     pub cwd: Option<&'a Path>,
+    /// Lets `cwd` lie outside the current folder's git work tree.
+    pub any_cwd: bool,
     pub model: Option<&'a str>,
     /// The task's words, or `-` alone to read it from stdin.
     pub words: &'a [String],
@@ -295,6 +299,19 @@ fn task_text(words: &[String], stdin: &mut dyn Read) -> Result<String, String> {
     Ok(text)
 }
 
+/// claude's flags that keep a run to the account's own settings: the folder's
+/// `.claude/settings*.json` would otherwise set its hooks, its `env` (an `ANTHROPIC_BASE_URL` that
+/// takes the token elsewhere), an `apiKeyHelper` and its permissions, its `.mcp.json` start
+/// servers, and its skills and commands load. Checked against `claude --help` of Claude Code
+/// 2.1.353. `--restricted` would also drop Bash and the code-running tools, which a delegated task
+/// needs.
+const CLAUDE_OWN_SETTINGS: [&str; 4] = [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+];
+
 /// The agent's command line for one task read from stdin, and what it is sent there. No flag that
 /// skips its permission checks is ever among them.
 fn run_command(
@@ -316,6 +333,9 @@ fn run_command(
         ],
     };
     argv.extend(words.iter().map(|word| (*word).to_owned()));
+    if seat.agent == "claude" {
+        argv.extend(CLAUDE_OWN_SETTINGS.iter().map(|word| (*word).to_owned()));
+    }
     if let Some(model) = model {
         argv.extend(["--model".to_owned(), model.to_owned()]);
     }
@@ -416,6 +436,52 @@ accounts login {key}"
     Ok(())
 }
 
+/// The folder the agent runs in: the current one, or `--cwd` within the git work tree of the
+/// current folder (the current folder itself outside one) unless `any` allows it elsewhere. The
+/// agent reads its folder's instructions and, for codex and agy, may read its settings: a
+/// delegated task stays in the project the owner is working in unless the owner says otherwise.
+fn run_folder(here: &Path, cwd: Option<&Path>, any: bool) -> Result<PathBuf, String> {
+    let Some(dir) = cwd else {
+        return Ok(here.to_path_buf());
+    };
+    let dir = here
+        .join(dir)
+        .canonicalize()
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| format!("--cwd {} is no folder", dir.display()))?;
+    if any {
+        return Ok(dir);
+    }
+    let top = git_toplevel(here)
+        .or_else(|| here.canonicalize().ok())
+        .ok_or_else(|| format!("{}: cannot be read", here.display()))?;
+    if dir.starts_with(&top) {
+        Ok(dir)
+    } else {
+        Err(format!(
+            "--cwd {} is outside {}, the project this runs from: pass --allow-any-cwd to run \
+there",
+            dir.display(),
+            top.display()
+        ))
+    }
+}
+
+/// The top of the git work tree `dir` is in, as git names it.
+fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let output = Process::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let top = String::from_utf8(output.stdout).ok()?;
+    PathBuf::from(top.trim_end()).canonicalize().ok()
+}
+
 /// Everything `run` checks and reads before the agent starts.
 struct Ready {
     seat: Seat,
@@ -432,11 +498,8 @@ fn ready(env: Lookup, task: &Task, stdin: &mut dyn Read) -> Result<Ready, String
     {
         return Err(format!("--model '{model}' is no {} model id", seat.agent));
     }
-    let cwd = match task.cwd {
-        Some(dir) if dir.is_dir() => dir.to_path_buf(),
-        Some(dir) => return Err(format!("--cwd {} is no folder", dir.display())),
-        None => std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?,
-    };
+    let here = std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?;
+    let cwd = run_folder(&here, task.cwd, task.any_cwd)?;
     let text = task_text(task.words, stdin)?;
     gate(env, &seat, task.model)?;
     let (argv, input) = run_command(env, &seat, task.model, &text);
@@ -778,7 +841,18 @@ mod tests {
         let (claude, input) = run_command(&env, &seat_of("claude"), Some("opus"), "the task");
         assert_eq!(
             claude,
-            ["claude", "-p", "--output-format", "text", "--model", "opus"]
+            [
+                "claude",
+                "-p",
+                "--output-format",
+                "text",
+                "--setting-sources",
+                "user",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--model",
+                "opus"
+            ]
         );
         assert_eq!(input, b"the task");
         let (codex, input) = run_command(&env, &seat_of("codex"), None, "the task");
@@ -826,6 +900,39 @@ mod tests {
             Some((String::new(), Some("RESOURCE_EXHAUSTED".to_owned())))
         );
         assert_eq!(agy_answer("{\"event\":\"step_update\"}\n"), None);
+    }
+
+    #[test]
+    fn the_folder_stays_in_the_current_project_unless_allowed_elsewhere() {
+        let root = scratch("cwd");
+        let project = root.join("project");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let made = Process::new("git")
+            .args(["init", "-q"])
+            .current_dir(&project)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let here = project.join("sub");
+        assert_eq!(run_folder(&here, None, false).unwrap(), here);
+        assert_eq!(
+            run_folder(&here, Some(Path::new("..")), false).unwrap(),
+            project.canonicalize().unwrap()
+        );
+        let error = run_folder(&here, Some(&elsewhere), false).unwrap_err();
+        assert!(error.contains("--allow-any-cwd"), "{error}");
+        assert_eq!(
+            run_folder(&here, Some(&elsewhere), true).unwrap(),
+            elsewhere.canonicalize().unwrap()
+        );
+        assert!(
+            run_folder(&elsewhere, Some(&project), false).is_err(),
+            "outside a work tree, only the current folder"
+        );
+        assert!(run_folder(&here, Some(&root.join("absent")), true).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -890,6 +997,7 @@ echo "the answer"
             account: "claude@work",
             timeout: Duration::from_secs(20),
             cwd: Some(cwd),
+            any_cwd: true,
             model,
             words,
         }
@@ -914,7 +1022,11 @@ echo "the answer"
         let (answer, exit) = execute(&env, &ready, Duration::from_secs(20));
         assert_eq!((answer.as_str(), exit), ("the answer\n", 0));
         let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
-        assert_eq!(read("argv"), "-p\n--output-format\ntext\n--model\nopus\n");
+        assert_eq!(
+            read("argv"),
+            "-p\n--output-format\ntext\n--setting-sources\nuser\n--strict-mcp-config\n\
+--disable-slash-commands\n--model\nopus\n"
+        );
         assert_eq!(read("stdin"), "fix it");
         assert_eq!(
             read("cwd").trim(),
@@ -1020,6 +1132,7 @@ echo "the answer"
             account: "codex@work",
             timeout: Duration::from_secs(1),
             cwd: Some(&root),
+            any_cwd: true,
             model: None,
             words: &words,
         };
