@@ -888,7 +888,7 @@ mod tests {
             "<span class=\"pill good\"><i></i>serving</span>",
             "<b>api</b>",
             "<td class=\"num\">-</td><td class=\"num\">-</td><td class=\"num\">-</td>",
-            "<span class=\"pill idle\"><i></i>paused</span> <span class=\"pill warning\"><i></i>held: overlaps #39 in lib.rs</span>",
+            "<span class=\"pill warning\"><i></i>paused</span> <span class=\"pill warning\"><i></i>held: overlaps #39 in lib.rs</span>",
             "host paused",
             "api is not served",
             "PROJECT_WEIGHT_x",

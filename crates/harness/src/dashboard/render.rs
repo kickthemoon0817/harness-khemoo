@@ -31,9 +31,10 @@ pub(super) fn status_level(status: &str) -> Option<&'static str> {
     Some(match status {
         "ok" | "alive" | "running" => "good",
         "held" => "info",
-        "free" | "unknown" | "paused" => "idle",
+        "free" | "unknown" => "idle",
         "orphan" | "down" => "critical",
-        "slow" => "warning",
+        // Paused stops every tick until someone resumes it, so it warns wherever it shows.
+        "slow" | "paused" => "warning",
         "demoted" => "serious",
         _ => return None,
     })
