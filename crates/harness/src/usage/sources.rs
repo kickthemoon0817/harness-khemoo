@@ -42,19 +42,38 @@ pub enum Source {
         since_ms: u64,
         own: PathBuf,
     },
+    /// The Codex home's own figures: the newer of its rollouts' and of the app server's answer,
+    /// which the built-in fetch keeps at `reading` (`crate::usage::codex`). Rollouts before
+    /// `since_ms` are left out ([`Defaults::codex_since_ms`]).
+    CodexApp {
+        home: PathBuf,
+        reading: PathBuf,
+        since_ms: u64,
+    },
+    /// agy's quota as `agy usage --json` gives it, kept here by the built-in fetch
+    /// (`crate::usage::agy`).
+    AgyUsage(PathBuf),
     /// No window: only the usage-limit cooldown gates the agent.
     None,
     /// No source named, for an agent that has no default one.
     Unset,
 }
 
+/// What a bare source value names for the seat it is read for.
+#[derive(Clone, Debug, Default)]
+pub struct Defaults {
+    /// The Codex home a bare `codex-sessions` or `codex-app` names.
+    pub codex_home: Option<PathBuf>,
+    /// Where the seat's built-in fetch keeps its reading: none without a state directory.
+    pub reading: Option<PathBuf>,
+    /// Since when `codex_home`'s rollouts are the seat's own: for an account `khemoo accounts use`
+    /// made the default, the default home's older ones are another account's.
+    pub codex_since_ms: u64,
+}
+
 impl Source {
-    /// Parses a `USAGE_SOURCE_<agent>` value; `codex_default` is the sessions directory a bare
-    /// `codex-sessions` names.
-    pub fn parse(
-        value: &str,
-        codex_default: impl FnOnce() -> Option<PathBuf>,
-    ) -> Result<Self, String> {
+    /// Parses a `USAGE_SOURCE_<agent>` value.
+    pub fn parse(value: &str, defaults: &Defaults) -> Result<Self, String> {
         let (kind, path) = match value.split_once(':') {
             Some((kind, path)) => (kind, Some(path)),
             None => (value, None),
@@ -62,17 +81,45 @@ impl Source {
         let path = path.filter(|path| !path.is_empty()).map(PathBuf::from);
         let need =
             |path: Option<PathBuf>| path.ok_or(format!("{kind} needs a path: {kind}:<path>"));
+        let reading = || {
+            defaults.reading.clone().ok_or_else(|| {
+                format!("{kind} needs a state directory to keep its reading in: set HARNESS_STATE")
+            })
+        };
         match kind {
             "json" => Ok(Self::Json(need(path)?)),
             "claude-cache" => Ok(Self::ClaudeCache(need(path)?)),
             "claude-cache-weekly" => Ok(Self::ClaudeCacheWeekly(need(path)?)),
             "codex-sessions" => path
-                .or_else(codex_default)
+                .or_else(|| {
+                    defaults
+                        .codex_home
+                        .as_ref()
+                        .map(|home| home.join("sessions"))
+                })
                 .map(Self::CodexSessions)
                 .ok_or_else(|| "codex-sessions needs a directory, or HOME set".to_owned()),
+            // A home it names has a reading of its own: the seat's would be another home's, and the
+            // host's `codex.json` the default home's.
+            "codex-app" => match path {
+                Some(home) => Ok(Self::CodexApp {
+                    reading: home_reading(&reading()?, &home),
+                    home,
+                    since_ms: 0,
+                }),
+                None => Ok(Self::CodexApp {
+                    home: defaults
+                        .codex_home
+                        .clone()
+                        .ok_or("codex-app needs a Codex home, or HOME set")?,
+                    reading: reading()?,
+                    since_ms: defaults.codex_since_ms,
+                }),
+            },
+            "agy-usage" if path.is_none() => Ok(Self::AgyUsage(reading()?)),
             "none" if path.is_none() => Ok(Self::None),
             _ => Err(format!(
-                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>] or none"
+                "'{value}' is not json:<path>, claude-cache:<path>, claude-cache-weekly:<path>, codex-sessions[:<dir>], codex-app[:<dir>], agy-usage or none"
             )),
         }
     }
@@ -85,6 +132,8 @@ impl Source {
             Self::CodexSessions(dir) | Self::CodexSince { dir, .. } => {
                 format!("codex-sessions:{}", dir.display())
             }
+            Self::CodexApp { home, .. } => format!("codex-app:{}", home.display()),
+            Self::AgyUsage(_) => "agy-usage".to_owned(),
             Self::None => "none".to_owned(),
             Self::Unset => "unset".to_owned(),
         }
@@ -118,18 +167,231 @@ pub struct Reading {
     pub holds_until_reset: bool,
 }
 
+/// `reading` keyed by `home`: `<name>-<12 hex digits of the SHA-256 of the home's path>.json`.
+fn home_reading(reading: &Path, home: &Path) -> PathBuf {
+    let hash = crate::dashboard::text::sha256_hex(home.as_os_str().as_encoded_bytes());
+    let stem = reading
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    reading.with_file_name(format!("{stem}-{}.json", &hash[..12]))
+}
+
+/// What a built-in fetch's source says before its first reading, in place of a missing file's path.
+pub const NO_READING_YET: &str = "no reading yet";
+
 /// Reads the source; `None` has no reading.
 pub fn read(source: &Source) -> Result<Reading, String> {
     match source {
         Source::Json(path) => parse_normalized(&read_file(path)?),
         Source::ClaudeCache(path) => parse_claude_cache(&read_file(path)?, true),
         Source::ClaudeCacheWeekly(path) => parse_claude_cache(&read_file(path)?, false),
-        Source::CodexSessions(dir) => read_codex_sessions(dir, 0),
-        Source::CodexSince { dir, since_ms, own } => {
-            read_codex_sessions(dir, *since_ms).or_else(|_| read_codex_sessions(own, 0))
-        }
+        Source::CodexSessions(dir) => read_codex_sessions(dir, 0).map(|(reading, _)| reading),
+        Source::CodexSince { dir, since_ms, own } => read_codex_sessions(dir, *since_ms)
+            .or_else(|_| read_codex_sessions(own, 0))
+            .map(|(reading, _)| reading),
+        Source::CodexApp {
+            home,
+            reading,
+            since_ms,
+        } => read_codex_app(home, reading, *since_ms),
+        Source::AgyUsage(path) => read_kept(path),
         Source::None | Source::Unset => Err("no source".to_owned()),
     }
+}
+
+/// A built-in fetch's reading, [`NO_READING_YET`] while it has written none.
+fn read_kept(path: &Path) -> Result<Reading, String> {
+    if !path.exists() {
+        return Err(NO_READING_YET.to_owned());
+    }
+    parse_normalized(&read_file(path)?)
+}
+
+/// The newer of the rollouts' reading and the app server's, each window named by its length, so
+/// a window keeps one name, and its `USAGE_STEPS_codex_<window>`, whichever was newer. Both hold
+/// until their windows reset, as a rollout's does: any run on this home writes a newer rollout.
+/// With no app-server reading yet, a missing or unreadable rollout is [`NO_READING_YET`]: the
+/// fetch either writes one or keeps why it failed, and that reason is shown instead. A limit the
+/// rollout flags reads as the app server's does ([`with_limit`]), so a newer rollout cannot wipe
+/// a block the answer showed.
+fn read_codex_app(home: &Path, reading: &Path, since_ms: u64) -> Result<Reading, String> {
+    let sessions =
+        read_codex_sessions(&home.join("sessions"), since_ms).and_then(|(mut reading, flags)| {
+            reading.windows = named_by_length(reading.windows)?;
+            let flag = codex_flagged(
+                flags.spend.as_ref(),
+                flags.reached.as_ref(),
+                "the rollout's",
+            )?;
+            if flag != Flag::None {
+                reading.windows = with_limit(reading.windows, flag == Flag::Named)?;
+            }
+            Ok(reading)
+        });
+    // Anything at the path is a reading to weigh, a planted link or folder included: one that does
+    // not read loses to the rollouts, and says so without its path.
+    let app = std::fs::symlink_metadata(reading).is_ok().then(|| {
+        read_file(reading)
+            .map_err(|_| "the app server's kept reading cannot be read".to_owned())
+            .and_then(|bytes| parse_normalized(&bytes))
+    });
+    let mut newest = match (sessions, app) {
+        // A tie goes to the app server's, read for this purpose alone.
+        (Ok(sessions), Some(Ok(app))) if app.taken_ms >= sessions.taken_ms => app,
+        (Ok(sessions), _) => sessions,
+        (Err(_), Some(app)) => app?,
+        (Err(_), None) => return Err(NO_READING_YET.to_owned()),
+    };
+    newest.holds_until_reset = true;
+    Ok(newest)
+}
+
+/// The window a limit Codex flags reads as: full, so the seat allows nothing until it resets or a
+/// reading comes without the flag.
+pub const LIMIT_WINDOW: &str = "limit_reached";
+
+/// A limit Codex flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    None,
+    /// Spend control reached, or usage not allowed: no window says which.
+    Spend,
+    /// A rate limit reached, which a window at its limit shows.
+    Named,
+}
+
+/// The limit Codex flags: a limit of any kind reached (`reached`, its name), else spend control
+/// reached (`spend`). A null or missing flag is none; either of another type is no reading,
+/// `whose` naming where it came from.
+pub fn codex_flagged(
+    spend: Option<&Value>,
+    reached: Option<&Value>,
+    whose: &str,
+) -> Result<Flag, String> {
+    let spend = match spend {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(spend)) => *spend,
+        Some(_) => return Err(format!("{whose} spend control is not true or false")),
+    };
+    let reached = match reached {
+        None | Some(Value::Null) => false,
+        Some(Value::String(_)) => true,
+        Some(_) => return Err(format!("{whose} limit reached is not a name")),
+    };
+    Ok(if reached {
+        Flag::Named
+    } else if spend {
+        Flag::Spend
+    } else {
+        Flag::None
+    })
+}
+
+/// `windows` and a full [`LIMIT_WINDOW`] as long as the shortest of them, five hours without one,
+/// resetting when the limit should lift: with `named`, when a window at its limit resets, else when
+/// the last of them does. With no reset known it has none, and lifts once its reading is past
+/// `USAGE_MAX_AGE` (`crate::usage::assess`).
+pub fn with_limit(mut windows: Vec<Window>, named: bool) -> Result<Vec<Window>, String> {
+    let minutes = windows
+        .iter()
+        .map(|window| window.window_minutes)
+        .min()
+        .unwrap_or(300);
+    let full = windows
+        .iter()
+        .filter(|window| named && window.used_pct >= 100.0)
+        .filter_map(Window::resets_at_s)
+        .max();
+    let resets = full.or_else(|| windows.iter().filter_map(Window::resets_at_s).max());
+    windows.push(window(
+        LIMIT_WINDOW.to_owned(),
+        100.0,
+        minutes,
+        resets.map(Value::from),
+    )?);
+    Ok(windows)
+}
+
+/// A window's name by its length: `five_hour` for 300 minutes, `weekly` for 10080, else
+/// `<minutes>_minutes`.
+pub fn length_name(minutes: u64) -> String {
+    match minutes {
+        300 => "five_hour".to_owned(),
+        10_080 => "weekly".to_owned(),
+        _ => format!("{minutes}_minutes"),
+    }
+}
+
+/// A window's name for people: `5-hour` and `Weekly` for those names, after its group where it
+/// names one (agy's `gemini_weekly` reads `Gemini weekly`, Claude's `seven_day_opus` `Weekly
+/// Opus`), by its length only where the name says nothing else (Codex's `primary`, `secondary`
+/// and `<n>_minutes`), else its name in words: two windows never read alike.
+pub fn window_label(name: &str, minutes: u64) -> String {
+    let capital = |text: &str| {
+        let mut letters = text.chars();
+        letters.next().map_or_else(String::new, |first| {
+            format!("{}{}", first.to_ascii_uppercase(), letters.as_str())
+        })
+    };
+    let grouped = |suffix: &str, length: &str| {
+        name.strip_suffix(suffix)
+            .filter(|group| !group.is_empty())
+            .map(|group| format!("{} {length}", capital(group)))
+    };
+    if let Some(label) = grouped("_five_hour", "5-hour").or_else(|| grouped("_weekly", "weekly")) {
+        return label;
+    }
+    let by_length = || match minutes {
+        300 => "5-hour".to_owned(),
+        10_080 => "Weekly".to_owned(),
+        _ => format!("{minutes} minutes"),
+    };
+    let numbered = name
+        .strip_suffix("_minutes")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+    match name {
+        "limit_reached" => "Limit reached".to_owned(),
+        "five_hour" => "5-hour".to_owned(),
+        "weekly" | "seven_day" => "Weekly".to_owned(),
+        "primary" | "secondary" => by_length(),
+        _ if numbered => by_length(),
+        _ => match name.strip_prefix("seven_day_") {
+            Some(model) => format!("Weekly {}", capital(&model.replace('_', " "))),
+            None => capital(&name.replace('_', " ")),
+        },
+    }
+}
+
+/// `windows` renamed by their lengths; two of one length are refused, as one name twice is.
+fn named_by_length(windows: Vec<Window>) -> Result<Vec<Window>, String> {
+    let mut names = HashSet::new();
+    windows
+        .into_iter()
+        .map(|window| {
+            let name = length_name(window.window_minutes);
+            if !names.insert(name.clone()) {
+                return Err(format!("two windows of {} minutes", window.window_minutes));
+            }
+            Ok(Window { name, ..window })
+        })
+        .collect()
+}
+
+/// A built-in fetch's reading as the normalized document [`parse_normalized`] reads: the windows'
+/// figures alone.
+pub fn normalized_document(taken_ms: u64, windows: &[Window]) -> String {
+    let windows: Vec<Value> = windows
+        .iter()
+        .map(|window| {
+            serde_json::json!({
+                "name": window.name,
+                "used_pct": window.used_pct,
+                "window_minutes": window.window_minutes,
+                "resets_at": window.resets_at,
+            })
+        })
+        .collect();
+    serde_json::json!({"timestamp": taken_ms, "windows": windows}).to_string()
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
@@ -234,7 +496,8 @@ pub fn parse_claude_cache(bytes: &[u8], five_hour: bool) -> Result<Reading, Stri
     })
 }
 
-fn window(
+/// A window, its name, figure, length and reset checked as a normalized document's are.
+pub fn window(
     name: String,
     used_pct: f64,
     window_minutes: u64,
@@ -276,11 +539,11 @@ fn window(
     })
 }
 
-/// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when that
-/// file was last written. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
+/// The last `rate_limits` of the newest `rollout-*.jsonl` under `dir` that has one, taken when its
+/// line says, or when the file was last written if that is earlier. Codex keeps rollouts under `YYYY/MM/DD/`, named by their start, so the walk
 /// goes newest first by name and stops at the first that reads, after [`ROLLOUTS_TRIED`] at most.
-/// The newest readable rollout of `dir` modified at `since_ms` or later.
-fn read_codex_sessions(dir: &Path, since_ms: u64) -> Result<Reading, String> {
+/// The limit flags of that `rate_limits` come beside it. Rollouts before `since_ms` are left out.
+fn read_codex_sessions(dir: &Path, since_ms: u64) -> Result<(Reading, LimitFlags), String> {
     let mut tried = 0;
     let mut last_error = format!("{}: no rollout-*.jsonl", dir.display());
     for year in newest_first(dir, is_number)? {
@@ -291,24 +554,33 @@ fn read_codex_sessions(dir: &Path, since_ms: u64) -> Result<Reading, String> {
                 for name in newest_first(&day, is_rollout)? {
                     let path = day.join(name);
                     match rollout_windows(&path) {
-                        Ok(windows) => {
+                        Ok(Rollout {
+                            windows,
+                            flags,
+                            at_ms,
+                        }) => {
                             let modified = std::fs::metadata(&path)
                                 .and_then(|meta| meta.modified())
                                 .map_err(|error| format!("{}: {error}", path.display()))?;
-                            let taken_ms = modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
-                                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-                            });
+                            let modified_ms =
+                                modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
+                                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                                });
+                            // The line's own time, unless the file says it is older: a later
+                            // write to the file says nothing of when Codex read these figures.
+                            let taken_ms = at_ms.map_or(modified_ms, |at| at.min(modified_ms));
                             if taken_ms < since_ms {
                                 return Err(format!(
                                     "{}: no rollout since its account's sign-in moved there",
                                     dir.display()
                                 ));
                             }
-                            return Ok(Reading {
+                            let reading = Reading {
                                 taken_ms,
                                 windows,
                                 holds_until_reset: true,
-                            });
+                            };
+                            return Ok((reading, flags));
                         }
                         Err(error) => last_error = error,
                     }
@@ -354,8 +626,8 @@ fn newest_first(dir: &Path, keep: fn(&str) -> bool) -> Result<Vec<String>, Strin
     Ok(names)
 }
 
-/// The windows of the last `rate_limits` in the tail of the rollout at `path`.
-fn rollout_windows(path: &Path) -> Result<Vec<Window>, String> {
+/// The last `rate_limits` in the tail of the rollout at `path`.
+fn rollout_windows(path: &Path) -> Result<Rollout, String> {
     let mut file =
         crate::regular::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let len = file
@@ -371,9 +643,25 @@ fn rollout_windows(path: &Path) -> Result<Vec<Window>, String> {
     parse_rollout_tail(&tail).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The windows of the last line in `tail` whose `payload.rate_limits` is an object. A line cut by
-/// the tail's start, or one still being written, does not parse and is passed over.
-pub fn parse_rollout_tail(tail: &[u8]) -> Result<Vec<Window>, String> {
+/// A rollout's `rate_limits`: its windows and its limit flags.
+#[derive(Debug, PartialEq)]
+pub struct Rollout {
+    pub windows: Vec<Window>,
+    pub flags: LimitFlags,
+    /// When the line was written, as its `timestamp` says.
+    pub at_ms: Option<u64>,
+}
+
+/// `spend_control_reached` and `rate_limit_reached_type`, as the rollout gives them.
+#[derive(Debug, Default, PartialEq)]
+pub struct LimitFlags {
+    pub spend: Option<Value>,
+    pub reached: Option<Value>,
+}
+
+/// The last line in `tail` whose `payload.rate_limits` is an object. A line cut by the tail's
+/// start, or one still being written, does not parse and is passed over.
+pub fn parse_rollout_tail(tail: &[u8]) -> Result<Rollout, String> {
     for line in tail.split(|&byte| byte == b'\n').rev() {
         if !contains(line, b"\"rate_limits\"") {
             continue;
@@ -388,7 +676,7 @@ pub fn parse_rollout_tail(tail: &[u8]) -> Result<Vec<Window>, String> {
         else {
             continue;
         };
-        return ["primary", "secondary"]
+        let windows = ["primary", "secondary"]
             .into_iter()
             .filter_map(|name| {
                 limits
@@ -396,7 +684,23 @@ pub fn parse_rollout_tail(tail: &[u8]) -> Result<Vec<Window>, String> {
                     .filter(|window| !window.is_null())
                     .map(|window| codex_window(name, window))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
+        let flags = LimitFlags {
+            spend: limits.get("spend_control_reached").cloned(),
+            reached: limits.get("rate_limit_reached_type").cloned(),
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let at_ms = event
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(crate::dashboard::text::parse_iso)
+            .filter(|at| at.is_finite() && *at > 0.0)
+            .map(|at| (at * 1000.0) as u64);
+        return Ok(Rollout {
+            windows,
+            flags,
+            at_ms,
+        });
     }
     Err("no rate_limits in the newest rollout".to_owned())
 }
@@ -430,28 +734,69 @@ mod tests {
 
     #[test]
     fn sources_parse() {
-        let none = || None;
+        let none = Defaults::default();
         assert_eq!(
-            Source::parse("json:/u/a.json", none),
+            Source::parse("json:/u/a.json", &none),
             Ok(Source::Json("/u/a.json".into()))
         );
         assert_eq!(
-            Source::parse("claude-cache:/u/c.json", none),
+            Source::parse("claude-cache:/u/c.json", &none),
             Ok(Source::ClaudeCache("/u/c.json".into()))
         );
         assert_eq!(
-            Source::parse("claude-cache-weekly:/u/c.json", none),
+            Source::parse("claude-cache-weekly:/u/c.json", &none),
             Ok(Source::ClaudeCacheWeekly("/u/c.json".into()))
         );
+        let seat = Defaults {
+            codex_home: Some("/h/.codex".into()),
+            reading: Some("/st/usage/codex.json".into()),
+            codex_since_ms: 5,
+        };
         assert_eq!(
-            Source::parse("codex-sessions", || Some("/h/.codex/sessions".into())),
+            Source::parse("codex-sessions", &seat),
             Ok(Source::CodexSessions("/h/.codex/sessions".into()))
         );
         assert_eq!(
-            Source::parse("codex-sessions:/s", none),
+            Source::parse("codex-sessions:/s", &none),
             Ok(Source::CodexSessions("/s".into()))
         );
-        assert_eq!(Source::parse("none", none), Ok(Source::None));
+        assert_eq!(
+            Source::parse("codex-app", &seat),
+            Ok(Source::CodexApp {
+                home: "/h/.codex".into(),
+                reading: "/st/usage/codex.json".into(),
+                since_ms: 5,
+            })
+        );
+        // A home it names keeps a reading of its own, never the seat's default one, and all its
+        // rollouts.
+        let Ok(Source::CodexApp {
+            home,
+            reading,
+            since_ms,
+        }) = Source::parse("codex-app:/other", &seat)
+        else {
+            panic!("codex-app:/other");
+        };
+        assert_eq!((home, since_ms), (PathBuf::from("/other"), 0));
+        let name = reading.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("codex-") && name.len() == "codex-".len() + 12 + ".json".len(),
+            "{name}"
+        );
+        assert_eq!(reading.parent(), Some(Path::new("/st/usage")));
+        let Ok(Source::CodexApp {
+            reading: elsewhere, ..
+        }) = Source::parse("codex-app:/else", &seat)
+        else {
+            panic!("codex-app:/else");
+        };
+        assert_ne!(reading, elsewhere);
+        assert_eq!(
+            Source::parse("agy-usage", &seat),
+            Ok(Source::AgyUsage("/st/usage/codex.json".into()))
+        );
+        assert_eq!(Source::parse("none", &none), Ok(Source::None));
         for bad in [
             "json",
             "json:",
@@ -462,9 +807,22 @@ mod tests {
             "http://x",
             "",
             "codex-sessions",
+            "codex-app",
+            "agy-usage",
         ] {
-            assert!(Source::parse(bad, none).is_err(), "{bad}");
+            assert!(Source::parse(bad, &none).is_err(), "{bad}");
         }
+        assert!(Source::parse("agy-usage:/x", &seat).is_err());
+        // Without a state directory there is nowhere to keep the fetch's reading.
+        let stateless = Defaults {
+            reading: None,
+            ..seat
+        };
+        assert!(
+            Source::parse("codex-app", &stateless)
+                .unwrap_err()
+                .contains("state directory")
+        );
     }
 
     #[test]
@@ -585,7 +943,7 @@ mod tests {
         let tail = format!(
             "{older}\n{{\"type\":\"other\"}}\n{CODEX_LINE}\n{{\"partial\": \"rate_limits\""
         );
-        let windows = parse_rollout_tail(tail.as_bytes()).unwrap();
+        let windows = parse_rollout_tail(tail.as_bytes()).unwrap().windows;
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].name, "primary");
         assert!((windows[0].used_pct - 48.0).abs() < f64::EPSILON);
@@ -597,6 +955,7 @@ mod tests {
         );
         let names: Vec<_> = parse_rollout_tail(both.as_bytes())
             .unwrap()
+            .windows
             .into_iter()
             .map(|w| w.name)
             .collect();
@@ -619,7 +978,10 @@ mod tests {
             r#""primary":{"used_percent":48.0,"window_minutes":10080,"resets_at":1790412153}"#,
             r#""primary":null"#,
         );
-        assert_eq!(parse_rollout_tail(neither.as_bytes()), Ok(Vec::new()));
+        assert_eq!(
+            parse_rollout_tail(neither.as_bytes()).map(|rollout| rollout.windows),
+            Ok(Vec::new())
+        );
     }
 
     #[test]
@@ -696,6 +1058,235 @@ mod tests {
         let result = read(&Source::CodexSessions(dir.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(result.is_err());
+    }
+
+    fn window_of(name: &str, used_pct: f64, window_minutes: u64) -> Window {
+        Window {
+            name: name.to_owned(),
+            used_pct,
+            window_minutes,
+            resets_at: Some(Value::from(1_790_000_000_u64)),
+        }
+    }
+
+    fn used(reading: &Reading) -> Vec<(&str, f64)> {
+        reading
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.used_pct))
+            .collect()
+    }
+
+    #[test]
+    fn a_codex_home_reads_the_newer_of_its_rollouts_and_the_app_servers_answer() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let kept = dir.join("usage/codex@work.json");
+        let source = Source::CodexApp {
+            home: home.clone(),
+            reading: kept.clone(),
+            since_ms: 0,
+        };
+        // Before any run or fetch: no path, no OS error.
+        assert_eq!(read(&source), Err(NO_READING_YET.to_owned()));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        assert_eq!(read(&source), Err(NO_READING_YET.to_owned()));
+
+        std::fs::create_dir_all(dir.join("usage")).unwrap();
+        let answer = |taken_ms: u64| {
+            normalized_document(
+                taken_ms,
+                &[
+                    window_of("five_hour", 5.0, 300),
+                    window_of("weekly", 10.0, 10_080),
+                ],
+            )
+        };
+        std::fs::write(&kept, answer(1_000_000_000_000)).unwrap();
+        let reading = read(&source).unwrap();
+        assert_eq!(used(&reading), [("five_hour", 5.0), ("weekly", 10.0)]);
+        assert!(reading.holds_until_reset);
+
+        // A rollout written since is newer, its windows named by their length as the answer's are.
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-12-20T10-00-00-a.jsonl"),
+            CODEX_LINE.to_owned() + "\n",
+        )
+        .unwrap();
+        let reading = read(&source).unwrap();
+        assert_eq!(used(&reading), [("weekly", 48.0)]);
+        assert!(reading.holds_until_reset);
+
+        // An answer taken after the rollout was written wins again.
+        let later = reading.taken_ms + 1000;
+        std::fs::write(&kept, answer(later)).unwrap();
+        let reading = read(&source).unwrap();
+        assert_eq!(reading.taken_ms, later);
+        assert_eq!(used(&reading), [("five_hour", 5.0), ("weekly", 10.0)]);
+
+        // A broken answer is no reading of its own: the rollout reads, and without it the
+        // answer's fault shows rather than "no reading yet".
+        std::fs::write(&kept, "not json").unwrap();
+        assert_eq!(used(&read(&source).unwrap()), [("weekly", 48.0)]);
+        std::fs::remove_dir_all(home.join("sessions")).unwrap();
+        let why = read(&source).unwrap_err();
+        assert!(why.starts_with("not a usage document"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_read_for_people() {
+        for (name, minutes, label) in [
+            ("five_hour", 300, "5-hour"),
+            ("weekly", 10_080, "Weekly"),
+            ("seven_day", 10_080, "Weekly"),
+            ("primary", 300, "5-hour"),
+            ("secondary", 10_080, "Weekly"),
+            ("gemini_weekly", 10_080, "Gemini weekly"),
+            ("other_five_hour", 300, "Other 5-hour"),
+            ("limit_reached", 300, "Limit reached"),
+            ("1440_minutes", 1440, "1440 minutes"),
+            ("primary", 1440, "1440 minutes"),
+            ("monthly", 43_200, "Monthly"),
+            // Distinct names keep their own words, whatever their length.
+            ("seven_day_opus", 10_080, "Weekly Opus"),
+            ("seven_day_sonnet", 10_080, "Weekly Sonnet"),
+            ("session", 300, "Session"),
+            ("opus", 10_080, "Opus"),
+        ] {
+            assert_eq!(window_label(name, minutes), label, "{name}");
+        }
+    }
+
+    #[test]
+    fn something_planted_at_the_app_reading_loses_to_the_rollouts() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let kept = dir.join("codex.json");
+        let app = Source::CodexApp {
+            home: home.clone(),
+            reading: kept.clone(),
+            since_ms: 0,
+        };
+        std::fs::create_dir_all(&kept).unwrap();
+        let why = read(&app).unwrap_err();
+        assert_eq!(why, "the app server's kept reading cannot be read");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-12-20T10-00-00-a.jsonl"),
+            CODEX_LINE.to_owned() + "\n",
+        )
+        .unwrap();
+        assert_eq!(used(&read(&app).unwrap()), [("weekly", 48.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rollout_is_as_old_as_its_line_and_a_tie_goes_to_the_app_server() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        // Written just now, but the figures are of the line's time, September's.
+        std::fs::write(
+            day.join("rollout-2026-12-20T10-00-00-a.jsonl"),
+            CODEX_LINE.to_owned() + "\n",
+        )
+        .unwrap();
+        let reading = read(&Source::CodexSessions(home.join("sessions"))).unwrap();
+        assert_eq!(
+            reading.taken_ms,
+            crate::supervisor::epoch_of("2026-09-19T12:35:05Z").unwrap() * 1000 + 2
+        );
+        let kept = dir.join("codex.json");
+        std::fs::write(
+            &kept,
+            normalized_document(reading.taken_ms, &[window_of("five_hour", 5.0, 300)]),
+        )
+        .unwrap();
+        let app = Source::CodexApp {
+            home: home.clone(),
+            reading: kept,
+            since_ms: 0,
+        };
+        assert_eq!(used(&read(&app).unwrap()), [("five_hour", 5.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_newer_rollout_keeps_a_limit_it_flags() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let day = home.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        let app = Source::CodexApp {
+            home: home.clone(),
+            reading: dir.join("codex.json"),
+            since_ms: 0,
+        };
+        let rollout = day.join("rollout-2026-12-20T10-00-00-a.jsonl");
+        let flagged = |flags: &str| {
+            CODEX_LINE.replace(
+                r#""credits":{"has_credits":false}"#,
+                &format!(r#""credits":{{"has_credits":false}},{flags}"#),
+            ) + "\n"
+        };
+        for flags in [
+            r#""spend_control_reached":true,"rate_limit_reached_type":null"#,
+            r#""spend_control_reached":null,"rate_limit_reached_type":"rate_limit_reached""#,
+        ] {
+            std::fs::write(&rollout, flagged(flags)).unwrap();
+            let reading = read(&app).unwrap();
+            assert_eq!(
+                used(&reading),
+                [("weekly", 48.0), (LIMIT_WINDOW, 100.0)],
+                "{flags}"
+            );
+            // codex-sessions reads the windows alone, as it always has.
+            let sessions = read(&Source::CodexSessions(home.join("sessions"))).unwrap();
+            assert_eq!(used(&sessions), [("primary", 48.0)]);
+        }
+        std::fs::write(
+            &rollout,
+            flagged(r#""spend_control_reached":false,"rate_limit_reached_type":null"#),
+        )
+        .unwrap();
+        assert_eq!(used(&read(&app).unwrap()), [("weekly", 48.0)]);
+        std::fs::write(&rollout, flagged(r#""spend_control_reached":"yes""#)).unwrap();
+        assert_eq!(
+            read(&app),
+            Err(NO_READING_YET.to_owned()),
+            "an odd flag is no reading"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rollout_windows_of_one_length_are_refused_by_length_name() {
+        let two = vec![
+            window_of("primary", 1.0, 300),
+            window_of("secondary", 2.0, 300),
+        ];
+        assert!(named_by_length(two).is_err());
+        assert_eq!(length_name(300), "five_hour");
+        assert_eq!(length_name(10_080), "weekly");
+        assert_eq!(length_name(1440), "1440_minutes");
+    }
+
+    #[test]
+    fn agys_reading_before_its_first_fetch_names_no_path() {
+        let path = std::env::temp_dir().join(format!("usage-agy-none-{}.json", std::process::id()));
+        assert_eq!(
+            read(&Source::AgyUsage(path)),
+            Err(NO_READING_YET.to_owned())
+        );
     }
 
     #[test]

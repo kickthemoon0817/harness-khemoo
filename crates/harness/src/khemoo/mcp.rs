@@ -41,8 +41,8 @@ seconds running and the issue each holds.",
     ),
     (
         "harness_accounts",
-        "Each account, read-only: agent@name, its state (ready, busy, limited, ending, ended, \
-signed-out or unknown), days until its sign-in ends, plan, usage windows (used %, resets at), \
+        "Each account, read-only: agent@name, its state (ready, busy, no-reading, limited, ending, \
+ended, signed-out or unknown), days until its sign-in ends, plan, usage windows (used %, resets at), \
 tick cap, and when its sign-in was checked (checked_at) and its usage read (read_at).",
     ),
 ];

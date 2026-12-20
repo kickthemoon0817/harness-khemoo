@@ -1137,13 +1137,14 @@ fn a_default_codex_accounts_usage_is_its_own_rollouts_only() {
     let rollout = |sessions: &Path, used: u32, at: std::time::SystemTime| {
         let day = sessions.join("2026/12/20");
         std::fs::create_dir_all(&day).unwrap();
-        // Codex names a rollout for when it began, so the newest sorts last.
+        // Codex names a rollout for when it began, so the newest sorts last. No line time: the
+        // file's own stands for it.
         let stamp = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let path = day.join(format!("rollout-{stamp}.jsonl"));
         std::fs::write(
             &path,
             format!(
-                r#"{{"timestamp":"2026-12-20T00:00:00Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":{used},"window_minutes":10080,"resets_at":4102444800}},"secondary":null}}}}}}"#
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":{used},"window_minutes":10080,"resets_at":4102444800}},"secondary":null}}}}}}"#
             ),
         )
         .unwrap();
@@ -1177,17 +1178,153 @@ fn a_default_codex_accounts_usage_is_its_own_rollouts_only() {
         (used(&source) - 20.0).abs() < f64::EPSILON,
         "the default folder's older rollout is the previous account's"
     );
+    // The app server's source leaves them out too: with no reading of its own yet, it has none.
+    let kept = scratch.root.join("state/usage/codex@work.json");
+    let app = Source::CodexApp {
+        home: default.parent().unwrap().to_owned(),
+        reading: kept.clone(),
+        since_ms,
+    };
+    assert!(read_source(&app).is_err(), "the previous account's rollout");
     rollout(&default, 40, now);
     assert!((used(&source) - 40.0).abs() < f64::EPSILON);
-    let env = scratch.env();
+    assert!((used(&app) - 40.0).abs() < f64::EPSILON);
+
+    // Read from the default home, as the plain codex seat is: both are one home, whose fetch's
+    // lock is one, and which `shared_sources` refuses to two seats. Nothing here reads that home.
+    let agents = scratch.agents().display().to_string();
+    let state = scratch.root.join("state").display().to_string();
+    let env = move |key: &str| match key {
+        "AGENT_ACCOUNTS_DIR" => Some(agents.clone()),
+        "HARNESS_STATE" => Some(state.clone()),
+        "HOME" => std::env::var("HOME").ok(),
+        _ => None,
+    };
     let account = accounts::Account::resolve(&env, "codex", "work").unwrap();
     std::fs::write(scratch.agents().join("codex/.default"), "work\n").unwrap();
+    let marked = account.default_since_ms().unwrap();
+    let picked = crate::usage::AgentSource::for_account(&env, account.clone()).unwrap();
+    let Source::CodexApp {
+        home,
+        reading,
+        since_ms,
+    } = &picked.source
+    else {
+        panic!("{:?}", picked.source);
+    };
+    assert_eq!(
+        (Some(home), reading, *since_ms),
+        (accounts::default_dir("codex").as_ref(), &kept, marked)
+    );
+    let plain = crate::usage::AgentSource::from_env(&env, "codex").unwrap();
+    let Source::CodexApp { home: bare, .. } = &plain.source else {
+        panic!("{:?}", plain.source);
+    };
+    assert_eq!(bare, home);
+
+    // With a fetch command of its own, its rollouts alone.
+    let agents = scratch.agents().display().to_string();
+    let env = move |key: &str| match key {
+        "AGENT_ACCOUNTS_DIR" => Some(agents.clone()),
+        "USAGE_FETCH_codex_work" => Some("/nonexistent/fetch".to_owned()),
+        _ => None,
+    };
     let picked = crate::usage::AgentSource::for_account(&env, account).unwrap();
     assert!(
         matches!(picked.source, Source::CodexSince { .. }),
         "{:?}",
         picked.source
     );
+}
+
+#[test]
+fn a_codex_accounts_fetch_waits_for_no_moving_sign_in() {
+    let scratch = Scratch::new("codex-fetch");
+    scratch.folder("codex", "work");
+    let env = scratch.env();
+    let account = accounts::Account::resolve(&env, "codex", "work").unwrap();
+    let reading = scratch.root.join("state/usage/codex@work.json");
+    let fetcher = crate::usage::codex::Fetcher::new(&env, &account.dir, &reading, Some(&account));
+    std::fs::write(scratch.agents().join("codex").join(JOURNAL), "{}").unwrap();
+    let fetched = fetcher.run(Instant::now() + Duration::from_secs(5));
+    assert!(fetched.unwrap_err().contains("interrupted"));
+    let held = swap_lock_file(&scratch.agents().join("codex")).unwrap();
+    std::fs::remove_file(scratch.agents().join("codex").join(JOURNAL)).unwrap();
+    held.lock().unwrap();
+    let fetched = fetcher.run(Instant::now() + Duration::from_secs(5));
+    assert!(fetched.unwrap_err().contains("moving"));
+}
+
+#[test]
+fn agys_one_reading_is_the_marked_accounts_since_it_was_marked() {
+    use crate::usage::{Freshness, sources};
+    let scratch = Scratch::new("agy-reading");
+    for name in ["one", "two"] {
+        scratch.folder("agy", name);
+    }
+    std::fs::write(scratch.agents().join("agy/.default"), "one\n").unwrap();
+    let reading = scratch.root.join("agy.json");
+    let agents = scratch.agents().display().to_string();
+    let source = format!("json:{}", reading.display());
+    let env = move |key: &str| match key {
+        "AGENT_ACCOUNTS_DIR" => Some(agents.clone()),
+        "USAGE_SOURCE_agy" => Some(source.clone()),
+        _ => None,
+    };
+    let marked = u64::try_from(
+        std::fs::metadata(scratch.agents().join("agy/.default"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let window = sources::Window {
+        name: "gemini_weekly".to_owned(),
+        used_pct: 25.0,
+        window_minutes: 10_080,
+        resets_at: None,
+    };
+    let now = marked / 1000;
+    std::fs::write(
+        &reading,
+        sources::normalized_document(marked + 1, std::slice::from_ref(&window)),
+    )
+    .unwrap();
+    let one = accounts::agy_usage(&env, "one", now).unwrap();
+    assert_eq!((one.reading, one.windows.len()), (Freshness::Fresh, 1));
+    let two = accounts::agy_usage(&env, "two", now).unwrap();
+    assert_eq!(
+        two.reading,
+        Freshness::Unreadable(
+            "agy's usage is agy@one's, whose sign-in agy's own store holds".to_owned()
+        )
+    );
+    assert!(two.windows.is_empty());
+    // Taken before the marker named it: the account agy's store held then.
+    std::fs::write(
+        &reading,
+        sources::normalized_document(marked - 1000, std::slice::from_ref(&window)),
+    )
+    .unwrap();
+    let one = accounts::agy_usage(&env, "one", now).unwrap();
+    assert_eq!(
+        (one.reading, one.windows.len()),
+        (Freshness::Unreadable(sources::NO_READING_YET.to_owned()), 0)
+    );
+}
+
+#[test]
+fn agys_fetch_waits_for_no_moving_sign_in() {
+    let scratch = Scratch::new("agy-fetch");
+    scratch.folder("agy", "one");
+    let env = scratch.env();
+    let fetcher = crate::usage::agy::Fetcher::new(&env, &scratch.root.join("state/usage/agy.json"));
+    std::fs::write(scratch.agents().join("agy").join(JOURNAL), "{}").unwrap();
+    let fetched = fetcher.run(Instant::now() + Duration::from_secs(5));
+    assert!(fetched.unwrap_err().contains("interrupted"));
 }
 
 #[test]

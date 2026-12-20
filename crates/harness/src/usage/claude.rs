@@ -276,24 +276,33 @@ impl Fetcher {
                 deadline,
             )
         });
-        let kept = failure_path(&self.reading);
-        match &fetched {
-            Ok(Fetched::Written) => match std::fs::remove_file(&kept) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {error}", kept.display()));
-                }
-                _ => {}
-            },
-            // Not a failure: kept as one, it would hold back the launcher's fetch, which renews.
-            Ok(Fetched::Busy | Fetched::Expired) => {}
-            Err(why) => {
-                let failure = json!({"at_ms": super::now_ms(), "reason": why}).to_string();
-                files::write_replacing(&kept, &failure)
-                    .map_err(|error| format!("{why}; {}: {error}", kept.display()))?;
-            }
-        }
-        fetched
+        keep_outcome(&self.reading, fetched)
     }
+}
+
+/// Keeps when and why a built-in fetch of `reading` failed beside it ([`last_failure`]), or clears
+/// that once the fetch wrote one.
+pub(super) fn keep_outcome(
+    reading: &Path,
+    fetched: Result<Fetched, String>,
+) -> Result<Fetched, String> {
+    let kept = failure_path(reading);
+    match &fetched {
+        Ok(Fetched::Written) => match std::fs::remove_file(&kept) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{}: {error}", kept.display()));
+            }
+            _ => {}
+        },
+        // Not a failure: kept as one, it would hold back the launcher's fetch, which renews.
+        Ok(Fetched::Busy | Fetched::Expired) => {}
+        Err(why) => {
+            let failure = json!({"at_ms": super::now_ms(), "reason": why}).to_string();
+            files::write_replacing(&kept, &failure)
+                .map_err(|error| format!("{why}; {}: {error}", kept.display()))?;
+        }
+    }
+    fetched
 }
 
 /// When the built-in fetch of a reading last failed, and why: what no reading shows in its place.
@@ -370,7 +379,7 @@ fn renew(
 }
 
 /// What is left of `limit` before `deadline`, or why nothing is.
-fn within(deadline: Instant, limit: Duration) -> Result<Duration, String> {
+pub(super) fn within(deadline: Instant, limit: Duration) -> Result<Duration, String> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err("the fetch ran out of time".to_owned());
@@ -416,7 +425,7 @@ fn fetch_with(
 /// tried for a moment first: a process forked elsewhere in this one holds a copy of the lock until
 /// it execs. The lock is opened without blocking and refused unless it is a regular file, so a
 /// FIFO planted in its place cannot hang the launcher.
-fn single_flight(cache: &Path) -> Result<Option<File>, String> {
+pub(super) fn single_flight(cache: &Path) -> Result<Option<File>, String> {
     if let Some(dir) = cache.parent() {
         files::prepare_private_dir(dir)?;
     }
@@ -681,7 +690,7 @@ fn reset_time(text: &str) -> Option<String> {
 /// as it may echo what it was given. It runs in a process group of its own, so a timeout stops
 /// whatever it started too, and nothing it left holding its stdout can hold the fetch past a short
 /// drain.
-fn run(
+pub(super) fn run(
     program: &str,
     args: &[&str],
     input: &[u8],
@@ -761,13 +770,13 @@ fn run(
 
 /// Stops the child and everything in its group while the child is still unreaped, so the group
 /// id is still its.
-fn stop(child: &mut std::process::Child) {
+pub(super) fn stop(child: &mut std::process::Child) {
     kill_group(child);
     let _ = child.kill();
     let _ = child.wait();
 }
 
-fn kill_group(child: &std::process::Child) {
+pub(super) fn kill_group(child: &std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(child.id())
         && let Some(pid) = rustix::process::Pid::from_raw(pid)

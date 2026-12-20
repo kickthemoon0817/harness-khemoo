@@ -1947,6 +1947,60 @@ echo "the answer"
     }
 
     #[test]
+    fn a_codex_account_with_no_reading_is_refused_saying_why() {
+        let root = scratch("codex-unread");
+        let agents = root.join("agents");
+        for dir in [
+            agents.clone(),
+            agents.join("codex"),
+            agents.join("codex/codex-work"),
+        ] {
+            super::super::make_private_dir(&dir, true).unwrap();
+        }
+        // Signed in, but its app server answers nothing and no run has written a rollout.
+        let codex = root.join("codex");
+        accounts::tests::write_executable(
+            &codex,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = \"login status\" ] && {{ echo 'Logged in using ChatGPT' >&2; exit 0; }}\n[ \"$1\" = app-server ] && exit 3\necho ran > '{}'\n",
+                root.join("ran").display()
+            ),
+        );
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap()),
+            ("AGENT_BIN_codex", codex.to_str().unwrap()),
+            ("HARNESS_STATE", root.join("state").to_str().unwrap()),
+        ]);
+        let words = ["x".to_owned()];
+        let task = Task {
+            account: "codex@work",
+            timeout: Duration::from_secs(5),
+            cwd: Some(&root),
+            any_cwd: true,
+            pass_env: &[],
+            model: None,
+            words: &words,
+        };
+        let error = ready(&env, &task, &mut &b""[..], &Ok(()))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            error.starts_with(
+                "codex@work may not start work: no fresh usage reading from codex-app:"
+            ) && error
+                .ends_with("(the usage fetch failed: codex app-server ended without answering)"),
+            "{error}"
+        );
+        // Asked again while the failed fetch backs off: the reason stays the failure's.
+        let again = ready(&env, &task, &mut &b""[..], &Ok(()))
+            .err()
+            .unwrap_or_default();
+        assert_eq!(again, error);
+        assert!(!root.join("ran").exists(), "nothing ran");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn the_timeout_stops_the_agent_and_what_it_started() {
         let root = scratch("timeout");
         let agents = root.join("agents");

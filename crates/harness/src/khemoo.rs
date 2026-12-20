@@ -617,7 +617,7 @@ fn line(usage: &AgentUsage, status: &Status, now: u64) -> String {
 
 fn list(env: Lookup, json: bool) -> Result<bool, String> {
     let now = now_s();
-    let mut usages = accounts::listed(env, now)?;
+    let mut usages = accounts::listed(env, now, true)?;
     if usages.is_empty() && !json {
         println!(
             "no claude or codex account under {}: khemoo accounts add <agent> <name> makes one",
@@ -2048,7 +2048,7 @@ esac
             ("AGENT_BIN_codex", "/nonexistent/codex"),
             ("HARNESS_STATE", state.to_str().unwrap()),
         ]);
-        let mut usages = accounts::listed(&env, 1_000).unwrap();
+        let mut usages = accounts::listed(&env, 1_000, true).unwrap();
         usages.extend(agy(&env, 1_000).unwrap());
         let rated = rated(&env, usages, 1_000).unwrap();
         let doc = document(&rated, &[]);
@@ -2079,16 +2079,66 @@ esac
             ] {
                 assert!(account.get(field).is_some(), "{field} in {account}");
             }
-            assert_eq!(account["state"], "unknown");
         }
+        // The codex account's fetch cannot run; agy is not installed, so it has no windows to read.
+        let states: Vec<&str> = listed.iter().filter_map(|a| a["state"].as_str()).collect();
+        assert_eq!(states, ["no-reading", "unknown"]);
         assert_eq!(
             listed[1]["sign_in"]["reason"],
             "agy keeps it in the OS keychain"
         );
         let (agy, status) = &rated[1];
-        assert!(line(agy, status, 1_000).starts_with(
-            "agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap "
-        ));
+        let text = line(agy, status, 1_000);
+        assert!(
+            text.starts_with(
+                "agy@default: unknown; sign-in unknown (agy keeps it in the OS keychain); cap "
+            ),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_list_shows_agys_quota_and_a_codex_account_with_no_reading_yet() {
+        let root = scratch("agy-usage");
+        let state = root.join("state");
+        std::fs::create_dir_all(root.join("agents/codex/codex-work")).unwrap();
+        let agy_bin = root.join("agy");
+        accounts::tests::write_executable(
+            &agy_bin,
+            &format!(
+                "#!/bin/sh\necho '{}'\n",
+                r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},{"id":"gemini-5h","window":"5h","remaining_fraction":1}]},{"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#
+            ),
+        );
+        let env = env_of(&[
+            ("AGENT_ACCOUNTS_DIR", root.join("agents").to_str().unwrap()),
+            ("AGENT_BIN_agy", agy_bin.to_str().unwrap()),
+            ("HARNESS_STATE", state.to_str().unwrap()),
+        ]);
+        // Read without a fetch, as the dashboard's page reads them.
+        let codex = accounts::usages(&env).unwrap().remove(0);
+        let codex_rated = rated(&env, vec![codex], 1_000).unwrap();
+        let (codex, status) = &codex_rated[0];
+        let text = line(codex, status, 1_000);
+        assert!(text.ends_with("cap 0, no reading yet"), "{text}");
+        assert!(!text.contains(root.to_str().unwrap()), "{text}");
+
+        let usages = accounts::listed(&env, 1_000, true).unwrap();
+        assert_eq!(
+            usages.len(),
+            1,
+            "agy is listed beside the folders, not among them"
+        );
+        let agy_rated = rated(&env, agy(&env, 1_000).unwrap(), 1_000).unwrap();
+        let (agy, status) = &agy_rated[0];
+        let text = line(agy, status, 1_000);
+        assert!(
+            text.ends_with(
+                "gemini_weekly=25% gemini_five_hour=0% other_weekly=0% other_five_hour=0%"
+            ),
+            "{text}"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2594,7 +2644,7 @@ echo "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"$email\"}
             ("HARNESS_STATE", state.to_str().unwrap()),
         ]);
         let now = now_s();
-        let usages = accounts::listed(&env, now).unwrap();
+        let usages = accounts::listed(&env, now, true).unwrap();
         let rated = rated(&env, usages, now).unwrap();
         let lines = terminal(&rated, now, &|usage| live_email(&env, usage), true, &[]);
         let starts: Vec<&str> = lines
