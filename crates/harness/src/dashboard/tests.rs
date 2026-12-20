@@ -3656,13 +3656,13 @@ fn accounts_show_their_sign_in_and_count_on_their_own() {
     );
     let rendered = page(&snapshot);
     for text in [
-        r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@work</span><div class="uses"><div><span class="w">5-hour</span>"##,
+        r##"<span class="k"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>claude@<wbr>work</span><div class="uses"><div><span class="w">5-hour</span>"##,
         "Accounts",
         "signed in (claude.ai)",
         "ends in 2 days",
         "sign-in ending</span><span class=\"what\">claude@work in 2 days",
         "khemoo accounts login claude@home",
-        "</svg>agy@studio</td>",
+        "</svg>agy@<wbr>studio</td>",
         "signed out",
     ] {
         assert!(rendered.contains(text), "{text}");

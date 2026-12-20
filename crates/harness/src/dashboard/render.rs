@@ -711,6 +711,15 @@ pub(super) fn model_order(harness: &Value) -> String {
     format!(r#"<p class="flag sub"><span>Model order: {models_text}</span>{cooling}{lane}</p>"#)
 }
 
+/// An agent's account as `agent@account`, escaped, with a line break allowed after its `@`. A
+/// hyphen allows one already, so a narrow column breaks a name at either and never inside a word.
+pub(super) fn account_key(agent: &str, account: Option<&str>) -> String {
+    match account {
+        Some(account) => format!("{}@<wbr>{}", escape(agent), escape(account)),
+        None => escape(agent),
+    }
+}
+
 /// A window's reset: Unix seconds or an ISO time, as the source gives it.
 /// `None` without one that reads as a time, such as the empty one a cache gives a plan without
 /// that window: no reset is said then, rather than `resets -`.
@@ -860,7 +869,7 @@ fn others_block(usage: &Value, accounts: &Value) -> String {
                 groups.push((agent, String::new()));
                 groups.len() - 1
             });
-        let name = escape(&format!("{agent}@{}", s(&account["account"])));
+        let name = account_key(agent, account["account"].as_str());
         let fullest = list(&account["windows"]).iter().max_by(|a, b| {
             let used = |window: &Value| window["used_pct"].as_f64().unwrap_or(0.0);
             used(a).total_cmp(&used(b))
@@ -934,11 +943,11 @@ fn usage_block(usage: &Value) -> (String, String) {
                 groups.len() - 1
             });
         let rows = &mut groups[at].1;
-        let name = match agent["account"].as_str() {
-            Some(account) => escape(&format!("{}@{account}", s(&agent["agent"]))),
-            None => e(&agent["agent"]),
-        };
-        let name = format!("{}{name}", agent_mark(s(&agent["agent"])));
+        let name = format!(
+            "{}{}",
+            agent_mark(s(&agent["agent"])),
+            account_key(s(&agent["agent"]), agent["account"].as_str())
+        );
         let mut cooling = if truthy(&agent["cooling"]) {
             format!(" {}", pill("warning", "every entry cooling"))
         } else {
@@ -2658,10 +2667,6 @@ fn accounts_panel(snapshot: &Value) -> String {
                 Some(plan) => escape(&plan_label(plan)),
                 None => r#"<span class="sub">-</span>"#.to_owned(),
             };
-            let key = match account["account"].as_str() {
-                Some(name) => format!("{}@{name}", s(&account["agent"])),
-                None => s(&account["agent"]).to_owned(),
-            };
             let windows = list(&account["windows"]);
             let uses = if windows.is_empty() {
                 r#"<span class="sub">-</span>"#.to_owned()
@@ -2671,7 +2676,7 @@ fn accounts_panel(snapshot: &Value) -> String {
             format!(
                 r#"<tr><td>{}{}</td><td>{}</td><td>{}</td><td>{plan}</td><td>{uses}</td><td class="num">{}</td><td>{}</td></tr>"#,
                 agent_mark(s(&account["agent"])),
-                escape(&key),
+                account_key(s(&account["agent"]), account["account"].as_str()),
                 account_state(account),
                 lines([signed, reason, ends]),
                 t(&account["cap"]),
@@ -3179,7 +3184,7 @@ mod tests {
     fn accounts_show_their_state_end_and_plan() {
         let panel = accounts_panel(&accounts_snapshot("max_20x"));
         for text in [
-            "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
+            "claude@<wbr>old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th><th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead>"#,
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
             "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub nowrap\">12-05 10:40Z</span>",
@@ -3292,9 +3297,9 @@ mod tests {
             // Each of agy's groups together, shortest first.
             r#"<span class="w">Gemini 5-hour</span><span class="meter warning"><b style="width:60%"></b></span><span class="v num">60%</span><span class="note num"></span></div><div><span class="w">Gemini weekly</span>"#,
             r#"<span class="w">Other 5-hour</span><span class="meter"><b style="width:0%"></b></span><span class="v num">0%</span><span class="note num"></span></div><div><span class="w">Other weekly</span>"#,
-            "</svg>agy@default</td>",
+            "</svg>agy@<wbr>default</td>",
             r#"<span>sign-in unknown</span><span><span class="sub">agy keeps it in the OS keychain</span></span>"#,
-            "</svg>codex@work</td>",
+            "</svg>codex@<wbr>work</td>",
             r#"<span class="pill idle"><i></i>no reading yet</span>"#,
         ] {
             assert!(panel.contains(text), "{text}\n{panel}");
@@ -3364,6 +3369,16 @@ mod tests {
     }
 
     #[test]
+    fn an_account_name_may_break_only_after_its_at_sign_or_a_hyphen() {
+        assert_eq!(
+            account_key("claude", Some("kickthemoon0817-gmail")),
+            "claude@<wbr>kickthemoon0817-gmail"
+        );
+        assert_eq!(account_key("<b>", Some("<i>")), "&lt;b&gt;@<wbr>&lt;i&gt;");
+        assert_eq!(account_key("codex", None), "codex");
+    }
+
+    #[test]
     fn claimable_shows_its_count_even_at_zero() {
         let head = header(&json!({"harness": {"waiting_count": 0, "work_waiting": false}}));
         assert!(
@@ -3382,7 +3397,12 @@ mod tests {
         let snapshot = every_agent_snapshot("other_five_hour");
         let head = header(&snapshot);
         let others = &head[head.find(r#"<div class="figures others">"#).expect(&head)..];
-        let order = ["claude@home", "codex@work", "codex@home", "agy@default"];
+        let order = [
+            "claude@<wbr>home",
+            "codex@<wbr>work",
+            "codex@<wbr>home",
+            "agy@<wbr>default",
+        ];
         for key in order {
             assert!(
                 others.contains(&format!("</svg>{key}</span>")),
@@ -3396,10 +3416,13 @@ mod tests {
             3,
             "a row per agent"
         );
-        assert!(!others.contains("claude@work"), "a seat shows once, above");
+        assert!(
+            !others.contains("claude@<wbr>work"),
+            "a seat shows once, above"
+        );
         assert!(others.contains(r#"<span class="pill idle"><i></i>no reading yet</span>"#));
         // Each with its fullest window alone, and when its sign-in ends.
-        let agy = &others[at("agy@default")..];
+        let agy = &others[at("agy@<wbr>default")..];
         assert!(
             agy.contains(r#"<span class="w">Gemini 5-hour</span>"#),
             "{agy}"
@@ -3408,13 +3431,13 @@ mod tests {
             !agy.contains("Gemini weekly") && !agy.contains("Other"),
             "{agy}"
         );
-        let codex = &others[at("codex@home")..at("agy@default")];
+        let codex = &others[at("codex@<wbr>home")..at("agy@<wbr>default")];
         assert!(
             codex.contains("Limit reached") && !codex.contains(">Weekly<"),
             "{codex}"
         );
         assert!(
-            others[at("claude@home")..].contains("ends in 3 days"),
+            others[at("claude@<wbr>home")..].contains("ends in 3 days"),
             "{others}"
         );
         // The soonest end of every account, a seat's included.
@@ -3428,7 +3451,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"agent": "agy", "cap": 4, "windows": [], "reading": {"state": "fresh"}}));
-        assert!(!header(&seated).contains("</svg>agy@default</span>"));
+        assert!(!header(&seated).contains("</svg>agy@<wbr>default</span>"));
     }
 
     #[test]

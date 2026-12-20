@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::render::{
-    agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link, lines, list,
-    many_projects, model_order, percent, pill, project_prefix, reset_text, s, sample_time,
-    sign_in_ends, t, truthy, usage_level, window_label,
+    account_key, agent_mark, clock, days_text, duration, e, escape, freshness_pill, issue_link,
+    lines, list, many_projects, model_order, percent, pill, project_prefix, reset_text, s,
+    sample_time, sign_in_ends, t, truthy, usage_level, window_label,
 };
 
 /// The most jobs listed queued or running, and the most recent ones.
@@ -445,10 +445,7 @@ pub fn seats_panel(snapshot: &Value) -> String {
     }
     let mut rows = String::new();
     for seat in list(&usage["agents"]) {
-        let name = match seat["account"].as_str() {
-            Some(account) => escape(&format!("{}@{account}", s(&seat["agent"]))),
-            None => e(&seat["agent"]),
-        };
+        let name = account_key(s(&seat["agent"]), seat["account"].as_str());
         let sign_in = match s(&seat["sign_in"]["state"]) {
             "signed_in" => pill("good", "signed in"),
             "signed_out" => pill("critical", "signed out"),
@@ -964,7 +961,7 @@ mod tests {
         for text in [
             "Seats <span class=\"sub\">pool at most 3 of 4, room for 1</span>",
             "<p class=\"flag sub\"><span>Model order: default</span></p>",
-            "<b>claude@work</b> <span class=\"pill warning\"><i></i>cooling</span>",
+            "<b>claude@<wbr>work</b> <span class=\"pill warning\"><i></i>cooling</span>",
             "<td class=\"num\">1 <span class=\"sub\">of cap 2</span></td><td><span class=\"lines\"><span>share 0.5</span><span>SEAT_CAP 2</span></span></td>",
             "<div class=\"window\"><span class=\"lines\"><span>5-hour <b class=\"num\">42%</b></span><span>resets ",
             "<b style=\"width:42%\"></b>",
