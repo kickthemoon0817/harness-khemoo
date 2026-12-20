@@ -461,20 +461,31 @@ fn quoted(text: &str) -> String {
 }
 
 fn read_file(path: &Path) -> Result<Option<Secret>, String> {
+    read_limited(path, SIGN_IN_LIMIT)
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Option<Secret>, String> {
     let file = match crate::regular::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let mut text = String::new();
-    file.take(SIGN_IN_LIMIT + 1)
+    file.take(limit + 1)
         .read_to_string(&mut text)
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    if text.len() as u64 > SIGN_IN_LIMIT {
-        return Err(format!("{} is too large to be a sign-in", path.display()));
+    if text.len() as u64 > limit {
+        return Err(format!(
+            "{} is larger than {} MiB",
+            path.display(),
+            limit >> 20
+        ));
     }
     Ok(Some(Secret(text)))
 }
+
+/// Claude Code's global config keeps every project's history: it grows well past a sign-in.
+const CONFIG_LIMIT: u64 = 64 << 20;
 
 /// Replaces `path` whole and durably: written owner-only to a file this creates beside it, synced,
 /// then renamed over it, so a crash leaves either the old file or the new one.
@@ -2228,13 +2239,20 @@ fn claude_config(home: &Path, base: &Path) -> PathBuf {
 
 /// A global config as a JSON object: none when there is no file.
 fn read_config(path: &Path) -> Result<Option<serde_json::Map<String, Value>>, String> {
-    let Some(text) = read_file(path)? else {
+    let Some(text) = read_limited(path, CONFIG_LIMIT)? else {
         return Ok(None);
     };
     match serde_json::from_str::<Value>(&text.0) {
         Ok(Value::Object(object)) => Ok(Some(object)),
         _ => Err(format!("{} is not a JSON object", path.display())),
     }
+}
+
+/// A global config as Claude Code writes one: indented by two spaces. Its keys come out sorted, the
+/// workspace's `serde_json` keeping no order; Claude Code puts them back in its own on its next
+/// write.
+fn config_text(config: serde_json::Map<String, Value>) -> Result<String, String> {
+    serde_json::to_string_pretty(&Value::Object(config)).map_err(|error| error.to_string())
 }
 
 /// Puts the account the default store now holds in the owner's own config: Claude Code sends
@@ -2278,10 +2296,10 @@ fn switch_account_config(agent: &Agent, journal: &Journal) {
         if let (Some(back), Some(old)) = (&back, config.get("oauthAccount")) {
             let mut kept = read_config(back)?.unwrap_or_default();
             kept.insert("oauthAccount".to_owned(), old.clone());
-            write_file(back, &Value::Object(kept).to_string())?;
+            write_file(back, &config_text(kept)?)?;
         }
         config.insert("oauthAccount".to_owned(), account);
-        write_file(&default, &Value::Object(config).to_string())?;
+        write_file(&default, &config_text(config)?)?;
         Ok(None)
     })();
     match done {

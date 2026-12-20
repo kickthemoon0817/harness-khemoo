@@ -1503,3 +1503,35 @@ fn a_fetch_made_while_its_account_was_the_default_reads_its_folder_once_it_is_no
         "a fetch's own stores are kept"
     );
 }
+
+#[test]
+fn a_large_owners_config_is_switched_and_written_as_claude_code_writes_it() {
+    let scratch = Scratch::new("big-config");
+    let host = scratch.host(Os::Linux);
+    let home = scratch.root.join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".claude/.credentials.json"), claude("default")).unwrap();
+    let history = "h".repeat(3 << 20);
+    let config = serde_json::json!({
+        "oauthAccount": {"emailAddress": "me@x"},
+        "projects": {"/work": {"history": history}},
+    });
+    std::fs::write(home.join(".claude.json"), config.to_string()).unwrap();
+    let work = scratch.folder("claude", "work");
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    std::fs::write(
+        work.join(".claude.json"),
+        serde_json::json!({"oauthAccount": {"emailAddress": "work@x"}}).to_string(),
+    )
+    .unwrap();
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("me")));
+    let text = read(&home.join(".claude.json")).unwrap();
+    assert!(
+        text.starts_with("{\n  \""),
+        "two-space indent: {}",
+        &text[..20]
+    );
+    let written: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(written["oauthAccount"]["emailAddress"], "work@x");
+    assert_eq!(written["projects"]["/work"]["history"], history.as_str());
+}
