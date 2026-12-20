@@ -1090,8 +1090,16 @@ fn refresh_unread_by(
                 }
                 None => AgentSource::from_env(env, agent).ok()?,
             };
+            // agy's one reading taken before `khemoo accounts use` moved another sign-in into its
+            // store is the previous account's.
+            let moved_ms = match (agent.as_str(), name) {
+                ("agy", None) => crate::accounts::agy_since_ms(env),
+                _ => None,
+            };
             let unread = sources::read(&source.source).map_or(true, |reading| {
-                reading.taken_ms > now || (now - reading.taken_ms) / 1000 > settings.max_age_s
+                reading.taken_ms > now
+                    || (now - reading.taken_ms) / 1000 > settings.max_age_s
+                    || moved_ms.is_some_and(|moved| reading.taken_ms < moved)
             });
             if !unread || source.refusal.is_some() || backing_off(&settings, &source, now) {
                 return None;

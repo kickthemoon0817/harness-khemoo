@@ -572,7 +572,8 @@ check "use agy@one makes it agy's again" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(cat "$A/agy/agy-two/oauth-token")" = "go-keyring-base64:$SECRET-agy-two" ]'
 k --
 check "the list shows both agy accounts, one the default" \
-    'grep -q "^agy@one (default): " <<<"$out" && grep -q "^agy@two: unknown; sign-in unknown (kept in its folder" <<<"$out"'
+    'grep -q "^agy@two: no-reading (agy'"'"'s usage is agy@one'"'"'s, whose sign-in agy'"'"'s own store holds); sign-in unknown (kept in its folder" <<<"$out" \
+    && grep -q "^agy@one (default): unknown; .*gemini_weekly=25%" <<<"$out"'
 ki agy@three -- add agy three
 check "an agy sign-in that makes none puts the saved one back" \
     '[ "$rc" -eq 0 ] && [ "$(cat "$agy_item")" = "go-keyring-base64:$SECRET-agy-one" ] && [ "$(cat "$A/agy/.default")" = one ] && [ ! -e "$A/agy/agy-one/oauth-token" ]'

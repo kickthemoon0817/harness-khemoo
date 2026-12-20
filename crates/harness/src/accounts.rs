@@ -356,6 +356,12 @@ changes",
     }
 }
 
+/// When agy's store took the sign-in of the account `<root>/agy/.default` names: its reading from
+/// before is another account's.
+pub(crate) fn agy_since_ms(env: Lookup) -> Option<u64> {
+    marker_since_ms(&root(env).ok()?.join("agy"))
+}
+
 /// When the agent folder `parent`'s [`DEFAULT_MARKER`] was last written: when the default store
 /// took the sign-in it names.
 fn marker_since_ms(parent: &Path) -> Option<u64> {
@@ -516,6 +522,7 @@ pub fn agy_usage(env: Lookup, name: &str, now: u64) -> Result<AgentUsage, String
         agy.reading = usage::Freshness::Unreadable(why);
         agy.windows.clear();
         agy.taken_ms = None;
+        agy.cap = 0;
     }
     agy.sign_in = Some(SignIn {
         state: SignState::Unknown,
@@ -537,7 +544,7 @@ fn not_agys_reading(env: Lookup, name: &str, taken_ms: Option<u64>) -> Option<St
             "agy's usage is agy@{holder}'s, whose sign-in agy's own store holds"
         )),
         Ok(Some(_)) => {
-            let since = marker_since_ms(&root(env).ok()?.join("agy"))?;
+            let since = agy_since_ms(env)?;
             taken_ms
                 .is_some_and(|taken| taken < since)
                 .then(|| usage::sources::NO_READING_YET.to_owned())
