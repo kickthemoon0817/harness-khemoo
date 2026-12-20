@@ -271,8 +271,10 @@ pub fn length_name(minutes: u64) -> String {
     }
 }
 
-/// A window's name for people: `5-hour` and `Weekly` by its name or its length, after its group
-/// where it names one (agy's `gemini_weekly` reads `Gemini weekly`), else its name in words.
+/// A window's name for people: `5-hour` and `Weekly` for those names, after its group where it
+/// names one (agy's `gemini_weekly` reads `Gemini weekly`, Claude's `seven_day_opus` `Weekly
+/// Opus`), by its length only where the name says nothing else (Codex's `primary`, `secondary`
+/// and `<n>_minutes`), else its name in words: two windows never read alike.
 pub fn window_label(name: &str, minutes: u64) -> String {
     let capital = |text: &str| {
         let mut letters = text.chars();
@@ -288,11 +290,24 @@ pub fn window_label(name: &str, minutes: u64) -> String {
     if let Some(label) = grouped("_five_hour", "5-hour").or_else(|| grouped("_weekly", "weekly")) {
         return label;
     }
-    match (name, minutes) {
-        ("limit_reached", _) => "Limit reached".to_owned(),
-        ("five_hour", _) | (_, 300) => "5-hour".to_owned(),
-        ("weekly" | "seven_day", _) | (_, 10_080) => "Weekly".to_owned(),
-        _ => capital(&name.replace('_', " ")),
+    let by_length = || match minutes {
+        300 => "5-hour".to_owned(),
+        10_080 => "Weekly".to_owned(),
+        _ => format!("{minutes} minutes"),
+    };
+    let numbered = name
+        .strip_suffix("_minutes")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+    match name {
+        "limit_reached" => "Limit reached".to_owned(),
+        "five_hour" => "5-hour".to_owned(),
+        "weekly" | "seven_day" => "Weekly".to_owned(),
+        "primary" | "secondary" => by_length(),
+        _ if numbered => by_length(),
+        _ => match name.strip_prefix("seven_day_") {
+            Some(model) => format!("Weekly {}", capital(&model.replace('_', " "))),
+            None => capital(&name.replace('_', " ")),
+        },
     }
 }
 
@@ -1069,7 +1084,13 @@ mod tests {
             ("other_five_hour", 300, "Other 5-hour"),
             ("limit_reached", 300, "Limit reached"),
             ("1440_minutes", 1440, "1440 minutes"),
+            ("primary", 1440, "1440 minutes"),
             ("monthly", 43_200, "Monthly"),
+            // Distinct names keep their own words, whatever their length.
+            ("seven_day_opus", 10_080, "Weekly Opus"),
+            ("seven_day_sonnet", 10_080, "Weekly Sonnet"),
+            ("session", 300, "Session"),
+            ("opus", 10_080, "Opus"),
         ] {
             assert_eq!(window_label(name, minutes), label, "{name}");
         }

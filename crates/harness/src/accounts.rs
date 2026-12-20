@@ -2026,6 +2026,19 @@ mod logic_tests {
             (found.state, found.detail.as_deref()),
             (State::Limited, Some("5-hour at 90 %"))
         );
+        // A window of a length another shares is named by its own name.
+        let opus = AgentUsage {
+            windows: vec![usage::WindowCap {
+                name: "seven_day_opus".to_owned(),
+                window_minutes: 10_080,
+                ..window(95.0)
+            }],
+            ..ends("2026-12-20T00:00:00Z")
+        };
+        assert_eq!(
+            status(&opus, &calm, now).detail.as_deref(),
+            Some("Weekly Opus at 95 %")
+        );
         let under = AgentUsage {
             windows: vec![window(89.0)],
             ..ends("2026-12-20T00:00:00Z")
