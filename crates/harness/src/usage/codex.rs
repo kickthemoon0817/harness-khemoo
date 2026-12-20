@@ -155,10 +155,14 @@ fn converse(
                 return Err("codex app-server ended without answering".to_owned());
             }
         };
-        // Notifications come between the answers; a line that is no JSON is none of them.
+        // Notifications come between the answers; a line that is no JSON is none of them, and a
+        // request of the server's own, which may carry any id, is no answer.
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if message.get("method").is_some() {
+            continue;
+        }
         match message.get("id").and_then(Value::as_u64) {
             Some(RATE_LIMITS_ID) => return answer_of(&message),
             Some(1) if message.get("error").is_some() => {
@@ -467,6 +471,7 @@ case "$init$initialized$request" in
   *) exit 65 ;;
 esac
 printf '%s\n' 'not json' '{"method":"remoteControl/status/changed","params":{"status":"disabled"}}'
+printf '%s\n' '{"id":2,"method":"account/chatgptAuthTokens/refresh","params":{}}'
 printf '%s\n' '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":7,"windowDurationMins":300,"resetsAt":1797760395},"secondary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":1798347195},"planType":"plus","spendControlReached":false,"rateLimitReachedType":null},"accountId":"acct-SECRET"}}'
 "#;
 
