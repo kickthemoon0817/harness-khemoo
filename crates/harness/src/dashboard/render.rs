@@ -657,11 +657,15 @@ fn header(snapshot: &Value) -> String {
     } else {
         String::new()
     };
-    let waiting = figure(
-        "Claimable",
-        &t(or(&harness["waiting_count"], &Value::from(0))),
-        &format!("{count_note}{idle}"),
-    );
+    let waiting = if harness["waiting_count"].is_null() {
+        r#"<div class="figure"><span class="k">Claimable</span><span class="note">GitHub not read yet</span></div>"#.to_owned()
+    } else {
+        figure(
+            "Claimable",
+            &t(&harness["waiting_count"]),
+            &format!("{count_note}{idle}"),
+        )
+    };
     let (mut pool, mut agents) = usage_block(&snapshot["usage"]);
     pool.push_str(&soonest_end(&snapshot["accounts"]));
     if truthy(&snapshot["usage"]["available"]) {
@@ -3496,7 +3500,7 @@ mod tests {
     }
 
     #[test]
-    fn claimable_shows_its_count_even_at_zero() {
+    fn claimable_shows_its_count_even_at_zero_and_none_before_a_read() {
         let head = header(&json!({"harness": {"waiting_count": 0, "work_waiting": false}}));
         assert!(
             head.contains(r#"<span class="k">Claimable</span><span class="v num">0</span></div>"#),
@@ -3507,6 +3511,12 @@ mod tests {
             head.contains(r#"<span class="v num">2</span><span class="pill warning"><i></i>work waiting, slots idle</span>"#),
             "{head}"
         );
+        let head = header(&json!({"harness": {"waiting_count_from_failing_read": true}}));
+        assert!(
+            head.contains(r#"<span class="k">Claimable</span><span class="note">GitHub not read yet</span></div>"#),
+            "{head}"
+        );
+        assert!(!head.contains("at the last good read"), "{head}");
     }
 
     #[test]

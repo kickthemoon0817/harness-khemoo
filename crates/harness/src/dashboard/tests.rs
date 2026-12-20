@@ -1092,6 +1092,25 @@ fn counts_taken_while_the_own_read_fails_are_unverified() {
 }
 
 #[test]
+fn claimable_has_no_count_until_github_is_read() {
+    let harness = FixtureHarness::new();
+    let collector = harness.collector();
+    let unread = collector.snapshot();
+    assert!(unread["harness"]["waiting_count"].is_null());
+    std::fs::write(harness.home.join("gh-fail"), "").ok();
+    collector.refresh_github_in_place();
+    let failed = collector.snapshot();
+    assert!(failed["harness"]["waiting_count"].is_null());
+    let rendered = page(&failed);
+    assert!(rendered.contains("GitHub not read yet"));
+    assert!(!rendered.contains("at the last good read"));
+
+    std::fs::remove_file(harness.home.join("gh-fail")).ok();
+    collector.refresh_github_in_place();
+    assert!(collector.snapshot()["harness"]["waiting_count"].is_u64());
+}
+
+#[test]
 fn restart_serves_the_saved_github_read() {
     let loaded = loaded();
     let restarted = loaded.harness.collector();
