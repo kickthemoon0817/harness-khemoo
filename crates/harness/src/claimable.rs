@@ -7,6 +7,12 @@
 //! claimable, and none labelled `FIRST_LABEL` is claimable anywhere; an issue labelled `LANE_LABEL`
 //! (the model lane; off when empty) without `FIRST_LABEL` counts only while no `FIRST_LABEL` issue is
 //! claimable anywhere. So low-priority work and lane work wait for the take-first queue.
+//!
+//! Anyone can comment on a public repository, so a claim or withdraw line counts only in a comment
+//! by the account this `gh` reads as (which must be gh's stored login, the one ticks post as:
+//! `bin/tick.sh check` compares them) or by a login `OPERATOR_LOGINS` names, and only as a line of
+//! its own in the comment's Harness trace block. The supervisor posts as that account too, but under its own heading and with no HTML, so
+//! nothing it is asked to write holds or frees a claim.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -18,20 +24,28 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::config::Config;
 use crate::gh;
 use crate::home::{env_nonempty, harness_home};
+use crate::operator::Authors;
 
 #[derive(clap::Args)]
 #[command(after_help = "\
 Reads GH_REPO (required), ISSUE_LABEL, WIP_LABEL, SIGNOFF_LABEL, OPERATOR_LABEL, FIRST_LABEL, LOW_LABEL
-and LANE_LABEL, and the local claims under $HARNESS_STATE/locks (else $HARNESS_HOME/state/locks). With
-QUEUE_TOTAL_FILE set, it also writes there how many open ISSUE_LABEL issues it listed, claimed ones included.")]
+and LANE_LABEL, harness.env's OPERATOR_LOGINS, and the local claims under $HARNESS_STATE/locks (else
+$HARNESS_HOME/state/locks). With QUEUE_TOTAL_FILE set, it also writes there how many open ISSUE_LABEL
+issues it listed, claimed ones included.")]
 pub struct Args {}
 
-static CLAIMED: LazyLock<Regex> =
-    LazyLock::new(|| constant(r"harness tick .*?pid ([0-9]+) (?:claiming|resuming)"));
-static WITHDRAWN: LazyLock<Regex> =
-    LazyLock::new(|| constant(r"pid ([0-9]+) (?:withdrawing|pausing|releasing)"));
+static TRACE: LazyLock<Regex> = LazyLock::new(|| {
+    constant(r"(?is)<details>\s*<summary>\s*Harness trace\s*</summary>(.*?)</details>")
+});
+static CLAIMED: LazyLock<Regex> = LazyLock::new(|| {
+    constant(r"(?m)^[ \t]*harness tick [^\n]*?pid ([0-9]+) (?:claiming|resuming)\b")
+});
+static WITHDRAWN: LazyLock<Regex> = LazyLock::new(|| {
+    constant(r"(?m)^[ \t]*harness tick [^\n]*?pid ([0-9]+) (?:withdrawing|pausing|releasing)\b")
+});
 static DEPENDS_LINE: LazyLock<Regex> = LazyLock::new(|| constant(r"Depends on[^:\n]*:\s*(.*)"));
 static ISSUE_REF: LazyLock<Regex> = LazyLock::new(|| constant(r"#([0-9]+)"));
 
@@ -52,6 +66,25 @@ struct Label {
     name: String,
 }
 
+/// An issue comment as `gh issue view --json comments` gives it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Comment {
+    #[serde(default)]
+    body: String,
+    /// GitHub gives none for a deleted account.
+    #[serde(default)]
+    author: Option<Author>,
+    /// Whether the token's own account wrote it. Required: a gh that leaves it out would make every
+    /// claim look like a stranger's, so the count fails instead.
+    viewer_did_author: bool,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    login: String,
+}
+
 impl Issue {
     fn has(&self, label: &str) -> bool {
         self.labels.iter().any(|own| own.name == label)
@@ -68,6 +101,8 @@ struct Queue {
     low: String,
     lane: String,
     claim_locks: Option<PathBuf>,
+    /// The logins besides the token's own whose claim and withdraw lines count.
+    operators: Vec<String>,
     open: HashSet<u64>,
 }
 
@@ -112,6 +147,7 @@ fn count() -> Result<usize, String> {
         low: setting("LOW_LABEL", "ai:low"),
         lane: setting("LANE_LABEL", ""),
         claim_locks,
+        operators: operator_logins(),
         open: HashSet::new(),
     };
     // gh's own message reaches the caller, which logs the last line of what the count printed.
@@ -131,6 +167,22 @@ fn count() -> Result<usize, String> {
             .map_err(|error| format!("QUEUE_TOTAL_FILE: {error}"))?;
     }
     queue.count(&issues)
+}
+
+/// `OPERATOR_LOGINS`, a rail, from harness.env alone. Unset or unreadable, it names nobody: the
+/// owner, members and collaborators it stands for when unset are not this check's to trust.
+fn operator_logins() -> Vec<String> {
+    let Ok(config) = Config::load(|key| key == "OPERATOR_LOGINS") else {
+        return Vec::new();
+    };
+    match Authors::from_env(&|key| config.get(key)) {
+        Ok(Authors::Logins(logins)) => logins,
+        Ok(Authors::Associated) => Vec::new(),
+        Err(message) => {
+            eprintln!("harness claimable: {message}; only the token's own claims count");
+            Vec::new()
+        }
+    }
 }
 
 impl Queue {
@@ -231,18 +283,14 @@ impl Queue {
         ))
     }
 
-    /// Held while any pid that claimed and did not later withdraw is alive; withdrawn or dead
-    /// claimants make the issue resumable.
     fn claimant_alive(&self, number: u64) -> Result<bool, String> {
-        let comments = self.view(number, "comments", ".comments[].body")?;
-        let withdrawn: HashSet<&str> = WITHDRAWN
-            .captures_iter(&comments)
-            .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
-            .collect();
-        Ok(CLAIMED
-            .captures_iter(&comments)
-            .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
-            .any(|pid| !withdrawn.contains(pid) && alive(pid)))
+        let text = self.view(number, "comments", ".comments")?;
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
+        let comments: Vec<Comment> = serde_json::from_str(&text)
+            .map_err(|error| format!("gh issue view {number} comments: {error}"))?;
+        Ok(claim_held(&comments, &self.operators))
     }
 
     /// The local claim is taken before the comment, so it sees a claimant the comments do not
@@ -261,7 +309,7 @@ impl Queue {
         String::from_utf8_lossy(&bytes)
             .split_whitespace()
             .nth(1)
-            .is_some_and(alive)
+            .is_some_and(|pid| alive(pid, true))
     }
 
     /// Whether a `FIRST_LABEL` issue is claimable, among the candidates or anywhere else.
@@ -295,21 +343,81 @@ impl Queue {
     }
 }
 
+/// The pids `pattern` names on the protocol lines of `body`'s Harness trace blocks. A comment under
+/// the supervisor's heading has none: it posts as the tick account, from text anyone can ask for.
+fn protocol_pids<'a>(body: &'a str, pattern: &Regex) -> Vec<&'a str> {
+    if crate::answer::supervisor_posted(body) {
+        return Vec::new();
+    }
+    TRACE
+        .captures_iter(body)
+        .filter_map(|block| block.get(1))
+        .flat_map(|block| pattern.captures_iter(block.as_str()))
+        .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
+        .collect()
+}
+
+/// Whether a comment the token's own account wrote claims `pid`, among `gh issue view`'s comments
+/// (`--jq .comments`).
+pub(crate) fn own_comment_claims(text: &str, pid: &str) -> Result<bool, String> {
+    let comments: Vec<Comment> =
+        serde_json::from_str(text).map_err(|error| format!("gh issue view comments: {error}"))?;
+    Ok(comments.iter().any(|comment| {
+        comment.viewer_did_author && protocol_pids(&comment.body, &CLAIMED).contains(&pid)
+    }))
+}
+
+/// Held while any pid that claimed and did not later withdraw is a live process of this user;
+/// withdrawn or dead claimants make the issue resumable. Only the trusted authors' comments are
+/// read: a stranger's claim would hold an orphaned issue forever, and their withdraw would free a
+/// live one. Ticks run as the harness's own user, so another user's process is no tick's.
+fn claim_held(comments: &[Comment], operators: &[String]) -> bool {
+    let trusted: Vec<&str> = comments
+        .iter()
+        .filter(|comment| {
+            comment.viewer_did_author
+                || comment.author.as_ref().is_some_and(|author| {
+                    operators
+                        .iter()
+                        .any(|login| login.eq_ignore_ascii_case(&author.login))
+                })
+        })
+        .map(|comment| comment.body.as_str())
+        .collect();
+    let pids = |pattern: &'static Regex| {
+        trusted
+            .iter()
+            .flat_map(|body| protocol_pids(body, pattern))
+            .collect::<Vec<_>>()
+    };
+    let withdrawn: HashSet<&str> = pids(&WITHDRAWN).into_iter().collect();
+    pids(&CLAIMED)
+        .into_iter()
+        .any(|pid| !withdrawn.contains(pid) && alive(pid, false))
+}
+
 /// Whether the process `pid` (decimal digits) exists. Signal 0 tests it without sending one; a
-/// process of another user refuses the signal, and is alive.
-fn alive(pid: &str) -> bool {
+/// process of another user refuses the signal, and counts only when `others` says so.
+fn alive(pid: &str, others: bool) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
+    // Pid 1 is init and lives as long as the host: no tick is ever it, so a claim naming it would
+    // hold its issue for good.
+    if pid.parse::<u64>().is_ok_and(|pid| pid <= 1) {
+        return false;
+    }
     #[cfg(not(unix))]
-    return pid.parse().is_ok_and(crate::process::alive);
+    return {
+        let _ = others;
+        pid.parse().is_ok_and(crate::process::alive)
+    };
     #[cfg(unix)]
-    alive_unix(pid)
+    alive_unix(pid, others)
 }
 
-/// A process of another user counts as alive here: its pid is taken.
 #[cfg(unix)]
-fn alive_unix(pid: &str) -> bool {
+fn alive_unix(pid: &str, others: bool) -> bool {
     let Some(pid) = pid
         .parse::<i32>()
         .ok()
@@ -317,21 +425,191 @@ fn alive_unix(pid: &str) -> bool {
     else {
         return false;
     };
-    match rustix::process::test_kill_process(pid) {
+    signalled(rustix::process::test_kill_process(pid), others)
+}
+
+/// What signal 0's answer says: delivered, a live process of this user; refused (`EPERM`), a live
+/// process of another user, which counts only when `others` says so.
+#[cfg(unix)]
+fn signalled(answer: rustix::io::Result<()>, others: bool) -> bool {
+    match answer {
         Ok(()) => true,
-        Err(error) => error == rustix::io::Errno::PERM,
+        Err(error) => others && error == rustix::io::Errno::PERM,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::alive;
+    use super::*;
 
     #[test]
     fn this_process_is_alive_and_nonsense_is_not() {
-        assert!(alive(&std::process::id().to_string()));
-        for pid in ["", "0", "-1", "abc", "99999999999"] {
-            assert!(!alive(pid), "{pid}");
+        assert!(alive(&std::process::id().to_string(), false));
+        for pid in ["", "0", "1", "01", "-1", "abc", "99999999999"] {
+            assert!(!alive(pid, true), "{pid}");
         }
+    }
+
+    fn comment(login: &str, own: bool, body: &str) -> Comment {
+        Comment {
+            body: body.to_owned(),
+            author: Some(Author {
+                login: login.to_owned(),
+            }),
+            viewer_did_author: own,
+        }
+    }
+
+    fn trace(line: &str) -> String {
+        format!("Noted.\n\n<details><summary>Harness trace</summary>\n\n{line}\n</details>")
+    }
+
+    fn claiming(pid: &str) -> String {
+        trace(&format!(
+            "harness tick 2026-12-01T00:00:00Z pid {pid} claiming, budget 60 min"
+        ))
+    }
+
+    fn withdrawing(pid: &str) -> String {
+        trace(&format!("harness tick pid {pid} withdrawing"))
+    }
+
+    fn live() -> String {
+        std::process::id().to_string()
+    }
+
+    #[test]
+    fn the_tokens_own_claim_holds_the_issue() {
+        assert!(claim_held(
+            &[comment("harness-bot", true, &claiming(&live()))],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_strangers_claim_is_ignored() {
+        assert!(!claim_held(
+            &[comment("stranger", false, &claiming(&live()))],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn an_operator_logins_claim_counts_whatever_its_case() {
+        let operators = ["Owner-A".to_owned()];
+        assert!(claim_held(
+            &[comment("owner-a", false, &claiming(&live()))],
+            &operators
+        ));
+        assert!(!claim_held(
+            &[comment("owner-b", false, &claiming(&live()))],
+            &operators
+        ));
+    }
+
+    #[test]
+    fn a_claim_naming_pid_1_or_0_holds_nothing() {
+        for pid in ["0", "1"] {
+            assert!(
+                !claim_held(&[comment("harness-bot", true, &claiming(pid))], &[]),
+                "{pid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_strangers_withdraw_does_not_release_a_live_claim() {
+        let comments = [
+            comment("harness-bot", true, &claiming(&live())),
+            comment("stranger", false, &withdrawing(&live())),
+        ];
+        assert!(claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn the_tokens_own_withdraw_releases_its_claim() {
+        let comments = [
+            comment("harness-bot", true, &claiming(&live())),
+            comment("harness-bot", true, &withdrawing(&live())),
+        ];
+        assert!(!claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn only_a_protocol_line_of_its_own_in_a_trace_block_counts() {
+        let pid = live();
+        for body in [
+            format!("harness tick 2026-12-01T00:00:00Z pid {pid} claiming"),
+            trace(&format!("quoted: harness tick x pid {pid} claiming")),
+            format!(
+                "<details><summary>Notes</summary>\nharness tick x pid {pid} claiming\n</details>"
+            ),
+        ] {
+            assert!(
+                !claim_held(&[comment("harness-bot", true, &body)], &[]),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_withdraw_needs_its_harness_tick_line() {
+        let comments = [
+            comment("harness-bot", true, &claiming(&live())),
+            comment(
+                "harness-bot",
+                true,
+                &trace(&format!("pid {} pausing", live())),
+            ),
+        ];
+        assert!(claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn the_supervisors_comments_hold_and_free_nothing() {
+        let posted = |plan: crate::answer::Plan| plan.comment.unwrap_or_default();
+        let note = posted(
+            crate::answer::plan(
+                &crate::answer::Action::Comment {
+                    issue: 7,
+                    body: "Waiting on the review.".to_owned(),
+                },
+                &std::collections::BTreeSet::new(),
+                "ai:operator",
+            )
+            .unwrap(),
+        );
+        // As if the supervisor's checks let a trace block through.
+        let forged = format!("{note}\n{}", claiming(&live()));
+        assert!(!claim_held(&[comment("harness-bot", true, &forged)], &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_users_process_is_no_ticks() {
+        use rustix::io::Errno;
+        assert!(signalled(Ok(()), false));
+        assert!(!signalled(Err(Errno::PERM), false));
+        assert!(signalled(Err(Errno::PERM), true));
+        assert!(!signalled(Err(Errno::SRCH), true));
+    }
+
+    #[test]
+    fn a_comment_that_does_not_say_who_wrote_it_does_not_read() {
+        let text = r#"[{"author":{"login":"harness-bot"},"body":"x"}]"#;
+        assert!(serde_json::from_str::<Vec<Comment>>(text).is_err());
+    }
+
+    #[test]
+    fn gh_comments_read_with_and_without_an_author() {
+        let text = r#"[{"author":{"login":"harness-bot"},"authorAssociation":"OWNER","body":"x","viewerDidAuthor":true},
+            {"author":null,"authorAssociation":"NONE","body":"y","viewerDidAuthor":false}]"#;
+        let comments: Vec<Comment> = serde_json::from_str(text).unwrap();
+        assert!(comments[0].viewer_did_author);
+        assert_eq!(
+            comments[0].author.as_ref().map(|a| a.login.as_str()),
+            Some("harness-bot")
+        );
+        assert!(comments[1].author.is_none());
     }
 }

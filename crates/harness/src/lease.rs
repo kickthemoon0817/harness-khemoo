@@ -878,17 +878,56 @@ static CLAIMING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("a constant pattern compiles")
 });
 
+/// An issue comment as `gh issue view --json comments` gives it.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Comment {
-    id: u64,
+    url: String,
     body: Option<String>,
+    /// Whether the token's own account wrote it. Required: without it no comment is known to be
+    /// the tick's.
+    viewer_did_author: bool,
+}
+
+/// The REST id and body of the newest comment the token's own account wrote whose claim line names
+/// `pid`, from `gh`'s comments one JSON object a line. Anyone can comment on a public repository,
+/// and a token with admin rights may edit any comment, so a stranger's copy of the line is never
+/// the one picked.
+fn own_claim(lines: &str, pid: &str) -> Option<(u64, String)> {
+    let comments: Vec<Comment> = lines
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    comments
+        .into_iter()
+        .filter(|c| c.viewer_did_author)
+        .filter_map(|c| {
+            let id = c.url.rsplit_once("#issuecomment-")?.1.parse().ok()?;
+            let body = c.body?;
+            CLAIMING
+                .captures_iter(&body)
+                .any(|m| m.get(1).is_some_and(|p| p.as_str() == pid))
+                .then_some((id, body))
+        })
+        .next_back()
 }
 
 /// Adds `waiting on <kind>` to the trace block of the tick's claim comment, best effort.
 fn note_waiting(repo: &str, issue: u64, tick_pid: u32, kind: ResourceKind) -> bool {
-    let path = format!("repos/{repo}/issues/{issue}/comments?per_page=100");
+    let number = issue.to_string();
     let Ok(out) = gh::run(
-        &["api", "--paginate", &path, "--jq", ".[] | {id, body}"],
+        &[
+            "issue",
+            "view",
+            &number,
+            "--repo",
+            repo,
+            "--json",
+            "comments",
+            "--jq",
+            ".comments[] | {url, body, viewerDidAuthor}",
+        ],
         gh::Stderr::Discard,
     ) else {
         return false;
@@ -896,21 +935,7 @@ fn note_waiting(repo: &str, issue: u64, tick_pid: u32, kind: ResourceKind) -> bo
     if !out.status.success() {
         return false;
     }
-    let pid = tick_pid.to_string();
-    let claim = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Comment>(l).ok())
-        .rfind(|c| {
-            c.body.as_deref().is_some_and(|b| {
-                CLAIMING
-                    .captures_iter(b)
-                    .any(|m| m.get(1).is_some_and(|p| p.as_str() == pid))
-            })
-        });
-    let Some(Comment {
-        id,
-        body: Some(body),
-    }) = claim
+    let Some((id, body)) = own_claim(&String::from_utf8_lossy(&out.stdout), &tick_pid.to_string())
     else {
         return false;
     };
@@ -969,6 +994,44 @@ pub(crate) fn random_hex() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn comment_line(id: u64, own: bool, pid: &str) -> String {
+        serde_json::json!({
+            "url": format!("https://github.com/example-org/example-repo/issues/42#issuecomment-{id}"),
+            "body": format!("Claimed.\n<details><summary>Harness trace</summary>\nharness tick 2026-01-01T00:00:00Z pid {pid} claiming\n</details>"),
+            "viewerDidAuthor": own,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_strangers_copy_of_the_claim_line_is_never_picked() {
+        let lines = [
+            comment_line(555, true, "4242"),
+            comment_line(666, false, "4242"),
+        ]
+        .join("\n");
+        assert_eq!(own_claim(&lines, "4242").map(|(id, _)| id), Some(555));
+        assert_eq!(own_claim(&comment_line(666, false, "4242"), "4242"), None);
+    }
+
+    #[test]
+    fn a_gh_that_does_not_say_who_wrote_a_comment_picks_none() {
+        let line = comment_line(555, true, "4242").replace(",\"viewerDidAuthor\":true", "");
+        assert!(!line.contains("viewerDidAuthor"), "{line}");
+        assert_eq!(own_claim(&line, "4242"), None);
+    }
+
+    #[test]
+    fn the_newest_own_claim_naming_the_pid_is_picked() {
+        let lines = [
+            comment_line(555, true, "4242"),
+            comment_line(556, true, "4243"),
+            comment_line(557, true, "4242"),
+        ]
+        .join("\n");
+        assert_eq!(own_claim(&lines, "4242").map(|(id, _)| id), Some(557));
+    }
 
     #[test]
     fn the_local_margin_is_read_and_a_bad_one_ignored() {
