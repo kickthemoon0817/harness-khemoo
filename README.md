@@ -83,6 +83,30 @@ unset: nothing is copied into `~/.claude`, `~/.codex` or `~/.gemini`, and no cre
 printed. Read the providers' terms first: several accounts for separate purposes, not to get around
 one workload's rate limits. `khemoo accounts --help` gives the rest.
 
+`khemoo status` shows what the harness runs now (each live tick and supervisor run: project, slot,
+`agent@account`, model, how long, the issue it claimed), each account's state, sign-in days left,
+plan, usage windows and tick cap, and each project's queue; `--json` gives it as a document.
+`khemoo mcp` serves the same to a Claude Code or Codex session as a read-only MCP server on stdin
+and stdout, with no network listener:
+
+```bash
+claude mcp add harness -- khemoo mcp    # Claude Code, which passes the session's environment
+```
+
+For Codex, in `~/.codex/config.toml`: Codex starts a server with only a few variables, and those
+`env_vars` names, so without them khemoo reads no projects folder.
+
+```toml
+[mcp_servers.harness]
+command = "khemoo"
+args = ["mcp"]
+env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]
+```
+
+Both read only the state the harness keeps: they run no agent CLI, fetch nothing and change nothing,
+and show names, numbers and times alone, never an email, a token, a path, log text or an issue's
+title ([Status for agent sessions](docs/INSTANCE.md#status-for-agent-sessions)).
+
 `run` hands one task to an agent on an account and prints the answer, so Claude Code can delegate to
 Codex, agy or another Claude account through the `khemoo-accounts` skill in `skills/`, which
 `install-skill` links into `~/.claude/skills`. It asks the usage gate ticks use first and refuses a

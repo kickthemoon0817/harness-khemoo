@@ -3,7 +3,15 @@
 //! account's folder and runs the agent's own sign-in in it, and moves a folder to the Trash. A
 //! credential is never copied or printed: the agent's CLI signs in to the folder it is pointed at.
 //! The list's usage fetch reads a Claude account's access token only to ask for its usage
-//! ([`crate::usage::claude`]).
+//! ([`crate::usage::claude`]). `khemoo status` and `khemoo mcp` show what the harness runs and
+//! each account's usage, read-only ([`status`], [`mcp`]). `khemoo accounts open` and `run` start an
+//! agent on an account ([`delegate`]), and `khemoo install-skill` links the skill that teaches an
+//! agent session to use them ([`skill`]).
+
+mod delegate;
+mod mcp;
+mod skill;
+mod status;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
@@ -17,9 +25,6 @@ use crate::accounts::{self, Account, SignIn, SignState, State, Status};
 use crate::config::Config;
 use crate::supervisor::{epoch_of, iso_of, now_s};
 use crate::usage::{self, AgentUsage, Lookup};
-
-mod delegate;
-mod skill;
 
 const ACCOUNTS_HELP: &str = "\
 An account is a folder an agent's CLI is pointed at: <root>/claude/claude-<name> as
@@ -80,7 +85,8 @@ the harness.env and the projects folder (HARNESS_PROJECTS_DIR, from the environm
 #[command(
     name = "khemoo",
     version,
-    about = "The owner's tools for the harness: enroll and manage coding-agent accounts"
+    about = "The owner's tools for the harness: enroll and manage coding-agent accounts, and see \
+what the harness runs"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -97,7 +103,41 @@ enum Command {
         /// claude; codex not yet.
         agent: String,
     },
+    /// Show what the harness runs now, each account's state and usage, and each project's queue.
+    #[command(after_help = STATUS_HELP)]
+    Status {
+        /// Print a JSON document instead of lines.
+        #[arg(long)]
+        json: bool,
+        /// Say on stderr where the settings came from and why a part could not be read, which may
+        /// name paths and settings.
+        #[arg(long)]
+        why: bool,
+    },
+    /// Serve the status to an agent session as a read-only MCP server on stdin and stdout.
+    #[command(after_help = MCP_HELP)]
+    Mcp,
 }
+
+const STATUS_HELP: &str = "\
+Read-only: it reads the state the harness keeps and runs no agent CLI, fetches nothing and changes
+nothing. Running now: each live tick and supervisor run with its project, slot, agent@account,
+model, how long it has run and the issue it claimed. Accounts: each one's state as khemoo accounts
+gives it, from its last kept sign-in check, its plan, its usage windows and its tick cap. Queue: per
+state folder, whether it is paused or held and the launcher's last claimable count. It shows names,
+numbers and times only: never an email, a token, a path, log text or an issue's title. With
+HARNESS_PROJECTS_DIR exported it covers every project of the folder.";
+
+const MCP_HELP: &str = "\
+JSON-RPC 2.0 over stdin and stdout, one message a line; no network listener. Its tools,
+harness_status, harness_running and harness_accounts, take no arguments and return what khemoo
+status --json gives, or its running or accounts part. Register it with
+  claude mcp add harness -- khemoo mcp
+or, for Codex, in ~/.codex/config.toml:
+  [mcp_servers.harness]
+  command = \"khemoo\"
+  args = [\"mcp\"]
+  env_vars = [\"HARNESS_INSTANCE_DIR\", \"HARNESS_PROJECTS_DIR\"]";
 
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true, after_help = ACCOUNTS_HELP)]
@@ -165,10 +205,56 @@ enum AccountsCommand {
 }
 
 pub fn run() -> ExitCode {
-    let args = match Cli::parse().command {
-        Command::Accounts(args) => args,
-        Command::InstallSkill { agent } => return skill::install(&agent),
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Accounts(args) => accounts_command(&args),
+        Command::Status { json, why } => status_command(json, why),
+        Command::Mcp => mcp_command(),
+        Command::InstallSkill { agent } => skill::install(&agent),
+    }
+}
+
+fn status_command(json: bool, show_why: bool) -> ExitCode {
+    let settings = Settings::load();
+    let env = |key: &str| settings.get(key);
+    let (status, why) = status::read(&env, !settings.accounts_off(), now_s());
+    let origin = settings.origin().describe();
+    for line in status::notes(&status, &why, show_why.then_some(origin.as_str())) {
+        eprintln!("{line}");
+    }
+    if json {
+        match serde_json::to_string(&status) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("khemoo status: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", status::text(&status));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Serves until the session closes stdin. The settings are read again for each call, so a change
+/// to harness.env shows without a restart. Why a part cannot be read is not written even to
+/// stderr, which the client may keep in its logs: it may name a path.
+fn mcp_command() -> ExitCode {
+    let read = || {
+        let settings = Settings::load();
+        let env = |key: &str| settings.get(key);
+        status::read(&env, !settings.accounts_off(), now_s()).0
     };
+    match mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &read) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("khemoo mcp: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn accounts_command(args: &AccountsArgs) -> ExitCode {
     let settings = Settings::load();
     let env = |key: &str| settings.get(key);
     let origin = settings.origin();
@@ -1251,9 +1337,11 @@ mod tests {
     #[test]
     fn the_commands_parse() {
         let args = |words: &[&str]| {
-            Cli::try_parse_from(words).map(|cli| match cli.command {
-                Command::Accounts(args) => (args.json, args.command),
-                Command::InstallSkill { .. } => panic!("not accounts"),
+            Cli::try_parse_from(words).map(|cli| {
+                let Command::Accounts(args) = cli.command else {
+                    panic!("not accounts: {words:?}");
+                };
+                (args.json, args.command)
             })
         };
         assert_eq!(args(&["khemoo", "accounts"]).unwrap(), (false, None));
@@ -2457,6 +2545,33 @@ mod logic_tests {
         assert_eq!(piped[4], lines[4], "the warning names no email, and stays");
         let json = document(&rated).to_string();
         assert!(!json.to_ascii_lowercase().contains("example.com"), "{json}");
+    }
+
+    #[test]
+    fn status_and_mcp_parse() {
+        let parsed = |words: &[&str]| Cli::try_parse_from(words).map(|cli| cli.command);
+        assert!(matches!(
+            parsed(&["khemoo", "status"]),
+            Ok(Command::Status {
+                json: false,
+                why: false
+            })
+        ));
+        assert!(matches!(
+            parsed(&["khemoo", "status", "--json", "--why"]),
+            Ok(Command::Status {
+                json: true,
+                why: true
+            })
+        ));
+        assert!(matches!(parsed(&["khemoo", "mcp"]), Ok(Command::Mcp)));
+        for bad in [
+            &["khemoo", "mcp", "--json"][..],
+            &["khemoo", "mcp", "/etc/passwd"],
+            &["khemoo", "status", "claude@work"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

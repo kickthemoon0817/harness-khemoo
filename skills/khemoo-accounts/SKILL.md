@@ -16,12 +16,13 @@ initiative, and never to get around a usage limit of your own.
 ## Pick an account
 
 ```bash
-khemoo status --json 2>/dev/null || khemoo accounts --json
+khemoo status --json
 ```
 
-Both are read-only. Each entry of `accounts` has `agent`, `account` and `state`. Pick one whose
-`state` is `ready`; `busy` works too but is already in use. Never pick `signed-out`, `ended` or
-`limited`. If the owner named an account, use that one.
+It is read-only. Each entry of its `accounts` has `account` (`agent@name`) and `state`. (An older
+khemoo without `status` lists them with `khemoo accounts --json`, as `agent`, `account` and `state`
+apart.) Pick one whose `state` is `ready`; `busy` works too but is already in use. Never pick
+`signed-out`, `ended` or `limited`. If the owner named an account, use that one.
 
 ## Delegate a task
 
