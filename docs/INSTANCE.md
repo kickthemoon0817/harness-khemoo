@@ -31,7 +31,8 @@ skipped.
 `PUBLIC_RECORD_PR_SECTIONS` and `PUBLIC_RECORD_ISSUE_SECTIONS`, and the label keys (`ISSUE_LABEL`,
 `WIP_LABEL`, `READY_LABEL`, `SIGNOFF_LABEL`, `OPERATOR_LABEL`, `LONG_LABEL`, `FIRST_LABEL`, `LOW_LABEL`,
 `LANE_LABEL`), and the agent and fleet keys (`TICK_AGENT`, `FLEET_DISPATCH`, `FLEET_DEVICE`, `FLEET_BIN`,
-`FLEET_CONFIG`), and `BRANCH_PREFIX`, which `harness pause-edits` reads. None of them is secret. No other config key reaches a tick's environment unless
+`FLEET_CONFIG`), `BRANCH_PREFIX`, which `harness pause-edits` reads, and `OPERATOR_LOGINS`, whose
+withdraw lines a tick honours as the queue count does, from harness.env alone. None of them is secret. No other config key reaches a tick's environment unless
 `TICK_EXPORTS` lists it. `GH_TOKEN` and `GITHUB_TOKEN` never do: `tick.sh` unexports both, whether
 the environment, `TICK_EXPORTS` or `hooks/env.sh` exported them, and passes `GH_TOKEN` only to the
 queue count. `pr-sweep.sh` and
@@ -1022,7 +1023,7 @@ and the dashboard behave as if none of it existed, and a `state/directive.json` 
 | `SUPERVISOR_MIN_INTERVAL_S` | 600 | and never sooner after its last start; a failed run doubles the wait each time |
 | `SUPERVISOR_MAX_DIRECTIVE_S` | 21600 | the latest a directive's `expires_at` may be; a later one is clamped |
 | `SUPERVISOR_STOP_GRACE_S` | 1200 | how long a tick named in `stop` has to wind down before TERM: a tick reads its notice when it next runs `harness usage check`, at least every 15 minutes |
-| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators. `harness claimable` also reads the claim and withdraw lines of the logins it names; empty, it names nobody there ([Queue count](#queue-count)) |
+| `OPERATOR_LOGINS` | empty | the logins whose `Operator` comments bind a tick (`harness usage check`) and wake the supervisor; empty, the repository's owner, members and collaborators. `harness claimable` and ticks also read the claim and withdraw lines of the logins it names; empty, only the tick account's count ([Queue count](#queue-count)). A tick gets it from harness.env alone |
 
 Ticks post as the account `GH_TOKEN` belongs to. When that is an operator's own account, a tick's
 comment that opens with `Operator` would read as that operator's ruling to a later tick. The lint

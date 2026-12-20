@@ -121,6 +121,9 @@ if [ -n "$host" ] && [ -z "${HARNESS_INSTANCE_DIR:-}" ]; then
     exit 0
 fi
 
+# A rail, harness.env's alone, as the queue count reads it: a tick honours the same operators' claim
+# lines, whatever the launching shell exported.
+unset OPERATOR_LOGINS
 harness_load
 : "${ISSUE_LABEL:=ai}"
 : "${WIP_LABEL:=ai:wip}"
@@ -647,7 +650,7 @@ FLEET_TICK_NEEDS="procfs"
 # reaches a tick, whoever exported it: the config's is for the cron scripts and the dashboard.
 export TARGET_REPO WORKTREE_ROOT GH_REPO PUBLIC_RECORD_RULES PUBLIC_RECORD_PR_SECTIONS PUBLIC_RECORD_ISSUE_SECTIONS \
     ISSUE_LABEL WIP_LABEL READY_LABEL SIGNOFF_LABEL OPERATOR_LABEL LONG_LABEL FIRST_LABEL LOW_LABEL LANE_LABEL \
-    TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN BRANCH_PREFIX
+    TICK_AGENT FLEET_DISPATCH FLEET_DEVICE FLEET_BIN FLEET_CONFIG HARNESS_BIN BRANCH_PREFIX OPERATOR_LOGINS
 export -n GH_TOKEN GITHUB_TOKEN
 # What `harness claim` needs to keep claims.log, the supervisor's loop signal; a tick sees it only
 # while the supervisor is on.

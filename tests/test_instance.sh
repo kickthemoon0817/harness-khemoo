@@ -24,6 +24,7 @@ printf '%s\n' "rules=${PUBLIC_RECORD_RULES:-unset} pr=${PUBLIC_RECORD_PR_SECTION
     "issue=${PUBLIC_RECORD_ISSUE_SECTIONS:-unset} repo=${GH_REPO:-unset} wip=${WIP_LABEL:-unset}" \
     "low=${LOW_LABEL:-unset} token=${GH_TOKEN:-unset}" > "$FAKE_LINT_ENV"
 printf '%s\n' "${HARNESS_BIN:-unset}" > "$FAKE_LINT_ENV.bin"
+printf '%s\n' "${OPERATOR_LOGINS:-unset}" > "$FAKE_LINT_ENV.operators"
 printf '%s\n' "$*" >> "$FAKE_ARGS"
 printf '%s\n' "$*" >> "$FAKE_AGENTS/claude.argv"
 [ -e "$FAKE_AGENTS/claude.limit" ] && echo "You've hit your session limit · resets 5pm"
@@ -336,14 +337,18 @@ check "hooks/env.sh exports and TICK_EXPORTS reach the tick" '[ "$(cat "$FAKE_EN
 
 write_env "PUBLIC_RECORD_RULES=$H/rules.json" "PUBLIC_RECORD_PR_SECTIONS='Summary,Why'" \
     "PUBLIC_RECORD_ISSUE_SECTIONS=Summary" "WIP_LABEL=bot:wip" "LOW_LABEL=bot:low" "GH_TOKEN=secret-token"
-GH_TOKEN=env-token launch
+GH_TOKEN=env-token OPERATOR_LOGINS=env-login launch
 check "the lint's settings and the labels reach the tick, GH_TOKEN does not" \
     '[ "$(cat "$FAKE_LINT_ENV")" = "$(printf "%s\n" "rules=$H/rules.json pr=Summary,Why" "issue=Summary repo=o/r&x|y\\z wip=bot:wip" "low=bot:low token=unset")" ]' \
     "$(cat "$FAKE_LINT_ENV" 2>/dev/null)"
 check "HARNESS_BIN reaches the tick, for the lint" '[ "$(cat "$FAKE_LINT_ENV.bin")" = "$HARNESS_BIN" ]' "$(cat "$FAKE_LINT_ENV.bin" 2>/dev/null)"
+check "a launching shell's OPERATOR_LOGINS does not reach the tick" '[ "$(cat "$FAKE_LINT_ENV.operators")" = unset ]' "$(cat "$FAKE_LINT_ENV.operators" 2>/dev/null)"
 check "the queue count gets the config's GH_TOKEN in its environment, never in its argv" \
     'grep -qx "token=secret-token" "$FAKE_QUEUE_SEEN" && grep -q "^argv=.*queue" "$FAKE_QUEUE_SEEN" && ! grep "^argv=" "$FAKE_QUEUE_SEEN" | grep -q secret-token' \
     "$(cat "$FAKE_QUEUE_SEEN" 2>/dev/null)"
+write_env "OPERATOR_LOGINS='owner-a helper-b'"
+OPERATOR_LOGINS=env-login launch
+check "harness.env's OPERATOR_LOGINS reaches the tick" '[ "$(cat "$FAKE_LINT_ENV.operators")" = "owner-a helper-b" ]' "$(cat "$FAKE_LINT_ENV.operators" 2>/dev/null)"
 write_env
 
 touch "$FAKE_QUEUE_FAILS"
