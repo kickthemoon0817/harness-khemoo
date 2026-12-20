@@ -960,3 +960,24 @@ fn a_moved_swap_whose_default_store_changed_since_keeps_the_folders_copy() {
     assert_eq!(read(&work.join(".credentials.json")), Some(claude("work")));
     assert!(scratch.agents().join("claude").join(JOURNAL).exists());
 }
+
+#[test]
+fn a_fifo_planted_at_the_swap_lock_hangs_no_one() {
+    let scratch = Scratch::new("fifo");
+    scratch.folder("claude", "work");
+    let dir = scratch.agents().join("claude");
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join(SWAP_LOCK))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let started = Instant::now();
+    assert!(
+        in_progress("claude", Some(&dir)).is_some(),
+        "a tick is refused"
+    );
+    assert!(hold("claude", &dir).is_err());
+    let error = run(&scratch, &scratch.host(Os::Linux), "claude", "work", None).unwrap_err();
+    assert!(error.contains(".use.lock"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2), "nothing waited");
+}

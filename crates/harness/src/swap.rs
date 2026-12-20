@@ -1458,22 +1458,15 @@ pub fn hold(agent: &str, agent_dir: &Path) -> Result<File, String> {
     if let Some(why) = in_progress(agent, Some(agent_dir)) {
         return Err(why);
     }
-    let path = agent_dir.join(SWAP_LOCK);
-    let file = crate::os::private_nonblocking(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false),
-    )
-    .open(&path)
-    .map_err(|error| format!("{}: {error}", path.display()))?;
+    let file = swap_lock_file(agent_dir)?;
     match file.try_lock_shared() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
             Err(format!("khemoo accounts use is moving {agent}'s sign-ins"))
         }
-        Err(std::fs::TryLockError::Error(error)) => Err(format!("{}: {error}", path.display())),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("{}: {error}", agent_dir.join(SWAP_LOCK).display()))
+        }
     }
 }
 
@@ -1488,10 +1481,16 @@ it; until then no {agent} account's tick starts",
             dir.join(JOURNAL).display()
         ));
     }
-    let lock = OpenOptions::new()
-        .read(true)
-        .open(dir.join(SWAP_LOCK))
-        .ok()?;
+    let path = dir.join(SWAP_LOCK);
+    // Never through a symlink and without blocking: a FIFO planted there would hang every tick.
+    let lock = match crate::os::no_follow_nonblocking(OpenOptions::new().read(true)).open(&path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("{}: {error}", path.display())),
+    };
+    if !lock.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Some(format!("{} is not a regular file", path.display()));
+    }
     match lock.try_lock_shared() {
         Err(std::fs::TryLockError::WouldBlock) => {
             Some(format!("khemoo accounts use is moving {agent}'s sign-ins"))
@@ -1674,9 +1673,10 @@ them, Antigravity's desktop app too"
     Ok(())
 }
 
-/// The swap lock, waited for briefly: another `khemoo accounts use` of the agent holds it.
-fn swap_lock(agent: &Agent) -> Result<File, String> {
-    let path = agent.dir.join(SWAP_LOCK);
+/// `<agent_dir>/.use.lock`, opened without blocking and never through a symlink, and refused unless
+/// it is a regular file: a FIFO planted there would hang whoever opened it.
+fn swap_lock_file(agent_dir: &Path) -> Result<File, String> {
+    let path = agent_dir.join(SWAP_LOCK);
     let file = crate::os::private_nonblocking(
         OpenOptions::new()
             .read(true)
@@ -1686,6 +1686,19 @@ fn swap_lock(agent: &Agent) -> Result<File, String> {
     )
     .open(&path)
     .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(file)
+}
+
+/// The swap lock, waited for briefly: another `khemoo accounts use` of the agent holds it.
+fn swap_lock(agent: &Agent) -> Result<File, String> {
+    let file = swap_lock_file(&agent.dir)?;
     let started = Instant::now();
     loop {
         match file.try_lock() {
@@ -1700,7 +1713,7 @@ fn swap_lock(agent: &Agent) -> Result<File, String> {
                 ));
             }
             Err(std::fs::TryLockError::Error(error)) => {
-                return Err(format!("{}: {error}", path.display()));
+                return Err(format!("{}: {error}", agent.dir.join(SWAP_LOCK).display()));
             }
         }
     }
