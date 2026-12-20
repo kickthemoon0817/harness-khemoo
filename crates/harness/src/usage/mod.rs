@@ -889,23 +889,34 @@ fn read_refreshed(
     source: &AgentSource,
 ) -> Result<Reading, String> {
     let reading = sources::read(&source.source);
+    let fetched = match due(env, settings, source, &reading) {
+        None => return reading,
+        Some(job) => job.and_then(|job| job.run(Instant::now() + FETCH_TIMEOUT)),
+    };
+    match (sources::read(&source.source), fetched) {
+        (Err(_), Err(why)) => Err(format!("the usage fetch failed: {why}")),
+        (reading, _) => reading,
+    }
+}
+
+/// The fetch `reading` is due, or why it cannot be made: none while the reading is younger than
+/// `USAGE_REFRESH_AFTER`, inside a tick for a built-in fetch, while one backs off, or without a
+/// fetch to run.
+fn due(
+    env: Lookup,
+    settings: &Settings,
+    source: &AgentSource,
+    reading: &Result<Reading, String>,
+) -> Option<Result<Job, String>> {
     let now = now_ms();
     let old = reading.as_ref().map_or(true, |reading| {
         reading.taken_ms > now || (now - reading.taken_ms) / 1000 >= settings.refresh_after_s
     });
     let in_tick = env("HARNESS_TICK").is_some() && source.kept().is_some();
     if !old || in_tick || backing_off(settings, source, now) {
-        return reading;
+        return None;
     }
-    let fetched = match Job::of(env, source) {
-        Ok(Some(job)) => job.run(Instant::now() + FETCH_TIMEOUT),
-        Ok(None) => return reading,
-        Err(why) => Err(why),
-    };
-    match (sources::read(&source.source), fetched) {
-        (Err(_), Err(why)) => Err(format!("the usage fetch failed: {why}")),
-        (reading, _) => reading,
-    }
+    Job::of(env, source).transpose()
 }
 
 /// Whether the built-in fetch of `source` failed less than `USAGE_REFRESH_AFTER` ago, and waits
@@ -1304,7 +1315,8 @@ pub fn state_dir(env: Lookup) -> Option<PathBuf> {
         .or_else(|| harness_home().map(|home| crate::config::default_state(&home, env)))
 }
 
-/// Also runs the fetch command of the supervisor's account with `SUPERVISOR=1`, and checks again
+/// Each seat's fetch due runs at once with the others', by one deadline. Also runs the fetch
+/// command of the supervisor's account with `SUPERVISOR=1`, and checks again
 /// each account of the lists and the supervisor's whose sign-in check is old, printing a line for
 /// each signed out, or signed in again, since the launcher last logged it, and for each whose reading
 /// is refused: the launcher logs them.
@@ -1320,6 +1332,7 @@ fn refresh(env: Lookup) -> Result<ExitCode, String> {
     shared_sources(env, all.iter().copied())?;
     let mut accounts = Vec::new();
     let mut refusals = Vec::new();
+    let mut jobs = Vec::new();
     for (agent, account) in seats_of(all) {
         let source = match account {
             None => AgentSource::from_env(env, &agent)?,
@@ -1335,9 +1348,20 @@ fn refresh(env: Lookup) -> Result<ExitCode, String> {
             refusals.push((account.key(), source.refusal.clone()));
         }
         if source.refusal.is_none() && !matches!(source.source, Source::None | Source::Unset) {
-            let _ = read_refreshed(env, &settings, &source);
+            let reading = sources::read(&source.source);
+            if let Some(Ok(job)) = due(env, &settings, &source, &reading) {
+                jobs.push(job);
+            }
         }
     }
+    // All at once, by one deadline: one after another, a few slow CLIs would hold the launcher
+    // past its next firing.
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    std::thread::scope(|scope| {
+        for job in &jobs {
+            scope.spawn(move || job.run(deadline));
+        }
+    });
     let Some(state) = state_dir(env) else {
         return Ok(ExitCode::SUCCESS);
     };
@@ -2154,6 +2178,48 @@ mod tests {
                 .unwrap_err()
                 .starts_with("USAGE_FETCH_codex: codex-app:/home/dev-a/.codex is refreshed by the built-in fetch")
         );
+    }
+
+    // A fetch command is a stand-in script.
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_runs_its_seats_fetches_at_once() {
+        let dir = std::env::temp_dir().join(format!("usage-refresh-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fetch = dir.join("fetch");
+        crate::accounts::tests::write_executable(
+            &fetch,
+            &format!(
+                "#!/bin/sh\nperl -MTime::HiRes=time -e 'print time, qq( start\\n)' >> '{0}'\nsleep 2\necho done >> '{0}'\n",
+                dir.join("ran").display()
+            ),
+        );
+        let text = |path: PathBuf| path.display().to_string();
+        let (fetch, a, b, state) = (
+            text(fetch),
+            format!("json:{}", text(dir.join("a.json"))),
+            format!("json:{}", text(dir.join("b.json"))),
+            text(dir.join("state")),
+        );
+        let env = env_of(&[
+            ("TICK_MODELS", "aider:m goose:m"),
+            ("HARNESS_STATE", state.as_str()),
+            ("USAGE_SOURCE_aider", a.as_str()),
+            ("USAGE_SOURCE_goose", b.as_str()),
+            ("USAGE_FETCH_aider", fetch.as_str()),
+            ("USAGE_FETCH_goose", fetch.as_str()),
+        ]);
+        refresh(&env).unwrap();
+        let ran = std::fs::read_to_string(dir.join("ran")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let starts: Vec<f64> = ran
+            .lines()
+            .filter_map(|line| line.strip_suffix(" start")?.parse().ok())
+            .collect();
+        assert_eq!((starts.len(), ran.matches("done").count()), (2, 2), "{ran}");
+        // One after another, the second would start once the first's two seconds were done.
+        assert!((starts[0] - starts[1]).abs() < 1.0, "{ran}");
     }
 
     #[test]

@@ -667,7 +667,8 @@ instance's own when `CODEX_HOME` is set; `codex@<name>.json`; `agy.json`).
 
 `USAGE_FETCH_<agent>` is an executable that `harness usage refresh` runs when the reading is missing
 or older than `USAGE_REFRESH_AFTER` (default 120 s); it runs with no input or output and is killed
-after 60 s.
+after 60 s. `refresh` runs every seat's fetch due, built-in ones included, at once, all by that one
+deadline.
 Claude's defaults to `USAGE_FETCH` (default `~/.claude/scripts/usage-fetch.sh`). A reading older
 than `USAGE_MAX_AGE` (default 1800 s) is stale, and one that names no window, one dated more than
 300 s ahead of this host's clock, or one with a numeric `resets_at` under 1000000000 (not Unix
