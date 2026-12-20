@@ -518,8 +518,8 @@ pub fn seats_panel(snapshot: &Value) -> String {
     } else {
         format!(
             concat!(
-                r#"<table><colgroup><col style="width:18%"><col style="width:120px"><col style="width:190px">"#,
-                r#"<col><col style="width:200px"><col style="width:130px"></colgroup>"#,
+                r#"<table class="wide"><colgroup><col style="width:18%"><col style="width:96px"><col style="width:120px">"#,
+                r#"<col><col style="width:180px"><col style="width:120px"></colgroup>"#,
                 "<tr><th>Seat</th><th>Running</th><th>Host limits</th><th>Usage windows</th>",
                 "<th>Sign-in</th><th>Reading</th></tr>{}</table>"
             ),
