@@ -930,7 +930,8 @@ exported, every project's state folder. They show:
   (`agent@name`), `state` (as `khemoo accounts` gives it, from the newest sign-in check any of the
   host's state folders keeps),
   `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
-  `windows` (`name`, `used_pct`, `resets_at`) and `cap`.
+  `windows` (`name`, `used_pct`, `resets_at`), `cap`, `checked_at`, when the sign-in check its
+  state comes from was made (null for agy), and `read_at`, when its usage reading was taken.
 - **queue**: each state folder's `project`, `paused_by_file` (`state/paused`, or `HOST_PAUSED=1`
   in host.env; false says nothing of a commented-out cron line or a supervisor's quiet directive,
   which are not read), `held` (`state/held`), and `last_logged_claimable` with

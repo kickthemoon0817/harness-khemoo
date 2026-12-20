@@ -172,16 +172,19 @@ fn check_status(status: &Value) {
         "reading",
         "windows",
         "cap",
+        "checked_at",
+        "read_at",
     ] {
         assert!(work.get(field).is_some(), "{field} in {work}");
     }
-    assert_eq!(work.as_object().unwrap().len(), 7, "{work}");
+    assert_eq!(work.as_object().unwrap().len(), 9, "{work}");
     // Windows reads a folder's ACL, which a temporary folder's may fail: the kept check counts only
     // where the folder passes.
     if cfg!(unix) {
         assert_eq!(work["state"], "ending", "{work}");
         assert_eq!(work["days_left"], 3);
         assert_eq!(work["plan"], "max");
+        assert!(work["checked_at"].is_string(), "{work}");
     } else {
         assert!(
             ["ending", "busy"].contains(&work["state"].as_str().unwrap()),

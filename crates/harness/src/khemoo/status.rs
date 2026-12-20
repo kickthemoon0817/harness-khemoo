@@ -115,6 +115,11 @@ pub struct AccountView {
     pub windows: Vec<WindowView>,
     /// The ticks its usage allows at once.
     pub cap: u32,
+    /// When its sign-in was last checked, which `state` comes from; none for agy, whose sign-in
+    /// nothing here can check.
+    pub checked_at: Option<String>,
+    /// When its usage reading was taken.
+    pub read_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -532,6 +537,12 @@ fn account_view(usage: &AgentUsage, status: &accounts::Status) -> Option<Account
             })
             .collect(),
         cap: usage.cap,
+        checked_at: usage
+            .sign_in
+            .as_ref()
+            .filter(|_| accounts::variable(&usage.agent).is_some())
+            .map(|check| iso_of(check.checked_at)),
+        read_at: usage.taken_ms.map(|taken| iso_of(taken / 1000)),
     })
 }
 
@@ -767,7 +778,18 @@ mod tests {
                     },
                 ],
                 cap: 2,
+                checked_at: Some("2026-12-01T00:00:00Z".to_owned()),
+                read_at: Some("1970-01-01T00:00:00Z".to_owned()),
             }
+        );
+        let agy = AgentUsage {
+            agent: "agy".to_owned(),
+            ..usage.clone()
+        };
+        assert_eq!(
+            account_view(&agy, &status).unwrap().checked_at,
+            None,
+            "agy's sign-in is never checked"
         );
         let plan_is_an_email = accounts::Status {
             plan: Some("owner@example.com".to_owned()),
