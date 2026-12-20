@@ -2583,12 +2583,12 @@ pub(super) fn sign_in_ends(account: &Value) -> Option<String> {
     Some(match s(&account["state"]) {
         "ended" => pill("critical", &format!("ended {at}")),
         "ending" => format!(
-            r#"{} <span class="sub">{}</span>"#,
+            r#"{} <span class="sub nowrap">{}</span>"#,
             pill("warning", &format!("ends {}", days_text(days))),
             escape(&at)
         ),
         _ => format!(
-            r#"<span class="sub">ends {}, {}</span>"#,
+            r#"<span class="sub">ends {}, <span class="nowrap">{}</span></span>"#,
             days_text(days),
             escape(&at)
         ),
@@ -2690,8 +2690,8 @@ fn accounts_panel(snapshot: &Value) -> String {
     format!(
         concat!(
             r#"<article class="panel"><h2 id="accounts-h">Accounts <span class="sub">worst first, sign-in as last checked</span></h2>{error}"#,
-            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:14%"><col style="width:128px"><col style="width:17%">"#,
-            r#"<col style="width:72px"><col><col style="width:48px"><col style="width:170px"></colgroup>"#,
+            r#"<div class="scroll" role="region" aria-labelledby="accounts-h"><table><colgroup><col style="width:17%"><col style="width:120px"><col style="width:17%">"#,
+            r#"<col style="width:72px"><col><col style="width:44px"><col style="width:136px"></colgroup>"#,
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th>"#,
             r#"<th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table></div></article>"#
         ),
@@ -3182,7 +3182,7 @@ mod tests {
             "claude@old</td><td><span class=\"pill critical\"><i></i>sign-in ended</span></td><td><span class=\"lines\"><span>signed in (claude.ai)</span><span><span class=\"pill critical\"><i></i>ended 11-27 10:40Z</span></span></span></td><td>Max</td>",
             r#"<thead><tr><th scope="col">Account</th><th scope="col">State</th><th scope="col">Sign-in</th><th scope="col">Plan</th><th scope="col">Usage</th><th scope="col">Cap</th><th scope="col">Detail</th></tr></thead>"#,
             "<span class=\"pill warning\"><i></i>sign-in ending</span>",
-            "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub\">12-05 10:40Z</span>",
+            "<span class=\"pill warning\"><i></i>ends in 6 days</span> <span class=\"sub nowrap\">12-05 10:40Z</span>",
             "<td>Max 20x</td>",
             "<span class=\"pill info\"><i></i>busy</span></td>",
             "<td><span class=\"lines\"><span><span class=\"sub\">max_20x</span></span><span><span class=\"sub\">read 1m ago</span></span></span></td>",
@@ -3190,7 +3190,7 @@ mod tests {
             "<span class=\"pill critical\"><i></i>signed out</span>",
             "<span class=\"pill warning\"><i></i>limited</span></td>",
             "<span class=\"sub\">5-hour at 92%</span>",
-            "<span class=\"sub\">ends in 20 days, 03-19 10:40Z</span>",
+            "<span class=\"sub\">ends in 20 days, <span class=\"nowrap\">03-19 10:40Z</span></span>",
             "<span class=\"pill idle\"><i></i>unknown</span>",
             "<span>not checked yet</span>",
         ] {

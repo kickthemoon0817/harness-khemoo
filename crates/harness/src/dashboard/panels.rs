@@ -988,7 +988,7 @@ mod tests {
              "sign_in": {"state": "signed_in", "expires_at": "2027-01-30T10:40:00Z"}}]});
         let panel = seats_panel(&snapshot);
         assert!(
-            panel.contains(r#"<span class="pill warning"><i></i>ends in 1 day</span> <span class="sub">12-25 10:40Z</span>"#),
+            panel.contains(r#"<span class="pill warning"><i></i>ends in 1 day</span> <span class="sub nowrap">12-25 10:40Z</span>"#),
             "{panel}"
         );
         assert!(
