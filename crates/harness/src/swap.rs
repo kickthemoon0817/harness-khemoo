@@ -1455,13 +1455,21 @@ fn proc_name(name: &str, argv0: Option<&str>) -> Option<String> {
         .find(|name| wanted(name))
 }
 
+/// Of another process's environment, only the variables that say which store it uses: the rest,
+/// its keys and tokens among them, are never kept.
 fn parse_environ(bytes: &[u8]) -> Vec<(String, String)> {
+    const KEPT: [&str; 3] = [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CODEX_HOME",
+    ];
     bytes
         .split(|byte| *byte == 0)
         .filter_map(|pair| {
             let text = String::from_utf8_lossy(pair);
             let (key, value) = text.split_once('=')?;
-            Some((key.to_owned(), value.to_owned()))
+            KEPT.contains(&key)
+                .then(|| (key.to_owned(), value.to_owned()))
         })
         .collect()
 }
@@ -2755,6 +2763,20 @@ mod logic_tests {
         assert!(write_file(&dir.join("place"), "sk-ant-secret").is_err());
         assert!(!dir.join("place.khemoo-new").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn of_another_processs_environment_only_its_store_is_kept() {
+        let env = parse_environ(
+            b"ANTHROPIC_API_KEY=sk-ant-x\0CODEX_HOME=/c\0CLAUDE_CONFIG_DIR=/d\0OPENAI_API_KEY=sk\0",
+        );
+        assert_eq!(
+            env,
+            [
+                ("CODEX_HOME".to_owned(), "/c".to_owned()),
+                ("CLAUDE_CONFIG_DIR".to_owned(), "/d".to_owned())
+            ]
+        );
     }
 
     #[test]
