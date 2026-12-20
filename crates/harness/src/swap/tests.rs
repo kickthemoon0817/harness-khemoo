@@ -72,10 +72,24 @@ esac
 item='{keychain}/agy'
 echo "$*" >> '{argv}'
 case $1 in
-    lookup) [ -e "$item" ] || exit 1; cat "$item" ;;
+    lookup) [ -e "$item" ] || exit 1; [ -e "$item.locked" ] && exit 1; cat "$item" ;;
     store) cat > "$item" ;;
     clear) rm -f "$item" ;;
 esac
+"#,
+                keychain = root.join("keychain").display(),
+                argv = root.join("argv").display(),
+            ),
+        );
+        write_executable(
+            &root.join("gdbus"),
+            &format!(
+                r#"#!/usr/bin/env bash
+item='{keychain}/agy'
+echo "$*" >> '{argv}'
+if [ -e "$item.locked" ]; then echo "(@ao [], [objectpath '/x/1'])"
+elif [ -e "$item" ]; then echo "([objectpath '/x/1'], @ao [])"
+else echo "(@ao [], @ao [])"; fi
 "#,
                 keychain = root.join("keychain").display(),
                 argv = root.join("argv").display(),
@@ -94,6 +108,7 @@ esac
             user: "dev-a".to_owned(),
             security: self.root.join("security").display().to_string(),
             secret_tool: self.root.join("secret-tool").display().to_string(),
+            gdbus: self.root.join("gdbus").display().to_string(),
             claude_config_dir: None,
             secure_storage: None,
             codex_home: None,
@@ -1012,4 +1027,35 @@ fn the_owners_config_names_the_account_whose_sign_in_it_now_holds() {
     assert_swapped(run(&scratch, &host, "claude", "me", None));
     assert_eq!(named(&home.join(".claude.json")), account("me@x"));
     assert_eq!(named(&work.join(".claude.json")), account("work@x"));
+}
+
+#[test]
+fn a_locked_secret_service_item_is_never_taken_for_none() {
+    let scratch = Scratch::new("locked");
+    let host = scratch.host(Os::Linux);
+    let one = scratch.agents().join("agy/agy-one");
+    let two = scratch.agents().join("agy/agy-two");
+    for dir in [&one, &two] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [
+        scratch.agents(),
+        scratch.agents().join("agy"),
+        one.clone(),
+        two.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(scratch.agents().join("agy/.default"), "one\n").unwrap();
+    std::fs::write(two.join(AGY_SAVED), agy_token("two")).unwrap();
+    std::fs::write(scratch.keychain("agy"), agy_token("one")).unwrap();
+    std::fs::write(scratch.keychain("agy.locked"), "").unwrap();
+    let error = run(&scratch, &host, "agy", "two", None).unwrap_err();
+    assert!(error.contains("unlock the keyring"), "{error}");
+    assert_eq!(
+        read(&two.join(AGY_SAVED)),
+        Some(agy_token("two")),
+        "nothing moved"
+    );
+    assert!(!one.join(AGY_SAVED).exists());
 }

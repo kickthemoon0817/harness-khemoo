@@ -6,8 +6,8 @@
 # sign-out removes it, and fails while $FAKE_REFUSE_LOGOUT exists. A fake security(1), which a debug
 # build of khemoo takes from KHEMOO_TEST_SECURITY, stands for the Keychain, each item the file
 # $FAKE_SEEN/keychain/<service>, and a fake secret-tool(1), from KHEMOO_TEST_SECRET_TOOL, for Linux's
-# Secret Service, agy's item the file $FAKE_SEEN/keychain/agy; both record their arguments, never
-# their stdin. tests/run.sh builds debug.
+# Secret Service, agy's item the file $FAKE_SEEN/keychain/agy, which a fake gdbus(1), from
+# KHEMOO_TEST_GDBUS, lists; security and secret-tool record their arguments, never their stdin. tests/run.sh builds debug.
 # Every credential variable holds a sentinel no sign-in may see and no output may hold. The Trash is
 # the scratch home's: ~/.Trash on macOS, $XDG_DATA_HOME/Trash elsewhere.
 # The checks are strings check() evals, so their variables expand there.
@@ -98,7 +98,11 @@ case $1 in
     clear) rm -f "$item" ;;
 esac
 EOF
-chmod +x "$T/bin"/* "$T/security" "$T/secret-tool"
+cat > "$T/gdbus" <<'EOF'
+#!/usr/bin/env bash
+if [ -e "$(dirname "$0")/seen/keychain/agy" ]; then echo "([objectpath '/x/1'], @ao [])"; else echo "(@ao [], @ao [])"; fi
+EOF
+chmod +x "$T/bin"/* "$T/security" "$T/secret-tool" "$T/gdbus"
 
 OUT=$T/out out="" rc=0
 : > "$OUT"
@@ -115,7 +119,7 @@ k() {
     for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
     out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
         HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
-        KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_PROCESSES="$T/processes" \
+        KHEMOO_TEST_SECRET_TOOL="$T/secret-tool" KHEMOO_TEST_GDBUS="$T/gdbus" KHEMOO_TEST_PROCESSES="$T/processes" \
         CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
         "$KHEMOO_BIN" accounts "$@" <"${KHEMOO_STDIN:-/dev/null}" 2>&1)
     rc=$?

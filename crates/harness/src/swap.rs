@@ -85,6 +85,7 @@ pub struct Host {
     pub user: String,
     pub security: String,
     pub secret_tool: String,
+    pub gdbus: String,
     /// What the environment gives the variables below, set or not.
     pub claude_config_dir: Option<String>,
     pub secure_storage: Option<String>,
@@ -96,7 +97,7 @@ pub struct Host {
 impl Host {
     /// The host this runs on, from the environment. The keyring tools are the system's own; a
     /// debug build, which the tests run, takes a stand-in for each from `KHEMOO_TEST_SECURITY` and
-    /// `KHEMOO_TEST_SECRET_TOOL`, so no test reaches the owner's keyring.
+    /// `KHEMOO_TEST_SECRET_TOOL` and `KHEMOO_TEST_GDBUS`, so no test reaches the owner's keyring.
     pub fn of_this() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -112,6 +113,7 @@ impl Host {
             user,
             security: stand_in("KHEMOO_TEST_SECURITY", "/usr/bin/security"),
             secret_tool: stand_in("KHEMOO_TEST_SECRET_TOOL", "/usr/bin/secret-tool"),
+            gdbus: stand_in("KHEMOO_TEST_GDBUS", "/usr/bin/gdbus"),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
             secure_storage: var("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
             codex_home: var("CODEX_HOME"),
@@ -236,8 +238,18 @@ impl Place {
                     0 if !ran.stdout.is_empty() => String::from_utf8(ran.stdout)
                         .map(|text| Some(Secret(text)))
                         .map_err(|_| format!("{self} does not hold text")),
-                    // secret-tool says nothing when there is no such item.
-                    0 | 1 if ran.stderr.trim_ascii().is_empty() => Ok(None),
+                    // secret-tool says nothing both when there is no such item and when the one
+                    // there is locked: which it is is asked without reading the secret.
+                    0 | 1 if ran.stderr.trim_ascii().is_empty() => {
+                        if secret_item_exists(host, timeout)? {
+                            Err(format!(
+                                "{self} exists but secret-tool hands nothing out: unlock the \
+keyring and run this again"
+                            ))
+                        } else {
+                            Ok(None)
+                        }
+                    }
                     code => Err(format!(
                         "secret-tool could not read {self} (exit {code}): is the Secret Service \
 running and unlocked?"
@@ -372,6 +384,38 @@ fn keychain_line(service: &str, account: &str, secret: &Secret) -> String {
         quoted(service),
         quoted(&secret.0)
     )
+}
+
+/// Whether the Secret Service holds agy's item, locked or not, asked with its `SearchItems`, which
+/// lists the items unlocked and locked by path and hands out no secret.
+fn secret_item_exists(host: &Host, timeout: Duration) -> Result<bool, String> {
+    let attributes = format!("{{'service': <'{AGY_SERVICE}'>, 'username': <'{AGY_USER}'>}}");
+    let ran = run_tool(
+        host,
+        &host.gdbus,
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.secrets",
+            "--object-path",
+            "/org/freedesktop/secrets",
+            "--method",
+            "org.freedesktop.Secret.Service.SearchItems",
+            &attributes,
+        ],
+        b"",
+        timeout,
+    )
+    .map_err(|why| format!("whether agy's Secret Service item exists cannot be told: {why}"))?;
+    if ran.status != 0 {
+        return Err(format!(
+            "whether agy's Secret Service item exists cannot be told: gdbus exited {}",
+            ran.status
+        ));
+    }
+    // `([objectpath '/…/1'], @ao [])`: an item is a path in either list.
+    Ok(String::from_utf8_lossy(&ran.stdout).contains("'/"))
 }
 
 /// A value for a line of `security -i`, which splits its words as a shell does.
@@ -2341,6 +2385,7 @@ mod logic_tests {
             user: "dev-a".to_owned(),
             security: "/nonexistent/security".to_owned(),
             secret_tool: "/nonexistent/secret-tool".to_owned(),
+            gdbus: "/nonexistent/gdbus".to_owned(),
             claude_config_dir: None,
             secure_storage: None,
             codex_home: None,
