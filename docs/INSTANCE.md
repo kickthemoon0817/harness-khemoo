@@ -788,9 +788,11 @@ While it runs the account reads `busy (run)`. It is bounded thus:
 - **Not inside a tick.** With `HARNESS_TICK` set, `run` and `open` are refused, so a tick cannot
   run work on an account the harness's seat accounting does not count.
 
-A khemoo killed outright (SIGKILL) leaves the agent running until its own end: Linux's
-parent-death signal can be set only between fork and exec, which the harness, forbidding unsafe
-code, cannot reach. On Windows, anything the agent starts in the moment before it joins its Job
+A khemoo killed outright (SIGKILL) has no chance to stop the agent itself: on Unix a watchdog,
+`/bin/sh` polling khemoo's pid each second from inside the agent's process group, kills the group
+once khemoo is gone (Linux's parent-death signal would need unsafe code, set between fork and
+exec); a pid reused within that second keeps it waiting. On Windows the Job Object, closed when
+khemoo ends, ends what it holds. On Windows, anything the agent starts in the moment before it joins its Job
 Object is not in it. The owner's markers live in `$HARNESS_STATE/sessions/<key>.<pid>` (`pid
 start boot key kind`), live while the pid has the start time and boot recorded, as a slot file is;
 `open`'s, which an exec leaves in place, is passed over once the CLI exits and swept by the next

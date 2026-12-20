@@ -613,8 +613,7 @@ struct Interrupt {
 /// Listens, from now until the process ends, for what interrupts a run, and records it in
 /// `interrupt` for the runner to stop the agent and its group. Without it an interrupted khemoo
 /// would leave the agent, in a group of its own, running on the account past every cap. A khemoo
-/// killed outright still leaves it: Linux's parent-death signal is set only between fork and exec,
-/// which this crate, forbidding unsafe code, cannot reach.
+/// killed outright is the runner's watchdog's to notice.
 fn listen(interrupt: Arc<Interrupt>) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -682,6 +681,7 @@ leave the agent running"
             cwd: Some(&ready.cwd),
             input: Some(ready.input.clone()),
             cancel: Some(&interrupt.flag),
+            watchdog: true,
         },
         timeout,
         command::MAX_OUTPUT_BYTES,

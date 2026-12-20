@@ -179,6 +179,34 @@ pub struct Options<'a> {
     pub input: Option<Vec<u8>>,
     /// Once set, the command and its group are stopped and [`RunError::Cancelled`] returned.
     pub cancel: Option<&'a AtomicBool>,
+    /// Stops the command's group once this process is gone, however it ended ([`watch`]).
+    pub watchdog: bool,
+}
+
+/// Polls process `caller` from inside the command's process group, which it joins, and kills the
+/// group once `caller` is gone: a caller killed outright (SIGKILL) would otherwise leave the
+/// command running, in a group no terminal signal reaches. Linux's parent-death signal would do it
+/// without a poll, but is set only between fork and exec, which needs unsafe code. A pid reused
+/// within the poll's second keeps it waiting. On Windows the Job Object does this itself: it is
+/// closed, and ends what it holds, when this process ends.
+#[cfg(unix)]
+fn watch(caller: u32, child: &Child) {
+    use std::os::unix::process::CommandExt;
+    const WATCH: &str =
+        "while kill -0 \"$1\" 2>/dev/null; do sleep 1; done; kill -s KILL -- \"-$2\"";
+    let Ok(leader) = i32::try_from(child.id()) else {
+        return;
+    };
+    // A leader that has ended takes its group with it: then there is nothing to join or watch.
+    let _ = std::process::Command::new("/bin/sh")
+        .args(["-c", WATCH, "watchdog"])
+        .arg(caller.to_string())
+        .arg(leader.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(leader)
+        .spawn();
 }
 
 /// [`run`] with [`Options`].
@@ -189,7 +217,12 @@ pub fn run_in(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Output, RunError> {
-    let Options { cwd, input, cancel } = options;
+    let Options {
+        cwd,
+        input,
+        cancel,
+        watchdog,
+    } = options;
     let program = argv.first().map(String::as_str).unwrap_or_default();
     let name = basename(program).to_owned();
     if program.is_empty() {
@@ -239,6 +272,12 @@ pub fn run_in(
             });
         }
     };
+    #[cfg(unix)]
+    if watchdog {
+        watch(std::process::id(), &child);
+    }
+    #[cfg(windows)]
+    let _ = watchdog;
     // Written from a thread of its own: a command that prints before it reads would otherwise fill
     // its stdout pipe while this waits on its stdin. Once the command ends, the write fails and the
     // thread ends with it.
@@ -393,6 +432,7 @@ mod tests {
                 cwd: Some(&dir),
                 input: Some(b"the task\n".to_vec()),
                 cancel: None,
+                watchdog: false,
             },
             Duration::from_secs(10),
             1024,
@@ -421,6 +461,7 @@ mod tests {
                     cwd: Some(&dir),
                     input: None,
                     cancel: Some(&cancel),
+                    watchdog: false,
                 },
                 Duration::from_secs(60),
                 1024,
@@ -438,6 +479,46 @@ mod tests {
             !crate::process::alive(pid)
         });
         assert!(gone, "the command's own child {pid} was stopped with it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_watchdog_stops_the_group_once_its_caller_is_gone() {
+        use std::os::unix::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("command-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A caller killed outright, stood for by a sleep, which this test kills.
+        let mut agent = std::process::Command::new("sh")
+            .args(["-c", "sleep 60 & echo $! > child; wait"])
+            .current_dir(&dir)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut caller = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        watch(caller.id(), &agent);
+        while !dir.join("child").exists() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        caller.kill().unwrap();
+        caller.wait().unwrap();
+        let started = Instant::now();
+        let status = agent.wait().unwrap();
+        assert!(status.code().is_none(), "killed, not ended: {status:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid: u32 = std::fs::read_to_string(dir.join("child"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !crate::process::alive(pid)
+        });
+        assert!(gone, "the group's other process {pid} was stopped too");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -480,6 +561,7 @@ mod windows_tests {
                 cwd: Some(&dir),
                 input: None,
                 cancel: None,
+                watchdog: false,
             },
             Duration::from_secs(3),
             1024,

@@ -36,8 +36,9 @@ khemoo accounts run <agent>@<name> -- "<task>"
   (`khemoo accounts run codex@work -- - < task.md`).
 - stdout is the agent's answer alone. stderr ends with one trailer line:
   `khemoo run: <agent>@<name> exit=<n> duration=<s>s`.
-- A task may run for minutes: run it in the background, or keep `--timeout` under your own
-  command timeout, so the agent is never left running without you.
+- A task may run for minutes, and your Bash command stops at 10 minutes at most: pass
+  `--timeout 9m` to a run in the foreground, or run a longer one in the background with its own
+  `--timeout`, so the agent never outlives your wait for it.
 - Nothing is bypassed: a tool the agent's permissions do not allow is refused, not asked for.
   Tell it so in the task when the task needs edits it may not make. claude runs on the account's
   own settings only, never the project folder's.

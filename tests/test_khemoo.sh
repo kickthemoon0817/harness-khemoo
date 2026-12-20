@@ -349,6 +349,15 @@ check "an interrupted run exits 128 plus the signal, with its trailer" \
     '[ "$rc" -eq 130 ] && grep -q "^khemoo run: claude@home exit=130 duration=[0-9]*s$" <<<"$out"'
 check "it stops the agent and what it started" '! kill -0 "$hang_child" 2>/dev/null'
 check "and leaves no marker" '[ -z "$(ls -A "$T/state/sessions")" ]'
+rm -f "$S/hang-child"
+env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" HARNESS_HOME="$T/harness-home" HARNESS_STATE="$T/state" FAKE_SEEN="$S" \
+    USAGE_SOURCE_claude_home="json:$T/reading.json" "$KHEMOO_BIN" accounts run claude@home -- - <"$T/hang" >/dev/null 2>&1 &
+khemoo_pid=$!
+for _ in $(seq 100); do [ -s "$S/hang-child" ] && break; sleep 0.1; done
+kill -KILL "$khemoo_pid"; wait "$khemoo_pid" 2>/dev/null
+hang_child=$(cat "$S/hang-child")
+for _ in $(seq 50); do kill -0 "$hang_child" 2>/dev/null || break; sleep 0.1; done
+check "a run killed outright still has its agent stopped, by its watchdog" '! kill -0 "$hang_child" 2>/dev/null'
 reading 95
 kr /dev/null USAGE_SOURCE_claude_home="json:$T/reading.json" -- run claude@home -- "a task"
 check "the usage gate refuses a limited account, saying why" \
@@ -357,7 +366,7 @@ kr /dev/null HARNESS_TICK="state=$T/state slot=1 agent=claude@home model=m" USAG
 check "run is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$err"'
 kr /dev/null -- run claude@home --model=--dangerously-skip-permissions -- "a task"
 check "a --model that is no model id is refused" '[ "$rc" -ne 0 ] && grep -q "is no claude model id" <<<"$err"'
-check "and no refused run started claude" '[ "$(grep -c "^-p " "$S/claude")" -eq 2 ]'
+check "and no refused run started claude" '[ "$(grep -c "^-p " "$S/claude")" -eq 3 ]'
 
 k -- add codex run
 kr /dev/null -- run codex@run -- "a task"
