@@ -592,7 +592,7 @@ fn end_time(at: &str) -> Option<String> {
 
 const UNREADABLE: &str = "unreadable answer";
 /// Why a check did not ask: `khemoo accounts use` is moving the agent's sign-ins.
-const MOVING: &str = "its sign-in is being moved";
+pub(crate) const MOVING: &str = "its sign-in is being moved";
 
 /// `codex login status`, which answers on stderr: `Logged in using ChatGPT`, `Logged in using an
 /// API key - <the key, masked>` or `Not logged in`. Only the method is kept, never the rest of the
