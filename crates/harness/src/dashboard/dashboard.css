@@ -42,33 +42,29 @@ color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 .side a{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px;padding:0 12px;
 border-radius:8px;color:var(--ink2);font-size:14px;text-decoration:none;transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .side a:hover{background:var(--fill);color:var(--ink)}
-.side a[aria-current]{background:var(--fill);color:var(--ink);font-weight:600}
+/* The view on show takes the page's one accent. */
+.side a[aria-current]{background:var(--accent-fill);color:var(--link);font-weight:600}
+.side a[aria-current] .count{color:inherit}
 .side .count{color:var(--ink2);font-size:13px;font-variant-numeric:tabular-nums}
 main{min-width:0;padding:24px var(--gut) 64px 32px;outline:none}
 .pin{display:none}
-/* With a pointer that can hover, the content takes the whole width and the full-height sidebar waits off
-   screen, a clear 12px of it left at the window's edge; reaching that slides it in, and the content
-   slides aside on the same curve, so their edges keep one gap as they move. The content moves whole
-   rather than narrowing, so nothing re-wraps and every block keeps its height on the page; its right
-   side passes the window's edge until the panel closes, clipped so no scrollbar shows. The curve slows
-   into place without passing it. The panel must stretch: WebKit applies the grid item's
-   align-self:start to a fixed box too, shrinking it to its content's height and leaving most of the
-   edge dead. Pinned, the panel stays open and the content is laid out beside it, re-wrapping once when
-   pinned rather than on every reveal. Keyboard focus inside also holds it open, but not the focus a
+/* The sidebar stands beside the content. With a pointer that can hover, its pin collapses it: the content
+   then takes the whole width and the full-height sidebar waits off screen, a clear 12px of it left at the
+   window's edge; reaching that slides it in, and the content slides aside on the same curve, so their
+   edges keep one gap as they move. The content moves whole rather than narrowing, so nothing re-wraps
+   and every block keeps its height on the page; its right side passes the window's edge until the panel
+   closes, clipped so no scrollbar shows. The curve slows into place without passing it. The panel must
+   stretch: WebKit applies the grid item's align-self:start to a fixed box too, shrinking it to its
+   content's height and leaving most of the edge dead. It is the same fixed box open or collapsed, so
+   collapsing moves no link. Keyboard focus inside also holds a collapsed one open, but not the focus a
    mouse click leaves on a link or the pin, or it would stay open after the pointer goes. Touch screens
    keep the sidebar in place. */
 @media (min-width:900px) and (hover:hover) and (pointer:fine){
 .shell{grid-template-columns:minmax(0,1fr);max-width:none;overflow-x:clip}
-main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
+main{padding-left:calc(232px + 32px)}
 .side{position:fixed;z-index:4;top:0;bottom:0;left:0;width:232px;max-height:none;overflow:visible;
-align-self:stretch;padding:56px 12px 24px;background-color:transparent;box-shadow:none;
-transform:translateX(-220px);
-transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,background-color 0s linear 440ms,box-shadow 0s linear 440ms}
+align-self:stretch;padding:56px 12px 24px;background-color:var(--bg);box-shadow:1px 0 0 var(--hair)}
 .side ul{max-height:100%;overflow:auto}
-.side:hover,.side:has(:focus-visible){transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);
-transition:transform 420ms cubic-bezier(.22,1,.36,1)}
-.side:hover~main,.side:has(:focus-visible)~main{transform:translateX(calc(232px + 32px - var(--gut)));
-transition:transform 420ms cubic-bezier(.22,1,.36,1)}
 .pin{position:absolute;top:14px;right:12px;display:grid;place-items:center;width:28px;height:28px;padding:0;
 border:0;border-radius:8px;background:none;color:var(--ink2);cursor:pointer;
 transition:background-color 150ms var(--ease),color 150ms var(--ease)}
@@ -78,10 +74,16 @@ transition:background-color 150ms var(--ease),color 150ms var(--ease)}
 .pin[aria-pressed=true]{color:var(--accent)}
 .pin[aria-pressed=true] svg{transform:none}
 .pin[aria-pressed=true] .head{fill:currentColor}
-html.pinned .side{transform:none;background-color:var(--bg);box-shadow:1px 0 0 var(--hair);transition:none}
-html.pinned .side~main{padding-left:calc(232px + 32px);transform:none;transition:none}}
+html.collapsed main{padding-left:var(--gut);transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms}
+html.collapsed .side{background-color:transparent;box-shadow:none;transform:translateX(-220px);
+transition:transform 260ms cubic-bezier(.5,0,.75,0) 180ms,background-color 0s linear 440ms,box-shadow 0s linear 440ms}
+html.collapsed .side:hover,html.collapsed .side:has(:focus-visible){transform:none;background-color:var(--bg);
+box-shadow:1px 0 0 var(--hair);transition:transform 420ms cubic-bezier(.22,1,.36,1)}
+html.collapsed .side:hover~main,html.collapsed .side:has(:focus-visible)~main{
+transform:translateX(calc(232px + 32px - var(--gut)));transition:transform 420ms cubic-bezier(.22,1,.36,1)}}
 @media (min-width:900px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:reduce){
-.side,.side:hover,.side:has(:focus-visible),main,.side:hover~main,.side:has(:focus-visible)~main{transition:none}}
+html.collapsed :is(.side,.side:hover,.side:has(:focus-visible),main,.side:hover~main,.side:has(:focus-visible)~main){
+transition:none}}
 .view{display:grid;grid-template-columns:minmax(0,1fr);gap:56px;align-content:start;outline:none}
 .view+.view{margin-top:72px}
 html.views .view:not(.current){display:none}
@@ -147,7 +149,7 @@ header>.figures+.figures{margin-top:16px}
 .side ul{display:flex;gap:2px;padding:2px;border-radius:12px;background:var(--fill);overflow-x:auto;scrollbar-width:none}
 .side ul::-webkit-scrollbar{display:none}
 .side a{min-height:44px;padding:0 14px;border-radius:10px;white-space:nowrap}
-.side a[aria-current]{background:var(--raised);box-shadow:0 0 0 1px var(--hair)}
+.side a[aria-current]{background:var(--raised);color:var(--ink);box-shadow:0 0 0 1px var(--hair)}
 main{padding:24px var(--gut) 56px}}
 @media (max-width:639px){:root{--gut:16px}header{gap:16px}main{padding-top:16px}.view{gap:48px}
 .figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px;--rule:-8px}.figure .v{font-size:26px}}

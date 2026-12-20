@@ -321,22 +321,23 @@
         showProject(button.value);
     });
 
-    // A pinned sidebar stays open with the content laid out beside it; the choice is kept per browser.
+    // The sidebar stays open beside the content until its pin collapses it; the choice is kept per
+    // browser.
     const pin = document.querySelector(".pin");
     const pinKey = "harness.dashboard.sidebar";
 
     function setPinned(pinned) {
-        document.documentElement.classList.toggle("pinned", pinned);
+        document.documentElement.classList.toggle("collapsed", !pinned);
         pin.setAttribute("aria-pressed", String(pinned));
     }
 
     function fillPin() {
         if (!pin) return;
-        setPinned(stored.get(pinKey) === "pinned");
+        setPinned(stored.get(pinKey) !== "collapsed");
         pin.hidden = false;
         pin.addEventListener("click", () => {
-            const pinned = !document.documentElement.classList.contains("pinned");
-            stored.set(pinKey, pinned ? "pinned" : "");
+            const pinned = document.documentElement.classList.contains("collapsed");
+            stored.set(pinKey, pinned ? "" : "collapsed");
             setPinned(pinned);
         });
     }
