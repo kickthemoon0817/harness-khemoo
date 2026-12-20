@@ -2247,9 +2247,12 @@ fn recover(agent: &Agent, checks: &Checks) -> Result<(), String> {
     let Some(mut journal) = agent.journal()? else {
         return Ok(());
     };
+    // An agy sign-in moves nothing in: its new account's folder may not have been made yet.
+    let signing_in = agent.name == "agy" && journal.moving.is_none();
     let names: Vec<&str> = [journal.from.as_deref(), Some(journal.to.as_str())]
         .into_iter()
         .flatten()
+        .filter(|name| !signing_in || Some(*name) == journal.from.as_deref())
         .collect();
     let folders = names
         .iter()
@@ -2263,24 +2266,22 @@ fn recover(agent: &Agent, checks: &Checks) -> Result<(), String> {
         journal.phase
     );
     let default = default_store(agent.host, &agent.name)?;
-    let to = agent.store_of(&journal.to)?;
+    let to = if signing_in {
+        None
+    } else {
+        Some(agent.store_of(&journal.to)?)
+    };
     let back = journal
         .from
         .as_deref()
         .map(|from| agent.store_of(from))
         .transpose()?;
-    let mut stores = vec![&default, &to];
+    let mut stores = vec![&default];
+    stores.extend(to.as_ref());
     stores.extend(back.as_ref());
     let _held = lock_stores(&stores, Stale::TakeOver)?;
-    // An agy sign-in moves nothing in: it ends as one does when agy exits.
-    if journal.moving.is_none() {
-        if agent.name != "agy" {
-            return Err(stuck(
-                agent,
-                &journal,
-                "its journal names nothing that moved",
-            ));
-        }
+    // An agy sign-in ends as one does when agy exits.
+    let Some(to) = to else {
         return finish_sign_in(
             agent,
             &default,
@@ -2289,6 +2290,13 @@ fn recover(agent: &Agent, checks: &Checks) -> Result<(), String> {
             &journal.to,
             journal.before.as_deref(),
         );
+    };
+    if journal.moving.is_none() {
+        return Err(stuck(
+            agent,
+            &journal,
+            "its journal names nothing that moved",
+        ));
     }
     if journal.phase != Phase::Begun {
         forward(agent, &mut journal, &default, &to, back.as_ref())?;
@@ -2398,13 +2406,19 @@ aside, keeping it, and run this again",
         ));
     }
     let marker = accounts::agy_marker(env, name)?;
-    if std::fs::symlink_metadata(&marker).is_ok() {
+    // An empty folder is one an interrupted `add agy` made: signing in to it goes on.
+    let resumed = from.as_deref() != Some(name)
+        && accounts::own_dir(&marker).is_ok()
+        && std::fs::read_dir(&marker).is_ok_and(|mut entries| entries.next().is_none());
+    if !resumed && std::fs::symlink_metadata(&marker).is_ok() {
         return Err(format!("agy@{name} already exists"));
     }
     // A lone folder names agy's account without a marker; a second one needs it.
     agent.mark(from.as_deref())?;
-    crate::khemoo::make_private_dir(&marker, false)
-        .map_err(|error| format!("{}: {error}", marker.display()))?;
+    if !resumed {
+        crate::khemoo::make_private_dir(&marker, false)
+            .map_err(|error| format!("{}: {error}", marker.display()))?;
+    }
     let outgoing = held.as_ref().and_then(|found| found.own.clone());
     let mut journal = Journal {
         from: from.clone(),
@@ -2455,6 +2469,14 @@ fn finish_sign_in(
     let now = look(agent, default)?;
     let now_digest = Found::digest(now.as_ref());
     if now_digest.is_some() && now_digest.as_deref() != before {
+        // Made again if an interruption came before it was.
+        let folder = accounts::agy_marker(agent.env, name)?;
+        match crate::khemoo::make_private_dir(&folder, false) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{}: {error}", folder.display()));
+            }
+            _ => {}
+        }
         agent.mark(Some(name))?;
         println!("agy's own store holds a new sign-in: it is agy@{name}'s");
         return agent.forget();

@@ -1268,3 +1268,120 @@ fn claudes_write_lock_is_held_only_around_each_write() {
             .exists()
     );
 }
+
+/// agy's store and folders as an `add agy two` interrupted at `phase` left them, `agy@one` having
+/// been agy's.
+fn agy_interrupted(name: &str, phase: Phase) -> (Scratch, PathBuf, PathBuf) {
+    let scratch = Scratch::new(name);
+    let one = scratch.agents().join("agy/agy-one");
+    let two = scratch.agents().join("agy/agy-two");
+    for dir in [&one, &two] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [
+        scratch.agents(),
+        scratch.agents().join("agy"),
+        one.clone(),
+        two.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(scratch.agents().join("agy/.default"), "one\n").unwrap();
+    let journal = Journal {
+        from: Some("one".to_owned()),
+        to: "two".to_owned(),
+        phase,
+        before: Some(Secret(agy_token("one")).digest()),
+        moving: None,
+    };
+    std::fs::write(
+        scratch.agents().join("agy").join(JOURNAL),
+        serde_json::to_string(&journal).unwrap(),
+    )
+    .unwrap();
+    (scratch, one, two)
+}
+
+#[test]
+fn each_stage_of_an_interrupted_add_agy_ends_with_every_sign_in_kept() {
+    let host = |scratch: &Scratch| scratch.host(Os::Mac);
+    // Before anything was saved: agy keeps agy@one's, and the new folder goes.
+    let (scratch, one, two) = agy_interrupted("agy-begun", Phase::Begun);
+    std::fs::write(scratch.keychain("gemini"), agy_token("one")).unwrap();
+    assert_eq!(
+        run(&scratch, &host(&scratch), "agy", "one", None),
+        Ok(Done::Already)
+    );
+    assert_eq!(read(&scratch.keychain("gemini")), Some(agy_token("one")));
+    assert!(!two.exists() && !one.join(AGY_SAVED).exists());
+    drop(scratch);
+    // Saved but agy's store not yet emptied: the copy goes.
+    let (scratch, one, _two) = agy_interrupted("agy-saved", Phase::Saved);
+    std::fs::write(scratch.keychain("gemini"), agy_token("one")).unwrap();
+    std::fs::write(one.join(AGY_SAVED), agy_token("one")).unwrap();
+    assert_eq!(
+        run(&scratch, &host(&scratch), "agy", "one", None),
+        Ok(Done::Already)
+    );
+    assert!(!one.join(AGY_SAVED).exists());
+    assert_eq!(read(&scratch.keychain("gemini")), Some(agy_token("one")));
+    drop(scratch);
+    // Emptied, and agy never signed in: the saved one goes back.
+    let (scratch, one, _two) = agy_interrupted("agy-emptied", Phase::Emptied);
+    std::fs::write(one.join(AGY_SAVED), agy_token("one")).unwrap();
+    assert_eq!(
+        run(&scratch, &host(&scratch), "agy", "one", None),
+        Ok(Done::Already)
+    );
+    assert_eq!(read(&scratch.keychain("gemini")), Some(agy_token("one")));
+    assert!(!one.join(AGY_SAVED).exists());
+    drop(scratch);
+    // Signed in to the new account, whose folder was lost: it is made again, and its sign-in is
+    // its own; the use asked for then moves agy@one's back.
+    let (scratch, one, two) = agy_interrupted("agy-signed", Phase::Emptied);
+    std::fs::remove_dir(&two).unwrap();
+    std::fs::write(one.join(AGY_SAVED), agy_token("one")).unwrap();
+    std::fs::write(scratch.keychain("gemini"), agy_token("two")).unwrap();
+    assert_swapped(run(&scratch, &host(&scratch), "agy", "one", None));
+    assert_eq!(read(&two.join(AGY_SAVED)), Some(agy_token("two")));
+    assert_eq!(read(&scratch.keychain("gemini")), Some(agy_token("one")));
+}
+
+#[test]
+fn an_add_agy_that_left_only_an_empty_folder_goes_on() {
+    let scratch = Scratch::new("agy-resume");
+    let host = scratch.host(Os::Mac);
+    let one = scratch.agents().join("agy/agy-one");
+    let two = scratch.agents().join("agy/agy-two");
+    for dir in [&one, &two] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [
+        scratch.agents(),
+        scratch.agents().join("agy"),
+        one.clone(),
+        two.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(scratch.agents().join("agy/.default"), "one").unwrap();
+    let item = scratch.keychain("gemini");
+    std::fs::write(&item, agy_token("one")).unwrap();
+    let checks = Checks {
+        idle: IDLE,
+        processes: &none_running,
+    };
+    let signs_in = || {
+        std::fs::write(&item, agy_token("two")).unwrap();
+        Ok(true)
+    };
+    assert_eq!(
+        add_agy(&scratch.env(), &host, "two", &checks, &signs_in),
+        Ok(true)
+    );
+    assert_eq!(read(&one.join(AGY_SAVED)), Some(agy_token("one")));
+    assert_eq!(
+        read(&scratch.agents().join("agy/.default")).as_deref(),
+        Some("two\n")
+    );
+}
