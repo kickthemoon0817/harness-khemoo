@@ -21,8 +21,11 @@ use super::text::{basename, float_repr};
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 /// How much of the end of stderr is kept, for an error message.
 const STDERR_TAIL_BYTES: usize = 4096;
-/// How long a stopped command's pipes may stay open before the read gives up.
+/// How long an ended or stopped command's pipes may stay open before what holds them is stopped
+/// and the read gives up.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
+/// How often a drain looks for a cancel.
+const DRAIN_POLL: Duration = Duration::from_millis(50);
 
 /// A finished command: its exit status (a signal reads as its negative number), stdout, and the
 /// end of stderr.
@@ -327,33 +330,36 @@ pub fn run_in(
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(DRAIN_GRACE);
+    // Once the command has ended, what it started gets a moment to finish its output; one still
+    // holding a pipe after that is stopped with the group, and the output read so far kept. While
+    // it holds one, its group still exists, so the group's id cannot have been reused.
+    let cancelled = || cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst));
     let mut stragglers = false;
-    let mut receive = |receiver: &mpsc::Receiver<Vec<u8>>, wait: Duration| {
-        if let Ok(bytes) = receiver.recv_timeout(wait) {
-            bytes
-        } else {
-            // Something the command started still holds the pipe, so its group still exists
-            // and its id cannot have been reused.
-            if !stragglers {
-                stragglers = true;
-                group.kill();
+    let mut receive = |receiver: &mpsc::Receiver<Vec<u8>>| {
+        let until = Instant::now() + DRAIN_GRACE;
+        loop {
+            match receiver.recv_timeout(DRAIN_POLL) {
+                Ok(bytes) => return bytes,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Vec::new(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            receiver.recv_timeout(DRAIN_GRACE).unwrap_or_default()
+            if Instant::now() >= until || cancelled() {
+                break;
+            }
         }
+        if !stragglers {
+            stragglers = true;
+            group.kill();
+        }
+        receiver.recv_timeout(DRAIN_GRACE).unwrap_or_default()
     };
-    let stdout = receive(&stdout_receiver, remaining);
+    let stdout = receive(&stdout_receiver);
     if overflowed.load(Ordering::SeqCst) {
         return Err(RunError::TooLarge(max_stdout));
     }
-    let stderr = receive(&stderr_receiver, DRAIN_GRACE);
-    if stragglers && Instant::now() >= deadline {
-        return Err(RunError::Timeout {
-            program: name,
-            timeout,
-        });
+    let stderr = receive(&stderr_receiver);
+    if cancelled() {
+        return Err(RunError::Cancelled);
     }
     #[cfg(unix)]
     let code = status.code().unwrap_or_else(|| {
@@ -407,6 +413,42 @@ mod tests {
         );
         assert!(matches!(result, Err(RunError::Timeout { .. })));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn what_outlives_the_command_is_stopped_after_a_grace_and_the_output_kept() {
+        let dir = std::env::temp_dir().join(format!("command-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = Instant::now();
+        let output = run_in(
+            &argv(&["sh", "-c", "echo out; sleep 60 & echo $! > child"]),
+            Environment::Inherit(vec![]),
+            Options {
+                cwd: Some(&dir),
+                ..Options::default()
+            },
+            Duration::from_secs(60),
+            1024,
+        )
+        .expect("the output is kept");
+        assert_eq!((output.status, output.stdout.as_str()), (0, "out\n"));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(dir.join("child"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !crate::process::alive(pid)
+        });
+        assert!(gone, "the sleep {pid} holding the pipe was stopped");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
