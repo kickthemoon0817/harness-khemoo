@@ -45,6 +45,27 @@ pub fn projects_dir(env: Lookup) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// Refuses `HARNESS_INSTANCE_DIR` naming the projects folder itself: the folder holds no
+/// harness.env, so that instance would name no repository, and its state would be the host's.
+pub fn refuse_folder_as_instance(env: Lookup) -> Result<(), String> {
+    let (Some(dir), Some(instance)) = (env("HARNESS_PROJECTS_DIR"), env("HARNESS_INSTANCE_DIR"))
+    else {
+        return Ok(());
+    };
+    let real = |path: &str| {
+        let path = Path::new(path);
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    };
+    if real(&dir) == real(&instance) {
+        return Err(format!(
+            "HARNESS_INSTANCE_DIR names the projects folder {dir} itself: name one project's folder, \
+             such as {}",
+            Path::new(&dir).join("<project>").display()
+        ));
+    }
+    Ok(())
+}
+
 /// A host setting: from host.env when this host serves a projects folder, else the instance's
 /// own (the caller's environment, as its harness.env fills it).
 pub fn setting(env: Lookup, key: &str) -> Result<Option<String>, String> {
@@ -531,6 +552,10 @@ pub fn run(args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(message) = refuse_folder_as_instance(&env) {
+        eprintln!("harness host: {message}");
+        return ExitCode::from(2);
+    }
     let Some(home) = home_of(&env) else {
         eprintln!("harness host: no harness home: set HARNESS_HOME");
         return ExitCode::from(2);
@@ -946,6 +971,37 @@ mod tests {
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_projects_folder_itself_is_refused_as_an_instance() {
+        let dir = TempDir::new();
+        let root = dir.path().join("projects");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        let folder = root.display().to_string();
+        let with = |instance: Option<String>| {
+            let folder = folder.clone();
+            move |key: &str| match key {
+                "HARNESS_PROJECTS_DIR" => Some(folder.clone()),
+                "HARNESS_INSTANCE_DIR" => instance.clone(),
+                _ => None,
+            }
+        };
+        for same in [
+            folder.clone(),
+            format!("{folder}/"),
+            format!("{folder}/web/.."),
+        ] {
+            let refused = refuse_folder_as_instance(&with(Some(same.clone()))).unwrap_err();
+            assert!(
+                refused.contains("name one project's folder"),
+                "{same}: {refused}"
+            );
+        }
+        assert!(refuse_folder_as_instance(&with(Some(format!("{folder}/web")))).is_ok());
+        assert!(refuse_folder_as_instance(&with(None)).is_ok());
+        let no_folder = |key: &str| (key == "HARNESS_INSTANCE_DIR").then(|| folder.clone());
+        assert!(refuse_folder_as_instance(&no_folder).is_ok());
     }
 
     #[test]

@@ -4125,6 +4125,39 @@ fn without_a_projects_folder_every_item_carries_the_repository_and_the_page_is_a
 }
 
 #[test]
+fn the_dashboard_refuses_the_projects_folder_as_its_instance() {
+    let harness = FixtureHarness::new();
+    let folder = harness.home.join("projects");
+    std::fs::create_dir_all(folder.join("web")).ok();
+    let home = harness.home.display().to_string();
+    let arguments = args(&["--harness-home", &home]);
+    let folder_text = folder.display().to_string();
+    let refused = App::new(
+        &arguments,
+        &environment(&[
+            ("HARNESS_PROJECTS_DIR", folder_text.clone()),
+            ("HARNESS_INSTANCE_DIR", format!("{folder_text}/")),
+        ]),
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(refused.contains("name one project's folder"), "{refused}");
+    assert!(
+        App::new(
+            &arguments,
+            &environment(&[
+                ("HARNESS_PROJECTS_DIR", folder_text.clone()),
+                (
+                    "HARNESS_INSTANCE_DIR",
+                    folder.join("web").display().to_string()
+                ),
+            ]),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn the_own_project_in_its_projects_folder_is_listed_and_read_once() {
     let harness = FixtureHarness::new();
     let folder = harness.home.join("projects");

@@ -158,7 +158,9 @@ environment are dropped, since each project names its own. The other scripts (`p
 `HARNESS_PROJECTS_DIR=$HOME/projects HARNESS_INSTANCE_DIR=$HOME/projects/web bin/worktree-gc.sh`.
 So run, the dashboard keeps its state where the project's ticks keep theirs, and lists its own
 project once, as its own: the folder's project whose directory is `HARNESS_INSTANCE_DIR` or whose
-state is the dashboard's.
+state is the dashboard's. The dashboard and `harness host` refuse to start when
+`HARNESS_INSTANCE_DIR` names the projects folder itself, which holds no `harness.env`: name one
+project's folder.
 
 `host.env` is read through the one loader, never sourced, and from nowhere else: no project's
 `harness.env` and no environment sets these, so no project can weigh itself up.

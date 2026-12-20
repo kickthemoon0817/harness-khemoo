@@ -285,6 +285,7 @@ impl App {
     }
 
     pub fn new(args: &Args, lookup: Lookup<'_>) -> Result<Self, String> {
+        crate::host::refuse_folder_as_instance(lookup)?;
         let harness_home = args
             .harness_home
             .clone()
