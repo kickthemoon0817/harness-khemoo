@@ -114,7 +114,9 @@ limited, unread, signed-out or cooling account; it passes no permission-bypass f
 to the account's own settings, so the project folder's hooks, `env`, MCP servers and skills do not
 apply, and runs only inside the current project unless `--allow-any-cwd` says otherwise; it stops the agent with all it started at its timeout or when
 interrupted; and a tick may not use `run` or `open`, since ticks run only on the accounts the
-harness counts ([Accounts](docs/INSTANCE.md#accounts)).
+harness counts. `add`, `login`, `remove` and `open` are the owner's: they are refused without a
+terminal and inside a Claude Code session. Allow a session only `Bash(khemoo accounts run *)` and
+`Bash(khemoo status *)` ([Accounts](docs/INSTANCE.md#accounts)).
 
 ## Core and instance
 

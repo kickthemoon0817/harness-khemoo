@@ -34,6 +34,9 @@ sign-in in the OS keychain, so it has one account: agy@default, or agy@<name> on
 has made the empty folder <root>/agy/agy-<name> that names it. That folder signs nothing in and no
 tick runs with it: ticks still name agy plainly. add agy <name> is refused while one is named.
 
+add, login, remove and open are the owner's, at a terminal: each is refused without a terminal on
+stdin, remove --yes too, and in a Claude Code session (CLAUDECODE set).
+
 A sign-in runs the agent's own CLI in this terminal (claude auth login, codex login, or agy itself)
 with the account's variable set and every credential variable docs/INSTANCE.md lists unset, so the
 default account never signs in in its place. Nothing here copies or prints a credential.
@@ -281,8 +284,12 @@ fn accounts_command(args: &AccountsArgs) -> ExitCode {
     }
     let result = match &args.command {
         None => list(&env, args.json),
-        Some(AccountsCommand::Add { agent, name }) => add(&env, agent, name),
-        Some(AccountsCommand::Login { account }) => login(&env, account),
+        Some(AccountsCommand::Add { agent, name }) => {
+            owners_terminal("khemoo accounts add", false).and_then(|()| add(&env, agent, name))
+        }
+        Some(AccountsCommand::Login { account }) => {
+            owners_terminal("khemoo accounts login", false).and_then(|()| login(&env, account))
+        }
         Some(AccountsCommand::Open { account, args }) => {
             return delegate::open(&env, account, args);
         }
@@ -310,7 +317,8 @@ fn accounts_command(args: &AccountsArgs) -> ExitCode {
             account,
             yes,
             keep_signed_in,
-        }) => remove(&env, &origin, account, *yes, *keep_signed_in),
+        }) => owners_terminal("khemoo accounts remove", false)
+            .and_then(|()| remove(&env, &origin, account, *yes, *keep_signed_in)),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

@@ -106,7 +106,7 @@ k() {
     for c in "${CREDS[@]}"; do creds+=("$c=$SENTINEL"); done
     out=$(env -i HOME="$H" PATH="$T/bin:/usr/bin:/bin" XDG_DATA_HOME="$T/xdg" HARNESS_HOME="$T/harness-home" \
         HARNESS_STATE="$T/state" FAKE_SEEN="$S" FAKE_REFUSE="$T/refuse" FAKE_REFUSE_LOGOUT="$T/refuse-logout" KHEMOO_TEST_SECURITY="$T/security" \
-        CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
+        KHEMOO_TEST_TERMINAL=1 CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" "${creds[@]}" ${vars[@]+"${vars[@]}"} \
         "$KHEMOO_BIN" accounts "$@" </dev/null 2>&1)
     rc=$?
     printf '%s\n' "$out" >> "$OUT"
@@ -145,6 +145,10 @@ k AGENT_ACCOUNTS_DIR= -- --json
 out=$(grep -v "^khemoo: " <<<"$out")
 check "and --json says so in JSON" '[ "$rc" -eq 0 ] && [ "$(jq -c . <<<"$out")" = "{\"accounts_off\":true,\"accounts\":[]}" ]'
 
+k KHEMOO_TEST_TERMINAL= -- add claude work
+check "add is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "khemoo accounts add is the owner.s, at a terminal" <<<"$out" && [ ! -e "$A/claude" ]'
+k CLAUDECODE=1 -- add claude work
+check "add is refused in a Claude Code session" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out" && [ ! -e "$A/claude" ]'
 k -- add claude work
 check "add claude exits 0" '[ "$rc" -eq 0 ]'
 check "the root, claude/ and the folder are mode 700" \
@@ -189,25 +193,25 @@ check "it says its exit status is agy's, not a sign-in check" 'grep -q "khemoo e
 check "agy ran with no argument, every credential unset" '[ "$(cat "$S/agy")" = "args=0 keys=$(unset_keys 1 2 3 4)" ]'
 
 mv "$A/claude/claude-work/signed-in" "$T/signed-in"
-k KHEMOO_TEST_TERMINAL=1 -- open claude@work
+k -- open claude@work
 check "open refuses a signed-out account, naming login" \
     '[ "$rc" -ne 0 ] && grep -qF "claude@work is signed out: sign it in first with khemoo accounts login claude@work" <<<"$out" && [ ! -e "$S/open" ]'
 mv "$T/signed-in" "$A/claude/claude-work/signed-in"
 k -- login claude@work
 mkdir -p "$T/state"
-k -- open claude@work -- --open-probe a
+k KHEMOO_TEST_TERMINAL= -- open claude@work -- --open-probe a
 check "open is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "refused without one" <<<"$out" && [ ! -e "$S/open" ]'
-k KHEMOO_TEST_TERMINAL=1 CLAUDECODE=1 -- open claude@work -- --open-probe a
+k CLAUDECODE=1 -- open claude@work -- --open-probe a
 check "open is refused in a Claude Code session" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out" && [ ! -e "$S/open" ]'
-k KHEMOO_TEST_TERMINAL=1 -- open claude@work -- --dangerously-skip-permissions
+k -- open claude@work -- --dangerously-skip-permissions
 check "open refuses a permission bypass after --" '[ "$rc" -ne 0 ] && grep -q "^khemoo accounts: --dangerously-skip-permissions is refused after --" <<<"$out"'
-k KHEMOO_TEST_TERMINAL=1 -- open claude@work -- --open-probe a
+k -- open claude@work -- --open-probe a
 check "open passes on the CLI's exit status" '[ "$rc" -eq 7 ]'
 check "open runs the CLI on the folder with the arguments given, every credential unset" \
     '[ "$(tail -1 "$S/claude")" = "--open-probe a dir=$A/claude/claude-work keys=$(unset_keys 1 2 3 4 5 6 7 8)" ]'
 check "the CLI takes khemoo's place, and its marker names it as a session" \
     'pid=$(sed -n "1s/^pid=\([0-9]*\) .*/\1/p" "$S/open") && grep -q "^$pid [0-9]* [^ ]* claude@work session$" "$S/open"'
-k KHEMOO_TEST_TERMINAL=1 HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --open-probe b
+k HARNESS_TICK="state=$T/state slot=1 agent=claude@work model=m" -- open claude@work -- --open-probe b
 check "open is refused inside a tick" '[ "$rc" -ne 0 ] && grep -q "refused inside a tick" <<<"$out" && ! grep -q "open-probe b" "$S/claude"'
 
 k --
@@ -229,6 +233,10 @@ check "--json carries each reading and cap" '[ "$(jq "[.accounts[] | has(\"readi
 check "--json carries each state, days left and plan" \
     '[ "$(jq -c "[.accounts[] | [.state, (.days_left > 365), .plan]]" <<<"$out")" = "[[\"ready\",true,\"max_20x\"],[\"ready\",true,\"max_20x\"],[\"ready\",false,null],[\"unknown\",false,null]]" ]'
 
+k KHEMOO_TEST_TERMINAL= -- remove claude@work --yes
+check "remove --yes is refused without a terminal" '[ "$rc" -ne 0 ] && grep -q "at a terminal" <<<"$out" && [ -d "$A/claude/claude-work" ]'
+k CLAUDECODE=1 -- login claude@work
+check "login is refused in a Claude Code session" '[ "$rc" -ne 0 ] && grep -q "CLAUDECODE is set" <<<"$out"'
 k -- remove claude@work
 check "remove without --yes or a terminal is refused" '[ "$rc" -ne 0 ] && grep -q "needs --yes" <<<"$out" && [ -d "$A/claude/claude-work" ]'
 k HARNESS_STATE= -- remove claude@work --yes

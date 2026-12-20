@@ -796,6 +796,15 @@ start boot key kind`), live while the pid has the start time and boot recorded, 
 `open`'s, which an exec leaves in place, is passed over once the CLI exits and swept by the next
 marker written. They count toward no seat.
 
+*The owner's commands.* `add`, `login`, `remove` (with `--yes` too) and `open` are the owner's, at
+a terminal: each is refused without a terminal on stdin (`open`: stdin and stdout) and in a Claude
+Code session, whose shells carry `CLAUDECODE`, so an agent session cannot sign accounts in or out,
+move their folders or start an agent interactively on the owner's behalf, whatever a skill's text
+says. `khemoo accounts use` takes the same check. In Claude Code's permission rules, allow only
+`Bash(khemoo accounts run *)` and `Bash(khemoo status *)`, never `Bash(khemoo accounts *)`, which
+would let a session run all of them without asking; `khemoo accounts --json` reads alike with
+`Bash(khemoo accounts --json)`.
+
 *The skill.* `skills/khemoo-accounts/SKILL.md` tells Claude Code when and how to use these: only
 when the owner asks to delegate or names an agent or account; `khemoo status --json` (else, on an
 older khemoo, `khemoo accounts --json`) to pick a `ready` account; `run` to delegate, reporting the trailer line;
