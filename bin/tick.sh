@@ -315,6 +315,14 @@ accounts_export() {
 account_env() {
     ( accounts_export; exec "$HARNESS_BIN" accounts env "$@" )
 }
+# Fails, saying why, while `khemoo accounts use` moves the default store a bare codex or agy run
+# uses: either keeps the sign-in it read in memory. The root is khemoo's: AGENT_ACCOUNTS_DIR, else
+# $HOME/.khemoo/agents unless it is assigned empty.
+bare_env() {
+    local root=${AGENT_ACCOUNTS_DIR-$HOME/.khemoo/agents}
+    if [ "$1" = claude ] || [ -z "$root" ] || [ ! -d "$root/$1" ]; then return 0; fi
+    ( AGENT_ACCOUNTS_DIR=$root; accounts_export; exec "$HARNESS_BIN" accounts env "$1" )
+}
 
 # Runs `harness usage`, or with `accounts` first `harness accounts`, with what it reads: harness.env
 # is sourced here, not exported. The lane's entry counts toward the pool only while pool_lane names
@@ -1348,14 +1356,14 @@ if [ "${1:-}" = "runner" ]; then
             # A tick on an account runs with the agent's variable naming its folder; an entry whose
             # folder is refused is passed over, as one on its usage limit is. A bare codex or agy
             # tick runs on the default store, which `khemoo accounts use` may be moving: it is
-            # passed over meanwhile too, since either CLI would keep the sign-in it read in memory.
+            # passed over meanwhile too (bare_env).
             account_args=() why=""
             if [ "$seat" != "$agent" ]; then
                 if [ -n "$fleet" ]; then why="a FLEET_DISPATCH=1 tick runs on the device's own account"
                 elif out=$(account_env "$seat" 2>&1); then mapfile -t account_args <<<"$out"
                 else why=$out; fi
-            elif [ -z "$fleet" ] && [ -n "${AGENT_ACCOUNTS_DIR:-}" ] && [ "$agent" != claude ]; then
-                out=$(account_env "$agent" 2>&1) || why=$out
+            elif [ -z "$fleet" ]; then
+                out=$(bare_env "$agent" 2>&1) || why=$out
             fi
             if [ -n "$why" ]; then
                 log_changed "$entry not run: $why"
@@ -1531,6 +1539,9 @@ if [ "${1:-}" = supervisor ]; then
     fi
     sup_account=""
     if [ "$seat" != "$agent" ] && ! sup_account=$(account_env "$seat" 2>&1); then
+        log_changed "supervisor not run: $sup_account"
+        exit 0
+    elif [ "$seat" = "$agent" ] && ! sup_account=$(bare_env "$agent" 2>&1); then
         log_changed "supervisor not run: $sup_account"
         exit 0
     fi

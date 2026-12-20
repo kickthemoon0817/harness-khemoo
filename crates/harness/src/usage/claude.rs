@@ -220,14 +220,19 @@ impl Fetcher {
     /// it failed beside the reading ([`last_failure`]), or clears that once it writes one.
     pub fn run(&self, deadline: Instant) -> Result<Fetched, String> {
         let renew = || renew(&self.claude, &self.account, deadline);
-        let fetched = fetch_with(
-            &self.tools,
-            &self.stores,
-            &self.reading,
-            &renew,
-            super::now_ms(),
-            deadline,
-        );
+        // Not while `khemoo accounts use` moves the sign-in: a store read half moved, or a renewal
+        // of a sign-in being moved, would spend it.
+        let account_dir = self.account.dir.parent().unwrap_or(&self.account.dir);
+        let fetched = crate::swap::hold(&self.account.agent, account_dir).and_then(|_held| {
+            fetch_with(
+                &self.tools,
+                &self.stores,
+                &self.reading,
+                &renew,
+                super::now_ms(),
+                deadline,
+            )
+        });
         let kept = failure_path(&self.reading);
         match &fetched {
             Ok(Fetched::Written) => match std::fs::remove_file(&kept) {

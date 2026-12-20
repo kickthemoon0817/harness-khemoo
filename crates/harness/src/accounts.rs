@@ -562,6 +562,8 @@ fn end_time(at: &str) -> Option<String> {
 }
 
 const UNREADABLE: &str = "unreadable answer";
+/// Why a check did not ask: `khemoo accounts use` is moving the agent's sign-ins.
+const MOVING: &str = "its sign-in is being moved";
 
 /// `codex login status`, which answers on stderr: `Logged in using ChatGPT`, `Logged in using an
 /// API key - <the key, masked>` or `Not logged in`. Only the method is kept, never the rest of the
@@ -591,8 +593,11 @@ pub(crate) fn bin(env: Lookup, agent: &str) -> String {
 }
 
 /// Asks the account's CLI for its sign-in status, with its variable set to the folder and every
-/// agent's credential variables unset.
-fn ask(env: Lookup, account: &Account) -> Option<command::Output> {
+/// agent's credential variables unset: none when it gives no answer, and an error while
+/// `khemoo accounts use` moves the agent's sign-ins, which the swap lock, held shared meanwhile,
+/// tells: a check then would read a store half moved, or renew a sign-in being moved.
+fn ask(env: Lookup, account: &Account) -> Result<Option<command::Output>, String> {
+    let _held = crate::swap::hold(&account.agent, account.dir.parent().unwrap_or(&account.dir))?;
     let words: &[&str] = if account.agent == "claude" {
         &["auth", "status", "--json"]
     } else {
@@ -602,7 +607,7 @@ fn ask(env: Lookup, account: &Account) -> Option<command::Output> {
         .chain(words.iter().map(|word| (*word).to_owned()))
         .collect();
     let environment = Environment::Exactly(check_env(std::env::vars(), account));
-    command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT).ok()
+    Ok(command::run(&argv, environment, STATUS_TIMEOUT, STATUS_OUTPUT).ok())
 }
 
 /// The variables a sign-in check passes on: what a CLI needs to run, reach the network and the
@@ -678,8 +683,13 @@ pub(crate) fn probe(env: Lookup, account: &Account, now: u64) -> SignIn {
         checked_at: now,
         reason: Some(UNREADABLE.to_owned()),
     };
-    let Some(output) = ask(env, account) else {
-        return sign_in;
+    let output = match ask(env, account) {
+        Ok(Some(output)) => output,
+        Ok(None) => return sign_in,
+        Err(_) => {
+            sign_in.reason = Some(MOVING.to_owned());
+            return sign_in;
+        }
     };
     if account.agent == "claude" {
         (
@@ -705,7 +715,7 @@ pub fn email(env: Lookup, account: &Account) -> Option<String> {
     if account.agent != "claude" {
         return None;
     }
-    let output = ask(env, account)?;
+    let output = ask(env, account).ok()??;
     email_of(&output.stdout)
 }
 

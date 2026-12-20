@@ -1080,3 +1080,46 @@ fn agy_writes_where_it_found_the_keyring_out_of_reach() {
         )
     );
 }
+
+#[test]
+fn no_sign_in_check_or_usage_fetch_reads_a_store_while_a_swap_waits() {
+    let scratch = Scratch::new("readers");
+    let work = scratch.folder("claude", "work");
+    let seen = scratch.root.join("asked");
+    let claude_bin = scratch.root.join("claude");
+    write_executable(
+        &claude_bin,
+        &format!(
+            "#!/bin/sh\necho asked >> '{}'\necho '{{\"loggedIn\": true}}'\n",
+            seen.display()
+        ),
+    );
+    let agents = scratch.agents().display().to_string();
+    let bin = claude_bin.display().to_string();
+    let env = move |key: &str| match key {
+        "AGENT_ACCOUNTS_DIR" => Some(agents.clone()),
+        "AGENT_BIN_claude" => Some(bin.clone()),
+        _ => None,
+    };
+    let account = accounts::Account::resolve(&env, "claude", "work").unwrap();
+    std::fs::write(scratch.agents().join("claude").join(JOURNAL), "{}").unwrap();
+    let checked = accounts::probe(&env, &account, 5);
+    assert_eq!(checked.state, accounts::SignState::Unknown);
+    assert_eq!(
+        checked.reason.as_deref(),
+        Some("its sign-in is being moved")
+    );
+    assert!(!seen.exists(), "the CLI was not asked");
+    let reading = scratch.root.join("state/usage/claude@work.json");
+    let fetched = crate::usage::claude::Fetcher::new(&env, &account, &reading)
+        .unwrap()
+        .run(Instant::now() + Duration::from_secs(5));
+    assert!(fetched.unwrap_err().contains("interrupted"));
+    std::fs::remove_file(scratch.agents().join("claude").join(JOURNAL)).unwrap();
+    assert_eq!(
+        accounts::probe(&env, &account, 5).state,
+        accounts::SignState::SignedIn
+    );
+    assert!(seen.exists());
+    let _ = work;
+}
