@@ -967,8 +967,9 @@ MCP's `initialize` handshake (protocol versions 2024-11-05 to 2025-11-25); it op
 the dashboard. Its tools, `harness_status`, `harness_running` and `harness_accounts`, take no
 arguments, so a session can name no file or command, and return `khemoo status --json`'s document
 or its `running` or `accounts` part, each with `taken_at` and whether that part was `unreadable`.
-A message over 64 KiB, one that is not JSON and an unknown method or tool get a JSON-RPC error;
-notifications get no reply. The settings are read again for each call.
+A message over 64 KiB, one that is not JSON and an unknown method or tool get a JSON-RPC error,
+and a call with arguments a result with `isError` saying it takes none; notifications get no
+reply, and a batch is answered item by item. The settings are read again for each call.
 
 Register it in Claude Code with `claude mcp add harness -- khemoo mcp` (`--scope user` for every
 project; `-e HARNESS_PROJECTS_DIR=<folder>` where the session's environment lacks it). In Codex,

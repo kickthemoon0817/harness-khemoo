@@ -1,8 +1,8 @@
 //! `khemoo mcp`: the status as a Model Context Protocol server on stdin and stdout, for the agent
 //! sessions the owner works in.
 //!
-//! JSON-RPC 2.0, one message a line, as MCP's stdio transport frames it, with the `initialize`
-//! handshake. Its three tools take no arguments and return [`super::status`]'s view or a part of
+//! JSON-RPC 2.0, one message or batch a line, as MCP's stdio transport frames it, with the
+//! `initialize` handshake. Its three tools take no arguments and return [`super::status`]'s view or a part of
 //! it, so a session can name no file or command through them. Nothing here writes, signs in,
 //! fetches, runs a command or listens on a port. A line past [`LINE_LIMIT`] is refused unread, and
 //! a message that does not parse is answered with an error, never a crash.
@@ -112,7 +112,9 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<Line>> {
     }
 }
 
-/// The reply to one message: none to a notification, nor to a blank line or a response.
+/// The reply to one line: none to a notification, nor to a blank line or a response. A batch,
+/// which protocol 2025-03-26 allows, is answered item by item in one array, as JSON-RPC 2.0 has
+/// it; one of notifications alone gets no reply.
 fn answer(bytes: &[u8], status: &dyn Fn() -> Status) -> Option<Value> {
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
     if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -121,6 +123,22 @@ fn answer(bytes: &[u8], status: &dyn Fn() -> Status) -> Option<Value> {
     let Ok(message) = serde_json::from_slice::<Value>(bytes) else {
         return Some(error(&Value::Null, PARSE_ERROR, "the message is not JSON"));
     };
+    match message {
+        Value::Array(items) if items.is_empty() => {
+            Some(error(&Value::Null, INVALID_REQUEST, "a batch is not empty"))
+        }
+        Value::Array(items) => {
+            let replies: Vec<Value> = items
+                .into_iter()
+                .filter_map(|item| one(item, status))
+                .collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        message => one(message, status),
+    }
+}
+
+fn one(message: Value, status: &dyn Fn() -> Status) -> Option<Value> {
     let Value::Object(message) = message else {
         return Some(error(
             &Value::Null,
@@ -222,10 +240,20 @@ fn call(params: Option<&Value>, status: &dyn Fn() -> Status) -> Result<Value, (i
     if !TOOLS.iter().any(|(tool, _)| *tool == name) {
         return Err(invalid("no such tool"));
     }
+    // An error of the call itself rather than of the protocol, so the session's model is shown
+    // why, as MCP asks of a tool's errors.
     match params.get("arguments") {
         None | Some(Value::Null) => {}
         Some(Value::Object(arguments)) if arguments.is_empty() => {}
-        Some(_) => return Err(invalid("these tools take no arguments")),
+        Some(_) => {
+            return Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("{name} takes no arguments: call it with none"),
+                }],
+                "isError": true,
+            }));
+        }
     }
     let content = part(&status(), name);
     Ok(json!({
@@ -305,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_bad_message_gets_an_error_and_the_next_an_answer() {
-        let mut input = b"{not json\n[1,2]\n\"x\"\n".to_vec();
+        let mut input = b"{not json\n[]\n\"x\"\n".to_vec();
         input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}\n");
         input.extend_from_slice(b"{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}\n");
         input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}\n");
@@ -389,19 +417,38 @@ mod tests {
         );
         let running = call("harness_running", ",\"arguments\":null");
         assert_eq!(running["result"]["structuredContent"]["unreadable"], false);
-        for (name, arguments) in [
-            (
-                "harness_status",
-                ",\"arguments\":{\"path\":\"/etc/passwd\"}",
-            ),
-            ("harness_status", ",\"arguments\":[]"),
-            ("no_such_tool", ""),
+        for arguments in [
+            ",\"arguments\":{\"path\":\"/etc/passwd\"}",
+            ",\"arguments\":[]",
         ] {
+            let refused = &call("harness_running", arguments)["result"];
+            assert_eq!(refused["isError"], true, "{arguments}");
             assert_eq!(
-                call(name, arguments)["error"]["code"],
-                INVALID_PARAMS,
-                "{name}"
+                refused["content"][0]["text"],
+                "harness_running takes no arguments: call it with none"
             );
+            assert!(refused.get("structuredContent").is_none());
         }
+        assert_eq!(call("no_such_tool", "")["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn a_batch_is_answered_item_by_item() {
+        let replies = replies(
+            b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},\
+{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},\
+7,\
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"no/such\"}]\n\
+[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]\n",
+        );
+        assert_eq!(
+            replies,
+            [json!([
+                { "jsonrpc": "2.0", "id": 1, "result": {} },
+                { "jsonrpc": "2.0", "id": null, "error": { "code": INVALID_REQUEST, "message": "a message is one JSON object" } },
+                { "jsonrpc": "2.0", "id": 2, "error": { "code": METHOD_NOT_FOUND, "message": "no such method" } },
+            ])],
+            "a batch of notifications alone gets no reply"
+        );
     }
 }

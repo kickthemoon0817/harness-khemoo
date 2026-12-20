@@ -360,7 +360,8 @@ fn mcp_answers_the_handshake_and_each_tool_and_survives_bad_input() {
     assert_eq!(accounts["accounts"], all["structuredContent"]["accounts"]);
     assert!(accounts.get("running").is_none());
     assert_eq!(replies[5]["error"]["code"], -32700);
-    assert_eq!(replies[6]["error"]["code"], -32602);
+    assert_eq!(replies[6]["result"]["isError"], true);
+    assert!(replies[6]["result"].get("structuredContent").is_none());
     assert_eq!(replies[7]["error"]["code"], -32600);
     assert_eq!(replies[8]["result"], json!({}));
     assert_clean(&stdout, &host.0);
