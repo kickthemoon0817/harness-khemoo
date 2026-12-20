@@ -475,6 +475,8 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
     let mut file = crate::os::private(OpenOptions::new().write(true).create_new(true))
         .open(&temporary)
         .map_err(fail)?;
+    // From here the file holds a sign-in: it goes whatever ends the write, an unwind included.
+    let pending = Pending(Some(temporary.clone()));
     // Windows gives a new file its folder's entries; it gets its own before anything is in it.
     #[cfg(windows)]
     crate::os::set_owner_only(&temporary).map_err(fail)?;
@@ -482,8 +484,26 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
     file.sync_all().map_err(fail)?;
     drop(file);
     std::fs::rename(&temporary, path).map_err(fail)?;
+    pending.landed();
     sync_parent(path);
     Ok(())
+}
+
+/// A file written beside its place, removed when dropped before it is renamed there.
+struct Pending(Option<PathBuf>);
+
+impl Pending {
+    fn landed(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Makes a rename or removal in `path`'s folder durable, where the OS can.
@@ -2628,6 +2648,18 @@ mod logic_tests {
                 .fits(&Secret("{\"a\":\"\n\"}".to_owned()))
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_fails_leaves_no_copy_beside_its_place() {
+        let dir = std::env::temp_dir().join(format!("swap-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory in the way makes the rename fail after the file is written.
+        std::fs::create_dir_all(dir.join("place/inside")).unwrap();
+        assert!(write_file(&dir.join("place"), "sk-ant-secret").is_err());
+        assert!(!dir.join("place.khemoo-new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
