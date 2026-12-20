@@ -659,6 +659,7 @@ enum LockSpec {
 /// process left; one that is no longer the directory this made, taken over all the same, is left
 /// to its new holder.
 struct Held {
+    since: Instant,
     dirs: Vec<(PathBuf, Option<u64>)>,
     files: Vec<File>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -741,6 +742,7 @@ fn left_by_the_dead(dir: &Path) -> bool {
 fn take_locks(specs: &[LockSpec], stale: Stale) -> Result<Held, String> {
     let deadline = Instant::now() + LOCK_WAIT;
     let mut held = Held {
+        since: Instant::now(),
         dirs: Vec::new(),
         files: Vec::new(),
         stop: std::sync::Arc::default(),
@@ -1858,8 +1860,9 @@ fn swap_lock(agent: &Agent) -> Result<File, String> {
     }
 }
 
-/// The locks of the stores, outer ones first: Claude Code holds its renewal locks around its write
-/// lock, and gives a write lock up after a few seconds, so that one is held the shortest.
+/// The locks the stores' CLIs hold across a renewal, for the whole swap. Those they take only to
+/// write, [`put`] takes around each write: Claude Code gives its write lock up after a few
+/// seconds and writes anyway.
 fn lock_stores(stores: &[&Store], stale: Stale) -> Result<Held, String> {
     let mut specs: Vec<LockSpec> = Vec::new();
     for store in stores {
@@ -1869,15 +1872,12 @@ fn lock_stores(stores: &[&Store], stale: Stale) -> Result<Held, String> {
             }
         }
     }
-    for store in stores {
-        for spec in &store.inner {
-            if !specs.contains(spec) {
-                specs.push(spec.clone());
-            }
-        }
-    }
     take_locks(&specs, stale)
 }
+
+/// How long a swap holds the CLIs' locks before it gives up and is undone: a Claude Code waiting
+/// on them to save a renewal should not wait long.
+const HOLD_LIMIT: Duration = Duration::from_secs(5);
 
 /// What a store holds: the place it was found in, the account's own part, which moves, and what
 /// stays with the store.
@@ -1918,11 +1918,13 @@ fn put(
     own: Option<&Secret>,
 ) -> Result<(), String> {
     let at = found.map_or(store.write_to, |found| found.at);
-    match join(
+    let value = join(
         &agent.name,
         own,
         found.and_then(|found| found.kept.as_ref()),
-    )? {
+    )?;
+    let _writing = take_locks(&store.inner, Stale::Wait)?;
+    match value {
         Some(value) => store.places[at].write(agent.host, &value, store.timeout),
         None if found.is_some() => store.places[at].delete(agent.host, store.timeout),
         None => Ok(()),
@@ -1950,7 +1952,7 @@ fn swap(agent: &Agent, from: Option<&str>, target: &str) -> Result<bool, String>
     let back = from.map(|from| agent.store_of(from)).transpose()?;
     let mut stores = vec![&default, &to];
     stores.extend(back.as_ref());
-    let _held = lock_stores(&stores, Stale::Wait)?;
+    let locks = lock_stores(&stores, Stale::Wait)?;
     let held = look(agent, &default)?;
     let source = look(agent, &to)?;
     let Some(moving) = source.as_ref().and_then(|found| found.own.clone()) else {
@@ -2013,6 +2015,17 @@ nothing moves",
     }
     journal.phase = Phase::Saved;
     agent.keep(&journal)?;
+    // agy holds no lock, and its Keychain may wait on the owner to allow security(1).
+    let holding = !locks.dirs.is_empty() || !locks.files.is_empty();
+    if holding && locks.since.elapsed() > HOLD_LIMIT {
+        return Err(undo_saved(
+            agent,
+            &journal,
+            &default,
+            back.as_ref(),
+            "the stores answered too slowly to hold the CLIs' locks any longer; retry",
+        ));
+    }
     forward(agent, &mut journal, &default, &to, back.as_ref())?;
     Ok(outgoing.is_some())
 }

@@ -1234,3 +1234,37 @@ fn completing_a_swap_takes_over_a_claude_lock_its_dead_run_left() {
         "a fresh one is waited for, never taken: {error}"
     );
 }
+
+#[test]
+fn claudes_write_lock_is_held_only_around_each_write() {
+    let scratch = Scratch::new("write-lock");
+    let host = scratch.host(Os::Linux);
+    let default = scratch.root.join("home/.claude/.credentials.json");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, claude("default")).unwrap();
+    let work = scratch.folder("claude", "work");
+    std::fs::write(work.join(".credentials.json"), claude("work")).unwrap();
+    let store = default_store(&host, "claude").unwrap();
+    let held = lock_stores(&[&store], Stale::Wait).unwrap();
+    assert!(
+        scratch
+            .root
+            .join("home/.claude/.oauth_refresh.lock")
+            .is_dir()
+    );
+    assert!(
+        !scratch
+            .root
+            .join("home/.claude/.storage-write.lock")
+            .exists(),
+        "not taken with the others"
+    );
+    drop(held);
+    assert_swapped(run(&scratch, &host, "claude", "work", Some("home")));
+    assert!(
+        !scratch
+            .root
+            .join("home/.claude/.storage-write.lock")
+            .exists()
+    );
+}
