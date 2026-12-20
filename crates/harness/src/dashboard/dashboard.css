@@ -120,6 +120,8 @@ header>.figures+.figures{margin-top:16px}
 .figure .k{font-size:13px;color:var(--ink2)}
 .figure .v{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
 .figure .meter{width:168px;max-width:100%;margin-top:4px}
+.figure .live{display:grid;gap:2px;margin:2px 0 0;padding:0;list-style:none;font-size:13px}
+.figure .live a{display:inline-flex;align-items:baseline;gap:6px;min-height:24px}
 /* One row per window; the rows share columns, so an account's bars line up under each other. A row
    centres its items, not their baselines, so the two-line cap and reset sit level with the label. */
 .figure .uses{display:grid;grid-template-columns:auto 140px auto auto;gap:10px 12px;align-items:center;margin-top:4px}

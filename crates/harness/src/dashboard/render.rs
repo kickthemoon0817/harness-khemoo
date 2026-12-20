@@ -595,6 +595,41 @@ fn masthead(snapshot: &Value) -> String {
     )
 }
 
+/// Each live tick's issue and model, a line each, linked to the Ticks view; nothing while none runs.
+fn live_list(snapshot: &Value) -> String {
+    let items: String = list(&snapshot["ticks"])
+        .iter()
+        .map(|tick| {
+            let issue = if !tick["issue"].is_null() {
+                format!("#{}", e(&tick["issue"]))
+            } else if truthy(&tick["choosing"]) {
+                "choosing an issue".to_owned()
+            } else {
+                "issue unknown".to_owned()
+            };
+            let kind = s(&tick["kind"]);
+            let model = format!(
+                "{}{}",
+                tick["model_label"].as_str().unwrap_or("?"),
+                if kind.is_empty() || kind == "work" {
+                    String::new()
+                } else {
+                    format!(" {kind}")
+                }
+            );
+            format!(
+                r##"<li><a href="#ticks">{issue} <span class="sub">{}{}</span></a></li>"##,
+                agent_mark(s(&tick["agent"])),
+                escape(&model)
+            )
+        })
+        .collect();
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(r#"<ul class="live" aria-label="Live ticks">{items}</ul>"#)
+}
+
 /// The overview's figures: live ticks, work waiting, the pool, usage windows and sign-ins.
 fn header(snapshot: &Value) -> String {
     let harness = &snapshot["harness"];
@@ -610,7 +645,7 @@ fn header(snapshot: &Value) -> String {
     let ticks = figure(
         "Ticks live",
         &t(or(&harness["live_ticks"], &Value::from(0))),
-        &allowed,
+        &format!("{allowed}{}", live_list(snapshot)),
     );
     let count_note = if truthy(&harness["waiting_count_from_failing_read"]) {
         r#"<span class="note">at the last good read</span>"#
@@ -3310,6 +3345,22 @@ mod tests {
         let at = |text: &str| page.find(text).expect(text);
         assert!(at(r#"<div class="masthead">"#) < at(r#"<section class="view" id="overview""#));
         assert!(at(r#"data-section="attention""#) < at(r#"data-section="header""#));
+    }
+
+    #[test]
+    fn ticks_live_lists_each_ticks_issue_and_model_linked_to_the_ticks_view() {
+        let head = header(&json!({"harness": {"live_ticks": 3}, "ticks": [
+            {"issue": 41, "agent": "claude", "model_label": "Opus 5.5", "kind": "work"},
+            {"issue": null, "choosing": true, "agent": "codex", "model_label": "<b>x</b>", "kind": "landing"},
+            {"issue": null, "agent": "other", "kind": "work"}]}));
+        for text in [
+            r##"<ul class="live" aria-label="Live ticks"><li><a href="#ticks">#41 <span class="sub"><svg class="mark" aria-hidden="true"><use href="#mark-claude"/></svg>Opus 5.5</span></a></li>"##,
+            r##"<li><a href="#ticks">choosing an issue <span class="sub"><svg class="mark" aria-hidden="true"><use href="#mark-codex"/></svg>&lt;b&gt;x&lt;/b&gt; landing</span></a></li>"##,
+            r##"<li><a href="#ticks">issue unknown <span class="sub">?</span></a></li></ul>"##,
+        ] {
+            assert!(head.contains(text), "{text}\n{head}");
+        }
+        assert!(!header(&json!({"harness": {}})).contains("<ul"));
     }
 
     #[test]
