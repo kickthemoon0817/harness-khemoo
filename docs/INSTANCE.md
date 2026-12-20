@@ -913,6 +913,60 @@ to its named fields too, with no path of its folder. `harness accounts env <agen
 prints the env(1) arguments each tick on one runs with, one a line (an `--unset=<name>` for each
 variable of the table above, then `VARIABLE=folder`), or names each account refused and exits 1.
 
+## Status for agent sessions
+
+`khemoo status [--json]` and `khemoo mcp` show an agent session, or the owner, what the harness is
+doing. They read the settings as `khemoo accounts` does (harness.env's over the environment's,
+`AGENT_ACCOUNTS_DIR` defaulting to `$HOME/.khemoo/agents`) and, with `HARNESS_PROJECTS_DIR`
+exported, every project's state folder. They show:
+
+- **running**: each live tick and supervisor run (`harness ticks`): `project` (null for the
+  instance's own state), `slot` (0 for the supervisor), `kind`, `agent` (`agent@account` or the
+  agent), `model`, `running_s` and `issue`, from the newest claim its tick took since it started.
+- **accounts**: each account folder and agy's one account, worst first: `account`
+  (`agent@name`), `state` (as `khemoo accounts` gives it, from the last kept sign-in check),
+  `days_left`, `plan`, `reading` (`fresh`, `holding`, `stale`, `unreadable` or `unmetered`),
+  `windows` (`name`, `used_pct`, `resets_at`) and `cap`.
+- **queue**: each state folder's `project`, `paused` (`state/paused`, or `HOST_PAUSED=1`; a
+  commented-out cron line is not read), `held` (`state/held`), and `claimable` with `counted_at`,
+  the launcher's last count in `allocator.log`, written only when it starts a tick.
+- **unreadable**: the parts that could not be read, by name. `khemoo status` says why on stderr;
+  `khemoo mcp` says nothing, since why may name a path.
+
+**Read-only.** Both read state files alone: neither runs an agent's CLI, checks a sign-in, fetches
+a reading, asks GitHub, runs crontab(1), takes a lock or writes. A sign-in older than 5 minutes
+shows as last kept; `khemoo accounts` checks it again.
+
+**Allowlisted.** The output is built field by field from the structs above, never by passing
+through a document read elsewhere, so a field added to a kept check, a reading or the dashboard's
+snapshot cannot reach it. Each value is held to its form: a project, agent or account name as the
+harness names one, a model id (no email reads as one), a plan or window name of letters, digits,
+`.`, `_` and `-`, a number, or a time. No email, organization, token, credential or other path,
+environment value, log or hold text, issue or PR title or body, prompt or model output is shown,
+and why a reading is unreadable is left out, since it may name the account's folder.
+
+**stdio only.** `khemoo mcp` speaks JSON-RPC 2.0, one message a line, on stdin and stdout, with
+MCP's `initialize` handshake (protocol versions 2024-11-05 to 2025-11-25); it opens no port, unlike
+the dashboard. Its tools, `harness_status`, `harness_running` and `harness_accounts`, take no
+arguments, so a session can name no file or command, and return `khemoo status --json`'s document
+or its `running` or `accounts` part, each with `taken_at` and whether that part was `unreadable`.
+A message over 64 KiB, one that is not JSON and an unknown method or tool get a JSON-RPC error;
+notifications get no reply. The settings are read again for each call.
+
+Register it in Claude Code with `claude mcp add harness -- khemoo mcp` (`--scope user` for every
+project; `-e HARNESS_PROJECTS_DIR=<folder>` where the session's environment lacks it). In Codex,
+`codex mcp add harness -- khemoo mcp`, or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.harness]
+command = "khemoo"
+args = ["mcp"]
+env_vars = ["HARNESS_INSTANCE_DIR", "HARNESS_PROJECTS_DIR"]
+```
+
+Codex starts a server with only a few variables (`PATH`, `HOME` and the like) and those
+`env_vars` names; without them khemoo reads the checkout's own instance and no projects folder.
+
 ## Supervisor
 
 Off unless `SUPERVISOR=1`. While it is off, the launcher, the runners, `harness claim`, `harness usage check`
