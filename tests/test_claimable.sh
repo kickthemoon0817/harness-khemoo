@@ -6,7 +6,8 @@ trap 'rm -rf "$H"' EXIT
 mkdir -p "$H/state/locks" "$H/fake" "$H/fx"
 : "${HARNESS_BIN:?run through tests/run.sh, which builds the harness binary}"
 # gh issue list --label L ... prints $H/fx/<L>.json (empty list when absent);
-# gh issue view N --json state prints OPEN unless $H/fx/closed.<N> exists; comments print nothing.
+# gh issue view N --json state prints OPEN unless $H/fx/closed.<N> exists; --json comments prints
+# $H/fx/comments.<N> (gh's comment objects, as --jq .comments leaves them), else nothing.
 cat > "$H/fake/gh" <<'EOF'
 #!/usr/bin/env bash
 fx="$FX"
@@ -21,6 +22,7 @@ fi
 if [ "$1 $2" = "issue view" ]; then
   case "$*" in
     *state*) if [ -e "$fx/closed.$3" ]; then echo CLOSED; else echo OPEN; fi ;;
+    *comments*) cat "$fx/comments.$3" 2>/dev/null || echo "" ;;
     *) echo "" ;;
   esac
   exit 0
@@ -94,6 +96,19 @@ check "QUEUE_TOTAL_FILE counts the open issues, a claimed and labelled one inclu
     '[ "$before $total_before" = "3 3" ] && [ "$after $total_after" = "2 3" ]' "before=$before/$total_before after=$after/$total_after"
 rm -f "$H/st/locks/claim.2" "$H/total"
 out=$(count); check "without QUEUE_TOTAL_FILE nothing else is written" '[ ! -e "$H/total" ]' "$(ls "$H")"
+
+# A claim comment naming this shell's pid, which lives: the tick account's holds the issue, a
+# stranger's copy of it does not.
+claim_comment() {  # login, whether the tick account wrote it
+    jq -nc --arg login "$1" --argjson own "$2" --arg pid "$$" \
+        '{author: {login: $login}, authorAssociation: "NONE", viewerDidAuthor: $own,
+          body: ("Claimed.\n\n<details><summary>Harness trace</summary>\n\nharness tick 2026-12-01T00:00:00Z pid " + $pid + " claiming, budget 60 min\n</details>")}'
+}
+reset; plan "$(issue 1 ai,ai:plan)" "$(issue 7 ai,ai:plan,ai:wip)"
+echo "[$(claim_comment stranger false)]" > "$FX/comments.7"
+out=$(count); check "a stranger's claim comment holds nothing" '[ "$out" = 2 ]' "$out"
+echo "[$(claim_comment stranger false),$(claim_comment harness-bot true)]" > "$FX/comments.7"
+out=$(count); check "the tick account's claim comment holds its issue" '[ "$out" = 1 ]' "$out"
 
 reset; touch "$FX/fail"
 out=$(count 2>/dev/null); rc=$?

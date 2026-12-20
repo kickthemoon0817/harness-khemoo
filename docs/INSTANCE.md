@@ -1390,9 +1390,13 @@ and the `gh issue list` fallback write it; a count that does not leaves the even
 `$HARNESS_BIN claimable` holds a `WIP_LABEL` issue while a claim comment names a live pid that no
 later withdraw line names. Anyone can comment on a public repository, so it reads those lines only
 in comments by the account its `gh` posts as (`GH_TOKEN` when the config sets it; GitHub marks them
-`viewerDidAuthor`), or by a login `OPERATOR_LOGINS` names. A stranger's claim line holds nothing and
-their withdraw line frees nothing. A claim naming pid 1 or less holds nothing either, since init
-never ends. The count is only right when ticks post as that same account.
+`viewerDidAuthor`), or by a login `OPERATOR_LOGINS` names, and only as a line of its own, starting
+`harness tick`, inside the comment's `<details><summary>Harness trace</summary>` block. A stranger's
+claim line holds nothing and their withdraw line frees nothing. The supervisor posts as the tick
+account too, so a comment under its heading is left out, and its bodies may hold neither
+`harness tick` nor a `pid N`. A claim holds only while its pid is a live process of the user the
+count runs as: ticks run as the harness's own user, so another user's process, and pid 1 or less,
+is no tick's. The count is only right when ticks post as that same account.
 
 A count that fails or prints anything but an integer is an error, logged to `allocator.log` as
 `ERROR queue count failed (label <l>: exit <n>, output '...', stderr '...')`. The launcher then counts

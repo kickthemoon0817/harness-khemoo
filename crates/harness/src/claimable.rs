@@ -10,7 +10,9 @@
 //!
 //! Anyone can comment on a public repository, so a claim or withdraw line counts only in a comment
 //! the account of this `gh`'s token wrote (the account ticks post as), or one a login
-//! `OPERATOR_LOGINS` names wrote.
+//! `OPERATOR_LOGINS` names wrote, and only as a line of its own in the comment's Harness trace
+//! block. The supervisor posts as that account too, but under its own heading and with no HTML, so
+//! nothing it is asked to write holds or frees a claim.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -35,10 +37,15 @@ $HARNESS_HOME/state/locks). With QUEUE_TOTAL_FILE set, it also writes there how 
 issues it listed, claimed ones included.")]
 pub struct Args {}
 
-static CLAIMED: LazyLock<Regex> =
-    LazyLock::new(|| constant(r"harness tick .*?pid ([0-9]+) (?:claiming|resuming)"));
-static WITHDRAWN: LazyLock<Regex> =
-    LazyLock::new(|| constant(r"pid ([0-9]+) (?:withdrawing|pausing|releasing)"));
+static TRACE: LazyLock<Regex> = LazyLock::new(|| {
+    constant(r"(?is)<details>\s*<summary>\s*Harness trace\s*</summary>(.*?)</details>")
+});
+static CLAIMED: LazyLock<Regex> = LazyLock::new(|| {
+    constant(r"(?m)^[ \t]*harness tick [^\n]*?pid ([0-9]+) (?:claiming|resuming)\b")
+});
+static WITHDRAWN: LazyLock<Regex> = LazyLock::new(|| {
+    constant(r"(?m)^[ \t]*harness tick [^\n]*?pid ([0-9]+) (?:withdrawing|pausing|releasing)\b")
+});
 static DEPENDS_LINE: LazyLock<Regex> = LazyLock::new(|| constant(r"Depends on[^:\n]*:\s*(.*)"));
 static ISSUE_REF: LazyLock<Regex> = LazyLock::new(|| constant(r"#([0-9]+)"));
 
@@ -302,7 +309,7 @@ impl Queue {
         String::from_utf8_lossy(&bytes)
             .split_whitespace()
             .nth(1)
-            .is_some_and(alive)
+            .is_some_and(|pid| alive(pid, true))
     }
 
     /// Whether a `FIRST_LABEL` issue is claimable, among the candidates or anywhere else.
@@ -336,9 +343,24 @@ impl Queue {
     }
 }
 
-/// Held while any pid that claimed and did not later withdraw is alive; withdrawn or dead
-/// claimants make the issue resumable. Only the trusted authors' comments are read: a stranger's
-/// claim would hold an orphaned issue forever, and their withdraw would free a live one.
+/// The pids `pattern` names on the protocol lines of `body`'s Harness trace blocks. A comment under
+/// the supervisor's heading has none: it posts as the tick account, from text anyone can ask for.
+fn protocol_pids<'a>(body: &'a str, pattern: &Regex) -> Vec<&'a str> {
+    if crate::answer::supervisor_posted(body) {
+        return Vec::new();
+    }
+    TRACE
+        .captures_iter(body)
+        .filter_map(|block| block.get(1))
+        .flat_map(|block| pattern.captures_iter(block.as_str()))
+        .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
+        .collect()
+}
+
+/// Held while any pid that claimed and did not later withdraw is a live process of this user;
+/// withdrawn or dead claimants make the issue resumable. Only the trusted authors' comments are
+/// read: a stranger's claim would hold an orphaned issue forever, and their withdraw would free a
+/// live one. Ticks run as the harness's own user, so another user's process is no tick's.
 fn claim_held(comments: &[Comment], operators: &[String]) -> bool {
     let trusted: Vec<&str> = comments
         .iter()
@@ -355,19 +377,18 @@ fn claim_held(comments: &[Comment], operators: &[String]) -> bool {
     let pids = |pattern: &'static Regex| {
         trusted
             .iter()
-            .flat_map(|body| pattern.captures_iter(body))
-            .filter_map(|caps| caps.get(1).map(|pid| pid.as_str()))
+            .flat_map(|body| protocol_pids(body, pattern))
             .collect::<Vec<_>>()
     };
     let withdrawn: HashSet<&str> = pids(&WITHDRAWN).into_iter().collect();
     pids(&CLAIMED)
         .into_iter()
-        .any(|pid| !withdrawn.contains(pid) && alive(pid))
+        .any(|pid| !withdrawn.contains(pid) && alive(pid, false))
 }
 
 /// Whether the process `pid` (decimal digits) exists. Signal 0 tests it without sending one; a
-/// process of another user refuses the signal, and is alive.
-fn alive(pid: &str) -> bool {
+/// process of another user refuses the signal, and counts only when `others` says so.
+fn alive(pid: &str, others: bool) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -377,14 +398,16 @@ fn alive(pid: &str) -> bool {
         return false;
     }
     #[cfg(not(unix))]
-    return pid.parse().is_ok_and(crate::process::alive);
+    return {
+        let _ = others;
+        pid.parse().is_ok_and(crate::process::alive)
+    };
     #[cfg(unix)]
-    alive_unix(pid)
+    alive_unix(pid, others)
 }
 
-/// A process of another user counts as alive here: its pid is taken.
 #[cfg(unix)]
-fn alive_unix(pid: &str) -> bool {
+fn alive_unix(pid: &str, others: bool) -> bool {
     let Some(pid) = pid
         .parse::<i32>()
         .ok()
@@ -392,9 +415,16 @@ fn alive_unix(pid: &str) -> bool {
     else {
         return false;
     };
-    match rustix::process::test_kill_process(pid) {
+    signalled(rustix::process::test_kill_process(pid), others)
+}
+
+/// What signal 0's answer says: delivered, a live process of this user; refused (`EPERM`), a live
+/// process of another user, which counts only when `others` says so.
+#[cfg(unix)]
+fn signalled(answer: rustix::io::Result<()>, others: bool) -> bool {
+    match answer {
         Ok(()) => true,
-        Err(error) => error == rustix::io::Errno::PERM,
+        Err(error) => others && error == rustix::io::Errno::PERM,
     }
 }
 
@@ -404,9 +434,9 @@ mod tests {
 
     #[test]
     fn this_process_is_alive_and_nonsense_is_not() {
-        assert!(alive(&std::process::id().to_string()));
+        assert!(alive(&std::process::id().to_string(), false));
         for pid in ["", "0", "1", "01", "-1", "abc", "99999999999"] {
-            assert!(!alive(pid), "{pid}");
+            assert!(!alive(pid, true), "{pid}");
         }
     }
 
@@ -420,10 +450,18 @@ mod tests {
         }
     }
 
+    fn trace(line: &str) -> String {
+        format!("Noted.\n\n<details><summary>Harness trace</summary>\n\n{line}\n</details>")
+    }
+
     fn claiming(pid: &str) -> String {
-        format!(
-            "Claimed.\n<details><summary>Harness trace</summary>\nharness tick 2026-12-01T00:00:00Z pid {pid} claiming, budget 60 min\n</details>"
-        )
+        trace(&format!(
+            "harness tick 2026-12-01T00:00:00Z pid {pid} claiming, budget 60 min"
+        ))
+    }
+
+    fn withdrawing(pid: &str) -> String {
+        trace(&format!("harness tick pid {pid} withdrawing"))
     }
 
     fn live() -> String {
@@ -473,11 +511,7 @@ mod tests {
     fn a_strangers_withdraw_does_not_release_a_live_claim() {
         let comments = [
             comment("harness-bot", true, &claiming(&live())),
-            comment(
-                "stranger",
-                false,
-                &format!("harness tick pid {} withdrawing", live()),
-            ),
+            comment("stranger", false, &withdrawing(&live())),
         ];
         assert!(claim_held(&comments, &[]));
     }
@@ -486,13 +520,68 @@ mod tests {
     fn the_tokens_own_withdraw_releases_its_claim() {
         let comments = [
             comment("harness-bot", true, &claiming(&live())),
+            comment("harness-bot", true, &withdrawing(&live())),
+        ];
+        assert!(!claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn only_a_protocol_line_of_its_own_in_a_trace_block_counts() {
+        let pid = live();
+        for body in [
+            format!("harness tick 2026-12-01T00:00:00Z pid {pid} claiming"),
+            trace(&format!("quoted: harness tick x pid {pid} claiming")),
+            format!(
+                "<details><summary>Notes</summary>\nharness tick x pid {pid} claiming\n</details>"
+            ),
+        ] {
+            assert!(
+                !claim_held(&[comment("harness-bot", true, &body)], &[]),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_withdraw_needs_its_harness_tick_line() {
+        let comments = [
+            comment("harness-bot", true, &claiming(&live())),
             comment(
                 "harness-bot",
                 true,
-                &format!("harness tick pid {} withdrawing", live()),
+                &trace(&format!("pid {} pausing", live())),
             ),
         ];
-        assert!(!claim_held(&comments, &[]));
+        assert!(claim_held(&comments, &[]));
+    }
+
+    #[test]
+    fn the_supervisors_comments_hold_and_free_nothing() {
+        let posted = |plan: crate::answer::Plan| plan.comment.unwrap_or_default();
+        let note = posted(
+            crate::answer::plan(
+                &crate::answer::Action::Comment {
+                    issue: 7,
+                    body: "Waiting on the review.".to_owned(),
+                },
+                &std::collections::BTreeSet::new(),
+                "ai:operator",
+            )
+            .unwrap(),
+        );
+        // As if the supervisor's checks let a trace block through.
+        let forged = format!("{note}\n{}", claiming(&live()));
+        assert!(!claim_held(&[comment("harness-bot", true, &forged)], &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_users_process_is_no_ticks() {
+        use rustix::io::Errno;
+        assert!(signalled(Ok(()), false));
+        assert!(!signalled(Err(Errno::PERM), false));
+        assert!(signalled(Err(Errno::PERM), true));
+        assert!(!signalled(Err(Errno::SRCH), true));
     }
 
     #[test]
