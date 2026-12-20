@@ -750,7 +750,7 @@ one task to another account or agent and get its answer back:
 | Agent | Command line | The task |
 |---|---|---|
 | `claude` | `$AGENT_BIN_claude -p --output-format text --setting-sources user --strict-mcp-config --disable-slash-commands [--model <id>]` | on stdin |
-| `codex` | `$AGENT_BIN_codex exec --sandbox workspace-write -c approval_policy="never" [--ignore-user-config] [--model <id>] -` | on stdin; codex exits with an error outside a git repository, and `run` does not pass `--skip-git-repo-check`, which would let it work on a folder no version control can undo |
+| `codex` | `$AGENT_BIN_codex exec --ignore-user-config --sandbox workspace-write -c 'sandbox_workspace_write.writable_roots=[]' -c sandbox_workspace_write.network_access=false -c approval_policy="never" [--model <id>] -` | on stdin; codex exits with an error outside a git repository, and `run` does not pass `--skip-git-repo-check`, which would let it work on a folder no version control can undo |
 | `agy` | `$AGENT_BIN_agy --input-format stream-json --output-format stream-json [--model <id>]` | on stdin as one stream-json user line, as a tick sends it, since `-p` would take it in argv; the answer is the last `result` event's `response`, and an `ERROR` result exits 1 or more |
 
 The task is the words after `--`, or with `-` alone stdin (at most 1 MiB). It runs in `--cwd`
@@ -783,16 +783,19 @@ While it runs the account reads `busy (run)`. It is bounded thus:
   work: a window at its stand-down point or the ceiling, no fresh reading, signed out (asked of
   its CLI now) or its sign-in ended, every model the lists give it cooling, or the `--model` asked
   for cooling. agy has no reading by default and is gated by its cooldowns alone.
-- **Codex's sandbox set.** A `config.toml` may give codex the whole machine with no approval
-  asked (`sandbox_mode = "danger-full-access"`, `approval_policy = "never"`), so every run sets
-  both over it: the workspace's sandbox, and no approval asked, so a command the sandbox stops
-  fails rather than escape it. The codex account `use` made the default runs with `CODEX_HOME`
-  `~/.codex` ([khemoo accounts use](#khemoo-accounts-use)), whose `config.toml` is the owner's own,
-  so its run gets `--ignore-user-config` too, which Codex 0.177.3 offers: that config is not
-  loaded, and the sign-in is still read there. A claude account the default store holds keeps its
-  own folder as `CLAUDE_CONFIG_DIR`, so `--setting-sources user` still reads that folder's
-  settings, not `~/.claude`'s; agy has one store and reads `~/.gemini`'s settings on any account,
-  the owner's own by design.
+- **Codex's config left out, its sandbox set.** A `config.toml` may give codex the whole machine
+  with no approval asked (`sandbox_mode = "danger-full-access"`, `approval_policy = "never"`),
+  widen its sandbox (`writable_roots`, `network_access`) or add MCP servers, and for the codex
+  account `use` made the default, `CODEX_HOME` is `~/.codex`, whose config is the owner's own
+  ([khemoo accounts use](#khemoo-accounts-use)). So every run passes `--ignore-user-config`
+  (Codex 0.177.3), which loads no `$CODEX_HOME/config.toml` and still reads the sign-in there;
+  since Codex keeps which projects are trusted in that config, no project's `.codex/config.toml`
+  or hooks apply either. An administrator's `/etc/codex` config still does. Over any config left,
+  each run sets the workspace's sandbox, writing nowhere else and reaching no network, and asks
+  no approval: exec has no one to ask, so a command the sandbox stops fails rather than escape it.
+  A claude account the default store holds keeps its own folder as `CLAUDE_CONFIG_DIR`, so
+  `--setting-sources user` still reads that folder's settings, not `~/.claude`'s; agy has one store
+  and reads `~/.gemini`'s settings on any account, the owner's own by design.
 - **No permission bypass.** It never passes `--dangerously-skip-permissions`,
   `--dangerously-bypass-approvals-and-sandbox`, a full-access sandbox or any flag the owner
   names: the only one is `--model`, checked against the agent's ids (claude: `opus`, `sonnet`,
@@ -807,8 +810,9 @@ While it runs the account reads `busy (run)`. It is bounded thus:
   built-in ones) and `--disable-slash-commands` (no project skill or command). It still reads the
   folder's `CLAUDE.md`, which is instructions, not settings. `--restricted` is not passed: it also
   removes Bash and the other code-running tools a delegated task needs. codex loads a project's
-  `.codex/config.toml` and hooks only for a project the owner has trusted in codex: `run` passes
-  neither `--trust` nor `--dangerously-bypass-hook-trust`; it does not pass `--ignore-rules`,
+  `.codex/config.toml` and hooks only for a project trusted in a config it loads, and with
+  `--ignore-user-config` (below) it loads no trust the owner saved: `run` passes neither
+  `--trust` nor `--dangerously-bypass-hook-trust`; it does not pass `--ignore-rules`,
   which would drop the owner's own forbidding rules with the project's, nor anything that keeps
   codex from reading the folder's `AGENTS.md`. agy has no flag that leaves a workspace's settings
   out: what agy reads of the folder it is run in cannot be prevented here. Hence `--cwd` stays in

@@ -554,10 +554,22 @@ const CLAUDE_OWN_SETTINGS: [&str; 4] = [
 
 /// The agent's command line for one task read from stdin, and what it is sent there. No flag that
 /// skips its permission checks is ever among them.
-/// What a delegated `codex exec` may do, whatever its config says (Codex 0.177.3).
-const CODEX_LIMITS: [&str; 4] = [
+/// What a delegated `codex exec` may do, whatever a config says (Codex 0.177.3). The folder's
+/// `config.toml` is not loaded (`--ignore-user-config`; the sign-in is still read from
+/// `CODEX_HOME`): it could widen the sandbox, add MCP servers, or, for the account `use` made the
+/// default, be the owner's own `~/.codex` one. Codex keeps which projects are trusted there too,
+/// so no project's `.codex/config.toml` or hooks apply either. An empty `mcp_servers` would not
+/// help: Codex merges a table key by key. The sandbox is the workspace's, writing nowhere else
+/// and reaching no network, and `approval_policy = "never"` only beside it: exec has no one to
+/// ask, so a command the sandbox stops fails rather than escape it.
+const CODEX_LIMITS: [&str; 9] = [
+    "--ignore-user-config",
     "--sandbox",
     "workspace-write",
+    "-c",
+    "sandbox_workspace_write.writable_roots=[]",
+    "-c",
+    "sandbox_workspace_write.network_access=false",
     "-c",
     "approval_policy=\"never\"",
 ];
@@ -585,15 +597,7 @@ fn run_command(
         argv.extend(CLAUDE_OWN_SETTINGS.iter().map(|word| (*word).to_owned()));
     }
     if seat.agent == "codex" {
-        // A config.toml may give codex the full run of the machine with no approval asked
-        // (`sandbox_mode = "danger-full-access"`, `approval_policy = "never"`): the sandbox and
-        // the approval are set here over whatever it says, never asking and never escaping the
-        // workspace. The account `use` made the default runs in ~/.codex, the owner's own
-        // config's folder, which it does not load at all; its sign-in is still read there.
         argv.extend(CODEX_LIMITS.iter().map(|word| (*word).to_owned()));
-        if seat.account.as_ref().is_some_and(Account::is_default) {
-            argv.push("--ignore-user-config".to_owned());
-        }
     }
     if let Some(model) = model {
         argv.extend(["--model".to_owned(), model.to_owned()]);
@@ -1292,8 +1296,8 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_run_on_the_default_stores_account_loads_no_config_of_the_owners() {
-        let root = scratch("codex-default");
+    fn a_codex_run_on_any_account_loads_no_config_and_keeps_to_its_sandbox() {
+        let root = scratch("codex-limits");
         let dir = root.join("codex/codex-work");
         std::fs::create_dir_all(&dir).unwrap();
         let seat = || Seat {
@@ -1306,21 +1310,16 @@ mod tests {
             }),
         };
         let env = env_of(&[]);
-        let (argv, _) = run_command(&env, &seat(), None, "x");
-        assert!(
-            !argv.contains(&"--ignore-user-config".to_owned()),
-            "{argv:?}"
-        );
-        std::fs::write(root.join("codex/.default"), "work\n").unwrap();
-        let (argv, _) = run_command(&env, &seat(), None, "x");
-        assert!(
-            argv.contains(&"--ignore-user-config".to_owned()),
-            "{argv:?}"
-        );
-        assert!(
-            argv.windows(2)
-                .any(|pair| pair == ["--sandbox", "workspace-write"])
-        );
+        for marked in [false, true] {
+            if marked {
+                std::fs::write(root.join("codex/.default"), "work\n").unwrap();
+            }
+            let (argv, _) = run_command(&env, &seat(), Some("gpt-5.5"), "x");
+            for limit in CODEX_LIMITS {
+                assert!(argv.iter().any(|word| word == limit), "{limit}: {argv:?}");
+            }
+            assert_eq!(argv.last().map(String::as_str), Some("-"));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1584,8 +1583,13 @@ mod tests {
             [
                 "codex",
                 "exec",
+                "--ignore-user-config",
                 "--sandbox",
                 "workspace-write",
+                "-c",
+                "sandbox_workspace_write.writable_roots=[]",
+                "-c",
+                "sandbox_workspace_write.network_access=false",
                 "-c",
                 "approval_policy=\"never\"",
                 "-"
