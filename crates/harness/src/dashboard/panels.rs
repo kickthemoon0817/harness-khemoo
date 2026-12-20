@@ -71,7 +71,7 @@ fn alerts(snapshot: &Value) -> Vec<Alert> {
         let resume = match s(&harness["paused_reason"]) {
             "state/paused present" => r#": resume with <span class="mono">rm state/paused</span>"#,
             "no active bin/tick.sh cron line" => {
-                r#": resume by uncommenting its line in <span class="mono">crontab -e</span>"#
+                r#": resume by adding or uncommenting the <span class="mono">bin/tick.sh</span> line in <span class="mono">crontab -e</span>"#
             }
             _ => "",
         };
@@ -871,7 +871,7 @@ mod tests {
         });
         let panel = attention_panel(&snapshot);
         for text in [
-            r#"no active bin/tick.sh cron line: resume by uncommenting its line in <span class="mono">crontab -e</span>"#,
+            r#"no active bin/tick.sh cron line: resume by adding or uncommenting the <span class="mono">bin/tick.sh</span> line in <span class="mono">crontab -e</span>"#,
             "no project starts a tick; resume by removing that line",
             r#"project api: resume by removing its <span class="mono">state/paused</span>"#,
         ] {
