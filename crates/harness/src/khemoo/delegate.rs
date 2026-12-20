@@ -554,6 +554,14 @@ const CLAUDE_OWN_SETTINGS: [&str; 4] = [
 
 /// The agent's command line for one task read from stdin, and what it is sent there. No flag that
 /// skips its permission checks is ever among them.
+/// What a delegated `codex exec` may do, whatever its config says (Codex 0.177.3).
+const CODEX_LIMITS: [&str; 4] = [
+    "--sandbox",
+    "workspace-write",
+    "-c",
+    "approval_policy=\"never\"",
+];
+
 fn run_command(
     env: Lookup,
     seat: &Seat,
@@ -575,6 +583,17 @@ fn run_command(
     argv.extend(words.iter().map(|word| (*word).to_owned()));
     if seat.agent == "claude" {
         argv.extend(CLAUDE_OWN_SETTINGS.iter().map(|word| (*word).to_owned()));
+    }
+    if seat.agent == "codex" {
+        // A config.toml may give codex the full run of the machine with no approval asked
+        // (`sandbox_mode = "danger-full-access"`, `approval_policy = "never"`): the sandbox and
+        // the approval are set here over whatever it says, never asking and never escaping the
+        // workspace. The account `use` made the default runs in ~/.codex, the owner's own
+        // config's folder, which it does not load at all; its sign-in is still read there.
+        argv.extend(CODEX_LIMITS.iter().map(|word| (*word).to_owned()));
+        if seat.account.as_ref().is_some_and(Account::is_default) {
+            argv.push("--ignore-user-config".to_owned());
+        }
     }
     if let Some(model) = model {
         argv.extend(["--model".to_owned(), model.to_owned()]);
@@ -1273,6 +1292,39 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_run_on_the_default_stores_account_loads_no_config_of_the_owners() {
+        let root = scratch("codex-default");
+        let dir = root.join("codex/codex-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat = || Seat {
+            key: "codex@work".to_owned(),
+            agent: "codex".to_owned(),
+            account: Some(Account {
+                agent: "codex".to_owned(),
+                name: "work".to_owned(),
+                dir: dir.clone(),
+            }),
+        };
+        let env = env_of(&[]);
+        let (argv, _) = run_command(&env, &seat(), None, "x");
+        assert!(
+            !argv.contains(&"--ignore-user-config".to_owned()),
+            "{argv:?}"
+        );
+        std::fs::write(root.join("codex/.default"), "work\n").unwrap();
+        let (argv, _) = run_command(&env, &seat(), None, "x");
+        assert!(
+            argv.contains(&"--ignore-user-config".to_owned()),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--sandbox", "workspace-write"])
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_run_passes_on_only_what_an_agent_needs_and_what_the_owner_names() {
         let account = Account {
             agent: "claude".to_owned(),
@@ -1527,7 +1579,18 @@ mod tests {
         );
         assert_eq!(input, b"the task");
         let (codex, input) = run_command(&env, &seat_of("codex"), None, "the task");
-        assert_eq!(codex, ["codex", "exec", "-"]);
+        assert_eq!(
+            codex,
+            [
+                "codex",
+                "exec",
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "approval_policy=\"never\"",
+                "-"
+            ]
+        );
         assert_eq!(input, b"the task");
         let (agy, input) = run_command(&env, &seat_of("agy"), Some("gemini-3-pro"), "say \"hi\"");
         assert_eq!(
@@ -1550,9 +1613,13 @@ mod tests {
             assert!(
                 !argv.iter().any(|word| word.contains("dangerous")
                     || word.contains("yolo")
-                    || word.contains("full-access")
-                    || word == "--sandbox"),
+                    || word.contains("full-access")),
                 "{argv:?}"
+            );
+            assert!(
+                argv.windows(2)
+                    .all(|pair| pair[0] != "--sandbox" || pair[1] == "workspace-write"),
+                "only the workspace's sandbox: {argv:?}"
             );
             assert!(
                 !argv.iter().any(|word| word.contains("the task")),

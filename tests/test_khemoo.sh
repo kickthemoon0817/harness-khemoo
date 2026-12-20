@@ -433,7 +433,7 @@ kr /dev/null USAGE_SOURCE_codex_run=none -- run codex@run --pass-env FAKE_SEEN -
 check "codex exec reads the task on stdin, and its exit status is passed on" \
     '[ "$rc" -eq 3 ] && [ "$out" = "codex'"'"'s answer" ] && [ "$(cat "$S/codex-task")" = "review the diff" ]'
 check "codex exec ran on the folder with the model, every credential unset" \
-    '[ "$(tail -1 "$S/codex")" = "exec --model gpt-5.5 - dir=$A/codex/codex-run keys=$(unset_keys 1 2 3 4)" ]'
+    '[ "$(tail -1 "$S/codex")" = "exec --sandbox workspace-write -c approval_policy=\"never\" --model gpt-5.5 - dir=$A/codex/codex-run keys=$(unset_keys 1 2 3 4)" ]'
 check "a failed run shows the agent's stderr before the trailer" \
     'grep -qx "progress" <<<"$err" && grep -q "^khemoo run: codex@run exit=3 duration=[0-9]*s$" <<<"$err"'
 kr /dev/null -- run agy@default --pass-env FAKE_SEEN -- "a task"
