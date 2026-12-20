@@ -609,7 +609,9 @@ live ticks are the host's, every project's, and the host's share and cap of a se
 | `json:<path>` | `{"timestamp": <ms>, "windows": [{"name": "<name>", "used_pct": <n>, "window_minutes": <n>, "resets_at": ...}]}`, any number of windows; a name is 1 to 32 of `A-Z`, `a-z`, `0-9` and `_` | |
 | `claude-cache:<path>` | Claude Code's `{"timestamp": <ms>, "data": {"fiveHourPercent": <n>, "weeklyPercent": <n>}}`, as windows `five_hour` (300 min) and `weekly` (10080 min); either figure missing or null is unreadable | `claude`, at `USAGE_CACHE` (default `~/.claude/usage-cache.json`) |
 | `claude-cache-weekly:<path>` | the same cache, of a plan with no five-hour limit: window `weekly` alone, and `fiveHourPercent` is not read | |
-| `codex-sessions[:<dir>]` | the last `rate_limits` of the newest `rollout-*.jsonl` that has one under `<dir>/YYYY/MM/DD/` (default `${CODEX_HOME:-~/.codex}/sessions`), walked newest first by name and given up after 16 rollouts or a directory of more than 10000 entries, as windows `primary` and `secondary` from `used_percent`, `window_minutes` and `resets_at`; a null window is absent | `codex` |
+| `codex-sessions[:<dir>]` | the last `rate_limits` of the newest `rollout-*.jsonl` that has one under `<dir>/YYYY/MM/DD/` (default `${CODEX_HOME:-~/.codex}/sessions`), walked newest first by name and given up after 16 rollouts or a directory of more than 10000 entries, as windows `primary` and `secondary` from `used_percent`, `window_minutes` and `resets_at`; a null window is absent | `codex` with a `USAGE_FETCH_codex` of its own, or no state directory |
+| `codex-app[:<dir>]` | the newer of two readings of the Codex home `<dir>` (default `${CODEX_HOME:-~/.codex}`): its rollouts, as `codex-sessions` reads them, and the answer of its app server, which the built-in fetch keeps (below). Each window is named by its length, `five_hour` (300 min), `weekly` (10080 min), else `<minutes>_minutes`, whichever reading is newer and whatever place the server gives it; both hold until their windows reset, as a rollout does. Before either exists, the reading is `no reading yet` | `codex` |
+| `agy-usage` | agy's quota as the built-in fetch keeps it from `agy usage --json` (below): a window per quota group and length, `gemini_weekly`, `gemini_five_hour`, `other_weekly` and `other_five_hour` (`other` is agy's group of Claude and GPT models) | `agy` |
 | `none` | no windows: only the usage-limit cooldown gates the agent | |
 
 A Claude plan without a five-hour limit is never inferred from the cache: the usual fetch writes
@@ -620,11 +622,41 @@ entry (`USAGE_SOURCE_claude`). It is refreshed as `claude-cache:` is. An account
 reads needs neither: that fetch tells a plan without a five-hour limit from the API's own answer
 ([Accounts](#accounts)).
 
-Only claude and codex have a reading by default. agy's default is `none`: its quota shows only in
-an interactive panel, so its usage-limit cooldown gates it, unless `USAGE_SOURCE_agy` names a
-`json:` reading some other script writes. Every other agent, any fleet adapter included, must set
-`USAGE_SOURCE_<agent>`, to `none` when only the cooldown is to gate it: without one its cap is 0 and
-`check` names the key.
+Claude, codex and agy have a reading by default. `codex-app` and `agy-usage` are defaults only where
+a state directory keeps their readings and the agent has no `USAGE_FETCH_<agent>` of its own: then
+codex reads `codex-sessions` and agy `none`, gated by its usage-limit cooldown alone, as
+`USAGE_SOURCE_agy=none` keeps it. Either source beside a `USAGE_FETCH_<agent>` is refused, since only
+the built-in fetch writes it, and so is either on another agent. Every other agent, any fleet
+adapter included, must set `USAGE_SOURCE_<agent>`, to `none` when only the cooldown is to gate it:
+without one its cap is 0 and `check` names the key.
+
+*The built-in fetches of codex and agy* run as the Claude one does ([Accounts](#accounts)): when
+`harness usage refresh`, an owner's `check --agent`, `harness accounts`, `khemoo accounts` or the
+dashboard's collector find the reading old, never from a tick (`HARNESS_TICK` set), one at a time
+under `<reading>.lock`, keeping why one failed in `<reading>.failed` and waiting
+`USAGE_REFRESH_AFTER` before trying again. Each runs its agent's CLI (`AGENT_BIN_<agent>`) with only
+the variables a sign-in check passes on (**Sign-in**, below), so no credential variable of the
+caller's reaches it, in the reading's own folder, and stops it, with whatever it started, at the
+fetch's deadline. The CLI reads its own sign-in: the harness never opens Codex's `auth.json` or asks
+the keyring for agy's. The reading keeps the windows' percentages, lengths and reset times alone,
+at `<state>/usage/<seat>.json`, the host's state under a projects folder (`codex.json`, else the
+instance's own when `CODEX_HOME` is set; `codex@<name>.json`; `agy.json`).
+
+- codex: `CODEX_HOME=<home> codex app-server` on stdio, at most 30 s. It sends `initialize`,
+  `initialized` and `account/rateLimits/read`, keeps stdin open until the answer (the server stops
+  at its end without answering), then stops the server. Of the answer it reads
+  `rateLimits.primary` and `.secondary` (`usedPercent`, `windowDurationMins`, `resetsAt`), named
+  by length. `ordinaryUsageAllowed` false, `spendControlReached` true or any
+  `rateLimitReachedType` add a window `limit_reached` at 100 %, so the seat allows nothing until a
+  reading without it. A refusal, no answer, `ordinaryUsageAllowed` null or missing, a window
+  without its length, or any other odd part is no reading: the account id, plan and credits beside
+  the windows are never kept, and a refusal's message is not passed on, only its code.
+- agy: `agy usage --json`, at most 30 s. It reads `command.data.groups[].buckets[]`, never the
+  text table: a bucket's group is its `id` before the last `-` (`gemini`, and `3p` as `other`), its
+  length its `window` (`weekly` or `5h`), its use 100 less `remaining_fraction` in percent and its
+  reset `reset_time`, as Unix seconds. A status other than `SUCCESS`, no group, or an id, length or
+  fraction it does not know is no reading. No entry's model names the group it spends, so agy's cap
+  is its fullest window's, whichever group that is.
 
 `USAGE_FETCH_<agent>` is an executable that `harness usage refresh` runs when the reading is missing
 or older than `USAGE_REFRESH_AFTER` (default 120 s); it runs with no input or output and is killed
@@ -632,8 +664,8 @@ after 60 s.
 Claude's defaults to `USAGE_FETCH` (default `~/.claude/scripts/usage-fetch.sh`). A reading older
 than `USAGE_MAX_AGE` (default 1800 s) is stale, and one that names no window, one dated more than
 300 s ahead of this host's clock, or one with a numeric `resets_at` under 1000000000 (not Unix
-seconds) is unreadable: each allows nothing. A codex reading is as new as the newest codex
-session on the host. Past its age, while every window gives `resets_at`, it allows one codex tick
+seconds) is unreadable: each allows nothing. A `codex-sessions` reading is as new as the newest
+codex session on the host; a `codex-app` one is as new as that or the app server's last answer. Past its age, while every window gives `resets_at`, it allows one codex tick
 rather than none: that tick's own run writes a fresh reading, which then sizes the pool. A window whose numeric `resets_at` (Unix seconds) has passed reads 0 %. The
 rollouts hold only this host's codex use: an instance whose codex ticks run on fleet devices, or
 whose codex account works on other hosts too, reads codex from `json:` with a fetch that covers the
@@ -681,7 +713,7 @@ agy has no accounts for ticks: it keeps one sign-in in the OS keyring and its co
 says so, and ticks name agy plainly (`agy:<model>`). For the owner, that one sign-in may carry a
 name: `khemoo accounts add agy <name>` makes `<root>/agy/agy-<name>/`, mode 700 and empty, a marker
 meaning "the agy sign-in in the OS keychain is this account", and khemoo and the dashboard's
-Accounts panel then list it as `agy@<name>` in place of `agy@default`. The marker is checked as an
+Accounts panel, which list it as `agy@default` until then, list it as `agy@<name>`. The marker is checked as an
 account folder is (a private root, no symlink, the name rule), and two of them are refused: agy
 holds one sign-in. No tick reads it.
 
@@ -772,7 +804,7 @@ source is `USAGE_SOURCE_<agent>_<account>`, else its folder's own default, and i
 | Agent | Source without its own | Fetch command without its own |
 |---|---|---|
 | `claude` | with its own fetch, `claude-cache:<folder>/usage-cache.json`; else `json:<state>/usage/claude@<name>.json`, the built-in fetch's reading (below) | the built-in fetch (below) |
-| `codex` | `codex-sessions:<folder>/sessions` | none, and it needs none |
+| `codex` | with its own fetch, or without a state directory, `codex-sessions:<folder>/sessions`; else `codex-app:<folder>`, its reading kept at `<state>/usage/codex@<name>.json` | the built-in fetch through the app server ([Usage windows](#usage-windows)) |
 
 Two seats of the lists whose sources name one file or directory, one of them on an account, are
 refused: `harness usage` names them (`<seat> and <seat> both read their usage from <path>`), so
@@ -794,7 +826,8 @@ writes only its own reading. `harness usage refresh` and an owner's `check --age
 run a fetch command, when the reading is missing, dated ahead of this host's clock or older than
 `USAGE_REFRESH_AFTER`; a tick's own `check` (with `HARNESS_TICK` set) never does, and only reads.
 `harness accounts` and `khemoo accounts` run, all at once and for at most 30 s in all, the fetch of
-each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included.
+each account with no reading or one past `USAGE_MAX_AGE`, fetch commands included; `khemoo accounts`
+runs agy's with them, and so does the dashboard's collector each minute.
 `harness usage fetch claude@<name>` runs it at once, printing why it failed, or that another fetch
 of the account is under way. It:
 
@@ -848,7 +881,8 @@ directory, and on Windows with `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN` set (Claude C
 then keeps the sign-in in the Credential Manager, which the fetch does not read): the account is
 refused as no reading, and the launcher logs `<agent>@<name>: no usage fetch for this account:
 <why>; set USAGE_FETCH_claude_<account>; none of its ticks start` once. An account that names its own `json:` source needs no fetch. A codex account reads its own
-folder's sessions and needs none; the default entry, without `@`, keeps claude's fetch as before.
+folder's sessions and its app server's answer through the built-in fetch of codex; the default
+entry, without `@`, keeps claude's fetch as before.
 
 *Writing a per-account fetch.* It runs as any fetch command does (no input or output, killed after
 60 s), without its agent's credential variables, and with these set:
@@ -1439,22 +1473,30 @@ The live ticks are those `harness ticks` lists, with the agent, model and kind e
 The usage panel weighs each agent's windows as `harness usage` does, from the model list
 (`state/tick-model`, else `TICK_MODELS`), `LANE_MODEL` while `LANE_LABEL` is set, `TICK_AGENT`,
 `MAX_SLOTS`, `TICK_WIDTH`, `MODEL_COOLDOWN_S` and every `USAGE_*` and `AGENT_*` key, read from
-harness.env as above (expanded as a path key is) and else from the environment. It never runs a
-`USAGE_FETCH` command or the built-in fetch: refreshing a reading is the launcher's job. It cannot tell whether the
+harness.env as above (expanded as a path key is) and else from the environment. Building the page
+never runs a `USAGE_FETCH` command or a built-in fetch: the seats' readings are the launcher's to
+refresh. It cannot tell whether the
 launcher wants a lane tick, so its pool is shown as at most the cap it gives. With
-`AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder worst first with its state as
+`AGENT_ACCOUNTS_DIR` set, the Accounts panel lists each account folder, and agy's one sign-in
+(`agy@default`, or `agy@<name>` once a marker names it), worst first with its state as
 `khemoo accounts` gives it (`ending` a warning, `ended` and `signed-out` critical, with what made it
 limited or where it is busy), its sign-in as last checked, `ends in N days` where the CLI gives an
-end, its plan, its cap and its reading. Each account of the snapshot's `accounts` carries `state`,
-`days_left` and `plan`. The page never asks an agent's CLI; only the dashboard's background collector
+end, its plan, its cap, its usage windows (each a compact meter with its use and its reset, agy's
+by group: `Gemini 5-hour`, `Other weekly`) and its reading; a seat whose fetch has written nothing
+yet reads `no reading yet`. Each account of the snapshot's `accounts` carries `state`, `days_left`,
+`plan` and `windows`. The page never asks an agent's CLI; only the dashboard's background collector
 does, every 5 minutes, and once on `--once`: a thread that wakes each minute checks again, one at a time and at most 20 a
 round, each account whose kept check is 5 minutes old, as `harness accounts` does (with only the
 variables **Sign-in** lists and the 20 s timeout). It takes the accounts' lock for each check
 alone, so `khemoo accounts login` and `remove` wait on one CLI at most, and passes over an account
-while a launcher or khemoo holds the lock. So the page shows a sign-out or an end without waiting
-for a tick. Its age, and why a check could not be made, show as the `accounts` source.
+while a launcher or khemoo holds the lock. The same thread then runs, as `khemoo accounts` does, the
+fetch of each account's and agy's reading that is missing or past `USAGE_MAX_AGE`, at most 30 s in
+all, so the launcher, which refreshes only the seats of its lists, is not needed for the others. So
+the page shows a sign-out, an end or any account's usage without waiting for a tick. Its age, and
+why a check or a fetch could not be made, show as the `accounts` source.
 
-The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage) and
+The page opens on an overview: the headline figures (ticks live, claimable, each seat's usage, and
+under the seats a compact row per agent of every account and agy's sign-in the seats leave out) and
 an Attention list of what needs the operator now, worst first: a slot whose newest tick
 exited non-zero within the history window, the harness's pause, a `hooks/hold` hold (the launcher
 keeps its reason in `$HARNESS_STATE/held` while it lasts), a host or project pause, an account signed out, whose
