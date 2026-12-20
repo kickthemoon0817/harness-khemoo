@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::config::{Config, Lookup, read_keys};
@@ -52,11 +52,7 @@ pub fn refuse_folder_as_instance(env: Lookup) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let real = |path: &str| {
-        let path = Path::new(path);
-        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-    };
-    if real(&dir) == real(&instance) {
+    if same_dir(Path::new(&dir), Path::new(&instance)) {
         return Err(format!(
             "HARNESS_INSTANCE_DIR names the projects folder {dir} itself, whose state/ is the \
              host's: name one project's folder, such as {}",
@@ -64,6 +60,34 @@ pub fn refuse_folder_as_instance(env: Lookup) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// True when `a` and `b` name one directory: their canonical paths are equal, or their absolute
+/// paths are once `.` and `..` are resolved and a trailing separator dropped. The second catches
+/// what canonicalizing misses on Windows, where it may fail or give one of the two a `\\?\`
+/// prefix; there names are compared without case, as its file systems compare them.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let lexical = |path: &Path| {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut resolved = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                other => resolved.push(other),
+            }
+        }
+        let text = resolved.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        || lexical(a) == lexical(b)
 }
 
 /// A host setting: from host.env when this host serves a projects folder, else the instance's
@@ -992,7 +1016,9 @@ mod tests {
             format!("{folder}/"),
             format!("{folder}/web/.."),
         ] {
-            let refused = refuse_folder_as_instance(&with(Some(same.clone()))).unwrap_err();
+            let Err(refused) = refuse_folder_as_instance(&with(Some(same.clone()))) else {
+                panic!("{same} is not refused as the projects folder {folder}");
+            };
             assert!(
                 refused.contains("whose state/ is the host's: name one project's folder"),
                 "{same}: {refused}"
@@ -1002,6 +1028,14 @@ mod tests {
         assert!(refuse_folder_as_instance(&with(None)).is_ok());
         let no_folder = |key: &str| (key == "HARNESS_INSTANCE_DIR").then(|| folder.clone());
         assert!(refuse_folder_as_instance(&no_folder).is_ok());
+        // A folder not made yet cannot be canonicalized: its path still names it.
+        let missing = root.join("missing");
+        assert!(same_dir(&missing, &missing.join("x").join("..")));
+        assert!(same_dir(
+            &missing,
+            Path::new(&format!("{}/", missing.display()))
+        ));
+        assert!(!same_dir(&missing, &root.join("other")));
     }
 
     #[test]
