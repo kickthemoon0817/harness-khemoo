@@ -751,7 +751,12 @@ one task to another account or agent and get its answer back:
 
 The task is the words after `--`, or with `-` alone stdin (at most 1 MiB). It runs in `--cwd`
 (default the current folder), which must lie within the current folder's git work tree, or be the
-current folder outside one, unless `--allow-any-cwd` is given. It gets only what a CLI needs of khemoo's environment (`PATH`,
+current folder outside one, unless `--allow-any-cwd` is given. Without the owner at a terminal (a
+terminal on stdin and no `CLAUDECODE`), `--allow-any-cwd` and `--pass-env` are refused, and so is a
+folder that is the file system's root, the home folder itself, or in `~/.ssh`, `~/.aws`,
+`~/.config`, `~/.gnupg`, `~/.khemoo`, `~/.claude` or `~/.codex`. These folder checks guard against
+mistakes; they are no boundary against a caller that is itself injected, which can `cd` first. It
+gets only what a CLI needs of khemoo's environment (`PATH`,
 `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`, `TZ`, the session
 bus a keyring is reached over, `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`, and Windows's own
 as a sign-in check passes them) and the folder variable, so no `GH_TOKEN`, `SSH_AUTH_SOCK`,
@@ -819,7 +824,9 @@ Code session, whose shells carry `CLAUDECODE`, so an agent session cannot sign a
 move their folders or start an agent interactively on the owner's behalf, whatever a skill's text
 says. `khemoo accounts use` takes the same check. In Claude Code's permission rules, allow only
 `Bash(khemoo accounts run *)` and `Bash(khemoo status *)`, never `Bash(khemoo accounts *)`, which
-would let a session run all of them without asking; `khemoo accounts --json` reads alike with
+would let a session run all of them without asking. The first does not pre-approve a run that
+reaches past the project: `--allow-any-cwd` and `--pass-env` are the owner's at a terminal, and so
+is a run from the home folder or a private one; `khemoo accounts --json` reads alike with
 `Bash(khemoo accounts --json)`.
 
 *The skill.* `skills/khemoo-accounts/SKILL.md` tells Claude Code when and how to use these: only

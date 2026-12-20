@@ -112,12 +112,14 @@ Codex, agy or another Claude account through the `khemoo-accounts` skill in `ski
 `install-skill` writes into `~/.claude/skills` from the copy compiled into khemoo. It asks the usage gate ticks use first and refuses a
 limited, unread, signed-out or cooling account; it passes no permission-bypass flag; it keeps claude
 to the account's own settings, so the project folder's hooks, `env`, MCP servers and skills do not
-apply, and runs only inside the current project unless `--allow-any-cwd` says otherwise; it stops the agent with all it started at its timeout or when
+apply, and runs only inside the current project unless the owner, at a terminal, passes `--allow-any-cwd`;
+it stops the agent with all it started at its timeout or when
 interrupted; and it refuses an honest tick (`HARNESS_TICK` set), since ticks run only on the
 accounts the harness counts, though a tick running as the same user could still run an agent CLI
 itself. `add`, `login`, `remove` and `open` are the owner's: they are refused without a
 terminal and inside a Claude Code session. Allow a session only `Bash(khemoo accounts run *)` and
-`Bash(khemoo status *)` ([Accounts](docs/INSTANCE.md#accounts)).
+`Bash(khemoo status *)`: a session's `run` gets neither `--allow-any-cwd` nor `--pass-env`, and runs
+in no home or private folder ([Accounts](docs/INSTANCE.md#accounts)).
 
 ## Core and instance
 

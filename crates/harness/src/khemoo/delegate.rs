@@ -710,6 +710,42 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
     PathBuf::from(top.trim_end()).canonicalize().ok()
 }
 
+/// The folders under the home folder that hold sign-ins, keys or settings.
+const PRIVATE_FOLDERS: [&str; 7] = [
+    ".ssh", ".aws", ".config", ".gnupg", ".khemoo", ".claude", ".codex",
+];
+
+/// Why `dir` is no folder to run a delegated agent in, if it is not: the file system's root, the
+/// home folder itself, or one of [`PRIVATE_FOLDERS`] or anything under it, where an agent asked to
+/// would read keys and sign-ins.
+fn private_folder(dir: &Path, home: Option<&Path>) -> Option<String> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if dir.parent().is_none() {
+        return Some(format!("{} is the file system's root", dir.display()));
+    }
+    let home = home?.canonicalize().ok()?;
+    if dir == home {
+        return Some(format!("{} is the home folder", dir.display()));
+    }
+    PRIVATE_FOLDERS
+        .iter()
+        .find(|name| dir.starts_with(home.join(name)))
+        .map(|name| {
+            format!(
+                "{} is in ~/{name}, which holds keys or sign-ins",
+                dir.display()
+            )
+        })
+}
+
+/// The home folder, as the environment names it.
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Everything `run` checks and reads before the agent starts.
 struct Ready {
     seat: Seat,
@@ -719,7 +755,13 @@ struct Ready {
     cwd: PathBuf,
 }
 
-fn ready(env: Lookup, task: &Task, stdin: &mut dyn Read) -> Result<Ready, String> {
+/// `owner` is whether the owner runs this at a terminal, as [`super::owners_terminal`] decides.
+fn ready(
+    env: Lookup,
+    task: &Task,
+    stdin: &mut dyn Read,
+    owner: &Result<(), String>,
+) -> Result<Ready, String> {
     outside_tick("khemoo accounts run", tick())?;
     let seat = seat(env, task.account)?;
     if let Some(model) = task.model
@@ -727,8 +769,22 @@ fn ready(env: Lookup, task: &Task, stdin: &mut dyn Read) -> Result<Ready, String
     {
         return Err(format!("--model '{model}' is no {} model id", seat.agent));
     }
+    // A session may run `run` under a broad permission rule: what widens what the agent reaches is
+    // the owner's, at a terminal.
+    if task.any_cwd || !task.pass_env.is_empty() {
+        owner
+            .clone()
+            .map_err(|why| format!("--allow-any-cwd and --pass-env: {why}"))?;
+    }
     let here = std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?;
     let cwd = run_folder(&here, task.cwd, task.any_cwd)?;
+    if let Some(why) = private_folder(&cwd, home().as_deref())
+        && owner.is_err()
+    {
+        return Err(format!(
+            "{why}: a delegated agent runs there only when the owner starts it at a terminal"
+        ));
+    }
     let passed = run_env(std::env::vars(), &seat, task.pass_env)?;
     let text = task_text(task.words, stdin)?;
     gate(env, &seat, task.model)?;
@@ -745,7 +801,8 @@ fn ready(env: Lookup, task: &Task, stdin: &mut dyn Read) -> Result<Ready, String
 /// The agent's answer on stdout and its exit status, which khemoo exits with; on stderr why it
 /// failed where it did, then one trailer line, `khemoo run: <account> exit=<n> duration=<s>s`.
 pub(super) fn run(env: Lookup, task: &Task) -> ExitCode {
-    let ready = match ready(env, task, &mut std::io::stdin().lock()) {
+    let owner = super::owners_terminal("khemoo accounts run", false);
+    let ready = match ready(env, task, &mut std::io::stdin().lock(), &owner) {
         Ok(ready) => ready,
         Err(why) => {
             eprintln!("khemoo accounts: {why}");
@@ -1404,6 +1461,44 @@ mod tests {
     }
 
     #[test]
+    fn the_root_the_home_folder_and_its_private_folders_are_named() {
+        let root = scratch("private");
+        let home = root.join("home");
+        for dir in [
+            "project",
+            ".aws/sub",
+            ".ssh",
+            ".config/gh",
+            ".claude",
+            ".khemoo",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        assert_eq!(private_folder(&home.join("project"), Some(&home)), None);
+        for dir in [
+            ".aws",
+            ".aws/sub",
+            ".ssh",
+            ".config/gh",
+            ".claude",
+            ".khemoo",
+            ".",
+        ] {
+            let why = private_folder(&home.join(dir), Some(&home)).unwrap_or_default();
+            assert!(!why.is_empty(), "{dir}");
+        }
+        let top = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
+        assert!(private_folder(&top, None).unwrap().contains("root"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_missing_account_is_refused() {
         let root = scratch("missing");
         let agents = root_with_work(&root);
@@ -1487,7 +1582,13 @@ echo "the answer"
             ("USAGE_SOURCE_claude_work", &source),
         ]);
         let words = ["fix".to_owned(), "it".to_owned()];
-        let ready = ready(&env, &task(&words, &root, Some("opus")), &mut &b""[..]).unwrap();
+        let ready = ready(
+            &env,
+            &task(&words, &root, Some("opus")),
+            &mut &b""[..],
+            &Ok(()),
+        )
+        .unwrap();
         let (answer, exit) = execute(&env, &ready, Duration::from_secs(20));
         assert_eq!((answer.as_str(), exit), ("the answer\n", 0));
         let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
@@ -1535,7 +1636,7 @@ echo "the answer"
                 ("USAGE_SOURCE_claude_work", source),
             ]);
             let words = ["x".to_owned()];
-            ready(&env, &task(&words, &root, model), &mut &b""[..])
+            ready(&env, &task(&words, &root, model), &mut &b""[..], &Ok(()))
                 .err()
                 .unwrap_or_default()
         };
@@ -1562,6 +1663,16 @@ echo "the answer"
         let error = refused(&calm, None);
         assert!(
             error.contains("khemoo accounts login claude@work"),
+            "{error}"
+        );
+        let words = ["x".to_owned()];
+        let env = env_of(&[("AGENT_ACCOUNTS_DIR", agents.to_str().unwrap())]);
+        let away = Err("refused without one".to_owned());
+        let error = ready(&env, &task(&words, &root, None), &mut &b""[..], &away)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            error.starts_with("--allow-any-cwd and --pass-env: refused without one"),
             "{error}"
         );
         let error = refused(&calm, Some("--dangerously-skip-permissions"));
@@ -1606,7 +1717,7 @@ echo "the answer"
             model: None,
             words: &words,
         };
-        let ready = ready(&env, &task, &mut &b""[..]).unwrap();
+        let ready = ready(&env, &task, &mut &b""[..], &Ok(())).unwrap();
         let started = Instant::now();
         let (answer, exit) = execute(&env, &ready, task.timeout);
         assert_eq!((answer.as_str(), exit), ("", 124));
