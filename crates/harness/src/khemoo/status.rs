@@ -18,7 +18,6 @@ use serde_json::Value;
 
 use crate::accounts;
 use crate::config::Config;
-use crate::dashboard::files;
 use crate::supervisor::{epoch_of, iso_of};
 use crate::ticks::Tick;
 use crate::usage::{self, AgentUsage, Freshness, Lookup};
@@ -313,7 +312,7 @@ fn claims(state: &Path, ticks: &[Tick]) -> Vec<Claim> {
         })
         .take(CLAIMS_LIMIT)
         .filter_map(|(issue, path)| {
-            let text = files::read_text_limited(&path, CLAIM_FILE).ok()?;
+            let text = crate::regular::read_text(&path, CLAIM_FILE).ok()?;
             let mut fields = text.split_whitespace();
             (digits(fields.next()?)? == issue).then_some(())?;
             let pid = fields.next()?.parse().ok()?;
@@ -378,7 +377,7 @@ fn queue(project: Option<String>, state: &Path, host_paused: bool, now: u64) -> 
 /// `... counting 1 claimable issue`, as it does when the count fails, is no count: none. A real
 /// count of 1 after a failure that started nothing reads none too, which errs on unknown.
 fn last_logged(state: &Path) -> Option<(Option<u64>, u64)> {
-    let tail = files::read_tail(&state.join("logs/allocator.log"), ALLOCATOR_TAIL);
+    let tail = crate::regular::read_tail(&state.join("logs/allocator.log"), ALLOCATOR_TAIL);
     let mut failed = false;
     let mut last = None;
     for line in tail.lines() {
@@ -1210,6 +1209,38 @@ stderr 'HTTP 401'); counting 1 claimable issue\n\
             ..status
         };
         assert!(notes(&fine, &[], None).is_empty());
+    }
+
+    // A symlink stands for a file another process swapped in; Windows needs a privilege to make
+    // one.
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_a_log_or_a_kept_check_that_is_a_symlink_is_not_read() {
+        let dir = TempDir::new();
+        let state = dir.path().join("state");
+        let elsewhere = dir.path().join("elsewhere");
+        for folder in ["locks", "logs", "accounts"] {
+            std::fs::create_dir_all(state.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let plant = |name: &str, text: &str, at: &str| {
+            std::fs::write(elsewhere.join(name), text).unwrap();
+            std::os::unix::fs::symlink(elsewhere.join(name), state.join(at)).unwrap();
+        };
+        plant("claim", "42 4242 2026-12-01T00:01:00Z\n", "locks/claim.42");
+        plant(
+            "log",
+            "20261201T000000Z pool=1 room=1 busy=0 claimable=4 -> spawning 1\n",
+            "logs/allocator.log",
+        );
+        plant(
+            "check",
+            r#"{"state": "signed_in", "method": null, "expires_at": null, "checked_at": 1}"#,
+            "accounts/claude@work.json",
+        );
+        assert!(claims(&state, &[tick(4242, 1, "claude", None, "m")]).is_empty());
+        assert_eq!(queue(None, &state, false, 1_000).logged_at, None);
+        assert_eq!(accounts::cached(&state, "claude@work"), None);
     }
 
     #[test]
