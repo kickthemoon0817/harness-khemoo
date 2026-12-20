@@ -254,7 +254,7 @@ pub fn attention_panel(snapshot: &Value) -> String {
     let alerts = alerts(snapshot);
     if alerts.is_empty() {
         return concat!(
-            r#"<article class="panel attention"><h2 id="attention-h">Attention</h2>"#,
+            r#"<article class="panel attention quiet"><h2 id="attention-h">Attention</h2>"#,
             r#"<p class="calm">"#,
             r#"<span class="pill good"><i></i>Nothing needs you now</span></p></article>"#
         )
@@ -852,6 +852,11 @@ mod tests {
     fn nothing_to_look_at_reads_as_such() {
         let panel = attention_panel(&json!({}));
         assert!(panel.contains("Nothing needs you now"), "{panel}");
+        assert!(
+            panel.starts_with(r#"<article class="panel attention quiet">"#),
+            "a calm line follows the figures: {panel}"
+        );
+        assert!(!attention_panel(&troubled()).contains("quiet"));
         assert_eq!(attention_count(&json!({})), 0);
     }
 

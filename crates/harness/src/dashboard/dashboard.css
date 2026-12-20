@@ -159,6 +159,10 @@ main{padding:24px var(--gut) 56px}}
 .figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px;--rule:-8px}.figure .v{font-size:26px}}
 .panel{min-width:0;border-top:1px solid var(--hair);padding-top:16px}
 html.views .view>[data-section]:first-child>.panel{border-top:0;padding-top:0}
+/* A calm attention line follows the figures on screen. It holds no link, so its place in the page's
+   order, first, changes no one's path through it. */
+.view>[data-section]>.attention.quiet{order:1}
+html.views .view>[data-section]>.panel.attention.quiet{border-top:1px solid var(--hair);padding-top:16px}
 .machines .panel{border:0;border-radius:18px;background:var(--surface);padding:20px 24px;--under:var(--surface)}
 @media (max-width:639px){.machines .panel{padding:20px 16px}}
 .panel h2{margin:0 0 16px;font-size:19px;line-height:1.25;font-weight:600;letter-spacing:-.01em;

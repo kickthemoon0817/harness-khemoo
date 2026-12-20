@@ -369,7 +369,8 @@ fn query_of(access_token: &str) -> String {
 /// The page's views, in the navigation's order: each one's anchor, its name and the sections it
 /// shows. A view is listed while any of its sections has content.
 const VIEWS: [(&str, &str, &[&str]); 13] = [
-    ("overview", "Overview", &["header", "attention"]),
+    // Attention leads while it lists anything; with nothing, its calm line moves after the figures.
+    ("overview", "Overview", &["attention", "header"]),
     ("ticks", "Ticks", &["ticks"]),
     ("queue", "Queue", &["queue", "pulls", "landings"]),
     ("projects", "Projects", &["projects"]),
@@ -3301,6 +3302,14 @@ mod tests {
                     .contains(r#"<span class="pill warning state"><i></i>Paused</span>"#)
             );
         }
+    }
+
+    #[test]
+    fn attention_leads_the_overview_under_the_masthead() {
+        let page = render(&json!({"hold": "x", "harness": {}}), 30, "");
+        let at = |text: &str| page.find(text).expect(text);
+        assert!(at(r#"<div class="masthead">"#) < at(r#"<section class="view" id="overview""#));
+        assert!(at(r#"data-section="attention""#) < at(r#"data-section="header""#));
     }
 
     #[test]
